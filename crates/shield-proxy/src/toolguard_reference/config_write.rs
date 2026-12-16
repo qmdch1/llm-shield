@@ -4096,9 +4096,13 @@ fn commands_from_input(
     let mut split = if parallel { 1 } else { 2 };
     let mut replace: Option<String> = if parallel { Some("{}".into()) } else { None };
     let mut file: Option<String> = None;
+    let mut per_command: Option<usize> = None;
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i].as_str();
+        if w == "-n" && !parallel {
+            per_command = rest.get(i + 1).and_then(|n| n.parse().ok());
+        }
         if w == "--" {
             i += 1;
             break;
@@ -4191,6 +4195,37 @@ fn commands_from_input(
         }
     }
     let r = replace.as_deref();
+    // The words of the input in the command's own arguments: at `-I R`
+    // line by line, else appended (`-n N` at a time).
+    if let (None, None, None, Some(text)) = (args, &file, &io.stdin_file, &io.stdin) {
+        let mut built: Vec<Vec<String>> = Vec::new();
+        if let Some(r) = r {
+            for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                let mut words: Vec<String> = cmd.iter().map(|w| w.replace(r, l.trim())).collect();
+                if parallel && words == cmd {
+                    words.push(l.to_string());
+                }
+                built.push(words);
+            }
+        } else {
+            let items: Vec<&str> = match split {
+                0 => vec![text.trim_end()],
+                1 => text.lines().collect(),
+                _ => text.split_whitespace().collect(),
+            };
+            for b in items.chunks(per_command.unwrap_or(items.len()).max(1)) {
+                built.push(
+                    cmd.iter()
+                        .cloned()
+                        .chain(b.iter().map(|w| w.to_string()))
+                        .collect(),
+                );
+            }
+        }
+        for words in built.iter().filter(|_| !cmd.is_empty()) {
+            eval_cmd(words, &[], depth + 1, env, &Io::default(), fx);
+        }
+    }
     if command_for_item(cmd, r, parallel, "x").is_none() {
         return;
     }

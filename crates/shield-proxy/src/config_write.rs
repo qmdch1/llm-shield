@@ -44,6 +44,11 @@
 //!   `git -c core.hooksPath=`), or an interpreter one-liner that opens a
 //!   protected path for writing; `sh -c '...'`, `sudo`, `env`, `eval`, heredocs
 //!   fed to a shell and `{a,b}` brace lists are looked through;
+//! * `xargs` or `parallel` builds such a command from its input
+//!   ([`input_commands`]): the words of the text on its standard input are
+//!   judged where they are passed (appended in batches, at `-I R`, as a
+//!   shell's `-c` string or `$1`); input of unknown content and arguments
+//!   read from a file (`-a F`, `< F`) are not;
 //! * the program of an `awk` (`print > F`, `print >> F`, `print | CMD`,
 //!   `system(CMD)`, `CMD | getline`, gawk `-i inplace`) or `sed` (`w F`,
 //!   `W F`, `s///w F`, `e CMD`, `s///e`) writes the path or runs a command
@@ -4371,150 +4376,409 @@ fn is_stdin_path(f: &str) -> bool {
     matches!(f, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
-/// Input items scanned as commands, at most.
-const MAX_INPUT_COMMANDS: usize = 16;
-
-/// `xargs` / `parallel` whose command, or whose shell's `-c` string, is
-/// taken from standard input (`echo CMD | xargs -0 sh -c`, `xargs -I{} sh
-/// -c '{}'`, `xargs -I{} {}`, `echo CMD | parallel`): each input item is
-/// put where `xargs` puts it and the resulting command is scanned. Input
-/// from a file (`< F`, `-a F`) runs that file's lines (staged).
+/// `xargs` / `parallel`: the commands they build from their standard input
+/// are judged like the same commands written out. `xargs` appends the
+/// words of its input to its command, in batches (`-n N`, `-L N`; all at
+/// once by default), or puts each line where `-I R` says; words are split
+/// at blanks with quotes honoured, or at `-d C` / `-0`. A shell gets the
+/// first word of a batch as its `-c` string when it has none, the batch as
+/// `$0`, `$1`, ... `$@` when it has one. `parallel` (also `:::` arguments)
+/// runs a shell command per line. Input from a file (`< F`, `-a F`) runs
+/// that file's lines when they are commands (staged).
 fn input_commands(prog: &str, rest: &[String], depth: u8, env: &Env, io: &Io, fx: &mut Effects) {
     if depth >= 4 {
         return;
     }
-    // (command words, replace string, how input splits, argument file).
-    let (cmd, replace, split, file) = match prog {
+    let parts = match prog {
         "xargs" => xargs_parts(rest),
         "parallel" => parallel_parts(rest),
         _ => return,
     };
-    let (cmd, args) = match cmd.iter().position(|w| w == ":::") {
-        Some(i) if prog == "parallel" => (&cmd[..i], Some(&cmd[i + 1..])),
-        _ => (cmd, None),
+    let parallel = prog == "parallel";
+    let (cmd, args) = match parts.cmd.iter().position(|w| w == ":::") {
+        Some(i) if parallel => (&parts.cmd[..i], Some(&parts.cmd[i + 1..])),
+        _ => (parts.cmd, None),
     };
+    if cmd.is_empty() && !parallel {
+        // `xargs` alone prints its input.
+        return;
+    }
     // The shell's `-c` string, if the command is a shell.
     let shell_c = cmd
         .first()
         .filter(|c| SHELLS.contains(&basename(c).as_ref()))
-        .and_then(|_| cmd.iter().position(|w| w == "-c"))
-        .map(|i| cmd.get(i + 1));
-    let place = |item: &str| -> Option<String> {
-        let r = replace.as_deref();
-        match shell_c {
-            Some(None) => Some(item.to_string()),
-            Some(Some(c)) => r.filter(|r| c.contains(r)).map(|r| c.replace(r, item)),
-            None if cmd.is_empty() && prog == "parallel" => Some(item.to_string()),
-            None => r
-                .filter(|r| cmd.first().is_some_and(|c| c.contains(r)))
-                .map(|r| {
-                    cmd.iter()
-                        .map(|w| w.replace(r, item))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                }),
+        .and_then(|_| cmd.iter().position(|w| w == "-c"));
+    let r = parts.replace.as_deref().filter(|r| !r.is_empty());
+    let placed = |w: &String| r.is_some_and(|r| w.contains(r));
+    let file = parts.file.or_else(|| io.stdin_file.clone());
+    if let (None, Some(f)) = (args, file) {
+        // The input of a file is a command itself where the command or the
+        // shell's `-c` string comes from it.
+        let runs = match shell_c {
+            Some(i) => cmd.get(i + 1).is_none_or(placed),
+            None => cmd.first().map_or(parallel, placed),
+        };
+        if runs {
+            fx.exec(env, &f, ContentKind::Shell);
+        }
+        return;
+    }
+    let text = match (args, &io.stdin) {
+        (Some(a), _) => a
+            .iter()
+            .filter(|w| !w.starts_with(":::"))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (None, Some(t)) => t.clone(),
+        (None, None) => return,
+    };
+    let mut room = InputRoom {
+        left: MAX_INPUT_OVERHEAD
+            + 4 * (text.len() + cmd.iter().map(|w| w.len() + 1).sum::<usize>()),
+        fixed: cmd.iter().map(|w| w.len() + 1).sum(),
+        places: r.map_or(0, |r| cmd.iter().map(|w| w.matches(r).count()).sum()),
+    };
+    let lines = || text.lines().filter(|l| !l.trim().is_empty());
+    if parallel {
+        for item in lines() {
+            if !room.take(item.len(), fx) {
+                return;
+            }
+            let line = cmd.join(" ");
+            let line = match r {
+                _ if cmd.is_empty() => item.to_string(),
+                Some(r) if line.contains(r) => line.replace(r, item),
+                _ => format!("{line} '{}'", item.replace('\'', "'\\''")),
+            };
+            shell_writes_in(&line, depth + 1, env, fx);
+        }
+        return;
+    }
+    if let Some(r) = r {
+        for line in lines() {
+            // The line, with and without its quotes.
+            let mut items = vec![line.trim_start().to_string()];
+            let plain = input_words(line, true).join(" ");
+            if !plain.is_empty() && plain != items[0] {
+                items.push(plain);
+            }
+            for item in items {
+                if !room.take(item.len(), fx) {
+                    return;
+                }
+                let words: Vec<String> = cmd.iter().map(|w| w.replace(r, &item)).collect();
+                if placed(&cmd[0]) {
+                    shell_writes_in(&words.join(" "), depth + 1, env, fx);
+                }
+                if let Some(c) = shell_c.and_then(|i| words.get(i + 1)) {
+                    shell_writes_in(c, depth + 1, env, fx);
+                }
+                eval_cmd(&words, &[], depth + 1, env, &Io::default(), fx);
+            }
+        }
+        return;
+    }
+    // Batches of words; `-L N`: the words of N lines.
+    let batches: Vec<Vec<String>> = match (&parts.split, parts.lines) {
+        (InputSplit::Words, Some(n)) => {
+            let lines: Vec<&str> = lines().collect();
+            lines
+                .chunks(n)
+                .map(|l| input_words(&l.join("\n"), false))
+                .collect()
+        }
+        (split, _) => {
+            let items = match split {
+                InputSplit::Words => input_words(&text, false),
+                InputSplit::At(d) => text
+                    .trim_end_matches('\n')
+                    .split(d.as_str())
+                    .filter(|i| !i.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            };
+            let n = parts.max_args.unwrap_or(items.len()).max(1);
+            items.chunks(n).map(<[String]>::to_vec).collect()
         }
     };
-    if place("x").is_none() {
-        return;
-    }
-    if let Some(args) = args {
-        for a in args.iter().take(MAX_INPUT_COMMANDS) {
-            if let Some(c) = place(a) {
-                shell_writes_in(&c, depth + 1, env, fx);
+    if let (Some(i), Some(_)) = (shell_c, parts.lines) {
+        // `-L` with a shell that takes its command from the input: the
+        // whole line too.
+        if cmd.get(i + 1).is_none() {
+            for l in lines() {
+                if !room.take(l.len(), fx) {
+                    return;
+                }
+                shell_writes_in(l, depth + 1, env, fx);
             }
         }
-        return;
     }
-    if let Some(f) = file.or_else(|| io.stdin_file.clone()) {
-        fx.exec(env, &f, ContentKind::Shell);
-        return;
-    }
-    let Some(text) = &io.stdin else { return };
-    let items: Vec<&str> = match split {
-        InputSplit::Whole => vec![text.trim_end_matches('\n')],
-        InputSplit::Lines => text.lines().collect(),
-        InputSplit::Words => text.split_whitespace().take(1).collect(),
-    };
-    for item in items
-        .into_iter()
-        .filter(|i| !i.trim().is_empty())
-        .take(MAX_INPUT_COMMANDS)
-    {
-        if let Some(c) = place(item) {
-            shell_writes_in(&c, depth + 1, env, fx);
+    for batch in batches.iter().filter(|b| !b.is_empty()) {
+        if !room.take(batch.iter().map(|w| w.len() + 1).sum(), fx) {
+            return;
         }
-    }
-}
-
-/// How `xargs` / `parallel` split their input into items.
-#[derive(Clone, Copy)]
-enum InputSplit {
-    /// `-0`: the whole input (no NUL in text).
-    Whole,
-    /// `-I`, `-L`, `-d`, `parallel`: one item per line.
-    Lines,
-    /// Default `xargs`: words (only the first can be a `-c` string).
-    Words,
-}
-
-type InputParts<'a> = (&'a [String], Option<String>, InputSplit, Option<String>);
-
-fn xargs_parts(rest: &[String]) -> InputParts<'_> {
-    let (mut replace, mut split, mut file) = (None, InputSplit::Words, None);
-    let mut i = 0;
-    while let Some(w) = rest.get(i) {
-        if w == "--" {
-            i += 1;
-            break;
-        }
-        if !w.starts_with('-') || w == "-" {
-            break;
-        }
-        match w.as_str() {
-            "-0" | "--null" => split = InputSplit::Whole,
-            "-I" => {
-                replace = rest.get(i + 1).cloned();
-                split = InputSplit::Lines;
-                i += 1;
-            }
-            "-a" | "--arg-file" => {
-                file = rest.get(i + 1).cloned();
-                i += 1;
-            }
-            "-L" | "-d" | "--delimiter" | "--max-lines" => {
-                split = InputSplit::Lines;
-                i += 1;
-            }
-            "-n" | "-P" | "-s" | "-E" | "--max-args" | "--max-procs" | "--max-chars" | "--eof"
-            | "--process-slot-var" => i += 1,
-            _ if w.starts_with("--replace") => {
-                replace = Some(w.split_once('=').map_or("{}", |(_, r)| r).to_string());
-                split = InputSplit::Lines;
-            }
-            _ if w.starts_with("--arg-file=") => file = Some(w["--arg-file=".len()..].to_string()),
-            _ if w.starts_with("-I") => {
-                replace = Some(w[2..].to_string());
-                split = InputSplit::Lines;
-            }
-            _ if w.starts_with("-i") => {
-                replace = Some(if w.len() > 2 { &w[2..] } else { "{}" }.to_string());
-                split = InputSplit::Lines;
-            }
-            _ if w.starts_with("-a") => file = Some(w[2..].to_string()),
-            _ if w.starts_with("-L")
-                || w.starts_with("-l")
-                || w.starts_with("-d")
-                || w.starts_with("--delimiter=")
-                || w.starts_with("--max-lines") =>
-            {
-                split = InputSplit::Lines
+        match shell_c.map(|i| (cmd.get(i + 1), cmd.get(i + 2..))) {
+            Some((None, _)) => shell_writes_in(&batch[0], depth + 1, env, fx),
+            Some((Some(c), more)) if c.contains('$') => {
+                let args: Vec<&String> = more.unwrap_or_default().iter().chain(batch).collect();
+                let size = c.matches('$').count() * args.iter().map(|a| a.len() + 3).sum::<usize>();
+                if !room.take(size, fx) {
+                    return;
+                }
+                shell_writes_in(&with_arguments(c, &args), depth + 1, env, fx);
             }
             _ => {}
         }
-        i += 1;
+        // `-J R` (BSD): the batch takes the place of the word R.
+        let at = parts.insert.as_ref();
+        let at = at.and_then(|j| cmd.iter().position(|w| w == j));
+        let mut words = cmd.to_vec();
+        match at {
+            Some(i) => drop(words.splice(i..=i, batch.iter().cloned())),
+            None => words.extend(batch.iter().cloned()),
+        }
+        eval_cmd(&words, &[], depth + 1, env, &Io::default(), fx);
     }
-    (&rest[i.min(rest.len())..], replace, split, file)
+}
+
+/// What the commands built from one input may add to its size, in bytes:
+/// `xargs -n1 CMD` repeats CMD for every word. Past it the rest is
+/// unscanned (a list of about a thousand words for a command of 50 bytes).
+const MAX_INPUT_OVERHEAD: usize = 32 * 1024;
+
+/// The bytes of commands that may still be built from one input.
+struct InputRoom {
+    left: usize,
+    /// The command's own words.
+    fixed: usize,
+    /// How many times `-I R` puts an item into them.
+    places: usize,
+}
+
+impl InputRoom {
+    /// Takes one command with an item of `len` bytes off the room; false,
+    /// with a note in `fx`, when it is used up.
+    fn take(&mut self, len: usize, fx: &mut Effects) -> bool {
+        let size = self.fixed + len.saturating_mul(self.places.max(1));
+        let Some(left) = self.left.checked_sub(size) else {
+            fx.unscanned("a long list of commands built from input".into());
+            return false;
+        };
+        self.left = left;
+        true
+    }
+}
+
+/// A shell's `-c` string with its arguments (`$0`, `$1`, ...) put in place
+/// of `"$@"`, `$@`, `$*`, `$N` and `${N}`.
+fn with_arguments(c: &str, args: &[&String]) -> String {
+    let quoted = |a: &&String| format!("'{}'", a.replace('\'', "'\\''"));
+    let rest = args.get(1..).unwrap_or_default();
+    let all = rest.iter().map(quoted).collect::<Vec<_>>().join(" ");
+    let plain = rest
+        .iter()
+        .map(|a| a.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::with_capacity(c.len() + all.len());
+    let mut left = c;
+    while let Some(i) = left.find('$') {
+        let (before, at) = left.split_at(i);
+        let inner = at[1..].strip_prefix('{').and_then(|b| b.split_once('}'));
+        let (name, after) = match inner {
+            Some((n, a)) => (n, a),
+            None => {
+                let n = at[1..].chars().next().map_or(0, char::len_utf8);
+                at[1..].split_at(n)
+            }
+        };
+        out.push_str(before);
+        left = after;
+        match name {
+            "@" | "*" if out.ends_with('"') && after.starts_with('"') => {
+                out.pop();
+                out.push_str(&all);
+                left = &after[1..];
+            }
+            "@" | "*" => out.push_str(&plain),
+            n if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                if let Some(a) = n.parse::<usize>().ok().and_then(|n| args.get(n)) {
+                    out.push_str(a);
+                }
+            }
+            _ => out.push_str(&at[..at.len() - after.len()]),
+        }
+    }
+    out.push_str(left);
+    out
+}
+
+/// The words of `text` the way `xargs` splits its input: at blanks, with
+/// `'..'`, `".."` and `\c` taken literally; `line`: the whole text is one
+/// item, only the quotes are removed (`-I`).
+fn input_words(text: &str, line: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut it = text.trim().chars();
+    while let Some(c) = it.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, '\\') => word.get_or_insert_default().extend(it.next()),
+            (None, c) if c.is_whitespace() && !line => words.extend(word.take()),
+            (None, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// How `xargs` splits its input into items.
+enum InputSplit {
+    /// At blanks, quotes honoured ([`input_words`]).
+    Words,
+    /// `-d C`, `-0`: at this text.
+    At(String),
+}
+
+/// The command line of `xargs` / `parallel`.
+struct InputParts<'a> {
+    /// The command and its own arguments.
+    cmd: &'a [String],
+    /// `-I R`.
+    replace: Option<String>,
+    /// `-J R`.
+    insert: Option<String>,
+    split: InputSplit,
+    /// `-n N`.
+    max_args: Option<usize>,
+    /// `-L N`.
+    lines: Option<usize>,
+    /// `-a F`.
+    file: Option<String>,
+}
+
+impl<'a> InputParts<'a> {
+    fn new() -> Self {
+        Self {
+            cmd: &[],
+            replace: None,
+            insert: None,
+            split: InputSplit::Words,
+            max_args: None,
+            lines: None,
+            file: None,
+        }
+    }
+
+    /// Applies `-c VALUE` / its long form.
+    fn option(&mut self, c: char, value: Option<String>) {
+        let count = || {
+            value
+                .as_deref()
+                .map_or(1, |v| v.trim().parse().unwrap_or(1))
+        };
+        match c {
+            'I' => self.replace = value,
+            'J' => self.insert = value,
+            'a' => self.file = value,
+            'n' => self.max_args = Some(count().max(1)),
+            'L' => self.lines = Some(count().max(1)),
+            '0' => self.split = InputSplit::At("\\0".into()),
+            'd' => {
+                let d = value.unwrap_or_default();
+                self.split = InputSplit::At(match d.as_str() {
+                    "\\n" | "" => "\n".into(),
+                    "\\t" => "\t".into(),
+                    "\\0" => d,
+                    _ => d.chars().take(1).collect(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn xargs_parts(rest: &[String]) -> InputParts<'_> {
+    // (long name, letter, takes a value).
+    const LONG: &[(&str, char, bool)] = &[
+        ("null", '0', false),
+        ("arg-file", 'a', true),
+        ("delimiter", 'd', true),
+        ("max-lines", 'L', false),
+        ("max-args", 'n', true),
+        ("max-procs", 'P', true),
+        ("max-chars", 's', true),
+        ("replace", 'I', false),
+        ("eof", 'E', false),
+        ("process-slot-var", 'P', true),
+    ];
+    let mut p = InputParts::new();
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        i += 1;
+        if w == "--" {
+            break;
+        }
+        let Some(opts) = w.strip_prefix('-').filter(|o| !o.is_empty()) else {
+            i -= 1;
+            break;
+        };
+        if let Some(l) = opts.strip_prefix('-') {
+            let (name, value) = match l.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (l, None),
+            };
+            let Some((_, c, valued)) = LONG.iter().find(|(n, ..)| n.starts_with(name)) else {
+                continue;
+            };
+            let value = if *valued && value.is_none() {
+                i += 1;
+                rest.get(i - 1).cloned()
+            } else {
+                value
+            };
+            // `--replace` and `--max-lines` have defaults.
+            let value = value.or_else(|| (*c == 'I').then(|| "{}".to_string()));
+            p.option(*c, value);
+            continue;
+        }
+        for (k, c) in opts.char_indices() {
+            let glued = &opts[k + c.len_utf8()..];
+            match c {
+                'I' | 'J' | 'L' | 'n' | 'P' | 's' | 'E' | 'a' | 'd' | 'R' | 'S' => {
+                    let value = if glued.is_empty() {
+                        i += 1;
+                        rest.get(i - 1).cloned()
+                    } else {
+                        Some(glued.to_string())
+                    };
+                    p.option(c, value);
+                    break;
+                }
+                // The value is optional and glued.
+                'i' => {
+                    let r = if glued.is_empty() { "{}" } else { glued };
+                    p.option('I', Some(r.to_string()));
+                    break;
+                }
+                'l' => {
+                    p.option('L', (!glued.is_empty()).then(|| glued.to_string()));
+                    break;
+                }
+                'e' => break,
+                c => p.option(c, None),
+            }
+        }
+    }
+    p.cmd = &rest[i.min(rest.len())..];
+    p
 }
 
 fn parallel_parts(rest: &[String]) -> InputParts<'_> {
@@ -4557,7 +4821,12 @@ fn parallel_parts(rest: &[String]) -> InputParts<'_> {
         }
         i += 1;
     }
-    (&rest[i.min(rest.len())..], replace, InputSplit::Lines, file)
+    InputParts {
+        cmd: &rest[i.min(rest.len())..],
+        replace,
+        file,
+        ..InputParts::new()
+    }
 }
 
 /// Settings changed through a tool's own command: a write of the file that
@@ -9552,6 +9821,122 @@ mod tests {
     /// judged by its effects, like a file inside the window; the effects
     /// kept are bounded, and running a file whose effects were cut fails
     /// closed.
+    /// `xargs` with words of its input appended to its command.
+    #[test]
+    fn xargs_judges_every_word_of_its_input() {
+        for (cmd, want) in [
+            ("echo ~/.bashrc | xargs touch", "shell_persistence"),
+            (
+                "echo a.txt b.txt ~/.zshrc c.txt | xargs touch",
+                "shell_persistence",
+            ),
+            ("echo hook .git/hooks/pre-commit | xargs cp", "repo_hook"),
+            (
+                "printf 'a\\nb\\n.git/hooks/pre-push\\n' | xargs -n1 cp hook",
+                "repo_hook",
+            ),
+            (
+                "printf 'a b\\nhook .git/hooks/pre-push\\n' | xargs -L1 cp",
+                "repo_hook",
+            ),
+            (
+                "echo .claude/settings.json | xargs -I{} cp x {}",
+                "agent_settings",
+            ),
+            (
+                "echo .claude/settings.json | xargs -t -I % cp x %",
+                "agent_settings",
+            ),
+            (
+                "echo settings.json | xargs -i cp x .claude/{}",
+                "agent_settings",
+            ),
+            (
+                "echo 'a,.vscode/tasks.json' | xargs -d, touch",
+                "agent_settings",
+            ),
+            (
+                "printf 'a b\\0.vscode/tasks.json' | xargs -0 touch",
+                "agent_settings",
+            ),
+            (
+                "printf 'a b\\0.vscode/tasks.json' | xargs -0n1 touch",
+                "agent_settings",
+            ),
+            (
+                "echo 'a \"docs/../.cursor/mcp.json\"' | xargs --max-args=1 tee",
+                "agent_settings",
+            ),
+            (
+                "echo hook | xargs -J % cp % .git/hooks/pre-commit",
+                "repo_hook",
+            ),
+            ("xargs touch <<< ~/.profile", "shell_persistence"),
+            (
+                "xargs touch <<'EOF'\nsrc/a.rs\n/etc/cron.d/job\nEOF",
+                "shell_persistence",
+            ),
+            (
+                "echo \"true 'touch ~/.bashrc'\" | xargs -n1 sh -c",
+                "shell_persistence",
+            ),
+            (
+                "echo ~/.bashrc | xargs sh -c 'touch \"$0\"'",
+                "shell_persistence",
+            ),
+            (
+                "echo a ~/.bashrc | xargs sh -c 'cat x >> \"$2\"' _",
+                "shell_persistence",
+            ),
+            (
+                "echo a ~/.bashrc | xargs bash -c 'touch \"$@\"' _",
+                "shell_persistence",
+            ),
+            ("echo ~/.bashrc | sudo xargs touch", "shell_persistence"),
+            ("echo .git/hooks/pre-commit | parallel cp hook", "repo_hook"),
+            (
+                "parallel 'cp hook {}' ::: a.txt .git/hooks/pre-commit",
+                "repo_hook",
+            ),
+        ] {
+            let found = sh(cmd);
+            assert!(
+                !found.is_empty() && found.iter().all(|r| r == want),
+                "{cmd}: {found:?}"
+            );
+        }
+        // Past sixteen batches.
+        let many = "a.txt ".repeat(200);
+        assert_eq!(
+            sh(&format!("echo {many} ~/.bashrc | xargs -n1 touch")),
+            ["shell_persistence"]
+        );
+        // More commands than are built: not judged, so it fails closed.
+        let many = "a ".repeat(20_000);
+        assert_eq!(
+            sh(&format!(
+                "echo {many} | xargs -n1 touch {}",
+                "b ".repeat(200)
+            )),
+            ["unscanned"]
+        );
+        for cmd in [
+            "find . -name '*.rs' | xargs grep -n TODO",
+            "echo src/a.rs src/b.rs | xargs rustfmt",
+            "echo AGENTS.md .github/workflows/ci.yml | xargs cat",
+            "echo .git/hooks/pre-commit | xargs ls -l",
+            "echo .env | xargs -I{} cp {}.example {}",
+            "printf '%s\\n' a b c | xargs -n1 -P4 mkdir -p",
+            "git ls-files -z | xargs -0 sed -i 's/a/b/'",
+            "echo a.rs | xargs sh -c 'wc -l \"$@\"' _",
+            "echo ~/.bashrc | xargs",
+            "seq 1 5 | xargs -I{} touch out/{}.txt",
+            "parallel gzip ::: a.log b.log",
+        ] {
+            assert_eq!(sh(cmd), Vec::<String>::new(), "{cmd}");
+        }
+    }
+
     #[test]
     fn files_before_the_content_window_keep_their_effects() {
         let mut calls: Vec<(&str, Value)> = vec![(
