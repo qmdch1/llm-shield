@@ -36,7 +36,7 @@
 //! The output text of a created response, as the client gets it, joins the
 //! history of its binding ([`output_text`], `crate::responses_store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -530,8 +530,10 @@ impl View {
     /// guard's per-call checks with the actions a function call gets, in
     /// output order with the function calls (an earlier private-data call
     /// counts for the session-flow check, by the tool's class or by a
-    /// credentials file its arguments name). A block replaces the whole
-    /// output with the blocked notice, like a blocked function call.
+    /// credentials file its arguments name; for a function call after a
+    /// built-in one: [`ToolPolicy::check_flow_after_builtin`]). A block
+    /// replaces the whole output with the blocked notice, like a blocked
+    /// function call.
     async fn gate_builtin_calls(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
         let any = self
             .others
@@ -578,14 +580,20 @@ impl View {
         // `max_tool_calls_per_response`.
         policy.count_function_calls(calls.len());
         let mut tracker = ResponseTracker::default();
-        let mut private = false;
+        // Private-data access so far: by a function call, by a built-in one.
+        let (mut by_call, mut by_builtin) = (false, false);
         let mut blocked = false;
         for slot in &self.slots {
+            let mut v = Vec::new();
             match *slot {
                 Slot::Call(k) => {
-                    private |= calls
-                        .get(k)
-                        .is_some_and(|(name, args)| policy.flow_private_call(name, args));
+                    let Some((name, args)) = calls.get(k) else {
+                        continue;
+                    };
+                    if by_builtin {
+                        policy.check_flow_after_builtin(name, args, by_call, &mut v);
+                    }
+                    by_call |= policy.flow_private_call(name, args);
                 }
                 Slot::Other(j) => {
                     let Some(Some(item)) = self.others.get(j) else {
@@ -595,15 +603,15 @@ impl View {
                     else {
                         continue;
                     };
-                    let mut v = Vec::new();
                     policy.check_builtin(&name, &args, &mut v);
-                    private |= policy.check_flow(&name, Some(&args), private, &mut v);
-                    if toolguard::apply(v, ctx.shadow, &mut tracker).is_err() {
-                        blocked = true;
-                        break;
-                    }
+                    by_builtin |=
+                        policy.check_flow(&name, Some(&args), by_call || by_builtin, &mut v);
                 }
                 Slot::Choice(..) => {}
+            }
+            if toolguard::apply(v, ctx.shadow, &mut tracker).is_err() {
+                blocked = true;
+                break;
             }
         }
         if blocked {
@@ -1298,7 +1306,9 @@ pub(crate) fn output_text(items: &[Value]) -> String {
 
 /// The tool calls of output items as the client got them, in order:
 /// (call id, name, arguments) of function calls and of the built-in tool
-/// items that act like calls ([`toolguard::builtin_call`]).
+/// items that act like calls ([`toolguard::builtin_call`]). The latter come
+/// without their id: a result that answers one stays an unknown tool
+/// result, as in a conversation sent in full.
 pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
     items
         .iter()
@@ -1318,7 +1328,7 @@ pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
                         .to_string(),
                     call_args(o),
                 )),
-                _ => toolguard::builtin_call(o).map(|(name, args)| (id, name, args)),
+                _ => toolguard::builtin_call(o).map(|(name, args)| (String::new(), name, args)),
             }
         })
         .collect()
@@ -1332,6 +1342,15 @@ pub(crate) fn turn_tools(
 ) -> Option<Arc<crate::responses_store::ToolContext>> {
     let mut ctx = fwd.tools.as_deref()?.clone();
     toolguard::add_output_calls(&mut ctx, &output_calls(items));
+    // Nor does the result of a built-in call resolve to a function call
+    // with the same id.
+    let builtin: HashSet<&str> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|o| o.get("type").and_then(Value::as_str) != Some("function_call"))
+        .filter_map(|o| o.get("call_id")?.as_str())
+        .collect();
+    ctx.calls.retain(|(id, _)| !builtin.contains(id.as_str()));
     Some(Arc::new(ctx))
 }
 

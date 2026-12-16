@@ -40,6 +40,7 @@ mod request_policy;
 mod resp_shape;
 mod response_fields;
 mod responses_api;
+mod responses_builtin_history;
 mod responses_common;
 mod responses_history;
 mod responses_stream;

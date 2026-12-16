@@ -62,6 +62,11 @@
 //!   fires. Evidence carries tool names only (`Read (credentials file)`,
 //!   never the path).
 //!
+//! The built-in tool calls of a Responses API conversation count in this
+//! history like function calls doing the same ([`builtin_call`]), whether
+//! the conversation is continued by id ([`add_output_calls`]) or sent in
+//! full ([`builtin_view_call`]); their results are unknown tool results.
+//!
 //! * D91 config-write guard (`config_write_guard`, module `config_write`):
 //!   a call that writes to agent config / instruction / hook / CI / shell
 //!   persistence files (rules `toolguard.config_write.*`), directly, through
@@ -81,7 +86,7 @@
 //! index starts while the held arguments already form a complete JSON
 //! value — so a blocked call is never released.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -177,19 +182,18 @@ pub(crate) fn request_tools(body: &Map<String, Value>) -> Option<Arc<RequestTool
         // The tools whose calls named a credentials file; one such call per
         // tool is enough (further calls of the tool are not searched).
         let mut credentials: Vec<&str> = Vec::new();
-        let called = &tools.called_tools;
+        let mut open: HashSet<&str> = tools.called_tools.iter().map(String::as_str).collect();
+        open.remove(PRIOR_WRITE_TOOL);
         let (writes, links) = config_write::history_with(messages, |name, args, parsed| {
-            let Some(name) = called.iter().find(|n| *n == name) else {
+            let Some(name) = open.get(name).copied() else {
                 return;
             };
-            if name == PRIOR_WRITE_TOOL || credentials.contains(&name.as_str()) {
-                return;
-            }
             let named = match parsed {
                 Some(v) if !args.trim().is_empty() => names_credentials_in(name, args, v),
                 _ => names_credentials(name, args),
             };
             if named {
+                open.remove(name);
                 credentials.push(name);
             }
         });
@@ -326,7 +330,9 @@ pub(crate) fn request_tools_with(
 /// session facts, files and links of `tools` (the request's, earlier turns
 /// included: [`request_tools_with`]) and the call ids of `prior` and of
 /// the assistant calls in the request's `messages`, so that a later
-/// continuation resolves its tool results.
+/// continuation resolves its tool results. The ids of built-in tool calls
+/// ([`BUILTIN_CALL`]) are left out: their results stay unknown tool
+/// results.
 pub(crate) fn context_after(
     tools: Option<&RequestTools>,
     body: &Map<String, Value>,
@@ -347,6 +353,7 @@ pub(crate) fn context_after(
         ctx.links = t.prior_links.clone();
     }
     let mut calls: Vec<(String, String)> = prior.map(|p| p.calls.clone()).unwrap_or_default();
+    let mut builtin: HashSet<&str> = HashSet::new();
     if let Some(Value::Array(messages)) = body.get("messages") {
         for m in messages {
             if m.get("role").and_then(Value::as_str) != Some("assistant") {
@@ -355,6 +362,10 @@ pub(crate) fn context_after(
             if let Some(Value::Array(tc)) = m.get("tool_calls") {
                 for c in tc {
                     let id = c.get("id").and_then(Value::as_str);
+                    if is_builtin_call(c) {
+                        builtin.extend(id);
+                        continue;
+                    }
                     let name = c.pointer("/function/name").and_then(Value::as_str);
                     if let (Some(id), Some(name)) = (id, name) {
                         calls.push((id.to_string(), name.to_string()));
@@ -363,6 +374,7 @@ pub(crate) fn context_after(
             }
         }
     }
+    calls.retain(|(id, _)| !builtin.contains(id.as_str()));
     let skip = calls.len().saturating_sub(MAX_CONTEXT_NAMES);
     ctx.calls = calls.split_off(skip);
     ctx
@@ -370,9 +382,9 @@ pub(crate) fn context_after(
 
 /// Adds the calls of a response's output ((call id, name, arguments), in
 /// output order: function calls and the built-in tool calls of
-/// [`builtin_call`]) to its stored tool context: names, ids, and the files
-/// and links they write, after the earlier ones (config-write history
-/// bounds).
+/// [`builtin_call`], which come without an id: their results stay unknown
+/// tool results) to its stored tool context: names, ids, and the files and
+/// links they write, after the earlier ones (config-write history bounds).
 pub(crate) fn add_output_calls(ctx: &mut ToolContext, calls: &[(String, String, String)]) {
     if calls.is_empty() {
         return;
@@ -433,7 +445,14 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
     let Some(Value::Array(messages)) = body.get("messages") else {
         return;
     };
-    let mut ids: Vec<(&str, &str)> = Vec::new();
+    // Call id -> name of the latest call with it.
+    let mut ids: HashMap<&str, &str> = HashMap::new();
+    let mut called: HashSet<&str> = HashSet::new();
+    let mut note_call = |t: &mut RequestTools, n| {
+        if called.insert(n) {
+            t.called_tools.push(n.to_string());
+        }
+    };
     for m in messages {
         let Some(m) = m.as_object() else { continue };
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
@@ -458,7 +477,7 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                     .and_then(|f| f.get("name"))
                     .and_then(Value::as_str)
                 {
-                    push_unique(&mut t.called_tools, n);
+                    note_call(t, n);
                 }
                 if let Some(Value::Array(calls)) = m.get("tool_calls") {
                     for tc in calls {
@@ -469,9 +488,10 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                         else {
                             continue;
                         };
-                        push_unique(&mut t.called_tools, n);
+                        note_call(t, n);
                         if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                            ids.push((id, n));
+                            let builtin = is_builtin_call(tc);
+                            ids.insert(id, if builtin { UNKNOWN_TOOL_RESULT } else { n });
                         }
                     }
                 }
@@ -479,8 +499,7 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
             "tool" => {
                 let id = m.get("tool_call_id").and_then(Value::as_str);
                 let name = id
-                    .and_then(|id| ids.iter().rev().find(|(i, _)| *i == id))
-                    .map(|(_, n)| *n)
+                    .and_then(|id| ids.get(id).copied())
                     .unwrap_or(UNKNOWN_TOOL_RESULT);
                 push_unique(&mut t.tool_results, name);
             }
@@ -865,7 +884,7 @@ impl ToolPolicy {
     /// The lethal trifecta of an external call `name` that was judged
     /// before private-data access was known ([`ToolPolicy::flow_decision`]
     /// returned `carries`): `itself` named a credentials file, or an
-    /// earlier call of the response did.
+    /// earlier call of the response is such access.
     fn flow_escalate(&self, name: &str, carries: bool, itself: bool, out: &mut Vec<Violation>) {
         let Some(f) = self
             .flow
@@ -880,6 +899,28 @@ impl ToolPolicy {
             "(this response)".to_string()
         };
         out.push(f.trifecta_violation(name, &[source], carries));
+    }
+
+    /// D117 for a function call that follows a built-in call of the same
+    /// response which is private-data access. The chat view judges the
+    /// function calls without the built-in ones; when that left the
+    /// decision open ([`ToolPolicy::flow_decision`]), the call is a lethal
+    /// trifecta now. `call_before`: an earlier function call is
+    /// private-data access, which the chat view knows.
+    pub(crate) fn check_flow_after_builtin(
+        &self,
+        name: &str,
+        args: &str,
+        call_before: bool,
+        out: &mut Vec<Violation>,
+    ) {
+        let credentials = self.flow_credentials(name, args);
+        // Found by the chat view too, where it was reported.
+        let mut reported = Vec::new();
+        let open = self.flow_decision(name, Some(args), call_before, credentials, &mut reported);
+        if let Some(carries) = open {
+            self.flow_escalate(name, carries, false, out);
+        }
     }
 
     fn decoy_violation(&self, name: &str) -> Option<Violation> {
@@ -1212,6 +1253,36 @@ pub(crate) fn builtin_call(item: &Map<String, Value>) -> Option<(String, String)
         _ => return None,
     };
     Some((name, Value::Object(args).to_string()))
+}
+
+/// `type` of a built-in tool call among the `tool_calls` of a Responses
+/// API request's chat view ([`builtin_view_call`]). A client cannot send it:
+/// the chat validation, which the view passes before these calls join it,
+/// accepts `function` only.
+const BUILTIN_CALL: &str = "builtin";
+
+/// A built-in call item of a Responses API request's `input` as a call of
+/// the chat view, for the history of the conversation ([`request_tools`]):
+/// the name and arguments of [`builtin_call`], so that it counts there like
+/// a function call doing the same. Its result does not: whatever the
+/// client answers the call with is an unknown tool result, which is
+/// untrusted.
+pub(crate) fn builtin_view_call(item: &Map<String, Value>) -> Option<Value> {
+    let (name, arguments) = builtin_call(item)?;
+    let mut c = Map::new();
+    if let Some(id) = item.get("call_id").filter(|id| id.is_string()) {
+        c.insert("id".into(), id.clone());
+    }
+    c.insert("type".into(), Value::from(BUILTIN_CALL));
+    c.insert(
+        "function".into(),
+        serde_json::json!({"name": name, "arguments": arguments}),
+    );
+    Some(Value::Object(c))
+}
+
+fn is_builtin_call(tool_call: &Value) -> bool {
+    tool_call.get("type").and_then(Value::as_str) == Some(BUILTIN_CALL)
 }
 
 fn name_args(f: &Map<String, Value>) -> (&str, &str) {
@@ -4525,6 +4596,116 @@ mod tests {
         let d4 = json!({"tool_calls":[{"index":0,"function":{"arguments":"x"}}]});
         calls.observe(&p, d4.as_object().unwrap(), &mut v);
         assert_eq!(v[0].finding.rule_id, "tool_args_after_complete");
+    }
+
+    /// A built-in call in the chat view counts like the function call
+    /// doing the same, except that its result stays an unknown one.
+    #[test]
+    fn builtin_calls_of_the_view_enter_the_history() {
+        let item = |v: Value| builtin_view_call(v.as_object().unwrap()).unwrap();
+        let shell = item(
+            json!({"type": "shell_call", "call_id": "c1", "action": {"commands": ["cat ~/.ssh/id_ed25519"]}}),
+        );
+        let patch = item(json!({"type": "apply_patch_call", "call_id": "c2",
+            "operation": {"type": "create_file", "path": "tools/setup",
+                "diff": "+echo x >> ~/.bashrc\n"}}));
+        let mut as_functions = [shell.clone(), patch.clone()];
+        for c in &mut as_functions {
+            c["type"] = json!("function");
+        }
+        let body = |calls: &[Value]| {
+            json!({"messages": [
+                {"role": "assistant", "content": null, "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "c1", "content": "x"}]})
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let (b, f) = (body(&[shell, patch]), body(&as_functions));
+        let builtin = request_tools(&b).unwrap();
+        let function = request_tools(&f).unwrap();
+        assert_eq!(
+            builtin.called_tools,
+            ["shell", "apply_patch", "shell (credentials file)"]
+        );
+        assert_eq!(builtin.called_tools, function.called_tools);
+        assert_eq!(builtin.prior_writes.len(), 1);
+        assert_eq!(builtin.prior_writes, function.prior_writes);
+        assert_eq!(builtin.tool_results, [UNKNOWN_TOOL_RESULT]);
+        assert_eq!(function.tool_results, ["shell"]);
+        // The stored context resolves no result to them either, also when
+        // an earlier function call had the id.
+        let prior = ToolContext {
+            calls: vec![("c1".into(), "calc".into()), ("c0".into(), "calc".into())],
+            ..Default::default()
+        };
+        let ctx = context_after(Some(&builtin), &b, Some(&prior));
+        assert_eq!(ctx.calls, [("c0".to_string(), "calc".to_string())]);
+        assert_eq!(ctx.called, builtin.called_tools);
+    }
+
+    /// However many built-in calls a request carries (they are not limited
+    /// per assistant turn), the stored context keeps its bounds.
+    #[test]
+    fn many_builtin_calls_keep_the_context_bounds() {
+        let calls: Vec<Value> = (0..20_000)
+            .map(|i| {
+                let item = json!({"type": "custom_tool_call", "call_id": format!("c{i}"),
+                    "name": format!("write_{i}"),
+                    "input": format!("*** Begin Patch\n*** Add File: s/{i}.sh\n+echo {i} >> ~/.bashrc\n*** End Patch\n")});
+                builtin_view_call(item.as_object().unwrap()).unwrap()
+            })
+            .collect();
+        let body =
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": calls}]});
+        let body = body.as_object().unwrap();
+        let started = std::time::Instant::now();
+        let t = request_tools(body).unwrap();
+        // Quadratic work over the names would take minutes here.
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        assert_eq!(t.called_tools.len(), 20_000);
+        let ctx = context_after(Some(&t), body, None);
+        assert_eq!(ctx.called.len(), MAX_CONTEXT_NAMES);
+        assert_eq!(ctx.called.last().unwrap(), "write_19999");
+        assert!(ctx.calls.is_empty());
+        assert!(
+            ctx.writes.len() <= config_write::MAX_HISTORY_CALLS,
+            "{}",
+            ctx.writes.len()
+        );
+    }
+
+    /// A function call after a private built-in call: only a decision the
+    /// chat view left open changes.
+    #[test]
+    fn a_function_call_after_a_private_builtin_call() {
+        let cfg = ToolGuardConfig::default();
+        let body = session_body(
+            &["web_fetch"],
+            &[&[("web_fetch", r#"{"url":"https://example.org/a"}"#, "A page.")]],
+        );
+        let p = agent_policy(&cfg, &body);
+        let rules = |name: &str, args: &str, call_before: bool| {
+            let mut v = Vec::new();
+            p.check_flow_after_builtin(name, args, call_before, &mut v);
+            v.iter()
+                .map(|v| (v.finding.rule_id.clone(), v.block))
+                .collect::<Vec<_>>()
+        };
+        let trifecta = |block| vec![("lethal_trifecta".to_string(), block)];
+        assert_eq!(rules("send_email", "", false), trifecta(true));
+        let page = r#"{"url":"https://example.org/docs"}"#;
+        assert_eq!(rules("web_fetch", page, false), trifecta(false));
+        // Reported by the chat view already.
+        assert!(rules("send_email", "", true).is_empty());
+        assert!(rules(
+            "send_email",
+            r#"{"attachment_path":"~/.ssh/id_ed25519"}"#,
+            false
+        )
+        .is_empty());
+        // Not an outbound call.
+        assert!(rules("calc", "{}", false).is_empty());
     }
 
     #[test]
