@@ -3,27 +3,63 @@
 //! either case), hexadecimal, Ascii85 between its `<~` `~>` marks,
 //! percent-escapes (all of a value or some of its chars), one character
 //! per blank (`s k - a n t ...`, also one per line), the reversed text and
-//! ROT13.
+//! ROT13. Base64, base32 and hex are read on one line or wrapped over
+//! lines, hex also as separated pairs of digits; the bytes of all three are
+//! read as UTF-8 and as UTF-16.
 //!
 //! [`find`] lists the runs of `buf[from..]` that may hold such a form
 //! together with their decoded text; the secret scanner, the PII finder
 //! and the leak check read that text with the rules of the plain text and
 //! report a match on the encoded run, with the action of the plain value.
 //!
-//! What a match covers: the whole run, up to [`HOLD_CHARS`] chars; in a
-//! longer run the chars that encode the value ([`Map::Scaled`]), so that
-//! the result does not depend on how a stream cut the run. Percent-escapes
-//! and the one-to-one readings always map back to the chars of the value.
+//! Runs:
+//!
+//! * a wrapped run is consecutive lines that hold nothing but encoding
+//!   chars, each but the last one at least [`MIN_B64`] of them; the first
+//!   line may follow other text, and the last one may be shorter when a
+//!   line end, padding or a closing char follows it. Lines need not have the
+//!   same width, so one that a label shortened, or that the window of a
+//!   stream cut, belongs to the run all the same. Between two lines stand at
+//!   most [`MAX_TRAIL`] blanks, the break (LF, CRLF, CR, or its escape in a
+//!   JSON string: `\n`, `\r\n`, also escaped again) and a prefix of at most
+//!   [`MAX_PREFIX`] chars: blanks, `>`, `#`, `*`, one `//`. A blank line or
+//!   padding ends the run ([`gap`]);
+//! * separated hex is pairs of digits with the same mark before each (none,
+//!   `0x` or `\x`) and the same separator after each (blanks, `:`, `-`, or
+//!   `,` with or without a blank; none is needed after `\x`), over one or
+//!   more such lines of any length ([`Pairs`]). As many digits are needed as
+//!   in joined hex: 12 pairs, or 10 that are all digits and hyphens;
+//! * bytes are UTF-16 text after a byte-order mark and four units of any
+//!   language. Without the mark every unit of the sample, at least
+//!   [`UNITS_MIN`], has to be a [`plain_unit`] in one of the two byte orders:
+//!   ASCII, Latin-1, Hangul, or punctuation. Fewer than [`UNITS_SURE`] units
+//!   need one of ASCII among them; more may be Hangul only. Text in other
+//!   scripts is read with a mark only, because nearly any bytes are a char
+//!   of one of them.
+//!
+//! What a match covers: the whole run (of a wrapped one the lines that are
+//! text), up to [`HOLD_CHARS`] chars with its breaks and separators; in a
+//! longer run the chars that encode the value ([`Map::Scaled`],
+//! [`Map::Pieces`]), so that the result does not depend on how a stream cut
+//! the run. Percent-escapes and the one-to-one readings always map back to
+//! the chars of the value. A plain match inside a wrapped or separated run
+//! saw one line of it: the match in the decoded text takes its place
+//! ([`Spread`]).
 //!
 //! Bounded work:
 //!
 //! * base64 and base32 runs need [`MIN_B64`] chars, hex runs [`MIN_HEX`]; a
 //!   run is first decoded over [`SAMPLE`] chars at each of its alignments
 //!   (four for base64, two for hex, eight for base32), and only an
-//!   alignment whose sample is text (UTF-8 without control characters) is
+//!   alignment whose sample is text (without control characters) is
 //!   decoded to the end of the run. Images, digests, UUIDs, ids and random
 //!   base64 decode to bytes that are not text and are dropped after the
 //!   sample (one more is taken every [`MAX_RUN`] chars);
+//! * of a wrapped run every line is sampled so: a text starts at a line
+//!   whose sample is text and ends before one of which more than a third is
+//!   none. Each char is decoded at most once per alignment, as on one line;
+//! * lines that may be values of their own (a list of encoded keys) are read
+//!   a second time with a break after each ([`apart`]);
 //! * decoded text is searched again for two more encoded layers at most
 //!   ([`MAX_DEPTH`]), at the first alignment that gives text there; the
 //!   joined, reversed and ROT13 readings are made of the original text
@@ -36,15 +72,17 @@
 //!   ([`shield_core::budget`]); once it is spent the remaining runs are
 //!   not decoded (the caller reports the spent budget).
 //!
-//! Streaming: a text that ends in a run of encoding characters, or in a
-//! run of one-character tokens, is held until the run ends, for at most
-//! [`HOLD_CHARS`] chars ([`hold_from`]). Of a longer run the last
-//! [`HOLD_CHARS`] chars stay held, so consecutive windows overlap by that
-//! much and a value of up to [`HOLD_CHARS`] encoded chars is whole in at
-//! least one of them; every window is decoded at each alignment, so the
-//! place of the cut does not matter. A private key written in an encoded
-//! or reversed form is held from its header until its footer, like a plain
-//! one.
+//! Streaming: a text that ends in a run of encoding characters, of separated
+//! pairs or of one-character tokens, is held until the run ends, for at most
+//! [`HOLD_CHARS`] chars, breaks, prefixes and separators included
+//! ([`hold_from`]). Of the lines of a wrapped run only those are held whose
+//! text may go on in the last one, so that a block of binary data or a list
+//! of names is not. Of a longer run the last [`HOLD_CHARS`] chars stay held,
+//! so consecutive windows overlap by that much and a value of up to
+//! [`HOLD_CHARS`] encoded chars is whole in at least one of them; every
+//! window is decoded at each alignment, so the place of the cut does not
+//! matter. A private key written in an encoded or reversed form is held from
+//! its header until its footer, like a plain one.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
