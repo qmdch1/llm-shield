@@ -715,7 +715,8 @@ async fn lists_tables_and_source_code_stay_unflagged() {
         ),
         (
             "lines that end in an equals sign",
-            "let the_total_of_all_rows_in_the_table_of_the_report: Vec<(usize, u64)> =\n\
+            "data:\n  user: YWRtaW4x\n  name: cmVwb3J0cw=\n  host: ZGIuZXhhbXBsZQ=\n  zone: a2xtbm9w\n\
+             let the_total_of_all_rows_in_the_table_of_the_report: Vec<(usize, u64)> =\n\
              count(&lines);\nif a <= b && c >=\nd { set x=\ny }\nThe sum of x and y is =\n42"
                 .to_string(),
         ),

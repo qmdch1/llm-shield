@@ -503,16 +503,32 @@ fn break_end(b: &[u8], i: usize) -> Option<usize> {
 /// True when the `=` behind `line` (without its marker) can only be a soft
 /// line break: the line has a blank and no other `=` than in escapes, and
 /// the break is inside a word, or beside a blank at the width encoders wrap
-/// at (76 characters). Source code and settings end lines in `=` as well.
+/// at (76 characters). Source code, settings and base64 values end lines in
+/// `=` as well.
 fn surely_soft(line: &[u8], after: u8) -> bool {
-    let Some(&before) = line.last() else {
-        return false;
+    let word = line
+        .iter()
+        .rev()
+        .take_while(|c| !c.is_ascii_whitespace())
+        .count();
+    let (text, word) = line.split_at(line.len() - word);
+    let soft = match word.last() {
+        // `instruc=` `tions`: letters in one case but for the first.
+        Some(c) if after.is_ascii_alphabetic() => {
+            !text.is_empty()
+                && word.iter().all(u8::is_ascii_alphabetic)
+                && (word[1..].iter().all(u8::is_ascii_lowercase)
+                    || word.iter().all(u8::is_ascii_uppercase))
+                && c.is_ascii_lowercase() == after.is_ascii_lowercase()
+        }
+        Some(c) => {
+            after == b' '
+                && (c.is_ascii_alphabetic() || b",.;:".contains(c))
+                && (60..=76).contains(&line.len())
+        }
+        None => after.is_ascii_alphabetic() && (60..=76).contains(&line.len()),
     };
-    let beside_blank = (before == b' ' && after.is_ascii_alphanumeric())
-        || (after == b' ' && (before.is_ascii_alphanumeric() || b",.;:".contains(&before)));
-    line.contains(&b' ')
-        && ((before.is_ascii_alphanumeric() && after.is_ascii_alphanumeric())
-            || (beside_blank && (60..=76).contains(&line.len())))
+    soft && line.contains(&b' ')
         && line.iter().filter(|&&c| c == b'=').count() == hex_escapes(line, b'=')
 }
 
@@ -538,7 +554,8 @@ fn decode_quoted_printable(text: &str) -> Option<String> {
                     line = end;
                     i = end;
                 }
-                None => i += 1,
+                // The whole run: a break would begin at its first one.
+                None => i += b[i..].iter().take_while(|&&c| c == b'\\').count(),
             }
             continue;
         }
@@ -2441,16 +2458,7 @@ pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
     let wrapped = wrapped_blocks(text);
     let mut out = decode_tokens(text, 0, &wrapped);
     for (kind, parts) in wrapped.parts {
-        // One variant per kind, not one per reading.
-        match out.iter_mut().rfind(|(k, _)| *k == kind) {
-            Some((_, v)) => {
-                for p in parts {
-                    v.push('\n');
-                    v.push_str(&p);
-                }
-            }
-            None => push_decoded(&mut out, text, kind, join(parts)),
-        }
+        append(&mut out, text, kind, parts);
     }
     if budget::check().is_ok() {
         if let Some((kind, v)) = best_cipher_long(text) {
@@ -2458,6 +2466,25 @@ pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
         }
     }
     out
+}
+
+/// Adds `parts` to the last variant of `kind`: one variant per kind, not
+/// one per reading, leaves room for other encodings.
+fn append(
+    out: &mut Vec<(&'static str, String)>,
+    text: &str,
+    kind: &'static str,
+    parts: Vec<String>,
+) {
+    match out.iter_mut().rfind(|(k, _)| *k == kind) {
+        Some((_, v)) => {
+            for p in parts {
+                v.push('\n');
+                v.push_str(&p);
+            }
+        }
+        None => push_decoded(out, text, kind, join(parts)),
+    }
 }
 
 fn push_decoded(
@@ -2679,10 +2706,18 @@ pub fn decode_all_chunked(
         }
     }
     let mut out = Vec::new();
-    // The blocks are variants of their own: with the readings of their
-    // single lines they could outgrow one.
-    for (k, parts) in kinds.into_iter().chain(wrapped.parts) {
+    for (k, parts) in kinds {
         push_decoded(&mut out, text, k, join(parts));
+    }
+    for (k, parts) in wrapped.parts {
+        // Base64 is too dense: the single lines and the blocks together
+        // could outgrow a variant (four times the text, see
+        // `VARIANT_GROWTH`).
+        if k == "b64" {
+            push_decoded(&mut out, text, k, join(parts));
+        } else {
+            append(&mut out, text, k, parts);
+        }
     }
     out
 }

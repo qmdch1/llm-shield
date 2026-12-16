@@ -294,14 +294,15 @@ pub fn near_blocks(bytes: usize) -> String {
     })
 }
 
-/// One-character tokens behind long markers, and lists of values that end
-/// in a word.
+/// One-character tokens behind long markers, lists of values that end in a
+/// word, and long runs of backslashes.
 pub fn long_markers(bytes: usize) -> String {
     let marker = "> // * # ".repeat(40);
-    fill(bytes, |i| match i % 3 {
+    fill(bytes, |i| match i % 4 {
         0 => format!("{marker}A\n"),
         1 => format!("{marker}{}\\n", "- + / _ ".repeat(30)),
-        _ => format!("{}word\n", "4d 65 ".repeat(60)),
+        2 => format!("{}word\n", "4d 65 ".repeat(60)),
+        _ => format!("a =\n{}", "\\".repeat(16 * 1024)),
     })
 }
 

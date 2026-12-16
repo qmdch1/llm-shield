@@ -430,19 +430,22 @@ fn decode_percent(text: &str) -> Option<String> {
 /// The `=` behind `line` can only be a soft line break.
 fn surely_soft(line: &str, after: char) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    let before = line.chars().last().unwrap_or('=');
+    static W: OnceLock<Regex> = OnceLock::new();
+    static B: OnceLock<Regex> = OnceLock::new();
     let plain = re(&R, r"=[0-9a-fA-F]{2}").replace_all(line, "");
-    let long = (60..=76).contains(&line.len());
-    let word = |c: char| c.is_ascii_alphanumeric();
     if !line.contains(' ') || plain.contains('=') {
         return false;
     }
-    match (before, after) {
-        (a, z) if word(a) && word(z) => true,
-        (' ', z) => long && word(z),
-        (a, ' ') => long && (word(a) || ",.;:".contains(a)),
-        _ => false,
+    if let Some(m) = re(&W, r"(?-u:\s)(?:[A-Za-z][a-z]*|[A-Z]+)$").find(line) {
+        if after.is_ascii_alphabetic() {
+            return m.as_str().ends_with(|c: char| c.is_ascii_lowercase())
+                == after.is_ascii_lowercase();
+        }
     }
+    let before = line.chars().last().unwrap_or('=');
+    (60..=76).contains(&line.len())
+        && ((after == ' ' && re(&B, r"[A-Za-z,.;:]$").is_match(line))
+            || (before.is_ascii_whitespace() && after.is_ascii_alphabetic()))
 }
 
 /// Quoted-printable: joins the lines that end in `=`, without the blanks
@@ -2078,9 +2081,15 @@ pub fn decode_all_chunked(
         }
     }
     let mut out = Vec::new();
-    kinds.extend(wrapped.parts);
     for (k, parts) in kinds {
         push_decoded(&mut out, text, k, join(parts));
+    }
+    for (kind, parts) in wrapped.parts {
+        let v = parts.join("\n");
+        match out.iter().rposition(|(k, _)| *k == kind && kind != "b64") {
+            Some(i) => out[i].1 = format!("{}\n{v}", out[i].1),
+            None => push_decoded(&mut out, text, kind, Some(v)),
+        }
     }
     out
 }
