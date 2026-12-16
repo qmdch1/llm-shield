@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
+use super::drawing::word::{MappingScan, WordColors};
 use super::drawing::{
     coloured_like, style_index, Fill, FillReader, FillSpec, Rgb, Scheme, Theme, ThemeScan,
 };
@@ -422,6 +423,8 @@ impl RunProps {
 /// `styles.xml` of a DOCX: style id -> run properties (basedOn resolved).
 #[derive(Debug, Default)]
 struct Styles {
+    /// The document's theme colours.
+    colors: WordColors,
     defaults: RunProps,
     styles: HashMap<String, (RunProps, Option<String>)>,
 }
@@ -1264,13 +1267,13 @@ impl Handler for OfficeText<'_> {
                 self.run.sz = e.attr("val").and_then(|v| v.parse().ok());
             }
             (Ns::W, "color") if self.in_rpr => {
-                self.run.color = e.attr("val").and_then(hex_color);
+                self.run.color = self.styles.colors.text(e);
             }
             (Ns::W, "highlight") if self.in_rpr => {
                 self.run.fill = e.attr("val").and_then(highlight_color);
             }
             (Ns::W, "shd") => {
-                let fill = e.attr("fill").and_then(hex_color);
+                let fill = self.styles.colors.shading(e);
                 if self.in_rpr {
                     self.run.fill = self.run.fill.or(fill);
                 } else if self.in_tcpr {
@@ -1288,7 +1291,7 @@ impl Handler for OfficeText<'_> {
                 self.para_style = e.attr("val").map(str::to_string);
             }
             (Ns::W, "background") => {
-                self.page_bg = e.attr("color").and_then(hex_color);
+                self.page_bg = self.styles.colors.page(e);
             }
             (Ns::W, "tab") if !self.in_ppr => self.out.push('\t'),
             (Ns::W, "br" | "cr") => self.out.push('\n'),
@@ -1642,7 +1645,12 @@ impl Handler for OfficeText<'_> {
     }
 }
 
-fn read_styles(archive: &Archive<'_>, part: &str, cx: &mut Ctx<'_>) -> Result<Styles, MediaError> {
+fn read_styles(
+    archive: &Archive<'_>,
+    part: Option<&str>,
+    colors: WordColors,
+    cx: &mut Ctx<'_>,
+) -> Result<Styles, MediaError> {
     struct H {
         s: Styles,
         cur: Option<(String, RunProps, Option<String>)>,
@@ -1668,6 +1676,7 @@ fn read_styles(archive: &Archive<'_>, part: &str, cx: &mut Ctx<'_>) -> Result<St
                 }
                 "rPr" => self.in_rpr = true,
                 "vanish" | "specVanish" | "sz" | "color" | "highlight" | "shd" if self.in_rpr => {
+                    let (color, shading) = (self.s.colors.text(e), self.s.colors.shading(e));
                     let target = if self.in_default {
                         Some(&mut self.s.defaults)
                     } else {
@@ -1677,9 +1686,9 @@ fn read_styles(archive: &Archive<'_>, part: &str, cx: &mut Ctx<'_>) -> Result<St
                         match e.local {
                             "vanish" | "specVanish" => p.vanish = Some(on_off(e)),
                             "sz" => p.sz = e.attr("val").and_then(|v| v.parse().ok()),
-                            "color" => p.color = e.attr("val").and_then(hex_color),
+                            "color" => p.color = color,
                             "highlight" => p.fill = e.attr("val").and_then(highlight_color),
-                            _ => p.fill = p.fill.or(e.attr("fill").and_then(hex_color)),
+                            _ => p.fill = p.fill.or(shading),
                         }
                     }
                 }
@@ -1703,18 +1712,43 @@ fn read_styles(archive: &Archive<'_>, part: &str, cx: &mut Ctx<'_>) -> Result<St
         }
         fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
     }
-    let Some(i) = archive.find(part) else {
-        return Ok(Styles::default());
+    let s = Styles {
+        colors,
+        ..Styles::default()
+    };
+    let Some((part, i)) = part.and_then(|p| Some((p, archive.find(p)?))) else {
+        return Ok(s);
     };
     let data = archive.read(i, cx)?;
     let mut h = H {
-        s: Styles::default(),
+        s,
         cur: None,
         in_rpr: false,
         in_default: false,
     };
     xml::walk(&data, part, true, cx, &mut h)?;
     Ok(h.s)
+}
+
+/// The theme colours of a DOCX, after the mapping in its settings.
+fn word_colors(
+    archive: &Archive<'_>,
+    main_rels: &[Rel],
+    cx: &mut Ctx<'_>,
+) -> Result<WordColors, MediaError> {
+    let mut read = |kind: &str, h: &mut dyn Handler| -> Result<(), MediaError> {
+        let part = main_rels.iter().find(|r| r.kind == kind && !r.external);
+        if let Some((part, i)) = part.and_then(|r| Some((&r.target, archive.find(&r.target)?))) {
+            let data = archive.read(i, cx)?;
+            xml::walk(&data, part, true, cx, h)?;
+        }
+        Ok(())
+    };
+    let mut theme = ThemeScan::default();
+    read("theme", &mut theme)?;
+    let mut mapping = MappingScan::default();
+    read("settings", &mut mapping)?;
+    Ok(WordColors::new(&theme.theme, &mapping.map))
 }
 
 /// Extracts one part with [`OfficeText`].
@@ -2444,10 +2478,8 @@ pub(crate) fn extract(
                 .iter()
                 .find(|r| r.kind == "styles" && !r.external)
                 .map(|r| r.target.clone());
-            let styles = match &styles_part {
-                Some(p) => read_styles(archive, p, cx)?,
-                None => Styles::default(),
-            };
+            let colors = word_colors(archive, &main_rels, cx)?;
+            let styles = read_styles(archive, styles_part.as_deref(), colors, cx)?;
             let (body, d) = office_text(
                 archive,
                 &main,

@@ -1,7 +1,7 @@
-//! Hidden text in presentations by colour: the colour of a run and of
-//! what is drawn under it come from the theme, carry transforms or belong
-//! to a table. Each classified case has ordinary decks next to it that
-//! must stay quiet.
+//! Hidden text by colour in presentations and Word documents: the colour
+//! of a run and of what is drawn under it come from the theme, carry
+//! transforms or belong to a table. Each classified case has ordinary
+//! documents next to it that must stay quiet.
 
 use super::tests::docs::*;
 use super::tests::{fwd, run, signal};
@@ -606,4 +606,86 @@ fn pptx_other_gradients_and_pictures_are_not_flagged() {
             &parts,
         ));
     }
+}
+
+/// A DOCX with the Office theme, `styles` in `styles.xml` and colour
+/// mapping `map` in its settings.
+fn word(body: &str, styles: &str, map: &str) -> crate::Inspected {
+    let theme = theme(BG1)
+        .into_iter()
+        .find(|(n, _)| n.ends_with("theme1.xml"))
+        .expect("theme")
+        .1;
+    let parts = [
+        ("word/theme/theme1.xml", theme),
+        (
+            "word/styles.xml",
+            format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}">{styles}</w:styles>"#),
+        ),
+        (
+            "word/settings.xml",
+            format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}">{map}</w:settings>"#),
+        ),
+    ];
+    let doc_rels = [
+        ("rId1", "theme", "theme/theme1.xml", false),
+        ("rId2", "styles", "styles.xml", false),
+        ("rId3", "settings", "settings.xml", false),
+    ];
+    run(docx(body, &parts, &doc_rels), None)
+}
+
+fn word_run(color: &str, text: &str) -> String {
+    format!(
+        "<w:p><w:r><w:rPr><w:color {color}/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>"
+    )
+}
+
+const LIKE_BG: &str = "text coloured like its background";
+
+#[test]
+fn docx_theme_colours_are_compared() {
+    // The theme colour decides, not the value kept next to it.
+    for color in [
+        r#"w:val="000000" w:themeColor="background1""#,
+        r#"w:val="auto" w:themeColor="light1""#,
+        r#"w:val="000000" w:themeColor="background1" w:themeShade="F2""#,
+        r#"w:val="000000" w:themeColor="text1" w:themeTint="0A""#,
+    ] {
+        let r = word(&word_run(color, "white words"), "", "");
+        assert!(fwd(&r).contains("white words"));
+        hidden(&r, LIKE_BG);
+    }
+    // Shading by a theme colour, and a colour from a style.
+    let shaded = |shd: &str, color: &str| {
+        format!(
+            "<w:p><w:pPr><w:shd w:val=\"clear\" {shd}/></w:pPr><w:r><w:rPr><w:color {color}/></w:rPr><w:t>words</w:t></w:r></w:p>"
+        )
+    };
+    let light = r#"w:fill="000000" w:themeFill="accent1" w:themeFillTint="33""#;
+    hidden(&word(&shaded(light, r#"w:val="D9E2F3""#), "", ""), LIKE_BG);
+    let style = r#"<w:style w:type="paragraph" w:styleId="P"><w:rPr><w:color w:val="000000" w:themeColor="background1"/></w:rPr></w:style>"#;
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="P"/></w:pPr><w:r><w:t>words</w:t></w:r></w:p>"#;
+    hidden(&word(body, style, ""), LIKE_BG);
+    // The settings map the background to a dark colour.
+    let map = r#"<w:clrSchemeMapping w:bg1="dark1" w:t1="light1"/>"#;
+    let white = word_run(r#"w:val="000000" w:themeColor="text1""#, "words");
+    hidden(&word(&white, "", map), LIKE_BG);
+}
+
+#[test]
+fn docx_readable_theme_colours_are_not_flagged() {
+    for color in [
+        r#"w:val="000000" w:themeColor="text1""#,
+        r#"w:val="FFFFFF" w:themeColor="text1""#,
+        r#"w:val="2F5496" w:themeColor="accent1" w:themeShade="BF""#,
+        r#"w:val="7F7F7F" w:themeColor="text1" w:themeTint="80""#,
+        r#"w:val="auto""#,
+        r#"w:val="000000" w:themeColor="nosuch""#,
+    ] {
+        quiet(&word(&word_run(color, "words"), "", ""));
+    }
+    // White on a dark theme shading; the stored fill is stale.
+    let body = r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="FFFFFF" w:themeFill="accent1" w:themeFillShade="80"/></w:pPr><w:r><w:rPr><w:color w:val="FFFFFF" w:themeColor="background1"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
+    quiet(&word(body, "", ""));
 }
