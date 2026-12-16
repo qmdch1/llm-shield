@@ -3,6 +3,7 @@
 //! to a table. Each classified case has ordinary decks next to it that
 //! must stay quiet.
 
+use super::tests::docs::*;
 use super::tests::{fwd, run, signal};
 use super::tests_residual::{pptx, pptx_theme, text_shape, A_NS, LAYOUT_REL, WHITE};
 
@@ -353,5 +354,201 @@ fn pptx_large_theme_is_bounded() {
     let t = std::time::Instant::now();
     let r = deck(&tree(&shapes), &parts);
     assert!(t.elapsed() < std::time::Duration::from_secs(10));
+    quiet(&r);
+}
+
+const STYLE_ID: &str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+
+/// `ppt/tableStyles.xml` with the default table style (Medium Style 2,
+/// Accent 1) as PowerPoint writes it, and the parts `extra` in it.
+fn table_styles(extra: &str) -> Parts {
+    let part = |name: &str, fill: &str| {
+        format!(
+            r#"<a:{name}><a:tcTxStyle><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:top><a:ln><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:top></a:tcBdr>{fill}</a:tcStyle></a:{name}>"#
+        )
+    };
+    let fill = |t: &str| format!("<a:fill>{}</a:fill>", scheme("accent1", t));
+    let mut style = [
+        part("wholeTbl", &fill(r#"<a:tint val="20000"/>"#)),
+        part("band1H", &fill(r#"<a:tint val="40000"/>"#)),
+        part("band2H", ""),
+        part("lastRow", &fill("")),
+        part("firstCol", &fill("")),
+        part("firstRow", &fill("")),
+    ]
+    .concat();
+    style.push_str(extra);
+    vec![(
+        "ppt/tableStyles.xml",
+        format!(
+            r#"<?xml version="1.0"?><a:tblStyleLst xmlns:a="{A_NS}" def="{STYLE_ID}"><a:tblStyle styleId="{STYLE_ID}" styleName="Medium Style 2 - Accent 1">{style}</a:tblStyle><a:tblStyle styleId="{{2D5ABB26-0587-4C30-8999-92F81FD0307C}}" styleName="No Style, No Grid"><a:wholeTbl><a:tcStyle><a:tcBdr/><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#
+        ),
+    )]
+}
+
+/// A cell with a run formatted by `rpr` and the cell properties `tcpr`
+/// (which follow the text in the file).
+fn cell(rpr: &str, text: &str, tcpr: &str) -> String {
+    format!(
+        r#"<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr>{rpr}</a:rPr><a:t>{text}</a:t></a:r></a:p></a:txBody><a:tcPr><a:lnL><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:lnL>{tcpr}</a:tcPr></a:tc>"#
+    )
+}
+
+fn table(flags: &str, style: &str, rows: &[Vec<String>]) -> String {
+    let cols = r#"<a:gridCol w="100"/>"#.repeat(rows[0].len());
+    let rows: String = rows
+        .iter()
+        .map(|r| format!(r#"<a:tr h="100">{}</a:tr>"#, r.concat()))
+        .collect();
+    let style = if style.is_empty() {
+        String::new()
+    } else {
+        format!("<a:tableStyleId>{style}</a:tableStyleId>")
+    };
+    format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="tbl"/></p:nvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr {flags}>{style}</a:tblPr><a:tblGrid>{cols}</a:tblGrid>{rows}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#
+    )
+}
+
+/// The deck with the table-style part; the presentation points at it.
+fn table_deck(shapes: &str, extra: &str) -> crate::Inspected {
+    let mut parts = theme(BG1);
+    parts.extend(table_styles(extra));
+    let pres_rels = rels(&[
+        ("rId1", "slide", "slides/slide1.xml", false),
+        ("rId9", "tableStyles", "tableStyles.xml", false),
+    ]);
+    let bytes =
+        super::tests_residual::pptx_with_rels(&tree(shapes), &[LAYOUT_REL], &parts, &pres_rels);
+    run(bytes, None)
+}
+
+const FLAGS: &str = r#"firstRow="1" bandRow="1""#;
+
+#[test]
+fn pptx_text_coloured_like_its_table_cell_is_hidden() {
+    let what = "text coloured like its table cell";
+    let light = r#"<a:lumMod val="20000"/><a:lumOff val="80000"/>"#;
+    // The cell's own fill, which follows the text in the file.
+    for (rpr, own) in [
+        (WHITE.to_string(), WHITE.to_string()),
+        (
+            WHITE.to_string(),
+            scheme("bg1", r#"<a:lumMod val="95000"/>"#),
+        ),
+        (scheme("accent1", light), scheme("accent1", light)),
+    ] {
+        for style in ["", STYLE_ID] {
+            let t = table(FLAGS, style, &[vec![cell(&rpr, "cell words", &own)]]);
+            let r = table_deck(&t, "");
+            assert!(fwd(&r).contains("cell words"));
+            hidden(&r, what);
+        }
+    }
+    // The table style: header, banded row, whole table, last row, first
+    // column.
+    let plain = |n: usize| vec![cell("", "x", ""); n];
+    let blue = srgb("4472C4");
+    let with = |row: usize, col: usize, rpr: &str| {
+        let mut rows = vec![plain(2), plain(2), plain(2), plain(2)];
+        rows[row][col] = cell(rpr, "words", "");
+        rows
+    };
+    for (flags, row, col, rpr) in [
+        (FLAGS, 0, 1, blue.as_str()),
+        (FLAGS, 2, 0, WHITE),           // E9EBF5
+        (FLAGS, 1, 0, &srgb("CFD5EA")), // band1H
+        ("", 1, 1, WHITE),              // whole table
+        (r#"lastRow="1""#, 3, 0, blue.as_str()),
+        (r#"firstCol="1" bandRow="1""#, 1, 0, blue.as_str()),
+    ] {
+        let r = table_deck(&table(flags, STYLE_ID, &with(row, col, rpr)), "");
+        hidden(&r, what);
+    }
+}
+
+#[test]
+fn pptx_ordinary_tables_are_not_flagged() {
+    let blue = srgb("4472C4");
+    let black = scheme("tx1", "");
+    let row = |rpr: &str| vec![cell(rpr, "a", ""), cell(rpr, "b", "")];
+    // Header with white text, banded rows with dark text, given or
+    // inherited.
+    for (head, body) in [(WHITE, black.as_str()), ("", "")] {
+        let rows = [row(head), row(body), row(body), row(body)];
+        quiet(&table_deck(&table(FLAGS, STYLE_ID, &rows), ""));
+    }
+    let white_rows = [row(WHITE), row(WHITE)];
+    // A total row and a first column in the accent colour.
+    for flags in [
+        r#"firstRow="1" lastRow="1""#,
+        r#"firstRow="1" firstCol="1" lastRow="1""#,
+    ] {
+        let rows = [row(WHITE), row(black.as_str()), row(WHITE)];
+        let rows = if flags.contains("firstCol") {
+            let mut r = rows;
+            r[1][0] = cell(WHITE, "a", "");
+            r
+        } else {
+            rows
+        };
+        quiet(&table_deck(&table(flags, STYLE_ID, &rows), ""));
+    }
+    // A style the file does not define, no style, a style given in the
+    // table itself: not judged.
+    for style in ["", "{11111111-2222-3333-4444-555555555555}"] {
+        quiet(&table_deck(&table(FLAGS, style, &white_rows), ""));
+    }
+    // Own fills win over the style; pictures are not judged.
+    for own in [blue.as_str(), "<a:blipFill/>", "<a:gradFill/>"] {
+        let t = table("", STYLE_ID, &[vec![cell(WHITE, "a", own)]]);
+        quiet(&table_deck(&t, ""));
+    }
+    // Two parts of the style that meet in one cell and disagree.
+    let grey = format!(
+        "<a:lastCol><a:tcStyle><a:fill>{}</a:fill></a:tcStyle></a:lastCol>",
+        srgb("FFFFFF")
+    );
+    let rows = [row(WHITE), vec![cell("", "a", ""), cell("", "b", "")]];
+    quiet(&table_deck(
+        &table(r#"firstRow="1" lastCol="1""#, STYLE_ID, &rows),
+        &grey,
+    ));
+}
+
+/// A cell without a fill shows the slide background, or what is drawn
+/// under the table.
+#[test]
+fn pptx_transparent_table_cells_show_the_slide() {
+    let none = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}";
+    let what = "text coloured like the slide background";
+    for (style, own) in [(none, ""), ("", "<a:noFill/>"), (none, "<a:noFill/>")] {
+        let t = table("", style, &[vec![cell(WHITE, "words", own)]]);
+        hidden(&table_deck(&t, ""), what);
+        let r = table_deck(
+            &format!("{}{t}", text_shape(&srgb("203864"), "", "panel")),
+            "",
+        );
+        assert!(signal(&r, "doc.hidden_text").is_none());
+        assert!(signal(&r, "doc.hidden_content").is_some_and(|s| s.detail.contains(what)));
+        let t = table("", style, &[vec![cell(&scheme("tx1", ""), "words", own)]]);
+        quiet(&table_deck(&t, ""));
+    }
+}
+
+/// A large table in a large style list stays linear.
+#[test]
+fn pptx_large_table_is_bounded() {
+    let rows: Vec<Vec<String>> = (0..500)
+        .map(|_| {
+            noise(20)
+                .map(|v| cell(&srgb("000000"), &format!("{v:x}"), ""))
+                .collect()
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    quiet(&table_deck(&table(FLAGS, STYLE_ID, &rows[..1]), ""));
+    let r = table_deck(&table(r#"bandRow="1""#, STYLE_ID, &rows), "");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20));
     quiet(&r);
 }

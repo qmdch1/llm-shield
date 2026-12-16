@@ -1,0 +1,453 @@
+//! Cell fills of DrawingML tables: a cell's own fill, or the part of the
+//! presentation's table style (`ppt/tableStyles.xml`) that applies to it.
+//!
+//! Properties of a cell follow its text in the file, and whether a row is
+//! the last one shows only at the end of the table: the text of a row is
+//! kept by colour until the next row starts.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::{coloured_like, style_index, Fill, FillReader, FillSpec, Scheme, Theme};
+use crate::document::xml::{Handler, Ns, Start};
+use crate::document::Ctx;
+
+/// Table styles read (Office has 74 and writes those a file uses).
+const MAX_TABLE_STYLES: usize = 1024;
+/// Longest style id compared (a GUID in braces has 38 characters).
+const MAX_ID: usize = 64;
+
+/// Parts of a table style, as indices of [`PARTS`].
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    Whole,
+    Band1H,
+    Band2H,
+    Band1V,
+    Band2V,
+    FirstCol,
+    LastCol,
+    FirstRow,
+    LastRow,
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+const PARTS: [&str; 13] = [
+    "wholeTbl", "band1H", "band2H", "band1V", "band2V", "firstCol", "lastCol", "firstRow",
+    "lastRow", "nwCell", "neCell", "swCell", "seCell",
+];
+
+/// The fill of a part: the fill itself, or the colour given to a theme
+/// style.
+#[derive(Debug)]
+struct PartFill {
+    style: Option<u32>,
+    fill: FillSpec,
+}
+
+#[derive(Debug, Default)]
+struct TableStyle {
+    parts: [Option<PartFill>; PARTS.len()],
+    /// The style draws something under the whole table.
+    background: bool,
+}
+
+/// The table styles of a presentation, by id (`None`: an id used twice).
+#[derive(Debug, Default)]
+pub(in crate::document) struct TableStyles(HashMap<String, Option<TableStyle>>);
+
+impl TableStyles {
+    /// Estimated bytes held.
+    pub(in crate::document) fn held(&self) -> usize {
+        self.0
+            .values()
+            .map(|s| {
+                let parts = s.iter().flat_map(|s| s.parts.iter().flatten());
+                128 + size_of::<TableStyle>() + parts.map(|p| p.fill.held()).sum::<usize>()
+            })
+            .sum()
+    }
+}
+
+/// Reads `ppt/tableStyles.xml`.
+#[derive(Debug, Default)]
+pub(in crate::document) struct TableStyleScan {
+    pub styles: TableStyles,
+    style: Option<(String, TableStyle)>,
+    in_background: bool,
+    part: Option<usize>,
+    in_fill: bool,
+    /// Theme style being read.
+    style_ref: Option<u32>,
+    reader: Option<FillReader>,
+}
+
+impl TableStyleScan {
+    fn set(&mut self, f: PartFill) {
+        if let (Some((_, s)), Some(part)) = (&mut self.style, self.part) {
+            // A part given twice is not certain.
+            s.parts[part] = Some(match s.parts[part] {
+                None => f,
+                Some(_) => PartFill {
+                    style: None,
+                    fill: FillSpec::Other,
+                },
+            });
+        }
+    }
+}
+
+impl Handler for TableStyleScan {
+    fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        if let Some(r) = &mut self.reader {
+            r.start(e);
+            return;
+        }
+        if e.ns != Ns::A {
+            return;
+        }
+        match e.local {
+            "tblStyle" => {
+                self.style = e
+                    .attr("styleId")
+                    .and_then(style_id)
+                    .map(|id| (id, TableStyle::default()));
+            }
+            "tblBg" => self.in_background = true,
+            "fill" if self.part.is_some() => self.in_fill = true,
+            "fillRef" if self.part.is_some() => {
+                self.style_ref = Some(e.attr("idx").map_or(u32::MAX, style_index));
+            }
+            _ if self.in_background => {
+                if let Some((_, s)) = &mut self.style {
+                    s.background = true;
+                }
+            }
+            _ if self.in_fill || self.style_ref.is_some() => self.reader = FillReader::open(e),
+            l => {
+                if let Some(i) = PARTS.iter().position(|p| *p == l) {
+                    self.part = Some(i);
+                }
+            }
+        }
+    }
+
+    fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        if let Some(r) = &mut self.reader {
+            if r.end() {
+                let fill = self.reader.take().and_then(FillReader::finish);
+                let style = self.style_ref.take();
+                self.set(PartFill {
+                    style,
+                    fill: fill.map_or(FillSpec::Other, FillSpec::bounded),
+                });
+            }
+            return;
+        }
+        if ns != Ns::A {
+            return;
+        }
+        match local {
+            "tblStyle" => {
+                if let Some((id, s)) = self.style.take() {
+                    let styles = &mut self.styles.0;
+                    if let Some(known) = styles.get_mut(&id) {
+                        *known = None;
+                    } else if styles.len() < MAX_TABLE_STYLES {
+                        styles.insert(id, Some(s));
+                    }
+                }
+            }
+            "tblBg" => self.in_background = false,
+            "fill" => self.in_fill = false,
+            // A theme style without a colour.
+            "fillRef" => {
+                if let Some(i) = self.style_ref.take() {
+                    self.set(PartFill {
+                        style: Some(i),
+                        fill: FillSpec::Other,
+                    });
+                }
+            }
+            l if self.part.is_some_and(|p| PARTS[p] == l) => self.part = None,
+            _ => {}
+        }
+    }
+
+    fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+}
+
+/// A style id as compared: without case or surrounding space.
+fn style_id(v: &str) -> Option<String> {
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= MAX_ID).then(|| v.to_ascii_uppercase())
+}
+
+/// A table style with the colours of one slide.
+#[derive(Debug)]
+struct Resolved {
+    parts: [Option<Fill>; PARTS.len()],
+    background: bool,
+}
+
+/// The table styles as one slide uses them: each is resolved once.
+#[derive(Debug, Default)]
+pub(in crate::document) struct SlideStyles {
+    pub styles: Rc<TableStyles>,
+    resolved: HashMap<String, Rc<Resolved>>,
+}
+
+impl SlideStyles {
+    fn get(&mut self, id: &str, theme: &Theme, scheme: &Scheme) -> Option<Rc<Resolved>> {
+        if let Some(r) = self.resolved.get(id) {
+            return Some(r.clone());
+        }
+        let style = self.styles.0.get(id)?.as_ref()?;
+        let fill = |p: &PartFill| {
+            let f = p.fill.resolve(scheme, Fill::Unknown);
+            match p.style {
+                Some(i) => theme.style_fill(i, f, scheme),
+                None => f,
+            }
+        };
+        let r = Rc::new(Resolved {
+            parts: style.parts.each_ref().map(|p| p.as_ref().map(fill)),
+            background: style.background,
+        });
+        self.resolved.insert(id.to_string(), r.clone());
+        Some(r)
+    }
+}
+
+/// The parts of the style a table uses (attributes of `a:tblPr`).
+#[derive(Debug, Default, Clone, Copy)]
+struct Flags {
+    first_row: bool,
+    last_row: bool,
+    first_col: bool,
+    last_col: bool,
+    band_row: bool,
+    band_col: bool,
+    rtl: bool,
+}
+
+#[derive(Debug)]
+struct Cell {
+    row: usize,
+    col: usize,
+    /// The cell covers more than one column / row.
+    wide: bool,
+    tall: bool,
+    own: Option<Fill>,
+    /// Characters of text by colour.
+    text: HashMap<Fill, usize>,
+}
+
+/// Characters of text found to have the colour under them.
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::document) struct Found {
+    /// Coloured like the cell.
+    pub in_cell: usize,
+    /// In a cell without a fill, coloured like the slide background.
+    pub on_slide: usize,
+}
+
+/// A table of a slide while it is read.
+#[derive(Debug, Default)]
+pub(in crate::document) struct Table {
+    flags: Flags,
+    /// Text of `a:tableStyleId`.
+    style: String,
+    /// The table has a fill or a style of its own (in `a:tblPr`).
+    own: bool,
+    cols: usize,
+    rows: usize,
+    next_col: usize,
+    cell: Option<Cell>,
+    /// Cells with text of the row read last.
+    row: Vec<Cell>,
+}
+
+impl Table {
+    /// An element start inside the table.
+    pub(in crate::document) fn start(&mut self, e: &Start<'_>) {
+        let on = |k: &str| matches!(e.attr(k).map(str::trim), Some("1" | "true" | "on"));
+        match e.local {
+            "tblPr" => {
+                self.flags = Flags {
+                    first_row: on("firstRow"),
+                    last_row: on("lastRow"),
+                    first_col: on("firstCol"),
+                    last_col: on("lastCol"),
+                    band_row: on("bandRow"),
+                    band_col: on("bandCol"),
+                    rtl: on("rtl"),
+                };
+            }
+            "tableStyle" => self.own = true,
+            "gridCol" => self.cols += 1,
+            "tr" => {
+                self.rows += 1;
+                self.next_col = 0;
+            }
+            "tc" => {
+                let spans = |k: &str| e.attr(k).is_some_and(|v| v.trim() != "1");
+                self.cell = Some(Cell {
+                    row: self.rows.saturating_sub(1),
+                    col: self.next_col,
+                    wide: spans("gridSpan"),
+                    tall: spans("rowSpan"),
+                    own: None,
+                    text: HashMap::new(),
+                });
+                self.next_col += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// End of a cell.
+    pub(in crate::document) fn end_cell(&mut self) {
+        self.row
+            .extend(self.cell.take().filter(|c| !c.text.is_empty()));
+    }
+
+    /// Text of `a:tableStyleId`.
+    pub(in crate::document) fn style_text(&mut self, t: &str) {
+        // One character too many names no style.
+        let left = (MAX_ID + 1).saturating_sub(self.style.len());
+        self.style.extend(t.trim().chars().take(left));
+    }
+
+    /// `n` characters of text of colour `color`.
+    pub(in crate::document) fn text(&mut self, color: Fill, n: usize) {
+        if let Some(c) = &mut self.cell {
+            *c.text.entry(color).or_default() += n;
+        }
+    }
+
+    pub(in crate::document) fn cell_fill(&mut self, f: Fill) {
+        if let Some(c) = &mut self.cell {
+            c.own = Some(f);
+        }
+    }
+
+    pub(in crate::document) fn table_fill(&mut self, f: Fill) {
+        self.own |= f != Fill::Clear;
+    }
+
+    /// Judges the row read last (`last`: no other follows).
+    pub(in crate::document) fn finish_row(
+        &mut self,
+        last: bool,
+        styles: &mut SlideStyles,
+        theme: &Theme,
+        scheme: &Scheme,
+        slide_bg: Option<Fill>,
+    ) -> Found {
+        let mut found = Found::default();
+        if self.row.is_empty() {
+            return found;
+        }
+        let named = !self.style.is_empty() || self.own;
+        let style = match style_id(&self.style) {
+            Some(id) if !self.own => styles.get(&id, theme, scheme),
+            _ => None,
+        };
+        for c in std::mem::take(&mut self.row) {
+            let under = match (c.own, &style) {
+                (Some(f), _) => f,
+                (None, Some(s)) => self.part_fill(&c, last, s),
+                (None, None) => Fill::Unknown,
+            };
+            // Under a cell without a fill: the table's background, if its
+            // style has one, else the slide.
+            let table_bg = match &style {
+                Some(s) => s.background,
+                None => named,
+            };
+            for (color, n) in c.text {
+                if under != Fill::Clear {
+                    if coloured_like(color, under.computed()) {
+                        found.in_cell += n;
+                    }
+                } else if !table_bg && slide_bg.is_some_and(|b| coloured_like(color, b)) {
+                    found.on_slide += n;
+                }
+            }
+        }
+        found
+    }
+
+    /// The fill the style gives a cell. Corners come before the first /
+    /// last row and column, these before bands, and the whole table is
+    /// last. Where two parts of equal rank disagree, or a merged cell may
+    /// belong to more than one, it is unknown.
+    fn part_fill(&self, c: &Cell, last: bool, s: &Resolved) -> Fill {
+        let f = self.flags;
+        let part = |p: Part| s.parts[p as usize];
+        if (f.rtl && (f.first_col || f.last_col || f.band_col))
+            || (c.wide && (f.last_col || f.band_col))
+            || (c.tall && f.last_row)
+            || (f.last_col && self.cols == 0)
+        {
+            return Fill::Unknown;
+        }
+        let (top, bottom) = (f.first_row && c.row == 0, f.last_row && last);
+        let (left, right) = (
+            f.first_col && c.col == 0,
+            f.last_col && c.col + 1 == self.cols,
+        );
+        // `None`: no part has a fill.
+        let agreed = |parts: &[(bool, Part)]| -> Option<Fill> {
+            let mut fills = parts
+                .iter()
+                .filter(|(on, _)| *on)
+                .filter_map(|(_, p)| part(*p));
+            let first = fills.next()?;
+            Some(if fills.all(|f| f == first) {
+                first
+            } else {
+                Fill::Unknown
+            })
+        };
+        let corners = [
+            (top && left, Part::Nw),
+            (top && right, Part::Ne),
+            (bottom && left, Part::Sw),
+            (bottom && right, Part::Se),
+        ];
+        let edges = [
+            (top, Part::FirstRow),
+            (bottom, Part::LastRow),
+            (left, Part::FirstCol),
+            (right, Part::LastCol),
+        ];
+        if let Some(fill) = agreed(&corners).or_else(|| agreed(&edges)) {
+            return fill;
+        }
+        let whole = part(Part::Whole).unwrap_or(Fill::Clear);
+        // The first row and column are outside the bands, which start
+        // after them.
+        let row = c.row - usize::from(f.first_row && c.row > 0);
+        let col = c.col - usize::from(f.first_col && c.col > 0);
+        let band_h = f.band_row && !top;
+        let band_v = f.band_col && !left;
+        let bands = [
+            (band_h && row.is_multiple_of(2), Part::Band1H),
+            (band_h && !row.is_multiple_of(2), Part::Band2H),
+            (band_v && col.is_multiple_of(2), Part::Band1V),
+            (band_v && !col.is_multiple_of(2), Part::Band2V),
+        ];
+        match agreed(&bands) {
+            None => whole,
+            // Whether bands run through a last row or column without a
+            // fill of its own is not certain.
+            Some(b) if (bottom || right) && b != whole => Fill::Unknown,
+            Some(b) => b,
+        }
+    }
+}

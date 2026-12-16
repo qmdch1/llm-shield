@@ -4,6 +4,8 @@
 //! apart. What is not resolved exactly is [`Fill::Unknown`], never a
 //! guess.
 
+pub(super) mod table;
+
 use std::collections::HashMap;
 
 use super::ooxml::{hex_color, luminance};

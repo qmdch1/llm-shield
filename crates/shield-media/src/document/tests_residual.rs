@@ -418,6 +418,17 @@ pub(super) fn pptx(
     slide_rels: &[(&str, &str, &str, bool)],
     extra: &[(&str, String)],
 ) -> Vec<u8> {
+    let pres_rels = rels(&[("rId1", "slide", "slides/slide1.xml", false)]);
+    pptx_with_rels(slide, slide_rels, extra, &pres_rels)
+}
+
+/// [`pptx`] with the relationships part of the presentation.
+pub(super) fn pptx_with_rels(
+    slide: &str,
+    slide_rels: &[(&str, &str, &str, bool)],
+    extra: &[(&str, String)],
+    pres_rels: &str,
+) -> Vec<u8> {
     let ct = content_types(
         "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
         "ppt/presentation.xml",
@@ -426,7 +437,6 @@ pub(super) fn pptx(
     let pres = format!(
         r#"<?xml version="1.0"?><p:presentation xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#
     );
-    let pres_rels = rels(&[("rId1", "slide", "slides/slide1.xml", false)]);
     let slide = format!(
         r#"<?xml version="1.0"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld>{slide}</p:cSld></p:sld>"#
     );

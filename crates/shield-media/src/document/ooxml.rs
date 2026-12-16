@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
 use super::drawing::{
     coloured_like, style_index, Fill, FillReader, FillSpec, Rgb, Scheme, Theme, ThemeScan,
 };
@@ -513,6 +514,8 @@ struct SlideLook {
     scheme: Scheme,
     /// The theme's fill styles.
     theme: Rc<Theme>,
+    /// The presentation's table styles.
+    tables: Rc<TableStyles>,
 }
 
 /// Where a DrawingML fill applies.
@@ -521,6 +524,9 @@ enum FillSlot {
     Run,
     Shape,
     Background,
+    /// A table cell, a whole table.
+    Cell,
+    Table,
     /// The colour a reference to a theme style (`p:bgRef`, `a:fillRef`)
     /// gives it.
     StyleColor,
@@ -677,6 +683,7 @@ impl LookParts {
             drawn: self.layout.drawn || self.master.drawn,
             scheme,
             theme: self.theme.clone(),
+            tables: Rc::default(),
         }
     }
 }
@@ -688,6 +695,7 @@ struct Looks {
     layouts: HashMap<String, (LookParts, SlideLook)>,
     masters: HashMap<String, Rc<LookScan>>,
     themes: HashMap<String, Rc<Theme>>,
+    tables: Rc<TableStyles>,
 }
 
 fn look_scan(
@@ -706,6 +714,24 @@ fn look_scan(
 }
 
 impl Looks {
+    /// With the table styles of the presentation (`part`).
+    fn new(
+        archive: &Archive<'_>,
+        part: Option<&str>,
+        cx: &mut Ctx<'_>,
+    ) -> Result<Self, MediaError> {
+        let mut h = TableStyleScan::default();
+        if let Some((part, i)) = part.and_then(|p| Some((p, archive.find(p)?))) {
+            let data = archive.read(i, cx)?;
+            xml::walk(&data, part, true, cx, &mut h)?;
+        }
+        cx.hold(h.styles.held())?;
+        Ok(Self {
+            tables: Rc::new(h.styles),
+            ..Self::default()
+        })
+    }
+
     fn theme(
         &mut self,
         archive: &Archive<'_>,
@@ -770,7 +796,8 @@ impl Looks {
                 master: mas,
                 theme,
             };
-            let look = parts.look(None);
+            let mut look = parts.look(None);
+            look.tables = self.tables.clone();
             cx.hold(64 * (look.scheme.len() + 1))?;
             self.layouts.insert(layout.clone(), (parts, look));
         }
@@ -801,7 +828,9 @@ impl Looks {
             },
             ..parts
         };
-        Ok(parts.look(map.as_ref()))
+        let mut look = parts.look(map.as_ref());
+        look.tables = self.tables.clone();
+        Ok(look)
     }
 }
 
@@ -873,12 +902,21 @@ struct OfficeText<'s> {
     style_color: Option<Fill>,
     shape_style: Option<u32>,
     bg_style: Option<u32>,
+    /// The table being read, and the table styles resolved for this
+    /// slide.
+    table: Option<Table>,
+    table_styles: SlideStyles,
+    /// The open `p:graphicFrame` holds a table; tables read so far.
+    frame_table: bool,
+    tables: usize,
     /// Pictures, charts and filled shapes on the slide (text over the
     /// slide background may sit on one of them).
     slide_drawn: bool,
     /// Characters of text coloured like the slide background (decided at
     /// the end of the part: High unless something is drawn on the slide).
     like_bg: usize,
+    /// The same for text in table cells without a fill.
+    cell_like_bg: usize,
     /// Text is kept up to this length (the document's collected-text
     /// budget); past it runs are still classified.
     max_out: usize,
@@ -920,8 +958,13 @@ impl<'s> OfficeText<'s> {
             style_color: None,
             shape_style: None,
             bg_style: None,
+            table: None,
+            table_styles: SlideStyles::default(),
+            frame_table: false,
+            tables: 0,
             slide_drawn: false,
             like_bg: 0,
+            cell_like_bg: 0,
             max_out: usize::MAX,
         }
     }
@@ -1027,14 +1070,18 @@ impl<'s> OfficeText<'s> {
                 cx.hidden
                     .add("tiny text (< 2 pt)", n, self.location.clone());
             }
-            // Table cells take their fill from table styles (not read).
-            Some((Ns::A, "t"))
-                if matches!(self.profile, Profile::Slide { .. })
-                    && !self.in_elem(Ns::P, "graphicFrame") =>
-            {
+            Some((Ns::A, "t")) if matches!(self.profile, Profile::Slide { .. }) => {
                 let Some(c) = self.a_color else {
                     return;
                 };
+                if let Some(t) = &mut self.table {
+                    // Judged when the fill of the cell is known.
+                    t.text(c, n);
+                    return;
+                }
+                if self.in_elem(Ns::P, "graphicFrame") {
+                    return;
+                }
                 match self.shape_fill.last().copied().flatten() {
                     Some(Fill::Clear) | None => {
                         let bg = self.slide_bg.or(self.look.inherited_bg);
@@ -1062,23 +1109,50 @@ impl<'s> OfficeText<'s> {
     /// (High) on a slide where nothing else is drawn, Medium where a
     /// picture or filled shape may be below it.
     fn finish_slide(&mut self, cx: &mut Ctx<'_>) {
-        if self.like_bg == 0 {
-            return;
-        }
-        if self.slide_drawn {
-            cx.hidden_content.add(
-                "text coloured like the slide background, over a picture or shape?",
-                self.like_bg,
-                self.location.clone(),
-            );
-        } else {
-            cx.hidden.add(
-                "text coloured like the slide background",
-                self.like_bg,
-                self.location.clone(),
-            );
+        // A table is drawn over or under other text, not under its own.
+        for (n, drawn) in [
+            (self.like_bg, self.slide_drawn || self.tables > 0),
+            (self.cell_like_bg, self.slide_drawn || self.tables > 1),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            if drawn {
+                cx.hidden_content.add(
+                    "text coloured like the slide background, over a picture or shape?",
+                    n,
+                    self.location.clone(),
+                );
+            } else {
+                cx.hidden.add(
+                    "text coloured like the slide background",
+                    n,
+                    self.location.clone(),
+                );
+            }
         }
         self.like_bg = 0;
+        self.cell_like_bg = 0;
+    }
+
+    /// Ends a table row (`last`: the table ends with it).
+    fn finish_table_row(&mut self, last: bool, cx: &mut Ctx<'_>) {
+        let Some(t) = &mut self.table else { return };
+        let found = t.finish_row(
+            last,
+            &mut self.table_styles,
+            &self.look.theme,
+            &self.look.scheme,
+            self.slide_bg.or(self.look.inherited_bg),
+        );
+        self.cell_like_bg += found.on_slide;
+        if found.in_cell > 0 {
+            cx.hidden.add(
+                "text coloured like its table cell",
+                found.in_cell,
+                self.location.clone(),
+            );
+        }
     }
 
     /// The fill of theme style `idx` with the colour just read.
@@ -1126,6 +1200,8 @@ impl<'s> OfficeText<'s> {
             (Ns::A, "rPr") => Some(FillSlot::Run),
             (Ns::P, "spPr") => Some(FillSlot::Shape),
             (Ns::P, "bgPr") => Some(FillSlot::Background),
+            (Ns::A, "tcPr") => Some(FillSlot::Cell),
+            (Ns::A, "tblPr") => Some(FillSlot::Table),
             (Ns::P, "bgRef") => Some(FillSlot::StyleColor),
             (Ns::A, "fillRef") if self.shape_style.is_some() => Some(FillSlot::StyleColor),
             _ => None,
@@ -1144,6 +1220,16 @@ impl<'s> OfficeText<'s> {
                 }
             }
             FillSlot::Background => self.slide_bg = Some(f),
+            FillSlot::Cell => {
+                if let Some(t) = &mut self.table {
+                    t.cell_fill(f);
+                }
+            }
+            FillSlot::Table => {
+                if let Some(t) = &mut self.table {
+                    t.table_fill(f);
+                }
+            }
             FillSlot::StyleColor => self.style_color = Some(f),
         }
     }
@@ -1279,7 +1365,20 @@ impl Handler for OfficeText<'_> {
         // Slide drawing state for the text-colour check.
         match (e.ns, e.local) {
             (Ns::P, "sp") => self.shape_fill.push(None),
-            (Ns::P, "pic" | "graphicFrame") => self.slide_drawn = true,
+            (Ns::P, "pic") => self.slide_drawn = true,
+            (Ns::P, "graphicFrame") => self.frame_table = false,
+            (Ns::A, "tbl") if matches!(self.profile, Profile::Slide { .. }) => {
+                self.frame_table = true;
+                self.table = Some(Table::default());
+            }
+            (Ns::A, _) if self.table.is_some() => {
+                if e.local == "tr" {
+                    self.finish_table_row(false, cx);
+                }
+                if let Some(t) = &mut self.table {
+                    t.start(e);
+                }
+            }
             (Ns::A, "fillRef")
                 if self
                     .stack
@@ -1394,7 +1493,23 @@ impl Handler for OfficeText<'_> {
                 }
                 self.newline();
             }
-            (Ns::A, "tc") => self.cell_end(),
+            (Ns::A, "tc") => {
+                if let Some(t) = &mut self.table {
+                    t.end_cell();
+                }
+                self.cell_end();
+            }
+            (Ns::A, "tbl") => {
+                self.finish_table_row(true, cx);
+                self.table = None;
+            }
+            (Ns::P, "graphicFrame") => {
+                if self.frame_table {
+                    self.tables += 1;
+                } else {
+                    self.slide_drawn = true;
+                }
+            }
             (Ns::W, "p") | (Ns::A, "p") => {
                 // Paragraphs inside a table cell stay on the row's line.
                 if self.in_elem(Ns::W, "tc") || self.in_elem(Ns::A, "tc") {
@@ -1491,6 +1606,11 @@ impl Handler for OfficeText<'_> {
         }
         if self.profile == Profile::Master && self.in_elem(Ns::P, "ph") {
             // unreachable: ph is empty; kept for clarity
+        }
+        if ns == Ns::A && local == "tableStyleId" {
+            if let Some(table) = &mut self.table {
+                table.style_text(t);
+            }
         }
         self.classify(t, cx);
         if !self.room() {
@@ -1627,6 +1747,7 @@ fn part_text(
     let mut h = OfficeText::new(part, location, profile, styles);
     h.max_out = cx.text_room();
     h.slide_drawn = look.drawn;
+    h.table_styles.styles = look.tables.clone();
     h.look = look;
     xml::walk(data, part, true, cx, &mut h)?;
     h.finish_slide(cx);
@@ -2578,7 +2699,11 @@ pub(crate) fn extract(
                 cx: pres.size.0,
                 cy: pres.size.1,
             };
-            let mut looks = Looks::default();
+            let table_styles = main_rels
+                .iter()
+                .find(|r| r.kind == "tableStyles" && !r.external)
+                .map(|r| r.target.as_str());
+            let mut looks = Looks::new(archive, table_styles, cx)?;
             for (n, rid) in pres.ids.iter().enumerate() {
                 cx.deadline.check("document:slide")?;
                 let Some(target) = main_rels
