@@ -27,20 +27,59 @@ const MAX_STYLES: usize = 64;
 /// Stops read of one gradient (PowerPoint's editor allows ten).
 const MAX_STOPS: usize = 16;
 
+/// The luminance difference below which two colours count as alike.
+const CLOSE: f32 = 0.12;
+/// Opacity from which a colour counts as opaque (88 %): what is below
+/// changes its luminance by less than [`CLOSE`].
+const OPAQUE: u8 = 225;
+
 /// A DrawingML fill as far as the text-colour check needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Fill {
     /// No fill: what is below shows through.
     Clear,
     Solid(Rgb),
+    /// A translucent colour and its opacity (of 255, below [`OPAQUE`]).
+    Veil(Rgb, u8),
     /// A gradient between similar colours: its darkest and lightest stop.
     Range(Rgb, Rgb),
     /// Any other gradient, a picture or pattern, or a colour Shield does not resolve.
     Unknown,
 }
 
+impl Fill {
+    /// `rgb` with opacity `alpha` (0 to 1).
+    fn with_alpha(rgb: Rgb, alpha: f64) -> Self {
+        // In 0..=255 by the clamp.
+        match (alpha.clamp(0.0, 1.0) * 255.0).round() as u8 {
+            0 => Fill::Clear,
+            a if a < OPAQUE => Fill::Veil(rgb, a),
+            _ => Fill::Solid(rgb),
+        }
+    }
+
+    /// What is seen of this fill drawn over `below`.
+    pub(super) fn over(self, below: Fill) -> Fill {
+        match (self, below) {
+            (Fill::Clear, _) => below,
+            (Fill::Veil(c, a), Fill::Solid(b)) => Fill::Solid(blend(c, b, a)),
+            (Fill::Veil(c, a), Fill::Range(x, y)) => Fill::Range(blend(c, x, a), blend(c, y, a)),
+            (Fill::Veil(..), _) => Fill::Unknown,
+            _ => self,
+        }
+    }
+}
+
+/// `c` with opacity `a` over `below`, in sRGB values (as Office and
+/// browsers blend).
+fn blend(c: Rgb, below: Rgb, a: u8) -> Rgb {
+    let a = u32::from(a);
+    let mix = |c: u8, b: u8| ((u32::from(c) * a + u32::from(b) * (255 - a) + 127) / 255) as u8;
+    (mix(c.0, below.0), mix(c.1, below.1), mix(c.2, below.2))
+}
+
 /// Whether text of colour `text` disappears on `under`: the two differ by
-/// less than 0.12 in luminance (weighted sRGB values, 0 to 1; about 31 of
+/// less than [`CLOSE`] in luminance (weighted sRGB values, 0 to 1; about 31 of
 /// 255 levels of grey), and not clearly in hue (red on dark blue, which the
 /// reader tells apart).
 pub(super) fn coloured_like(text: Fill, under: Fill) -> bool {
@@ -53,7 +92,7 @@ pub(super) fn coloured_like(text: Fill, under: Fill) -> bool {
     }
     match (text, under) {
         (Fill::Solid(a), Fill::Solid(b)) => {
-            (luminance(a) - luminance(b)).abs() < 0.12 && !hues_differ(a, b)
+            (luminance(a) - luminance(b)).abs() < CLOSE && !hues_differ(a, b)
         }
         _ => false,
     }
@@ -167,8 +206,7 @@ impl Model {
 }
 
 /// The transforms Shield resolves. The others (`red` / `green` / `blue`
-/// and their variants, `gamma`, `invGamma`, `alphaMod`, `alphaOff`) leave
-/// the colour unresolved.
+/// and their variants, `gamma`, `invGamma`) leave the colour unresolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
     Tint,
@@ -315,14 +353,13 @@ enum Base {
 }
 
 /// A colour as written: the base colour and its transforms, in document
-/// order. Opacity (`a:alpha`) does not change it: a translucent colour
-/// counts as the colour.
+/// order.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ColorSpec {
     base: Base,
     ops: Vec<Op>,
-    /// The colour has an `a:alpha`.
-    alpha: bool,
+    /// Opacity, 0 to 1 (`a:alpha` and its variants).
+    alpha: f64,
 }
 
 /// The DrawingML colour elements.
@@ -363,7 +400,7 @@ impl ColorSpec {
         Self {
             base: base.unwrap_or(Base::Unknown),
             ops: Vec::new(),
-            alpha: false,
+            alpha: 1.0,
         }
     }
 
@@ -372,8 +409,17 @@ impl ColorSpec {
         if e.ns != Ns::A {
             return;
         }
-        if e.local == "alpha" {
-            self.alpha = true;
+        if matches!(e.local, "alpha" | "alphaMod" | "alphaOff") {
+            let Some(v) = e.attr("val").and_then(percent) else {
+                self.base = Base::Unknown;
+                return;
+            };
+            self.alpha = match e.local {
+                "alpha" => v,
+                "alphaMod" => self.alpha * v,
+                _ => self.alpha + v,
+            }
+            .clamp(0.0, 1.0);
             return;
         }
         match Op::parse(e) {
@@ -390,10 +436,16 @@ impl ColorSpec {
     /// The colour with theme colours `scheme`; `ph` stands for the
     /// placeholder colour of a theme style ([`Fill::Unknown`] elsewhere).
     fn resolve(&self, scheme: &Scheme, ph: Fill) -> Fill {
+        let mut alpha = self.alpha;
         let rgb = match &self.base {
             Base::Rgb(c) => *c,
             Base::Scheme(n) if n == "phClr" => match ph {
+                Fill::Clear => return Fill::Clear,
                 Fill::Solid(c) => c,
+                Fill::Veil(c, a) => {
+                    alpha *= f64::from(a) / 255.0;
+                    c
+                }
                 _ => return Fill::Unknown,
             },
             Base::Scheme(n) => match scheme.get(n) {
@@ -403,12 +455,12 @@ impl ColorSpec {
             Base::Unknown => return Fill::Unknown,
         };
         if self.ops.is_empty() {
-            return Fill::Solid(rgb);
+            return Fill::with_alpha(rgb, alpha);
         }
         self.ops
             .iter()
             .try_fold(Model::new(rgb), |c, op| op.apply(c))
-            .map_or(Fill::Unknown, |c| Fill::Solid(c.to_rgb8()))
+            .map_or(Fill::Unknown, |c| Fill::with_alpha(c.to_rgb8(), alpha))
     }
 }
 
@@ -456,16 +508,18 @@ impl FillSpec {
 
 /// A gradient between colours a reader does not tell apart by hue, as the
 /// range of its stops. One translucent or unresolved stop leaves it
-/// unknown (what is below shows through a fading gradient).
+/// unknown (what is below shows through a fading gradient), unless all of
+/// them are fully transparent.
 fn gradient(stops: &[ColorSpec], scheme: &Scheme, ph: Fill) -> Fill {
     let mut range: Option<(Rgb, Rgb)> = None;
-    for s in stops {
-        let Fill::Solid(c) = s.resolve(scheme, ph) else {
+    let fills: Vec<Fill> = stops.iter().map(|s| s.resolve(scheme, ph)).collect();
+    if !fills.is_empty() && fills.iter().all(|f| *f == Fill::Clear) {
+        return Fill::Clear;
+    }
+    for f in fills {
+        let Fill::Solid(c) = f else {
             return Fill::Unknown;
         };
-        if s.alpha {
-            return Fill::Unknown;
-        }
         range = Some(match range {
             None => (c, c),
             Some((lo, hi)) if hues_differ(lo, c) || hues_differ(hi, c) => return Fill::Unknown,
@@ -715,7 +769,7 @@ mod tests {
         let spec = ColorSpec {
             base: Base::Rgb(hex_color(base).expect("hex")),
             ops: ops.iter().map(|&(kind, v)| Op { kind, v }).collect(),
-            alpha: false,
+            alpha: 1.0,
         };
         spec.resolve(&Scheme::new(), Fill::Unknown)
     }

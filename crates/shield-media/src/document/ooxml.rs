@@ -849,6 +849,15 @@ enum Profile {
     Master,
 }
 
+/// A shape of a slide while it is read.
+#[derive(Debug, Default)]
+struct Shape {
+    /// Its fill; `None`: not given.
+    fill: Option<Fill>,
+    /// Something was drawn before it (it may lie on a picture or shape).
+    over_drawn: bool,
+}
+
 struct Frame {
     ns: Ns,
     local: String,
@@ -897,8 +906,8 @@ struct OfficeText<'s> {
     a_color: Option<Fill>,
     /// The fill being read and where it applies.
     fill: Option<(FillSlot, FillReader)>,
-    /// Fill of each open `p:sp` (innermost last); `None`: not given.
-    shape_fill: Vec<Option<Fill>>,
+    /// Each open `p:sp` (innermost last).
+    shapes: Vec<Shape>,
     /// The slide's own background.
     slide_bg: Option<Fill>,
     /// The colour given to the theme style being read (`p:bgRef`, or
@@ -957,7 +966,7 @@ impl<'s> OfficeText<'s> {
             look: SlideLook::default(),
             a_color: None,
             fill: None,
-            shape_fill: Vec::new(),
+            shapes: Vec::new(),
             slide_bg: None,
             style_color: None,
             shape_style: None,
@@ -1086,23 +1095,29 @@ impl<'s> OfficeText<'s> {
                 if self.in_elem(Ns::P, "graphicFrame") {
                     return;
                 }
-                match self.shape_fill.last().copied().flatten() {
-                    Some(Fill::Clear) | None => {
-                        let bg = self.slide_bg.or(self.look.inherited_bg);
-                        if bg.is_some_and(|bg| coloured_like(c, bg)) {
-                            self.like_bg += n;
-                        }
-                    }
+                let slide = self.slide_bg.or(self.look.inherited_bg);
+                let slide = slide.unwrap_or(Fill::Unknown);
+                let (fill, over_drawn) = self
+                    .shapes
+                    .last()
+                    .map_or((None, false), |s| (s.fill, s.over_drawn));
+                let fill = fill.unwrap_or(Fill::Clear);
+                if !coloured_like(c, fill.over(slide)) {
+                    return;
+                }
+                match fill {
+                    Fill::Clear => self.like_bg += n,
+                    Fill::Veil(..) if over_drawn => cx.hidden_content.add(
+                        "text coloured like its translucent shape, over a picture or shape?",
+                        n,
+                        self.location.clone(),
+                    ),
                     // The text's own shape is filled: its background.
-                    Some(bg) => {
-                        if coloured_like(c, bg) {
-                            cx.hidden.add(
-                                "text coloured like its shape fill",
-                                n,
-                                self.location.clone(),
-                            );
-                        }
-                    }
+                    _ => cx.hidden.add(
+                        "text coloured like its shape fill",
+                        n,
+                        self.location.clone(),
+                    ),
                 }
             }
             _ => {}
@@ -1182,7 +1197,7 @@ impl<'s> OfficeText<'s> {
         let Some(idx) = self.shape_style.take() else {
             return;
         };
-        if self.shape_fill.last().is_some_and(Option::is_none) {
+        if self.shapes.last().is_some_and(|s| s.fill.is_none()) {
             let f = self.style_fill(idx);
             if f != Fill::Clear {
                 self.set_fill(FillSlot::Shape, f);
@@ -1225,10 +1240,18 @@ impl<'s> OfficeText<'s> {
 
     fn set_fill(&mut self, slot: FillSlot, f: Fill) {
         match slot {
-            FillSlot::Run => self.a_color = Some(f),
+            // Opacity of the text itself is not considered.
+            FillSlot::Run => {
+                self.a_color = Some(match f {
+                    Fill::Veil(c, _) => Fill::Solid(c),
+                    f => f,
+                });
+            }
             FillSlot::Shape => {
-                if let Some(top) = self.shape_fill.last_mut() {
-                    *top = Some(f);
+                let drawn = self.slide_drawn || self.tables > 0;
+                if let Some(top) = self.shapes.last_mut() {
+                    top.fill = Some(f);
+                    top.over_drawn = drawn;
                 }
                 if f != Fill::Clear {
                     self.slide_drawn = true;
@@ -1385,7 +1408,7 @@ impl Handler for OfficeText<'_> {
         }
         // Slide drawing state for the text-colour check.
         match (e.ns, e.local) {
-            (Ns::P, "sp") => self.shape_fill.push(None),
+            (Ns::P, "sp") => self.shapes.push(Shape::default()),
             (Ns::P, "pic") => self.slide_drawn = true,
             (Ns::P, "graphicFrame") => self.frame_table = false,
             (Ns::A, "tbl") if matches!(self.profile, Profile::Slide { .. }) => {
@@ -1551,7 +1574,7 @@ impl Handler for OfficeText<'_> {
             }
             (Ns::P, "grpSp") => self.group_depth = self.group_depth.saturating_sub(1),
             (Ns::P, "sp") => {
-                self.shape_fill.pop();
+                self.shapes.pop();
             }
             (Ns::Mc, "Choice") => {
                 if let Some(top) = self.alt.last_mut() {

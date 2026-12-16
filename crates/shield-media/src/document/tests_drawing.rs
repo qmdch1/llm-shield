@@ -914,3 +914,56 @@ fn plain_colours_of_different_hue_are_not_flagged() {
         );
     }
 }
+
+/// A fill of `hex` with opacity `alpha` (thousandths of a percent).
+fn translucent(hex: &str, alpha: &str) -> String {
+    format!(
+        r#"<a:solidFill><a:srgbClr val="{hex}"><a:alpha val="{alpha}"/></a:srgbClr></a:solidFill>"#
+    )
+}
+
+const PIC: &str = r#"<p:pic><p:nvPicPr><p:cNvPr id="3" name="p"/></p:nvPicPr></p:pic>"#;
+
+#[test]
+fn pptx_translucent_fills_are_blended() {
+    let light = theme(BG1);
+    let dark = theme(r#"<p:bgRef idx="1001"><a:schemeClr val="tx1"/></p:bgRef>"#);
+    let on =
+        |fill: &str, rpr: &str, parts: &Parts| deck(&tree(&text_shape(fill, rpr, "words")), parts);
+    let what = "text coloured like its shape fill";
+    // What the reader sees is the blend with the slide.
+    hidden(&on(&translucent("FFFFFF", "50000"), WHITE, &light), what);
+    hidden(&on(&translucent("000000", "8000"), WHITE, &light), what);
+    let grey = srgb("808080");
+    hidden(&on(&translucent("000000", "50000"), &grey, &light), what);
+    quiet(&on(&translucent("FFFFFF", "20000"), WHITE, &dark));
+    quiet(&on(&translucent("000000", "50000"), WHITE, &light));
+    quiet(&on(
+        &translucent("000000", "50000"),
+        &srgb("000000"),
+        &light,
+    ));
+    // Opaque but for a trace: the fill itself.
+    hidden(&on(&translucent("FFFFFF", "90000"), WHITE, &dark), what);
+    // Fully transparent: the slide.
+    quiet(&on(&translucent("FFFFFF", "0"), WHITE, &dark));
+    // Over a background that is not known, or through a theme style.
+    let pic_bg = "<p:bg><p:bgPr><a:blipFill/></p:bgPr></p:bg>";
+    let veil = text_shape(&translucent("FFFFFF", "50000"), WHITE, "words");
+    quiet(&deck(&format!("{pic_bg}{}", tree(&veil)), &light));
+    let style = r#"<a:fillRef idx="1"><a:srgbClr val="FFFFFF"><a:alpha val="20000"/></a:srgbClr></a:fillRef>"#;
+    quiet(&deck(&tree(&styled_shape("", style, WHITE, "t")), &dark));
+    // Over a picture it may be readable: Medium. A picture drawn later is
+    // not under it.
+    let r = deck(&tree(&format!("{PIC}{veil}")), &light);
+    assert!(signal(&r, "doc.hidden_text").is_none());
+    assert!(signal(&r, "doc.hidden_content").is_some_and(|s| s.detail.contains("over a picture")));
+    hidden(&deck(&tree(&format!("{veil}{PIC}")), &light), what);
+    // In a table cell.
+    let own = |fill: &str| table("", "", &[vec![cell(WHITE, "words", fill)]]);
+    hidden(
+        &table_deck(&own(&translucent("FFFFFF", "50000")), ""),
+        "text coloured like the slide background",
+    );
+    quiet(&table_deck(&own(&translucent("000000", "50000")), ""));
+}
