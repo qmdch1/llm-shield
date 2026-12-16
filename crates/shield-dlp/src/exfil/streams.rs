@@ -9,7 +9,7 @@ use shield_core::{InspectCtx, ResponseInspector, ResponseInspectorFactory};
 use super::forms::{ctx, dlp, feed, feed_for, DATA, PLAIN};
 use super::{factory_with, Allowlist, ExfilActions, HOLD};
 use crate::codectx::{ROLE_COMBINED, ROLE_TOOL_ARGUMENTS};
-use crate::util::TagFinder;
+use crate::util::MARKER_GAP;
 use crate::{sanitize, DlpFactory};
 
 /// Small fixed-seed generator (xorshift).
@@ -146,12 +146,118 @@ fn rare() -> Vec<String> {
         "가나다 ".repeat(300),
         "\\".repeat(301),
         format!("{DATA}{}", "A".repeat(2500)),
+        "long text ".repeat(600),
+        "L0ng".repeat(1300),
+        "<img alt=\"".into(),
+        "<a title='".into(),
+        " srcset=\"a.png 1x, ".into(),
+        " style=\"color:red;background:url&#40;&quot;".into(),
+        " srcdoc='&lt;img src=".into(),
+        "<meta content=\"0;url=".into(),
     ]
+}
+
+/// What tags are made of, with attributes longer than what is held.
+fn tag_parts() -> Vec<String> {
+    let mut v: Vec<String> = [
+        "<img ",
+        "<a ",
+        "<a\n",
+        "<b",
+        "<meta ",
+        "<iframe/",
+        "<https://",
+        "<i/",
+        "</b>",
+        ">",
+        "/>",
+        ">",
+        "\"",
+        "\"",
+        "'",
+        "\" ",
+        "' ",
+        "=",
+        " = ",
+        "src=",
+        " src=\"",
+        " href='",
+        " href=\"",
+        " srcset=\"",
+        "srcdoc='",
+        " style=\"",
+        " content=\"0;url=",
+        " alt=\"",
+        " title='",
+        " onclick=\"",
+        " onload=",
+        "url(",
+        "url&#40;",
+        "\\75 rl(",
+        "u&#114;l(&quot;",
+        "&quot;)",
+        "&#",
+        "&#0",
+        "&",
+        "\\",
+        ")",
+        ",",
+        " 2x, ",
+        " ",
+        "\n",
+        "\n> ",
+        "> ",
+        "\n\n",
+        "\r\n> > ",
+        "word",
+        "a.png",
+        "\u{ac00} ",
+        "[x](",
+        "![x](",
+        ")",
+        "\n[r]: ",
+        "data:image/png;base64,",
+        "javascript:",
+        "java&Tab;script:run",
+        "http-equiv=refresh ",
+        "u",
+        "ur",
+        "url",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for _ in 0..4 {
+        v.push(DATA.into());
+        v.push(PLAIN.into());
+        v.push(format!(" src=\"{DATA}\""));
+    }
+    for n in [90, 700, 1500, 2100, 4000, 4600, 6000] {
+        v.push("x".repeat(n));
+        v.push("some words ".repeat(n / 11));
+    }
+    for n in [100, 2100, 5000] {
+        v.push(" ".repeat(n));
+        v.push("a=\"b\" ".repeat(n / 6));
+        v.push("<i/a=".repeat(n / 5));
+        v.push("<b a ".repeat(n / 5));
+    }
+    v
 }
 
 #[test]
 fn verdicts_do_not_depend_on_the_pieces() {
-    let (parts, rare) = (parts(), rare());
+    pieces_agree(&parts(), &rare(), 400);
+}
+
+#[test]
+fn verdicts_in_long_tags_do_not_depend_on_the_pieces() {
+    pieces_agree(&tag_parts(), &rare(), 300);
+}
+
+/// Random texts of `parts` (now and then of `rare`) are judged and changed
+/// the same in pieces of any size, by each check alone and by all of them.
+fn pieces_agree(parts: &[String], rare: &[String], rounds: usize) {
     let factories: [Box<dyn ResponseInspectorFactory>; 11] = [
         Box::new(dlp("{}")),
         Box::new(dlp(
@@ -171,7 +277,7 @@ fn verdicts_do_not_depend_on_the_pieces() {
         Box::new(sanitize::factory(DlpAction::Redact, 0)),
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let rounds = std::env::var("EXFIL_ROUNDS").map_or(400, |s| s.parse().unwrap());
+    let rounds = std::env::var("EXFIL_ROUNDS").map_or(rounds, |s| s.parse().unwrap());
     let (mut blocked, mut flagged) = (0, 0);
     for round in 0..rounds {
         let mut text = String::new();
@@ -188,12 +294,6 @@ fn verdicts_do_not_depend_on_the_pieces() {
         let all = feed_for(f, &text, 0, &both);
         let detectors = if all.blocked { &both[..1] } else { &both };
         let whole = feed_for(f, &text, 0, detectors);
-        // A tag longer than what is held is found in the whole text only.
-        let mut tags = TagFinder::new(&text);
-        let mut lengths = (0..text.len()).filter_map(|i| tags.at(i).map(|t| t.end - t.start));
-        if lengths.any(|n| n > HOLD) {
-            continue;
-        }
         blocked += usize::from(whole.blocked);
         flagged += usize::from(!whole.findings.is_empty());
         for chunk in [1, 7, 64, 257] {
@@ -280,26 +380,10 @@ fn a_hit_after_an_overlap_is_found() {
     }
 }
 
-/// A tag longer than the bound is found in a whole text, whatever is in it.
-#[test]
-fn a_hit_longer_than_the_bound() {
-    let words = "word <b> url(b) ".repeat(700);
-    let tag = format!("<img src=\"{DATA}\" alt=\"{words}\"> ");
-    let text = format!("a {tag}b <{DATA}> {}", "word ".repeat(2000));
-    assert!(tag.len() > 2 * HOLD);
-    for act in [DlpAction::Block, DlpAction::Redact, DlpAction::Alert] {
-        let f = alone(act);
-        let whole = feed(&f, &text, 0);
-        assert_eq!(whole.rules()[0], super::RULE_HTML_AUTOLOAD);
-        for chunk in [7, 257, HOLD, 3 * HOLD] {
-            assert!(!feed(&f, &text, chunk).rules().is_empty());
-        }
-    }
-}
-
-/// Most chars fed and not sent on: [`HOLD`], and what the engine lets
-/// arrive before it scans a held text again (1/8 of it).
-const MAX_HELD: usize = HOLD + HOLD / 8 + 1;
+/// Most chars fed and not sent on: [`HOLD`] with the text a quote marker
+/// waits for, and what the engine lets arrive before it scans a held text
+/// again (1/8 of it).
+const MAX_HELD: usize = (HOLD + MARKER_GAP) / 8 * 9 + 1;
 
 /// The most chars held while `text` is fed in pieces of `chunk`.
 fn held(f: &dyn ResponseInspectorFactory, text: &str, chunk: usize) -> usize {

@@ -457,6 +457,10 @@ impl QuoteLines {
     }
 }
 
+/// Most blanks and markers after a marker that are looked through for the
+/// text of its line; where there are more, text is taken to follow.
+pub const MARKER_GAP: usize = 64;
+
 /// The quote markers of continued lines in a text (see [`QuoteLines`]).
 #[derive(Debug, Default)]
 pub struct QuoteMarkers {
@@ -481,12 +485,14 @@ impl QuoteMarkers {
                     Some((end, text)) if i < end => text,
                     _ => {
                         let blank = |c: &&u8| matches!(c, b' ' | b'\t' | b'>');
-                        let k = i + b[i..].iter().take_while(blank).count();
-                        if k == b.len() && !last {
+                        let gap = b[i..].iter().take(MARKER_GAP).take_while(blank).count();
+                        let k = i + gap;
+                        if k == b.len() && gap < MARKER_GAP && !last {
                             m.open = Some(i);
                             return m;
                         }
                         let text = b.get(k).is_some_and(|c| !matches!(c, b'\n' | b'\r'));
+                        let text = text || gap == MARKER_GAP;
                         line = Some((k, text));
                         text
                     }
@@ -505,9 +511,23 @@ impl QuoteMarkers {
         self.at.binary_search(&i).is_ok()
     }
 
-    /// The `>` at `i` may turn out to be one.
+    pub fn positions(&self) -> &[usize] {
+        &self.at
+    }
+
+    /// Text after the buffer decides on the `>` at `i`.
+    pub fn unknown(&self, i: usize) -> bool {
+        self.open.is_some_and(|o| i >= o)
+    }
+
+    /// Text after the buffer decides on a `>` before `i`.
+    pub fn unknown_before(&self, i: usize) -> bool {
+        self.open.is_some_and(|o| o < i)
+    }
+
+    /// The `>` at `i` is one, or may turn out to be one.
     pub fn may_have(&self, i: usize) -> bool {
-        self.open.is_some_and(|o| i >= o) || self.has(i)
+        self.unknown(i) || self.has(i)
     }
 
     pub fn any_in(&self, r: &std::ops::Range<usize>) -> bool {
@@ -583,6 +603,8 @@ enum Walk {
 pub struct TagFinder<'a> {
     buf: &'a str,
     markers: Option<&'a QuoteMarkers>,
+    /// The last `>`: no tag starts after it.
+    last_gt: Option<usize>,
     memo: std::collections::HashMap<usize, Walk>,
 }
 
@@ -591,6 +613,7 @@ impl<'a> TagFinder<'a> {
         Self {
             buf,
             markers: None,
+            last_gt: buf.rfind('>'),
             memo: std::collections::HashMap::new(),
         }
     }
@@ -605,7 +628,10 @@ impl<'a> TagFinder<'a> {
     /// The tag starting at byte `s`, if the regex matches there.
     pub fn at(&mut self, s: usize) -> Option<Tag> {
         let b = self.buf.as_bytes();
-        if b.get(s) != Some(&b'<') || !b.get(s + 1).is_some_and(u8::is_ascii_alphabetic) {
+        if b.get(s) != Some(&b'<')
+            || !b.get(s + 1).is_some_and(u8::is_ascii_alphabetic)
+            || self.last_gt.is_none_or(|g| g < s)
+        {
             return None;
         }
         let name_len = 1 + b[s + 2..]
@@ -627,7 +653,7 @@ impl<'a> TagFinder<'a> {
 
     /// The first tag starting at or after byte `pos`.
     pub fn next_from(&mut self, mut pos: usize) -> Option<Tag> {
-        while pos < self.buf.len() {
+        while self.last_gt.is_some_and(|g| pos < g) {
             let s = pos + self.buf.as_bytes()[pos..].iter().position(|&c| c == b'<')?;
             if let Some(t) = self.at(s) {
                 return Some(t);

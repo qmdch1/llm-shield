@@ -16,7 +16,8 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
-use crate::exfil::{open_tags, Destinations};
+use crate::exfil::tags::{Kind, Next, OpenTags, Part, TagReader, Want};
+use crate::exfil::{tag_closes_in_time, Destinations};
 use crate::util::{char_ref_at, drive_regex, find_ci, QuoteLines, QuoteMarkers, TagFinder};
 
 pub const DETECTOR: &str = "dlp.sanitize";
@@ -129,6 +130,8 @@ pub struct SanitizeScanner {
     /// The block quote the released text ends in.
     lines: QuoteLines,
     links: Destinations,
+    /// The long tag it ends in.
+    tags: OpenTags,
     /// The hits inside tags and links of the last scan, from the first byte
     /// not released, each with the start of its tag (or the `(` of its
     /// link; `None`: released). The text released can end between the two:
@@ -160,6 +163,25 @@ impl SanitizeScanner {
         .with_evidence(what);
         Hit::new(s, e, 75, act, f).with_code(CodeRule::Markup)
     }
+
+    /// The hit of an attribute of a long tag. Of a value that is longer than
+    /// what is held, the name goes.
+    fn part_hit(&self, buf: &str, markers: &QuoteMarkers, p: &Part) -> Option<Hit> {
+        let name = &buf[p.start..p.head];
+        let (rule, why) = match p.kind {
+            Kind::Handler => (RULE_EVENT_HANDLER, "inline event handler"),
+            _ => (RULE_JS_URL, "script URL in attribute"),
+        };
+        let script = || runs_script(&markers.blanked(buf, p.value.clone()), false);
+        if p.kind != Kind::Handler && !script() {
+            return None;
+        }
+        Some(match p.kind {
+            _ if p.cut => self.hit(rule, p.start, p.head, "data-removed", why),
+            Kind::Handler => self.hit(rule, p.start, p.end, "", why),
+            _ => self.hit(rule, p.start, p.end, &format!("{name}=\"#\""), why),
+        })
+    }
 }
 
 impl Scanner for SanitizeScanner {
@@ -174,6 +196,7 @@ impl Scanner for SanitizeScanner {
     fn released(&mut self, text: &str) {
         self.lines.feed(text);
         self.links.released(text);
+        self.tags.released(text);
         let n = text.len();
         self.decided.retain_mut(|(needs, hit)| {
             let keep = hit.start >= n && needs.is_none_or(|at| at < n);
@@ -240,7 +263,7 @@ impl Scanner for SanitizeScanner {
         let mut clean_to: Option<usize> = None;
         let mut pos = from;
         while let Some(t) = tags.next_from(pos) {
-            if clean_to == Some(t.end) {
+            if clean_to == Some(t.end) || !tag_closes_in_time(buf, &t) {
                 pos = t.start + 1;
                 continue;
             }
@@ -287,8 +310,20 @@ impl Scanner for SanitizeScanner {
             }
         }
 
+        // the attributes of tags that are longer than what is held
+        let mut long = TagReader::new(&self.tags, buf, from, &markers, final_);
+        let long_open = loop {
+            match long.next(&mut tags, usize::MAX, None) {
+                Next::Part(p) => hits.extend(self.part_hit(buf, &markers, &p)),
+                Next::Open(at) => break Some(at),
+                Next::Done => break None,
+            }
+        };
+        self.tags.scanned(long, from);
+
         // Markdown links and definitions with script URLs
         let (dests, mut open) = self.links.read(buf, from, final_);
+        open.extend(long_open);
         for d in dests {
             let script = |&&(s, e): &&(usize, usize)| is_script_dest(&buf[s..e]);
             let Some(&(s, e)) = d.urls.iter().find(script) else {
@@ -323,9 +358,8 @@ impl Scanner for SanitizeScanner {
         );
         hits.extend(self.decided.iter().map(|(_, h)| moved(h, |at| at + from)));
 
-        if open_from.is_none() && !final_ {
-            open.extend(open_tags(buf, &markers));
-            open_from = open.into_iter().min();
+        if !final_ {
+            open_from = open.into_iter().chain(open_from).min();
         }
         Scan { hits, open_from }
     }
@@ -368,6 +402,7 @@ pub fn factory(
             action,
             lines: QuoteLines::default(),
             links: Destinations::default(),
+            tags: OpenTags::new(Want::Scripts),
             decided: Vec::new(),
         }))
     })

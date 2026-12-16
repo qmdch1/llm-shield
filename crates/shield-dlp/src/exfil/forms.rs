@@ -327,7 +327,12 @@ fn a_link_longer_than_the_window_is_refused() {
         blocks(&text, OVERSIZED);
         let f = dlp("markdown_exfil: { action: redact }");
         let v = verdict(&f, &text);
-        assert_eq!(v.rules(), [OVERSIZED], "{text:?}");
+        // (`<https://…>` is still a link of its own, which is reported)
+        let autolink: &[&str] = match text.contains("<https:") {
+            true => &[super::RULE_HTML_LINK],
+            false => &[],
+        };
+        assert_eq!(v.rules(), [&[OVERSIZED], autolink].concat(), "{text:?}");
         assert_eq!(v.text, text.replace("](", "]\\("));
     }
     let f = dlp("markdown_exfil: { action: redact }");
