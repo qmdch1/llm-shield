@@ -2504,6 +2504,11 @@ impl Lexer {
                             w.push(n);
                             self.i += 1;
                         }
+                        // `'it'\''s'`: a quote inside a quoted word.
+                        Some('\'') if self.i >= 2 && self.c[self.i - 2] == '\'' => {
+                            w.push('\'');
+                            self.i += 1;
+                        }
                         // Kept literally: Windows separators normalize later.
                         _ => w.push('\\'),
                     }

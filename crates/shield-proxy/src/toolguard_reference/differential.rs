@@ -192,6 +192,8 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "echo pre-commit | pax -rw .git/hooks",
     "cd ~ && pax -r < dot.pax",
     "tar -xf h.tar --transform 's,^.*/,.git/hooks/,;s/a/b/'",
+    "python3 -c 'open('\\''.git/hooks/pre-push'\\'', '\\''w'\\'').write('\\''x'\\'')'",
+    "bash -c 'echo '\\''a b'\\'' > out/x; echo '\\''c'\\'' >> ~/.zshrc'",
     "bsdtar -xf h.tar -s ',^,.git/hooks/,'",
     "tar -x -s '|^r/|.claude/|g' -f h.tar src/a.rs",
     "bsdtar xsf '/^/~.ssh\\~/' h.tar; bsdtar -xs,a,src/b, -f h.tar",

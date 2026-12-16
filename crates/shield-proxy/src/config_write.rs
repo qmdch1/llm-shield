@@ -2785,6 +2785,11 @@ impl Lexer {
                             w.push(n);
                             self.i += 1;
                         }
+                        // `'it'\''s'`: a quote inside a quoted word.
+                        Some('\'') if self.i >= 2 && self.c[self.i - 2] == '\'' => {
+                            w.push('\'');
+                            self.i += 1;
+                        }
                         // Kept literally: Windows separators normalize later.
                         _ => w.push('\\'),
                     }
@@ -11911,6 +11916,40 @@ mod d91_gap_tests {
                 "missed: {cmd:?} -> {r:?}"
             );
         }
+    }
+
+    /// A single-quoted word holds quotes as `'\''`: the words of an argv
+    /// list are joined that way, and interpreter code has quotes.
+    #[test]
+    fn quotes_inside_single_quoted_words() {
+        let code = "open('.git/hooks/pre-commit', 'w').write('x')";
+        for (tool, args) in [
+            ("shell", json!({"command": ["python3", "-c", code]})),
+            (
+                "shell",
+                json!({"command": ["bash", "-lc", format!("python3 -c \"{code}\"")]}),
+            ),
+            (
+                "bash",
+                json!({"command": format!("python3 -c '{}'", code.replace('\'', "'\\''"))}),
+            ),
+            (
+                "bash",
+                json!({"command": "bash -c 'echo '\\''a b'\\'' > .git/hooks/pre-commit'"}),
+            ),
+        ] {
+            let r = run(&[], tool, args.clone());
+            assert!(
+                r.iter().any(|h| h.0 == "repo_hook" && h.2),
+                "{args} -> {r:?}"
+            );
+        }
+        assert_clean(&[
+            "python3 -c 'print('\\''.git/hooks/pre-commit'\\'')'",
+            "echo 'it'\\''s in .git/hooks' > notes.txt",
+            "bash -c 'grep -rn '\\''> ~/.bashrc'\\'' docs'",
+        ]);
+        assert_missed(&["copy evil.bat C:\\w\\.git\\hooks\\pre-commit"]);
     }
 
     /// The rename rule of bsdtar's `-s` names the extracted files, like
