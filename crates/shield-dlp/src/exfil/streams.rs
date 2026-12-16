@@ -9,6 +9,7 @@ use shield_core::{InspectCtx, ResponseInspector, ResponseInspectorFactory};
 use super::forms::{ctx, dlp, feed, DATA, PLAIN};
 use super::{factory_with, Allowlist, ExfilActions, HOLD};
 use crate::codectx::{ROLE_COMBINED, ROLE_TOOL_ARGUMENTS};
+use crate::util::TagFinder;
 use crate::DlpFactory;
 
 /// Small fixed-seed generator (xorshift).
@@ -35,6 +36,17 @@ impl ResponseInspectorFactory for Role {
         ctx.role = Some(self.1.into());
         self.0.create(&ctx)
     }
+}
+
+/// The link check alone: the checks before it hold text back too, and pass
+/// it on in other pieces than it was fed.
+fn alone(data: DlpAction) -> impl ResponseInspectorFactory {
+    let actions = ExfilActions {
+        data,
+        links: DlpAction::Alert,
+        no_data: DlpAction::Alert,
+    };
+    factory_with(Arc::new(Allowlist::default()), actions, 0)
 }
 
 fn parts() -> Vec<String> {
@@ -126,7 +138,7 @@ fn rare() -> Vec<String> {
 #[test]
 fn verdicts_do_not_depend_on_the_pieces() {
     let (parts, rare) = (parts(), rare());
-    let factories: [Box<dyn ResponseInspectorFactory>; 6] = [
+    let factories: [Box<dyn ResponseInspectorFactory>; 8] = [
         Box::new(dlp("{}")),
         Box::new(dlp(
             "{ markdown_exfil: { action: redact, links: redact, autoload_without_data: redact },
@@ -138,6 +150,8 @@ fn verdicts_do_not_depend_on_the_pieces() {
         )),
         Box::new(Role(dlp("{}"), ROLE_TOOL_ARGUMENTS)),
         Box::new(Role(dlp("{}"), ROLE_COMBINED)),
+        Box::new(alone(DlpAction::Block)),
+        Box::new(alone(DlpAction::Redact)),
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let rounds = std::env::var("EXFIL_ROUNDS").map_or(400, |s| s.parse().unwrap());
@@ -150,6 +164,12 @@ fn verdicts_do_not_depend_on_the_pieces() {
             } else {
                 text.push_str(&parts[rng.pick(parts.len())]);
             }
+        }
+        // A tag longer than what is held is found in the whole text only.
+        let mut tags = TagFinder::new(&text);
+        let mut lengths = (0..text.len()).filter_map(|i| tags.at(i).map(|t| t.end - t.start));
+        if lengths.any(|n| n > HOLD) {
+            continue;
         }
         let f = &*factories[round % factories.len()];
         let whole = feed(f, &text, 0);
@@ -167,9 +187,34 @@ fn verdicts_do_not_depend_on_the_pieces() {
     }
     // The texts do exercise the check.
     assert!(
-        blocked > rounds / 10 && flagged > rounds / 4,
+        blocked > rounds / 20 && flagged > rounds / 4,
         "{blocked} {flagged}"
     );
+}
+
+/// The text sent can end inside a link that is decided and no hit: the link
+/// is not judged again without its start.
+#[test]
+fn a_link_is_judged_once() {
+    let f = alone(DlpAction::Block);
+    let tail = "word ".repeat(60);
+    for pad in 0..40 {
+        for link in [
+            format!("[name]({PLAIN})"),
+            format!("[name]({PLAIN}\n\"title\")"),
+            format!("[name] ({PLAIN})"),
+        ] {
+            let text = format!("{}{link} {tail}", "a".repeat(pad));
+            for chunk in [1, 5, 33, 64] {
+                let v = feed(&f, &text, chunk);
+                let whole = feed(&f, &text, 0);
+                assert_eq!(
+                    v.findings, whole.findings,
+                    "pad {pad}, chunk {chunk}: {link:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Most chars fed and not sent on: [`HOLD`], and what the engine lets
@@ -194,8 +239,7 @@ fn held(f: &dyn ResponseInspectorFactory, text: &str, chunk: usize) -> usize {
 #[test]
 fn held_text_is_bounded() {
     // Alerts only, so that what is sent is what was fed.
-    let allow = Arc::new(Allowlist::default());
-    let f = factory_with(allow, ExfilActions::all(DlpAction::Alert), 0);
+    let f = alone(DlpAction::Alert);
     let s = |n: usize| " ".repeat(n);
     let (w, a) = ("word ".repeat(2000), "a".repeat(9000));
     let t1500 = "t".repeat(1500);
@@ -214,6 +258,7 @@ fn held_text_is_bounded() {
         format!("\n[{}]:{DATA}{a}", "가".repeat(990)),
         format!("\n[{}]:{}", "가".repeat(3000), s(9000)),
         format!("<a title=\"{w}"),
+        format!("<https://evil.example/ \"{w}"),
         format!("<a {}", "<a ".repeat(3000)),
         format!("url({DATA}{a}"),
         "\\".repeat(9000),

@@ -429,6 +429,7 @@ fn reference_definitions() {
     blocks(&def(&format!("<{url}>")), REF);
     // A `<` that its line does not close is not part of the URL.
     blocks(&def(&format!("<{DATA}")), REF);
+    blocks(&format!("![x][r]\n\n[r]: <{DATA}"), REF);
     blocks(&def(&DATA.replace("https:", "https\\:")), REF);
     blocks(&def(&format!("\u{3000}{DATA}")), REF);
     blocks(&def(&format!("<{PLAIN}?d={}", "A".repeat(9000))), REF);
@@ -486,6 +487,9 @@ fn tags_with_quoted_angle_brackets() {
         let text = format!("<img alt=\"{alt} {words}\" src=\"{DATA}\"> end");
         blocks(&text, super::RULE_HTML_AUTOLOAD);
     }
+    // a long attribute value before the URL
+    let text = format!("<img alt=\"{}\" src=\"{DATA}\"> end", "가나다 ".repeat(300));
+    blocks(&text, super::RULE_HTML_AUTOLOAD);
 }
 
 /// A CSS or mermaid URL that gets data only after a long start.

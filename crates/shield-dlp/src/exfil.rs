@@ -77,6 +77,8 @@ pub const RULE_MERMAID: &str = "dlp.exfil.mermaid_url";
 pub const RULE_OVERSIZED: &str = "dlp.exfil.oversized_url";
 
 const URL_CAP: usize = 2048;
+/// Maximum bytes of an unclosed `<tag` that are held; [`HOLD`] where it has
+/// attributes ([`has_attributes`]), whose values may be long.
 const TAG_CAP: usize = 2048;
 /// Maximum bytes of link / image text between `[` and `]`.
 const TEXT_BYTES: usize = 1536;
@@ -576,6 +578,17 @@ pub struct ExfilScanner {
     /// The `[` of the last scan that may open a reference definition, from
     /// the first byte not released.
     defs: Vec<usize>,
+    /// Links of the last scan that are decided.
+    decided: Vec<Decided>,
+}
+
+/// A link that is decided: where it starts (`None`: in released text) and
+/// its `(`, from the first byte that was not released. The text released
+/// may end inside it when it is no hit; it is not judged again then.
+#[derive(Debug, Clone, Copy)]
+struct Decided {
+    start: Option<usize>,
+    paren: usize,
 }
 
 impl ExfilScanner {
@@ -1339,7 +1352,7 @@ impl Index {
             Gap::After(p) => match self.last_close.filter(|c| c.at == p) {
                 Some(c) => Link {
                     image: c.open.map_or(!c.esc, |o| o.image),
-                    start: c.start(),
+                    start: c.start().max(from),
                     open: c.open.map(|o| o.at),
                     ..unknown(p)
                 },
@@ -1633,7 +1646,7 @@ enum RefDef {
 /// no blank line and no unescaped bracket, `:`, blanks with up to one line
 /// break, then the destination). A longer label is found from its `]`
 /// ([`Index::long_labels`]).
-fn refdef_at(buf: &str, s: usize) -> RefDef {
+fn refdef_at(buf: &str, s: usize, last: bool) -> RefDef {
     let b = buf.as_bytes();
     let mut st = Carry {
         blank: false,
@@ -1643,7 +1656,7 @@ fn refdef_at(buf: &str, s: usize) -> RefDef {
     for (i, &c) in b.iter().enumerate().skip(s + 1) {
         match c {
             b']' if !st.esc && i == s + 1 => return RefDef::No,
-            b']' if !st.esc => return refdef_dest(buf, i),
+            b']' if !st.esc => return refdef_dest(buf, i, last),
             b'[' if !st.esc => return RefDef::No,
             b'\n' if st.blank => return RefDef::No,
             _ => {}
@@ -1662,8 +1675,8 @@ fn refdef_at(buf: &str, s: usize) -> RefDef {
 /// Parses `: destination` of a reference definition whose label ends with
 /// the `]` at `close`: `<dest>` (blanks allowed), or a destination up to
 /// the next blank, which is also how some renderers read a `<` that is
-/// never closed on its line.
-fn refdef_dest(buf: &str, close: usize) -> RefDef {
+/// never closed on its line. `last` when no text follows `buf`.
+fn refdef_dest(buf: &str, close: usize, last: bool) -> RefDef {
     let b = buf.as_bytes();
     let n = b.len();
     if close + 1 >= n {
@@ -1701,6 +1714,9 @@ fn refdef_dest(buf: &str, close: usize) -> RefDef {
         let mut esc = false;
         let mut m = us;
         while m - us <= URL_CAP {
+            if m >= n && last {
+                break;
+            }
             if m >= n {
                 return RefDef::Open;
             }
@@ -1739,11 +1755,33 @@ fn cap_end(buf: &str, start: usize, end: usize) -> usize {
     e
 }
 
-/// `<tag`s in the last [`TAG_CAP`] bytes of `buf` that no `>` outside
-/// quotes closes yet.
+/// The `<` at `s` starts an autolink, or a tag with an attribute in the next
+/// [`TAG_CAP`] bytes: not the `<` of a comparison (`i<n;`). `eq` is the next
+/// `=`.
+fn has_attributes(b: &[u8], s: usize, eq: Option<usize>) -> bool {
+    let name = b[s + 1..].iter().take(33);
+    let name = name.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-'));
+    let after = s + 1 + name.count();
+    let blank = |c: &u8| is_plain_ws(*c) || matches!(c, b'/' | 0x0c);
+    let name = &b[s + 1..after];
+    name.eq_ignore_ascii_case(b"https:")
+        || name.eq_ignore_ascii_case(b"http:")
+        || b.get(after).is_some_and(blank) && eq.is_some_and(|eq| eq < s + TAG_CAP)
+}
+
+/// How long the unclosed tag at `s` is waited for.
+fn tag_cap(b: &[u8], s: usize, eq: Option<usize>) -> usize {
+    if has_attributes(b, s, eq) {
+        HOLD
+    } else {
+        TAG_CAP
+    }
+}
+
+/// `<tag`s near the end of `buf` that no `>` outside quotes closes yet.
 fn open_tags(buf: &str) -> Vec<usize> {
     let b = buf.as_bytes();
-    let w = b.len().saturating_sub(TAG_CAP);
+    let w = b.len().saturating_sub(HOLD);
     if !b[w..].contains(&b'<') {
         return Vec::new();
     }
@@ -1753,14 +1791,19 @@ fn open_tags(buf: &str) -> Vec<usize> {
     let mut closes = false;
     let mut after_quote = [false; 2];
     let mut any_gt = false;
+    let mut eq = None;
     for i in (w..b.len()).rev() {
+        let held = b.len() - i;
         match b[i] {
             b'<' => match b.get(i + 1) {
-                Some(c) if c.is_ascii_alphabetic() && !closes => out.push(i),
-                Some(b'/' | b'!' | b'?') if !any_gt => out.push(i),
+                Some(c) if c.is_ascii_alphabetic() && !closes && held <= tag_cap(b, i, eq) => {
+                    out.push(i)
+                }
+                Some(b'/' | b'!' | b'?') if !any_gt && held <= TAG_CAP => out.push(i),
                 _ => {}
             },
             b'>' => (closes, any_gt) = (true, true),
+            b'=' => eq = Some(i),
             q @ (b'"' | b'\'') => {
                 let t = usize::from(q == b'\'');
                 std::mem::swap(&mut closes, &mut after_quote[t]);
@@ -1790,9 +1833,9 @@ fn open_brackets(buf: &str, ix: &Index) -> Vec<usize> {
     // `[label]: destination` that may still grow (a destination touching
     // the end of the buffer can get longer)
     let defs = ix.defs.iter().filter(|&&s| n - s <= REF_WINDOW);
-    let defs = defs.map(|&s| (s, refdef_at(buf, s)));
+    let defs = defs.map(|&s| (s, refdef_at(buf, s, false)));
     let long = ix.long_labels.iter().filter(|&&p| n - p <= REF_WINDOW);
-    let long = long.map(|&p| (p, refdef_dest(buf, p)));
+    let long = long.map(|&p| (p, refdef_dest(buf, p, false)));
     for (s, d) in defs.chain(long) {
         match d {
             RefDef::Open => out.push(s),
@@ -1882,12 +1925,13 @@ impl ExfilScanner {
         Some(self.hit(rule, l.start, end, &judged, repl))
     }
 
-    /// Inline links and images. `hits` are the hits of the other checks;
+    /// Inline links and images. `others` are the hits of the other checks;
     /// the result is theirs and those of the links, the covers they make,
     /// and the starts of the links still open.
     fn scan_links(
-        &self,
+        &mut self,
         buf: &str,
+        from: usize,
         ix: &Index,
         others: Vec<Hit>,
         last: bool,
@@ -1896,7 +1940,12 @@ impl ExfilScanner {
             Hit(Hit),
             Link(Link),
         }
-        let links = ix.links.iter().map(|&l| (l.start, Item::Link(l)));
+        let mut decided = std::mem::take(&mut self.decided);
+        let links = ix.links.iter().filter(|l| {
+            let q = ix.parens[l.paren].at - from;
+            decided.binary_search_by_key(&q, |d| d.paren).is_err()
+        });
+        let links = links.map(|&l| (l.start, Item::Link(l)));
         let mut items: Vec<(usize, Item)> = others
             .into_iter()
             .map(|h| (h.start, Item::Hit(h)))
@@ -1941,10 +1990,17 @@ impl ExfilScanner {
                         moved.push(Reverse((l.close, l.paren)));
                         continue;
                     }
-                    match ix.parse(buf, &l, limit, last) {
+                    let dest = ix.parse(buf, &l, limit, last);
+                    let q = ix.parens[l.paren].at;
+                    if dest != Dest::Open {
+                        decided.push(Decided {
+                            start: l.start.checked_sub(from),
+                            paren: q - from,
+                        });
+                    }
+                    match dest {
                         Dest::Found { urls, end } => self.link_hit(buf, &l, &urls, end),
                         Dest::TooLong => {
-                            let q = ix.parens[l.paren].at;
                             let repl = if buf[l.close..].starts_with(']') {
                                 "]\\("
                             } else {
@@ -1976,6 +2032,8 @@ impl ExfilScanner {
                 }
             }
         }
+        decided.sort_unstable_by_key(|d| d.paren);
+        self.decided = decided;
         (hits, covers, open)
     }
 
@@ -2004,16 +2062,17 @@ impl ExfilScanner {
             RefDef::Open => true,
             RefDef::No => false,
         };
+        let eq = |s: usize| b[s..d].iter().position(|&c| c == b'=').map(|i| s + i);
         let tag = (cover.start + 1..cover.end)
-            .filter(|&s| b[s] == b'<' && d - s <= TAG_CAP)
+            .filter(|&s| b[s] == b'<' && d - s <= tag_cap(b, s, eq(s)))
             .filter(|&s| b.get(s + 1).is_some_and(u8::is_ascii_alphabetic))
             .find(|&s| tags.at(s).is_none_or(|t| t.end > d));
         let defs = inside(&ix.defs)
             .into_iter()
-            .find(|&s| def(refdef_at(buf, s)));
+            .find(|&s| def(refdef_at(buf, s, false)));
         let long = inside(&ix.long_labels)
             .into_iter()
-            .find(|&p| def(refdef_dest(buf, p)));
+            .find(|&p| def(refdef_dest(buf, p, false)));
         let css = css.iter().find(|(s, e)| cover.holds(*s) && *e > d);
         let first = [tag, defs, long, css.map(|c| c.0)]
             .into_iter()
@@ -2051,6 +2110,12 @@ impl Scanner for ExfilScanner {
             let def = c == b'[' && self.defs.binary_search(&i).is_ok();
             self.carry.step(c, def);
         }
+        self.decided.retain_mut(|d| {
+            d.start = d.start.and_then(|s| s.checked_sub(text.len()));
+            let ahead = d.paren.checked_sub(text.len());
+            d.paren = ahead.unwrap_or(0);
+            d.start.is_none() && ahead.is_some()
+        });
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
@@ -2062,8 +2127,11 @@ impl Scanner for ExfilScanner {
         // reference definitions (where a block starts, also inside block
         // quotes and list items): every definition for a non-allow-listed
         // host may be pulled in by `![x][ref]` -> auto-load
-        let defs = ix.defs.iter().map(|&s| (s, refdef_at(buf, s)));
-        let long = ix.long_labels.iter().map(|&p| (p, refdef_dest(buf, p)));
+        let defs = ix.defs.iter().map(|&s| (s, refdef_at(buf, s, final_)));
+        let long = ix
+            .long_labels
+            .iter()
+            .map(|&p| (p, refdef_dest(buf, p, final_)));
         for (s, def) in defs.chain(long) {
             match def {
                 RefDef::Found { us, ue, end } => {
@@ -2141,7 +2209,7 @@ impl Scanner for ExfilScanner {
             hits.extend(found);
         }
 
-        let (mut hits, covers, mut open) = self.scan_links(buf, &ix, hits, final_);
+        let (mut hits, covers, mut open) = self.scan_links(buf, from, &ix, hits, final_);
         hits.extend(
             covers
                 .iter()
@@ -2194,6 +2262,7 @@ pub fn factory_with(
             rendered: TextKind::of(ctx) == TextKind::Markdown,
             carry: Carry::default(),
             defs: Vec::new(),
+            decided: Vec::new(),
         }))
     })
 }
