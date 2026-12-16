@@ -4,6 +4,8 @@
 //! label. Each only when the kind's own check passes; ordinary Korean
 //! text with the same syllables, and other tables, are left alone.
 
+use std::time::{Duration, Instant};
+
 use shield_config::{PromptDlpConfig, ResponseDlpConfig};
 use shield_core::{
     Category, Finding, InspectCtx, InspectOutcome, PromptInspector, ResponseInspectorFactory,
@@ -743,4 +745,275 @@ fn columns_without_person_names_are_left_alone() {
     }
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     assert_untouched(&f, &texts);
+}
+
+/// Chars held back at most while `text` arrives in 32-char chunks, and
+/// chars only `finish()` released.
+fn max_held(f: &DlpFactory, text: &str) -> (usize, usize) {
+    let mut insp = f.create(&ctx()).expect("inspector");
+    let cs: Vec<char> = text.chars().collect();
+    let (mut fed, mut out, mut worst) = (0usize, 0usize, 0usize);
+    for ch in cs.chunks(32) {
+        let o = insp.feed(&ch.iter().collect::<String>());
+        fed += ch.len();
+        out += o.emit_text.chars().count();
+        worst = worst.max(fed - out.min(fed));
+    }
+    let tail = insp.finish().emit_text.chars().count();
+    (worst, tail)
+}
+
+const NAME_TABLE: &str = "| 성명 | 값 |\n|---|---|\n| ";
+const NAME_CELL: &str = "<table><tr><th>성명</th></tr><tr><td>";
+
+/// Text that once held, or could hold, a stream: a lead-in and a unit that
+/// repeats behind it for as long as the response goes on.
+fn unending() -> Vec<(&'static str, String, &'static str)> {
+    let prose = "그리고 설명이 계속 이어지는 문장입니다. ";
+    let case = |label, lead: &str, unit| (label, lead.to_string(), unit);
+    vec![
+        case("plain prose", "", prose),
+        case("a<b", "if a<b then we continue. ", prose),
+        case("<x", "see <x for details. ", prose),
+        case("<td in a table", "| 이름 | 값 |\n|---|---|\n| <td ", prose),
+        case("<div", "결과는 <div ", prose),
+        case("open Markdown cell", NAME_TABLE, prose),
+        case("open HTML cell", NAME_CELL, prose),
+        case("unclosed quote", "<td title=\"", prose),
+        case(
+            "unclosed quote in a table",
+            "<table><tr><th>성명</th></tr><tr><td title=\"",
+            prose,
+        ),
+        case("tag in a cell", &format!("{NAME_CELL}<span "), prose),
+        case("< in a cell", &format!("{NAME_CELL}3 < "), prose),
+        case("many <", "", "<"),
+        case("many <td", "", "<td "),
+        case("many < in a cell", NAME_CELL, "<"),
+        case("endless row", "| a ", "| b "),
+        case("endless name row", NAME_TABLE, "| 홍길동 "),
+        case("endless name cell", NAME_TABLE, "가 "),
+        case("blank cell", NAME_TABLE, " "),
+        case("rows without pipes", "성명 | 값\n---|---\n", "가"),
+        case("nested tables", "", "<table><tr><th>성명</th></tr><tr><td>"),
+        case("unclosed tables", "<table><tr><td>", "<table><tr><td>가 "),
+        case("markup in a cell", NAME_CELL, "<b></b>"),
+        case("breaks in a cell", NAME_CELL, "<br>"),
+        case("blanks in a cell", NAME_CELL, " "),
+    ]
+}
+
+fn repeated(lead: &str, unit: &str, chars: usize) -> String {
+    let n = chars / unit.chars().count();
+    format!("{lead}{}", unit.repeat(n))
+}
+
+/// Every kind but `name`, and `sanitize` rewriting.
+const OTHER_KINDS: &str = "rrn: redact, phone: redact, card: redact, account: redact, brn: redact, \
+                           passport: redact, driver_license: redact, email: redact, address: redact";
+
+#[test]
+fn a_stream_is_held_back_by_a_bounded_number_of_chars() {
+    // the whole response DLP: the table reader, the other hold-backs, and
+    // 4096 chars each where secrets and numbers are decoded
+    const BOUND: usize = 12 * 1024;
+    // what `name` may add: the table reader's longest cell (2048), the
+    // eighth of it that may arrive before a long hold is looked at again, and
+    // a chunk
+    const TABLE: usize = 2048 * 8 / 7 + 64;
+    let pairs = [
+        ("pii: {}".to_string(), "pii: { name: redact }".to_string()),
+        (
+            format!("sanitize: redact\npii: {{ {OTHER_KINDS} }}"),
+            format!("sanitize: redact\npii: {{ {OTHER_KINDS}, name: redact }}"),
+        ),
+    ];
+    let pairs = pairs.map(|(without, with)| (factory(&without), factory(&with)));
+    let mut wrong = Vec::new();
+    for (label, lead, unit) in unending() {
+        for chars in [24_000, 72_000] {
+            let text = repeated(&lead, unit, chars);
+            for (i, (without, with)) in pairs.iter().enumerate() {
+                let (base, _) = max_held(without, &text);
+                let (worst, tail) = max_held(with, &text);
+                if worst > BOUND.min(base + TABLE) || tail > worst {
+                    wrong.push(format!(
+                        "{label} {chars} (pair {i}): {worst} / {tail}, without name {base}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn hostile_tables_stream_in_linear_time() {
+    // the table reader and nothing that has a cost of its own on these
+    let f = factory(
+        "secrets: null\nmarkdown_exfil: null\nsanitize: null\nsystem_prompt_leak: null\n\
+         pii: { name: redact }",
+    );
+    let took = |text: &str| {
+        let t = Instant::now();
+        max_held(&f, text);
+        t.elapsed()
+    };
+    let mut wrong = Vec::new();
+    for (label, lead, unit) in unending() {
+        let text = |bytes: usize| format!("{lead}{}", unit.repeat(bytes / unit.len()));
+        let quarter = took(&text(256 * 1024));
+        let full = took(&text(1024 * 1024));
+        // linear is 4 times the quarter, quadratic 16 times
+        if full > Duration::from_secs(60) || full > quarter * 9 + Duration::from_secs(2) {
+            wrong.push(format!("{label}: {quarter:?} -> {full:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_is_found_in_a_bloated_or_broken_table_stays_found() {
+    let f = all_pii();
+    let style = "mso-style: x; ".repeat(60);
+    let marks = "<b></b>".repeat(400);
+    let head = "<table><tr><th>성명</th></tr><tr>";
+    assert_names(
+        &f,
+        &[
+            // long attributes, as pasted office documents write them
+            (
+                &format!("{head}<td style=\"{style}\">홍길동</td></tr></table>"),
+                &["홍길동"],
+                &["mso-style", "</td></tr></table>"],
+            ),
+            (
+                &format!(
+                    "{head}<td><p style=\"{style}\"><span style=\"{style}\">홍길동</span></p></td>"
+                ),
+                &["홍길동"],
+                &["</span></p></td>"],
+            ),
+            // markup in front of the name, however much of it
+            (
+                &format!("{head}<td>{marks}{marks}<b>홍길동</b></td></tr></table>"),
+                &["홍길동"],
+                &["<b></b>", "</b></td></tr></table>"],
+            ),
+            // a cell that goes on and on is judged on what it showed
+            (
+                &format!("{head}<td>홍길동{marks}</td></tr></table>"),
+                &["홍길동"],
+                &["</td></tr></table>"],
+            ),
+            (
+                &format!("{head}<td><b>홍길동</b> <span {}", "x ".repeat(2000)),
+                &["홍길동"],
+                &["<span x x"],
+            ),
+            // a `<` that opens no table tag does not hide the table behind it
+            (
+                &format!("a<b and c < d\n{head}<td>홍길동</td></tr></table>"),
+                &["홍길동"],
+                &["a<b and c < d"],
+            ),
+            (
+                &format!(
+                    "<td title=\"{}\n\n| 성명 |\n|---|\n| 김영희 |\n",
+                    "x ".repeat(2000)
+                ),
+                &["김영희"],
+                &["<td title="],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn streamed_output_equals_the_output_of_the_whole_text() {
+    // the personal-data checks alone: what this file's table reader is part of
+    let f = factory(&format!(
+        "secrets: null\nmarkdown_exfil: null\nsanitize: null\nsystem_prompt_leak: null\n\
+         pii: {{ {OTHER_KINDS}, name: redact }}"
+    ));
+    let style = "a: b; ".repeat(200);
+    let marks = "<b></b>".repeat(320);
+    let long = "가나다라 마바사 ".repeat(20);
+    let parts: &[&str] = &[
+        "성명 | 부서\n---|---\n",
+        "| 성명 | 비고 |\n|---|---|\n",
+        "| Full Name |\n|---|\n",
+        "\n",
+        "\n",
+        "| 홍길동 | x |\n",
+        "**홍길동** | 영업\n",
+        "| [홍길동](http://a.b/c(d)) |",
+        "|      홍길동      |\n",
+        "김영희\n",
+        "| Dr. Jane Doe |\n",
+        "Smith, Anna | 1\n",
+        "| 영업팀<br>박철수 |\n",
+        "> ",
+        "> 성명|x\n> -|-\n",
+        "<table><tr><th>이름</th></tr>",
+        "<tr><td>최지우</td></tr>",
+        "<tr><td> <b>정다은</b> 과장</td></tr>",
+        "</table>",
+        "<td>",
+        "<td ",
+        "<span ",
+        "<br>",
+        "</td>",
+        "a<b ",
+        "3 < 4 ",
+        "|",
+        "\\",
+        "-",
+        " ",
+        "`",
+        "```\n",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<",
+        ">",
+        "\"",
+        "#",
+        "홍길동",
+        "é",
+        "1. ",
+        "- ",
+        "&nbsp;",
+        "\r\n",
+        &long,
+    ];
+    // past the bounds of a tag and of a cell
+    let rare: [&str; 2] = [&style, &marks];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..600 {
+        let mut text = String::new();
+        for _ in 0..2 + pick(40) {
+            if pick(100) == 0 {
+                text.push_str(rare[pick(rare.len())]);
+            } else {
+                text.push_str(parts[pick(parts.len())]);
+            }
+        }
+        let whole = run(&f, &text, text.chars().count());
+        for chunk in [1, 7, 32, 101] {
+            let r = run(&f, &text, chunk);
+            assert_eq!(r.blocked, whole.blocked, "round {round}: {text:?}");
+            // a stream has sent what came before the block
+            if !whole.blocked {
+                assert_eq!(r.text, whole.text, "round {round}, chunk {chunk}: {text:?}");
+            }
+        }
+    }
 }
