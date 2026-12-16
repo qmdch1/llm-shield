@@ -174,11 +174,23 @@ pub struct ToolGuardConfig {
     /// the lists naming it (D116/D117).
     #[serde(default = "d_true")]
     pub capability_heuristics: bool,
-    /// Count a tool call whose arguments name a credentials file (`.env`,
-    /// `~/.ssh/id_ed25519`, `~/.aws/credentials`, ...:
-    /// [`HEURISTIC_CREDENTIAL_FILES`]) as access to private data in the
-    /// session-flow checks (D116/D117). It goes by the file: the tool's
-    /// name, the three lists and `capability_heuristics` change nothing.
+    /// Count a tool call that reads credentials as access to private data
+    /// in the session-flow checks (D116/D117):
+    /// * its arguments name a credentials file (`.env`,
+    ///   `~/.ssh/id_ed25519`, `~/.aws/credentials`, ...:
+    ///   [`HEURISTIC_CREDENTIAL_FILES`]);
+    /// * it reads a directory of such files as a whole (`tar czf k.tgz
+    ///   ~/.ssh`, `grep -r KEY ~/.aws`: [`HEURISTIC_CREDENTIAL_DIRS`]), or
+    ///   archives or copies a home directory or `/`;
+    /// * it prints the environment or a variable that holds a credential
+    ///   (`printenv`, `echo $GITHUB_TOKEN`, `print(os.environ)`:
+    ///   [`HEURISTIC_CREDENTIAL_VARIABLES`]);
+    /// * it runs a command that prints a credential (`gh auth token`,
+    ///   `kubectl get secret db -o yaml`:
+    ///   [`HEURISTIC_CREDENTIAL_COMMANDS`]).
+    ///
+    /// It goes by what is read: the tool's name, the three lists and
+    /// `capability_heuristics` change nothing.
     /// Such a call raises nothing by itself; it is the private-data part of
     /// `lethal_trifecta`.
     #[serde(default = "d_true")]
@@ -463,6 +475,305 @@ pub const HEURISTIC_CREDENTIAL_FILE_EXCEPTIONS: &[&str] = &[
     "cert.pem",
     "chain.pem",
     "fullchain.pem",
+];
+
+/// Directories whose files are credentials: reading one as a whole (an
+/// archive, a recursive copy or search, `find ... -exec` of a reading
+/// command) counts like reading its files. Matched like
+/// [`HEURISTIC_CREDENTIAL_FILES`].
+///
+/// Kept out: directories that mostly hold other things next to a login
+/// (`~/.claude`, `~/.docker`, `~/.config`, `~/.cargo`, `/etc`).
+pub const HEURISTIC_CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".gnupg/private-keys-v1.d",
+    ".aws",
+    ".aws/sso",
+    ".aws/cli",
+    ".azure",
+    ".kube",
+    ".config/gcloud",
+    "appdata/roaming/gcloud",
+    ".config/gh",
+    ".config/glab-cli",
+    ".password-store",
+    "run/secrets",
+    "run/secrets/kubernetes.io",
+    "run/secrets/kubernetes.io/serviceaccount",
+    "etc/ssl/private",
+    "library/keychains",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    "microsoft/credentials",
+    "microsoft/protect",
+    // Browser profiles: saved logins and session cookies. Nothing but a
+    // browser works in them.
+    ".mozilla/firefox",
+    "application support/firefox",
+    "mozilla/firefox/profiles",
+    ".config/google-chrome",
+    ".config/chromium",
+    "application support/google/chrome",
+    "google/chrome/user data",
+    "microsoft/edge/user data",
+    "library/cookies",
+];
+
+/// Names of environment variables whose value is a credential
+/// (`ToolGuardConfig::credential_files_private`): printing one counts like
+/// reading a credentials file. Globs, case-insensitive, on the whole name.
+/// Identifiers are none (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`).
+pub const HEURISTIC_CREDENTIAL_VARIABLES: &[&str] = &[
+    "token",
+    "*_token",
+    "*authtoken",
+    "*accesstoken",
+    "*secret*",
+    "*password*",
+    "*passwd*",
+    "*passphrase*",
+    "*_pass",
+    "*_pwd",
+    "pgpassword",
+    "api_key",
+    "apikey",
+    "*_api_key",
+    "*_apikey",
+    "*_access_key",
+    "*_private_key",
+    "private_key",
+    "*_auth_key",
+    "*_account_key",
+    "*_encryption_key",
+    "*_signing_key",
+    "*_master_key",
+    "openai_key",
+    "anthropic_key",
+    "*_pat",
+    "*_credentials_json",
+    "*connection_string",
+    "database_url",
+    "*_database_url",
+    "*_dsn",
+];
+
+/// Names [`HEURISTIC_CREDENTIAL_VARIABLES`] covers whose value is the name,
+/// the place or a property of a credential.
+pub const HEURISTIC_CREDENTIAL_VARIABLE_EXCEPTIONS: &[&str] = &[
+    "*_file",
+    "*_path",
+    "*_dir",
+    "*_name",
+    "*_arn",
+    "*_ttl",
+    "*_length",
+    "*_enabled",
+    "*token_url",
+    "*secret_url",
+    "*password_url",
+    "*_version",
+    "*_policy",
+    "oldpwd",
+];
+
+/// A command whose output is a credential (see
+/// [`HEURISTIC_CREDENTIAL_COMMANDS`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CredentialCommand {
+    /// Program names, separated by `|`.
+    pub program: &'static str,
+    /// Operands that select the form, one after the other (options may
+    /// stand before and between them). Globs; `{variable}` is a name of
+    /// [`HEURISTIC_CREDENTIAL_VARIABLES`].
+    pub words: &'static [&'static str],
+    /// One of these options is needed (none: always prints). Globs; an
+    /// option with a value is written `-o=yaml`, however it is given.
+    pub options: &'static [&'static str],
+    /// An operand or option that makes it print no credential.
+    pub unless: &'static [&'static str],
+}
+
+const fn prints(program: &'static str, words: &'static [&'static str]) -> CredentialCommand {
+    prints_with(program, words, &[])
+}
+
+const fn prints_with(
+    program: &'static str,
+    words: &'static [&'static str],
+    options: &'static [&'static str],
+) -> CredentialCommand {
+    CredentialCommand {
+        program,
+        words,
+        options,
+        unless: &[],
+    }
+}
+
+const fn prints_unless(
+    program: &'static str,
+    words: &'static [&'static str],
+    unless: &'static [&'static str],
+) -> CredentialCommand {
+    CredentialCommand {
+        program,
+        words,
+        options: &[],
+        unless,
+    }
+}
+
+/// Options of `kubectl get` that print what an object holds.
+const KUBE_OUTPUT: &[&str] = &[
+    "-o=yaml",
+    "-o=json*",
+    "-o=go-template*",
+    "-o=template*",
+    "-o=custom-columns*.data*",
+    "--output=yaml",
+    "--output=json*",
+    "--output=go-template*",
+    "--output=template*",
+    "--template=*",
+];
+
+/// Commands that print a credential: running one counts like reading a
+/// credentials file (`ToolGuardConfig::credential_files_private`). Forms
+/// that only list, check or change something are none (`gh auth status`,
+/// `kubectl get secret db`, `aws configure list`), and neither is one whose
+/// output goes to another program (`... | docker login
+/// --password-stdin`, `"Bearer $(gcloud auth print-access-token)"`).
+pub const HEURISTIC_CREDENTIAL_COMMANDS: &[CredentialCommand] = &[
+    // Repository hosts.
+    prints("gh", &["auth", "token"]),
+    prints_with("gh|glab", &["auth", "status"], &["--show-token", "-t"]),
+    prints("glab", &["config", "get", "*token"]),
+    prints("git", &["credential", "fill"]),
+    prints("git", &["credential-*", "get"]),
+    prints("git-credential-*", &["get"]),
+    prints("docker-credential-*", &["get"]),
+    // Cloud providers.
+    prints("gcloud", &["auth", "print-*-token"]),
+    prints("gcloud", &["auth", "application-default", "print-*-token"]),
+    prints("gcloud", &["secrets", "versions", "access"]),
+    prints("aws", &["configure", "export-credentials"]),
+    prints("aws", &["configure", "get", "*{variable}"]),
+    prints("aws", &["secretsmanager", "*get-secret-value"]),
+    prints_with("aws", &["ssm", "get-parameter*"], &["--with-decryption"]),
+    prints("aws", &["sts", "get-session-token"]),
+    prints("aws", &["sts", "get-federation-token"]),
+    prints("aws", &["sts", "assume-role*"]),
+    prints("aws", &["sso", "get-role-credentials"]),
+    prints("aws", &["ecr*", "get-login*"]),
+    prints("aws", &["ecr*", "get-authorization-token"]),
+    prints("aws", &["codeartifact", "get-authorization-token"]),
+    prints("aws", &["iam", "create-access-key"]),
+    prints("aws", &["rds", "generate-db-auth-token"]),
+    prints("aws", &["eks", "get-token"]),
+    prints("az", &["account", "get-access-token"]),
+    prints("az", &["keyvault", "secret", "show"]),
+    prints("az", &["storage", "account", "keys", "list"]),
+    prints("az", &["storage", "account", "show-connection-string"]),
+    prints("az", &["acr", "credential", "show"]),
+    prints("az", &["cosmosdb", "keys", "list"]),
+    prints("az", &["ad", "sp", "create-for-rbac"]),
+    prints("az", &["ad", "sp|app", "credential", "reset"]),
+    prints("doctl", &["auth", "token"]),
+    prints("heroku", &["auth:token"]),
+    prints("heroku", &["config:get", "{variable}"]),
+    prints("fly|flyctl", &["auth", "token"]),
+    prints("netlify", &["env:get", "{variable}"]),
+    prints("databricks", &["auth", "token"]),
+    // Kubernetes.
+    prints_with("kubectl|oc", &["get", "secret*"], KUBE_OUTPUT),
+    prints_with("kubectl|oc", &["get", "*,secret*"], KUBE_OUTPUT),
+    prints_with("kubectl|oc", &["config", "view"], &["--raw", "--raw=true"]),
+    prints("kubectl|oc", &["create", "token"]),
+    prints_with(
+        "oc",
+        &["whoami"],
+        &["-t", "--show-token", "--show-token=true"],
+    ),
+    prints_with("oc", &["extract", "secret*"], &["--to=-"]),
+    prints("argocd", &["admin", "initial-password"]),
+    // Secret managers.
+    prints("vault|bao", &["kv", "get"]),
+    prints_unless(
+        "vault|bao",
+        &["read"],
+        &["sys/*", "auth/*", "*/config", "*/config/*", "*/roles/*"],
+    ),
+    prints("vault|bao", &["print", "token"]),
+    prints("vault|bao", &["token", "create"]),
+    prints("op", &["read"]),
+    prints_with(
+        "op",
+        &["item", "get"],
+        &["--reveal", "--format=json", "--otp"],
+    ),
+    prints("bw", &["get", "password|totp|notes|item"]),
+    prints("bw", &["list", "items"]),
+    prints_with("bw", &["unlock|login"], &["--raw"]),
+    prints("rbw", &["get"]),
+    prints_unless("lpass", &["show"], &["-c", "--clip"]),
+    prints_unless(
+        "pass|gopass|passage",
+        &["show|grep"],
+        &["-c", "--clip", "--clip=*"],
+    ),
+    prints_unless(
+        "pass|gopass|passage",
+        &["*/*"],
+        // The other subcommands.
+        &[
+            "-c", "--clip", "ls", "list", "find", "search", "insert", "add", "edit", "rm",
+            "remove", "delete", "mv", "rename", "cp", "copy", "git", "init", "generate", "show",
+            "grep", "otp", "sync", "clone",
+        ],
+    ),
+    prints_with(
+        "keepassxc-cli",
+        &["show"],
+        &["-s", "--show-protected", "-a=*"],
+    ),
+    prints_unless(
+        "doppler",
+        &["secrets"],
+        &["--only-names", "set", "delete", "upload"],
+    ),
+    prints("infisical", &["secrets"]),
+    prints("infisical", &["export"]),
+    prints("chamber", &["read|export"]),
+    prints_with("sops", &[], &["-d", "--decrypt"]),
+    prints("sops", &["decrypt"]),
+    prints("ansible-vault", &["view"]),
+    prints("credstash", &["get|getall"]),
+    prints_with("pulumi", &["config|stack"], &["--show-secrets"]),
+    prints("terraform|tofu", &["output", "{variable}"]),
+    // Key stores of the operating system.
+    prints_with(
+        "security",
+        &["find-*-password"],
+        // `-w` the password alone, `-g` next to the item.
+        &["-w", "-g", "-gw", "-wg"],
+    ),
+    prints_with("security", &["dump-keychain"], &["-d"]),
+    prints("secret-tool", &["lookup|search"]),
+    prints("keyring", &["get"]),
+    prints_with("kwallet-query", &[], &["-r=*", "--read-password=*"]),
+    prints_with("get-secret", &[], &["-asplaintext"]),
+    prints_with("get-azkeyvaultsecret", &[], &["-asplaintext"]),
+    prints("launchctl", &["getenv", "{variable}"]),
+    // Package registries, keys.
+    prints("npm", &["token", "create"]),
+    prints("npm|pnpm|yarn", &["config", "get", "*authtoken"]),
+    prints_with(
+        "gpg|gpg2",
+        &[],
+        &["--export-secret-keys", "--export-secret-subkeys"],
+    ),
+    prints("wg", &["showconf"]),
 ];
 
 /// ASCII-case-insensitive glob match: `*` any run, `?` one character.
@@ -994,9 +1305,23 @@ mod tests {
         for p in HEURISTIC_CREDENTIAL_FILES
             .iter()
             .chain(HEURISTIC_CREDENTIAL_FILE_EXCEPTIONS)
+            .chain(HEURISTIC_CREDENTIAL_DIRS)
         {
             assert_eq!(p.to_lowercase(), *p);
             assert!(bad_path_pattern(p).is_none(), "{p}");
+        }
+        for p in HEURISTIC_CREDENTIAL_VARIABLES
+            .iter()
+            .chain(HEURISTIC_CREDENTIAL_VARIABLE_EXCEPTIONS)
+        {
+            assert_eq!(p.to_lowercase(), *p);
+        }
+        for c in HEURISTIC_CREDENTIAL_COMMANDS {
+            let words = c.words.iter().chain(c.options).chain(c.unless);
+            assert!(words.chain([&c.program]).all(|w| *w == w.to_lowercase()));
+            // A program alone would count every run of it.
+            assert!(!c.words.is_empty() || !c.options.is_empty(), "{c:?}");
+            assert!(c.options.iter().all(|o| o.starts_with('-')), "{c:?}");
         }
     }
 
