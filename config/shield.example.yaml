@@ -513,6 +513,10 @@ tool_guard:
   external_comm_tools: []        # e.g. ["send_email", "http_*"]
   untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
   capability_heuristics: true
+  # A call of any tool whose arguments name a credentials file (.env, ~/.ssh/id_*, ~/.aws/credentials,
+  # *.pem, .npmrc, ...; not .env.example, public keys or certificates) counts as private-data access.
+  # It goes by the file, not by the lists above. Nothing fires for the read itself.
+  credential_files_private: true
   lethal_trifecta: block         # untrusted input + private data + external call in one session (fetch tools are judged on their arguments)
   tainted_external_calls: alert
   # Request-side hygiene (D55, D89, D90)

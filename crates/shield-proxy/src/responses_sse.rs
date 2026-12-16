@@ -75,6 +75,9 @@ struct Shared {
     terminal: Option<Terminal>,
     encrypted: BTreeMap<u64, String>,
     others: BTreeMap<u64, Value>,
+    /// The built-in tool items (output index) that follow a function call
+    /// which is private-data access ([`Forward::private_call_before`]).
+    after_private: std::collections::BTreeSet<u64>,
     /// `namespace` of function calls, by call index.
     call_ns: BTreeMap<u64, String>,
     /// Upstream id the response was bound to (its output text is added
@@ -101,7 +104,12 @@ struct Track {
     summary_idx: Option<u64>,
     rtext: String,
     rtext_idx: Option<u64>,
+    /// Name of a function call.
+    name: String,
     args: String,
+    /// A function call: whether it is private-data access for the
+    /// session-flow check, once decided ([`Forward::private_call_before`]).
+    private: Option<bool>,
     finished: bool,
 }
 
@@ -116,7 +124,9 @@ impl Track {
             summary_idx: None,
             rtext: String::new(),
             rtext_idx: None,
+            name: String::new(),
             args: String::new(),
+            private: None,
             finished: false,
         }
     }
@@ -159,6 +169,9 @@ struct Forward {
     /// and function-call items: see [`Forward::ensure`].
     opened_items: usize,
     opened_calls: usize,
+    /// The tool guard of the response, for
+    /// [`Forward::private_call_before`].
+    policy: Option<ToolPolicy>,
 }
 
 impl Stream for Forward {
@@ -512,6 +525,7 @@ impl Forward {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                track.name = name.to_string();
                 self.chunk(
                     choice,
                     json!({"tool_calls": [{"index": k, "id": call_id, "type": "function",
@@ -591,13 +605,47 @@ impl Forward {
         match t.kind {
             Kind::Message | Kind::Reasoning => self.chunk(idx, json!({}), Some(finish)),
             Kind::Other => {
-                lock(&self.shared)
-                    .others
-                    .insert(idx, Value::Object(item.clone()));
+                let after_private = self.private_call_before(idx);
+                {
+                    let mut sh = lock(&self.shared);
+                    if after_private {
+                        sh.after_private.insert(idx);
+                    }
+                    sh.others.insert(idx, Value::Object(item.clone()));
+                }
                 self.chunk(idx, json!({"role": "assistant"}), Some(finish));
             }
             Kind::Calls | Kind::Dropped => {}
         }
+    }
+
+    /// Whether a function call in front of the built-in item `idx` (output
+    /// order) is private-data access for the session-flow check, by the
+    /// tool's class or by a credentials file its arguments name
+    /// ([`ToolPolicy::flow_private_call`]). Read here from the arguments
+    /// as the model server sent them: the client side gets the arguments
+    /// of a call only when the call is complete, which is after the
+    /// built-in item that follows it. A call is read once when it is
+    /// finished; one still arriving is read as far as it got.
+    fn private_call_before(&mut self, idx: u64) -> bool {
+        let Some(policy) = self.policy.as_ref() else {
+            return false;
+        };
+        let mut private = false;
+        for t in self.items.range_mut(..idx).map(|(_, t)| t) {
+            if t.kind != Kind::Calls {
+                continue;
+            }
+            let p = t.private.unwrap_or_else(|| {
+                let p = policy.flow_private_call(&t.name, &t.args);
+                if p || t.finished {
+                    t.private = Some(p);
+                }
+                p
+            });
+            private |= p;
+        }
+        private
     }
 
     /// `response.completed` / `response.incomplete`.
@@ -1323,7 +1371,11 @@ impl Back {
     /// A finished built-in tool item: passed when it passes the DLP, alone
     /// and joined with the output around it ([`Seams`]).
     fn other(&mut self, choice: u64) {
-        let Some(mut item) = lock(&self.shared).others.remove(&choice) else {
+        let (item, after_private) = {
+            let mut sh = lock(&self.shared);
+            (sh.others.remove(&choice), sh.after_private.remove(&choice))
+        };
+        let Some(mut item) = item else {
             return;
         };
         if self.final_sent {
@@ -1353,7 +1405,7 @@ impl Back {
                 return;
             }
         }
-        if self.blocks_builtin_call(&item) {
+        if self.blocks_builtin_call(&item, after_private) {
             return;
         }
         let pos = self.items.len();
@@ -1472,11 +1524,14 @@ impl Back {
 
     /// The tool guard's per-call checks on a built-in tool item that acts
     /// like a tool call ([`toolguard::builtin_call`]), before any of it is
-    /// sent, with the actions a function call gets (the function calls
-    /// shown so far count for the session-flow check). A block ends the
+    /// sent, with the actions a function call gets. The function calls in
+    /// front of it count for the session-flow check: those shown so far by
+    /// the tool's class, and `after_private`, which the upstream side
+    /// found from their arguments as well
+    /// ([`Forward::private_call_before`]). A block ends the
     /// response like a block of the inspector (`content_filter`), and
     /// nothing more is read from the upstream.
-    fn blocks_builtin_call(&mut self, item: &Value) -> bool {
+    fn blocks_builtin_call(&mut self, item: &Value, after_private: bool) -> bool {
         let Some(policy) = self.policy.clone() else {
             return false;
         };
@@ -1484,6 +1539,7 @@ impl Back {
             return false;
         };
         let private = self.builtin_private
+            || after_private
             || self
                 .items
                 .iter()
@@ -1620,6 +1676,11 @@ pub(crate) fn stream_body<H: Send + 'static>(
     let record = fwd
         .store
         .then(|| (state.inner.responses.clone(), fwd.clone()));
+    let policy = ToolPolicy::with_cache(
+        &state.config().tool_guard,
+        &ctx.with_stage(Stage::ResponseChunk),
+        &state.inner.tool_policy,
+    );
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),
@@ -1638,13 +1699,9 @@ pub(crate) fn stream_body<H: Send + 'static>(
             .saturating_mul(1024 * 1024),
         opened_items: 0,
         opened_calls: 0,
+        policy: policy.clone(),
     };
     let request_id = ctx.request_id;
-    let policy = ToolPolicy::with_cache(
-        &state.config().tool_guard,
-        &ctx.with_stage(Stage::ResponseChunk),
-        &state.inner.tool_policy,
-    );
     let inspector = StreamInspector::new(
         state.clone(),
         Endpoint::ChatCompletions,

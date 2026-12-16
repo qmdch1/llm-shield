@@ -529,7 +529,8 @@ impl View {
     /// patches, custom tool input: [`toolguard::builtin_call`]) get the tool
     /// guard's per-call checks with the actions a function call gets, in
     /// output order with the function calls (an earlier private-data call
-    /// counts for the session-flow check). A block replaces the whole
+    /// counts for the session-flow check, by the tool's class or by a
+    /// credentials file its arguments name). A block replaces the whole
     /// output with the blocked notice, like a blocked function call.
     async fn gate_builtin_calls(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
         let any = self
@@ -546,7 +547,8 @@ impl View {
         else {
             return;
         };
-        let names: Vec<String> = self
+        // The function calls: (name, arguments).
+        let calls: Vec<(String, String)> = self
             .calls_choice
             .and_then(|ci| {
                 self.chat
@@ -561,24 +563,29 @@ impl View {
                 calls
                     .iter()
                     .map(|tc| {
-                        tc.pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
+                        let field = |k: &str| {
+                            tc.pointer(k)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        (field("/function/name"), field("/function/arguments"))
                     })
                     .collect()
             })
             .unwrap_or_default();
         // Function calls and built-in calls count together toward
         // `max_tool_calls_per_response`.
-        policy.count_function_calls(names.len());
+        policy.count_function_calls(calls.len());
         let mut tracker = ResponseTracker::default();
         let mut private = false;
         let mut blocked = false;
         for slot in &self.slots {
             match *slot {
                 Slot::Call(k) => {
-                    private |= names.get(k).is_some_and(|n| policy.flow_private(n));
+                    private |= calls
+                        .get(k)
+                        .is_some_and(|(name, args)| policy.flow_private_call(name, args));
                 }
                 Slot::Other(j) => {
                     let Some(Some(item)) = self.others.get(j) else {

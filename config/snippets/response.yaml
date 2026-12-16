@@ -36,6 +36,12 @@ tool_guard:
   external_comm_tools: []               # e.g. [send_email, http_post, upload_*]
   untrusted_input_tools: []             # e.g. [web_fetch, web_search, rag_*]
   capability_heuristics: true
+  # A call of any tool whose arguments name a credentials file (.env,
+  # ~/.ssh/id_*, ~/.aws/credentials, *.pem, .npmrc, ...; not .env.example,
+  # public keys or certificates) counts as private-data access, whatever
+  # the tool is called and whichever list names it. The read itself raises
+  # nothing; false keeps the classes by tool name only.
+  credential_files_private: true
   # D116: a session is tainted when the conversation holds a result of an
   # untrusted-input tool (or of an unknown tool call id) or RAG/document
   # fields. D117 lethal trifecta: a response calling an external-comm tool

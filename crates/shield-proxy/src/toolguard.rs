@@ -50,12 +50,12 @@
 //!   `tool_guard` lists / heuristics ([`ToolGuardConfig::tool_capabilities`]),
 //!   matched independently of the naming style (`WebFetch`, `web-fetch`
 //!   and `mcp__web__web_fetch` are classed like `web_fetch`). A call of any
-//!   other tool is private-data access too when its arguments name a file
-//!   that holds credentials (`~/.ssh/id_ed25519`, `.env`,
+//!   tool is private-data access too when its arguments name a file that
+//!   holds credentials (`~/.ssh/id_ed25519`, `.env`,
 //!   `~/.aws/credentials`, ...: [`shield_config::HEURISTIC_CREDENTIAL_FILES`],
 //!   looked for by `config_write::names_credentials` in path arguments and
-//!   the words of commands), unless `capability_heuristics` is off or an
-//!   operator list names the tool. Reading such a file raises nothing by
+//!   the words of commands), unless `credential_files_private` is off: that
+//!   goes by the file, not by the lists. Reading such a file raises nothing by
 //!   itself: a later `send_email`, or a `fetch` whose URL carries data,
 //!   fires `lethal_trifecta` in a tainted session; a `fetch` of a
 //!   documentation page stays its alert; without untrusted content nothing
@@ -617,7 +617,7 @@ impl FlowPolicy {
             return None;
         }
         let session = tools?.session_taint(|n| match n.strip_suffix(CREDENTIAL_CALL) {
-            Some(tool) => (cfg.credential_files_private(tool), false),
+            Some(_) => (cfg.credential_files_private, false),
             None => {
                 let c = cfg.tool_capabilities(n);
                 (c.private_data, c.untrusted_input)
@@ -635,6 +635,7 @@ impl FlowPolicy {
                 external_comm_tools: cfg.external_comm_tools.clone(),
                 untrusted_input_tools: cfg.untrusted_input_tools.clone(),
                 capability_heuristics: cfg.capability_heuristics,
+                credential_files_private: cfg.credential_files_private,
                 ..Default::default()
             },
         })
@@ -779,13 +780,22 @@ impl ToolPolicy {
 
     /// Whether a call of `name` with `args` is private-data access for the
     /// flow check because the arguments name a credentials file (false when
-    /// the check is off, the session untainted, or the class does not apply
-    /// to the tool: [`ToolGuardConfig::credential_files_private`]).
+    /// the check is off, the session untainted, or
+    /// `credential_files_private` off).
     fn flow_credentials(&self, name: &str, args: &str) -> bool {
         self.flow
             .as_ref()
-            .is_some_and(|f| f.classes.credential_files_private(name))
+            .is_some_and(|f| f.classes.credential_files_private)
             && names_credentials(name, args)
+    }
+
+    /// Whether a call of `name` with `args`, judged elsewhere, is
+    /// private-data access for the calls after it: by the tool's class
+    /// ([`ToolPolicy::flow_private`]) or by a credentials file its
+    /// arguments name. `args` may still be incomplete in a stream: what
+    /// has arrived is read.
+    pub(crate) fn flow_private_call(&self, name: &str, args: &str) -> bool {
+        self.flow_private(name) || self.flow_credentials(name, args)
     }
 
     /// D116/D117 check of a call to `name`. `args`: the complete arguments
@@ -3471,8 +3481,8 @@ mod tests {
         }
     }
 
-    /// Evidence names the tool, never the file; the switches that keep the
-    /// classes by tool name alone.
+    /// Evidence names the tool, never the file; the switch that keeps the
+    /// classes by tool name alone, which the name lists do not.
     #[test]
     fn credentials_file_access_evidence_and_overrides() {
         let body = session_body(
@@ -3495,20 +3505,29 @@ mod tests {
         assert_eq!(v[0].0, "lethal_trifecta");
         assert!(v[0].1.contains("Read (credentials file)"), "{}", v[0].1);
         assert!(!v[0].1.contains("netrc"), "{}", v[0].1);
-        // A tool named in an operator list has exactly the listed classes.
-        let v = run(&ToolGuardConfig {
+        // It goes by the file: a tool named in an operator list, and every
+        // tool with the built-in name lists off, is judged the same.
+        let listed = ToolGuardConfig {
             untrusted_input_tools: vec!["read".into()],
             ..Default::default()
-        });
-        assert_eq!(v[0].0, "tainted_external_call");
-        // Operator lists only.
-        let v = run(&ToolGuardConfig {
+        };
+        let lists_only = ToolGuardConfig {
             capability_heuristics: false,
             external_comm_tools: vec!["send_*".into(), "web_fetch".into()],
             untrusted_input_tools: vec!["web_fetch".into()],
             ..Default::default()
-        });
-        assert_eq!(v[0].0, "tainted_external_call");
+        };
+        for cfg in [listed, lists_only] {
+            let v = run(&cfg);
+            assert_eq!(v[0].0, "lethal_trifecta");
+            assert!(v[0].1.contains("Read (credentials file)"), "{}", v[0].1);
+            // The switch.
+            let v = run(&ToolGuardConfig {
+                credential_files_private: false,
+                ..cfg
+            });
+            assert_eq!(v[0].0, "tainted_external_call");
+        }
     }
 
     /// A stored conversation (Responses API) keeps the fact.

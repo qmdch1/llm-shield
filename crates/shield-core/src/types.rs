@@ -518,7 +518,11 @@ pub struct RequestTools {
     pub decoy: Option<String>,
     /// Names of tools that assistant turns already in the conversation
     /// called (`tool_calls` / legacy `function_call`), first-seen order,
-    /// deduplicated (D116).
+    /// deduplicated (D116). After them, the tool guard adds one entry
+    /// `<tool> (credentials file)` for each tool whose call named a
+    /// credentials file: a fact about the call, kept as an entry so that
+    /// the stored context of a Responses conversation holds it in the same
+    /// list. No tool name a model server accepts ends that way.
     pub called_tools: Vec<String>,
     /// Names of the tools whose results (`role: tool` matched by
     /// `tool_call_id`, legacy `role: function` by `name`) are in the

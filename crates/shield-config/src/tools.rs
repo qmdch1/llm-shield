@@ -170,11 +170,19 @@ pub struct ToolGuardConfig {
     pub untrusted_input_tools: Vec<String>,
     /// Classify tools that no operator list names by a small built-in list
     /// of common names (`web_search`, `fetch`, `send_email`, `db_query`,
-    /// ...), and count a call that names a credentials file as access to
-    /// private data ([`HEURISTIC_CREDENTIAL_FILES`]). A tool named in any operator list gets exactly the classes of
+    /// ...). A tool named in any operator list gets exactly the classes of
     /// the lists naming it (D116/D117).
     #[serde(default = "d_true")]
     pub capability_heuristics: bool,
+    /// Count a tool call whose arguments name a credentials file (`.env`,
+    /// `~/.ssh/id_ed25519`, `~/.aws/credentials`, ...:
+    /// [`HEURISTIC_CREDENTIAL_FILES`]) as access to private data in the
+    /// session-flow checks (D116/D117). It goes by the file: the tool's
+    /// name, the three lists and `capability_heuristics` change nothing.
+    /// Such a call raises nothing by itself; it is the private-data part of
+    /// `lethal_trifecta`.
+    #[serde(default = "d_true")]
+    pub credential_files_private: bool,
     /// A response calls an external-communication tool in a session that
     /// both holds untrusted content and accessed private data (D117).
     /// Applies when the call's arguments can carry data out (free text,
@@ -283,7 +291,7 @@ pub const HEURISTIC_UNTRUSTED_INPUT_TOOLS: &[&str] = &[
 
 /// Files that hold credentials: a call whose arguments name one of them
 /// counts as access to private data in the session-flow checks (D116/D117),
-/// whatever the tool is called ([`ToolGuardConfig::credential_files_private`]).
+/// whatever the tool is called (`ToolGuardConfig::credential_files_private`).
 /// Path globs matched like `config_write_guard` patterns: on whole trailing
 /// segments, case-insensitively, `*` inside a segment, a trailing `**`
 /// everything below a directory.
@@ -602,6 +610,7 @@ impl Default for ToolGuardConfig {
             external_comm_tools: Vec::new(),
             untrusted_input_tools: Vec::new(),
             capability_heuristics: true,
+            credential_files_private: true,
             lethal_trifecta: GuardAction::Block,
             tainted_external_calls: GuardAction::Alert,
             config_write_guard: ConfigWriteGuardConfig::default(),
@@ -651,23 +660,6 @@ impl ToolGuardConfig {
             external_comm: any_builtin(HEURISTIC_EXTERNAL_COMM_TOOLS, &name),
             untrusted_input: any_builtin(HEURISTIC_UNTRUSTED_INPUT_TOOLS, &name),
         }
-    }
-
-    /// Whether a call of `name` that names a credentials file
-    /// ([`HEURISTIC_CREDENTIAL_FILES`]) counts as access to private data.
-    /// A built-in class like the others: on with `capability_heuristics`,
-    /// and not for a tool that an operator list names (it gets exactly the
-    /// classes of the lists naming it).
-    pub fn credential_files_private(&self, name: &str) -> bool {
-        let name = NameForms::new(name);
-        self.capability_heuristics
-            && ![
-                &self.private_data_tools,
-                &self.external_comm_tools,
-                &self.untrusted_input_tools,
-            ]
-            .iter()
-            .any(|l| any_match(l, &name))
     }
 
     /// Fatal configuration errors for this section.
@@ -989,15 +981,15 @@ mod tests {
     }
 
     #[test]
-    fn credential_files_follow_the_heuristics_and_the_operator_lists() {
-        let mut c = ToolGuardConfig::default();
-        assert!(c.credential_files_private("Read") && c.credential_files_private("Bash"));
-        // A tool the operator classed gets exactly those classes.
-        c.untrusted_input_tools = vec!["bash".into()];
-        assert!(!c.credential_files_private("Bash"));
-        assert!(c.credential_files_private("Read"));
-        c.capability_heuristics = false;
-        assert!(!c.credential_files_private("Read"));
+    fn credential_files_have_their_own_switch() {
+        // On unless the operator turns it off; the name lists and
+        // `capability_heuristics` are about tool names and change nothing.
+        let on: ToolGuardConfig =
+            serde_yaml::from_str("capability_heuristics: false\nprivate_data_tools: [read]\n")
+                .unwrap();
+        assert!(on.credential_files_private && ToolGuardConfig::default().credential_files_private);
+        let off: ToolGuardConfig = serde_yaml::from_str("credential_files_private: false").unwrap();
+        assert!(!off.credential_files_private && off.capability_heuristics);
         // Patterns are written the way they are compared.
         for p in HEURISTIC_CREDENTIAL_FILES
             .iter()
