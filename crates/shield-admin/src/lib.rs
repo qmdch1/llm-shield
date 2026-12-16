@@ -45,7 +45,9 @@
 //!    (`/console`, `/console/`, the scripts, the style sheet and
 //!    `/console/config.json`) are answered right after this step: no token,
 //!    no audit row, no lockout count; every other path goes on to step 3;
-//! 3. the failed-login lockout (429), then the token: first the admin
+//! 3. the failed-login lockout (429; per client, with one shared limit for
+//!    the clients beyond the 4096 tracked, except this host and clients
+//!    that authenticated in the last 7 days), then the token: first the admin
 //!    tokens (constant time over all of them); a bearer token that is none
 //!    of them goes to the single sign-on authenticator when one is set
 //!    (signature, issuer, audience, `exp` / `nbf`, role mapping and
@@ -269,7 +271,7 @@ pub mod totp;
 
 pub use sso::{AdminSso, SsoAdmin, SsoFuture};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -2017,6 +2019,14 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const AUTH_MAX_LOCKOUT: Duration = Duration::from_secs(900);
 /// Clients tracked at once (what happens beyond it: see [`AuthThrottle`]).
 const AUTH_MAX_CLIENTS: usize = 4096;
+/// Clients remembered because they authenticated (least recently
+/// authenticated forgotten first), and the failure entries kept for such
+/// clients next to the [`AUTH_MAX_CLIENTS`].
+const AUTH_MAX_KNOWN: usize = 1024;
+/// How long a client is remembered after it last authenticated.
+const AUTH_KNOWN_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The clients of [`is_host_client`].
+const AUTH_HOST_CLIENTS: usize = 3;
 /// IPv6 clients are tracked per /64, like the admin listener's per-IP
 /// connection cap: a host normally owns a whole /64 and can use any
 /// source address in it.
@@ -2034,6 +2044,17 @@ fn auth_client(ip: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(
             u128::from(v6) & (u128::MAX << (128 - AUTH_V6_PREFIX)),
         )),
+    }
+}
+
+/// The host itself: 127/8, `::1` (its /64 holds no other address that can
+/// be a source on a network) and requests without `ConnectInfo`. Takes
+/// what [`auth_client`] returns.
+fn is_host_client(client: Option<IpAddr>) -> bool {
+    match client {
+        None => true,
+        Some(IpAddr::V4(v4)) => v4.is_loopback(),
+        Some(IpAddr::V6(v6)) => v6.is_unspecified(),
     }
 }
 
@@ -2056,31 +2077,186 @@ struct AuthEntry {
 }
 
 impl AuthEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            failures: 0,
+            blocked_until: None,
+            lockouts: 0,
+        }
+    }
+
     /// When both the lockout and the failure window are over (the entry
     /// can then be evicted). Only ever moves later for a given entry.
     fn expires(&self) -> Instant {
         let window_end = self.window_start + AUTH_WINDOW;
         self.blocked_until.map_or(window_end, |u| u.max(window_end))
     }
+
+    /// Remaining lockout.
+    fn locked_for(&self, now: Instant) -> Option<Duration> {
+        self.blocked_until
+            .and_then(|u| u.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Counts a failure; the lockout it causes, if any.
+    fn fail(&mut self, now: Instant) -> Option<Duration> {
+        if now.duration_since(self.window_start) >= AUTH_WINDOW {
+            self.window_start = now;
+            self.failures = 0;
+        }
+        self.failures += 1;
+        if self.failures < AUTH_MAX_FAILURES {
+            return None;
+        }
+        let lock = (AUTH_LOCKOUT * 2u32.saturating_pow(self.lockouts.min(4))).min(AUTH_MAX_LOCKOUT);
+        self.lockouts += 1;
+        self.failures = 0;
+        self.window_start = now;
+        self.blocked_until = Some(now + lock);
+        Some(lock)
+    }
 }
 
 /// What [`AuthThrottle::failure`] did with a failed authentication.
 #[derive(Debug, PartialEq, Eq)]
 enum AuthFailure {
-    /// Counted; the client is not locked out (yet).
+    /// Counted for the client, which is not locked out (yet).
     Counted,
     /// Counted, and the client is locked out from now on for this long.
     LockedOut(Duration),
-    /// Not counted: the table is full of live entries (see
-    /// [`AuthThrottle`]).
-    Untracked,
+    /// Counted in the entry shared by the clients beyond the full table,
+    /// which is not locked (yet).
+    Shared,
+    /// Counted in the shared entry, which is locked from now on for this
+    /// long.
+    SharedLockedOut(Duration),
 }
 
+/// Failure entries by client, at most `max`.
 struct AuthTable {
-    clients: HashMap<Option<IpAddr>, AuthEntry>,
-    /// No tracked entry expires before this instant (a lower bound), so a
-    /// full table is only swept when the sweep can evict something.
+    entries: HashMap<Option<IpAddr>, AuthEntry>,
+    max: usize,
+    /// No entry expires before this instant (a lower bound), so a full
+    /// table is only swept when the sweep can evict something.
     next_expiry: Instant,
+}
+
+impl AuthTable {
+    fn new(max: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max,
+            next_expiry: Instant::now(),
+        }
+    }
+
+    /// Whether another client can get an entry; a full table first evicts
+    /// the entries whose lockout and failure window are both over.
+    fn has_room(&mut self, now: Instant) -> bool {
+        if self.entries.len() < self.max {
+            return true;
+        }
+        if now < self.next_expiry {
+            return false;
+        }
+        self.entries.retain(|_, e| e.expires() > now);
+        self.next_expiry = self
+            .entries
+            .values()
+            .map(AuthEntry::expires)
+            .min()
+            .unwrap_or(now);
+        self.entries.len() < self.max
+    }
+
+    /// Counts a failure of `client`, which has an entry here or for which
+    /// [`AuthTable::has_room`] was just true.
+    fn fail(&mut self, client: Option<IpAddr>, now: Instant) -> Option<Duration> {
+        self.entries
+            .entry(client)
+            .or_insert_with(|| {
+                self.next_expiry = self.next_expiry.min(now + AUTH_WINDOW);
+                AuthEntry::new(now)
+            })
+            .fail(now)
+    }
+}
+
+/// The clients that passed authentication completely within
+/// [`AUTH_KNOWN_FOR`], at most [`AUTH_MAX_KNOWN`] (memory only).
+#[derive(Default)]
+struct KnownClients {
+    /// client -> (last authenticated, its key in `order`).
+    seen: HashMap<IpAddr, (Instant, u64)>,
+    /// Least recently authenticated first.
+    order: BTreeMap<u64, IpAddr>,
+    counter: u64,
+}
+
+impl KnownClients {
+    fn contains(&self, client: IpAddr, now: Instant) -> bool {
+        self.seen
+            .get(&client)
+            .is_some_and(|(at, _)| now.duration_since(*at) < AUTH_KNOWN_FOR)
+    }
+
+    fn remember(&mut self, client: IpAddr, now: Instant) {
+        self.counter += 1;
+        if let Some((_, old)) = self.seen.insert(client, (now, self.counter)) {
+            self.order.remove(&old);
+        }
+        self.order.insert(self.counter, client);
+        while let Some((&first, &oldest)) = self.order.first_key_value() {
+            if self.seen.len() <= AUTH_MAX_KNOWN && self.contains(oldest, now) {
+                break;
+            }
+            self.order.remove(&first);
+            self.seen.remove(&oldest);
+        }
+    }
+}
+
+struct AuthClients {
+    /// Every client but those of the next two, at most
+    /// [`AUTH_MAX_CLIENTS`].
+    table: AuthTable,
+    /// The clients of [`is_host_client`].
+    host: AuthTable,
+    /// Clients that were in `known` at their first failure, at most
+    /// [`AUTH_MAX_KNOWN`]. An entry stays until it expires, also when its
+    /// client is forgotten meanwhile.
+    known_table: AuthTable,
+    known: KnownClients,
+    /// Every client without an entry, and without room for one, in the
+    /// tables above.
+    shared: AuthEntry,
+}
+
+impl AuthClients {
+    /// The table that holds the entry of `client`, or has room for it;
+    /// `None`: `client` comes under the shared entry.
+    fn table_of(&mut self, client: Option<IpAddr>, now: Instant) -> Option<&mut AuthTable> {
+        if is_host_client(client) {
+            return Some(&mut self.host);
+        }
+        if self.table.entries.contains_key(&client) {
+            return Some(&mut self.table);
+        }
+        let known = client.is_some_and(|c| self.known.contains(c, now));
+        let in_known_table = match self.known_table.entries.get(&client) {
+            Some(e) => known || e.expires() > now,
+            None => known && self.known_table.has_room(now),
+        };
+        if in_known_table {
+            return Some(&mut self.known_table);
+        }
+        if self.table.has_room(now) {
+            return Some(&mut self.table);
+        }
+        None
+    }
 }
 
 /// Throttle of failed admin authentications per client (bounded memory).
@@ -2098,19 +2274,39 @@ struct AuthTable {
 /// address (another local user on 127.0.0.1, the same NAT, the same IPv6
 /// /64) can lock the operator out for up to 15 minutes.
 ///
-/// At most [`AUTH_MAX_CLIENTS`] clients are tracked. A failure from a new
-/// client when the table is full first evicts the entries whose lockout
-/// and failure window are both over. If every entry is still live, the new
-/// client is not tracked: its failures are not counted, it is not locked
-/// out, and a warning is logged (at most once a minute). There is
-/// deliberately no shared bucket for such clients: whoever filled the
-/// table could then lock out every client not yet tracked, the operator
-/// included. The flip side: an attacker who keeps more than 4096 clients
-/// (IPv4 addresses or IPv6 /64s) live gets unthrottled guesses from further
-/// ones, which is why admin tokens must be long random strings (Shield
-/// refuses a `SHIELD_ADMIN_TOKEN` shorter than 16 characters).
+/// At most [`AUTH_MAX_CLIENTS`] clients are tracked. When the table is
+/// full, the entries whose lockout and failure window are both over are
+/// evicted for a new client. If every entry is still live, the new client
+/// comes under one entry shared by all such clients, with the limits of a
+/// client: however many there are, together they get
+/// [`AUTH_MAX_FAILURES`] failures per [`AUTH_WINDOW`], then all of them
+/// are locked out. The shared lockout only applies while the table is full:
+/// once there is room, a new client gets an entry of its own again. The
+/// shared entry is never evicted, so its lockouts go on doubling while
+/// the table's entries come and go; it starts afresh after
+/// [`AUTH_MAX_LOCKOUT`] without a failure.
+///
+/// Whoever fills the table can keep the shared entry locked, so two kinds
+/// of client never come under it and are throttled on their own:
+///
+/// - the host itself ([`is_host_client`]);
+/// - a client that passed authentication completely (token, its networks,
+///   second factor) within [`AUTH_KNOWN_FOR`], see [`KnownClients`]. Their
+///   failures have [`AUTH_MAX_KNOWN`] entries of their own. Those are not
+///   dropped when the client is forgotten, and a known client that finds
+///   them all live is treated like any other: an administrator who uses
+///   many addresses gains no further attempts that way.
+///
+/// What remains: an administrator from a new address is locked out while
+/// somebody keeps the table full and the shared entry locked; the host
+/// itself still has access.
+///
+/// Memory: at most 4096 + 1024 + 3 + 1 failure entries and 1024 known
+/// clients, under 1 MiB in all. Under the mutex: a fixed number of map
+/// operations (O(log 1024) for the order of the known clients) and the
+/// sweep of a full table, which runs only when an entry may have expired.
 struct AuthThrottle {
-    table: Mutex<AuthTable>,
+    clients: Mutex<AuthClients>,
     /// One audit row per interval for failed / throttled requests.
     audit: LogThrottle,
     /// One "table full" warning per interval.
@@ -2120,17 +2316,20 @@ struct AuthThrottle {
 impl AuthThrottle {
     fn new() -> Self {
         Self {
-            table: Mutex::new(AuthTable {
-                clients: HashMap::new(),
-                next_expiry: Instant::now(),
+            clients: Mutex::new(AuthClients {
+                table: AuthTable::new(AUTH_MAX_CLIENTS),
+                host: AuthTable::new(AUTH_HOST_CLIENTS),
+                known_table: AuthTable::new(AUTH_MAX_KNOWN),
+                known: KnownClients::default(),
+                shared: AuthEntry::new(Instant::now()),
             }),
             audit: LogThrottle::new(Duration::from_secs(10)),
             full_log: LogThrottle::new(AUTH_FULL_LOG_EVERY),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, AuthTable> {
-        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, AuthClients> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Remaining lockout of the client `peer` belongs to.
@@ -2139,12 +2338,12 @@ impl AuthThrottle {
     }
 
     fn blocked_at(&self, peer: Option<IpAddr>, now: Instant) -> Option<Duration> {
-        self.lock()
-            .clients
-            .get(&peer.map(auth_client))
-            .and_then(|e| e.blocked_until)
-            .and_then(|u| u.checked_duration_since(now))
-            .filter(|d| !d.is_zero())
+        let client = peer.map(auth_client);
+        let mut c = self.lock();
+        match c.table_of(client, now) {
+            Some(table) => table.entries.get(&client)?.locked_for(now),
+            None => c.shared.locked_for(now),
+        }
     }
 
     /// Counts a failed authentication of the client `peer` belongs to.
@@ -2153,48 +2352,35 @@ impl AuthThrottle {
     }
 
     fn failure_at(&self, peer: Option<IpAddr>, now: Instant) -> AuthFailure {
-        let key = peer.map(auth_client);
-        let mut t = self.lock();
-        let t = &mut *t;
-        if !t.clients.contains_key(&key) {
-            if t.clients.len() >= AUTH_MAX_CLIENTS {
-                if now < t.next_expiry {
-                    return AuthFailure::Untracked;
-                }
-                t.clients.retain(|_, e| e.expires() > now);
-                t.next_expiry = t
-                    .clients
-                    .values()
-                    .map(AuthEntry::expires)
-                    .min()
-                    .unwrap_or(now);
-                if t.clients.len() >= AUTH_MAX_CLIENTS {
-                    return AuthFailure::Untracked;
-                }
-            }
-            t.next_expiry = t.next_expiry.min(now + AUTH_WINDOW);
+        let client = peer.map(auth_client);
+        let mut c = self.lock();
+        if let Some(table) = c.table_of(client, now) {
+            return match table.fail(client, now) {
+                Some(lock) => AuthFailure::LockedOut(lock),
+                None => AuthFailure::Counted,
+            };
         }
-        let e = t.clients.entry(key).or_insert(AuthEntry {
-            window_start: now,
-            failures: 0,
-            blocked_until: None,
-            lockouts: 0,
-        });
-        if now.duration_since(e.window_start) >= AUTH_WINDOW {
-            e.window_start = now;
-            e.failures = 0;
+        if now.duration_since(c.shared.expires()) >= AUTH_MAX_LOCKOUT {
+            c.shared = AuthEntry::new(now);
         }
-        e.failures += 1;
-        if e.failures >= AUTH_MAX_FAILURES {
-            let lock =
-                (AUTH_LOCKOUT * 2u32.saturating_pow(e.lockouts.min(4))).min(AUTH_MAX_LOCKOUT);
-            e.lockouts += 1;
-            e.failures = 0;
-            e.window_start = now;
-            e.blocked_until = Some(now + lock);
-            return AuthFailure::LockedOut(lock);
+        match c.shared.fail(now) {
+            Some(lock) => AuthFailure::SharedLockedOut(lock),
+            None => AuthFailure::Shared,
         }
-        AuthFailure::Counted
+    }
+
+    /// Remembers the client `peer` belongs to. Only for a request that
+    /// passed every authentication step.
+    fn authenticated(&self, peer: Option<IpAddr>) {
+        self.authenticated_at(peer, Instant::now());
+    }
+
+    fn authenticated_at(&self, peer: Option<IpAddr>, now: Instant) {
+        let client = peer.map(auth_client);
+        // The host is never under the shared entry anyway.
+        if let Some(c) = client.filter(|c| !is_host_client(Some(*c))) {
+            self.lock().known.remember(c, now);
+        }
     }
 }
 
@@ -2283,7 +2469,10 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     // this is the administrator's latest access, also when the role then
     // refuses the request. Refused tokens, codes and networks never count.
     let previous = match denied {
-        None | Some(Denied::Role { .. }) => st.record_access(&admin_id, now, peer),
+        None | Some(Denied::Role { .. }) => {
+            st.auth_failures.authenticated(peer);
+            st.record_access(&admin_id, now, peer)
+        }
         Some(_) => None,
     };
     if let Some(why) = denied {
@@ -2407,7 +2596,8 @@ fn unauthorized(body: Value) -> Response {
         .into_response()
 }
 
-/// Counts a failed login of the client `peer` belongs to (lockout).
+/// Counts a failed login of the client `peer` belongs to (lockout) and
+/// logs a lockout, and once a minute that the table is full.
 fn count_failure(st: &AdminState, peer: Option<IpAddr>) {
     match st.auth_failures.failure(peer) {
         AuthFailure::Counted => {}
@@ -2417,18 +2607,27 @@ fn count_failure(st: &AdminState, peer: Option<IpAddr>) {
             lockout_s = lock.as_secs(),
             "admin API: too many failed authentications; client locked out"
         ),
-        AuthFailure::Untracked => {
+        AuthFailure::Shared => {
             if let Some(suppressed) = st.auth_failures.full_log.admit() {
                 tracing::warn!(
                     peer = ?peer,
                     tracked = AUTH_MAX_CLIENTS,
                     suppressed,
                     "admin API: failed-authentication table is full (every tracked client \
-                     failed within the last minute or is locked out); failures from new \
-                     clients are not counted and do not lock them out"
+                     failed within the last minute or is locked out); further clients now \
+                     share one limit"
                 );
             }
         }
+        // At least AUTH_MAX_FAILURES failures apart: not rate limited.
+        AuthFailure::SharedLockedOut(lock) => tracing::warn!(
+            peer = ?peer,
+            tracked = AUTH_MAX_CLIENTS,
+            lockout_s = lock.as_secs(),
+            "admin API: too many failed authentications from clients beyond the full table; \
+             clients without an entry of their own are locked out while the table is full \
+             (not this host, nor clients that authenticated in the last 7 days)"
+        ),
     }
 }
 
@@ -3342,7 +3541,7 @@ mod tests {
         for i in 0..AUTH_MAX_CLIENTS {
             assert_eq!(t.failure_at(v4(i), at), AuthFailure::Counted);
         }
-        assert_eq!(t.lock().clients.len(), AUTH_MAX_CLIENTS);
+        assert_eq!(t.lock().table.entries.len(), AUTH_MAX_CLIENTS);
     }
 
     /// Fails for `peer` until it is locked out (at most
@@ -3352,7 +3551,7 @@ mod tests {
             match t.failure_at(peer, at) {
                 AuthFailure::Counted => {}
                 AuthFailure::LockedOut(d) => return d,
-                AuthFailure::Untracked => panic!("{peer:?} is not tracked"),
+                other => panic!("{peer:?} has no entry of its own: {other:?}"),
             }
         }
         panic!("{peer:?} was not locked out")
@@ -3443,12 +3642,9 @@ mod tests {
         let locked = v4(7);
         lock_out(&t, locked, t0 + AUTH_WINDOW / 2);
         let new = "192.0.2.1".parse().ok();
-        // Within the window every entry is live: the new client is not
-        // tracked.
-        assert_eq!(
-            t.failure_at(new, t0 + AUTH_WINDOW / 2),
-            AuthFailure::Untracked
-        );
+        // Within the window every entry is live: the new client comes
+        // under the shared entry.
+        assert_eq!(t.failure_at(new, t0 + AUTH_WINDOW / 2), AuthFailure::Shared);
         // Once the window is over, expired entries are evicted and the new
         // client is counted (and can be locked out); the locked-out entry
         // is kept.
@@ -3457,34 +3653,282 @@ mod tests {
         assert!(t.blocked_at(new, later).is_some());
         assert!(t.blocked_at(locked, later).is_some());
         let g = t.lock();
-        assert_eq!(g.clients.len(), 2, "only the two live entries are kept");
-        assert!(!g.clients.contains_key(&None), "no shared bucket");
+        assert_eq!(
+            g.table.entries.len(),
+            2,
+            "only the two live entries are kept"
+        );
+    }
+
+    /// An IPv4 client and an IPv6 /64 in turn, never in the range of
+    /// [`fill`], another one for every `i`.
+    fn further(i: usize) -> Option<IpAddr> {
+        Some(if i.is_multiple_of(2) {
+            IpAddr::V4(Ipv4Addr::from(0xc612_0000 + i as u32))
+        } else {
+            let net = 0x2001_0db8_0000_0000 + i as u128;
+            IpAddr::V6(Ipv6Addr::from((net << 64) | 1))
+        })
+    }
+
+    /// Locks every client of a filled table out until `until` or later,
+    /// by repeated lockouts from `t0` on; when the last one began.
+    fn keep_table_live(t: &AuthThrottle, t0: Instant, until: Instant) -> Instant {
+        let mut now = t0;
+        loop {
+            let mut lock = Duration::ZERO;
+            for i in 0..AUTH_MAX_CLIENTS {
+                lock = lock_out(t, v4(i), now);
+            }
+            if now + lock >= until {
+                return now;
+            }
+            now += lock;
+        }
     }
 
     #[test]
-    fn full_table_of_live_entries_does_not_lock_out_a_new_client() {
+    fn further_clients_of_a_full_table_share_one_limit() {
+        let t = AuthThrottle::new();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // Every entry stays live from `at` for 480 s.
+        let at = keep_table_live(&t, t0, t0 + s(900));
+        assert_eq!(at, t0 + s(420));
+        for i in 1..AUTH_MAX_FAILURES as usize {
+            assert_eq!(t.failure_at(further(i), at), AuthFailure::Shared);
+            assert_eq!(t.blocked_at(further(i), at), None);
+        }
+        assert_eq!(
+            t.failure_at(further(0), at),
+            AuthFailure::SharedLockedOut(AUTH_LOCKOUT)
+        );
+        // Those that failed and those never seen are refused alike.
+        for i in [0, 1, 2, 50, 51] {
+            assert_eq!(t.blocked_at(further(i), at), Some(AUTH_LOCKOUT));
+            assert_eq!(t.blocked_at(further(i), at + s(59)), Some(s(1)));
+            assert_eq!(t.blocked_at(further(i), at + s(60)), None);
+        }
+        // A repeat is locked out twice as long.
+        for (from, lock) in [(60, 120), (180, 240)] {
+            for i in 1..AUTH_MAX_FAILURES as usize {
+                assert_eq!(t.failure_at(further(i), at + s(from)), AuthFailure::Shared);
+            }
+            assert_eq!(
+                t.failure_at(further(0), at + s(from)),
+                AuthFailure::SharedLockedOut(s(lock))
+            );
+            assert_eq!(t.blocked_at(further(9), at + s(from)), Some(s(lock)));
+        }
+        // Tracked clients keep their own count.
+        assert_eq!(t.blocked_at(v4(1), at + s(181)), Some(s(299)));
+        // Once the table has room, a new client has an entry of its own,
+        // whatever is left of the shared lockout.
+        let room = at + s(480);
+        for i in 0..AUTH_MAX_FAILURES as usize {
+            t.lock().shared.fail(at + s(470) + s(i as u64));
+        }
+        assert!(t.lock().shared.locked_for(room).is_some());
+        assert_eq!(t.blocked_at(further(3), room), None);
+        assert_eq!(t.failure_at(further(3), room), AuthFailure::Counted);
+        assert_eq!(t.lock().table.entries.len(), 1);
+    }
+
+    #[test]
+    fn the_shared_limit_keeps_escalating_until_it_was_quiet() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let run = |pause: Duration| {
+            let t = AuthThrottle::new();
+            let shared_lock = |at: Instant| {
+                // A table that filled again just before `at`.
+                for i in 0..AUTH_MAX_CLIENTS {
+                    t.failure_at(v4(i), at);
+                }
+                (0..AUTH_MAX_FAILURES as usize)
+                    .map(|i| t.failure_at(further(i), at))
+                    .last()
+            };
+            assert_eq!(
+                shared_lock(t0),
+                Some(AuthFailure::SharedLockedOut(AUTH_LOCKOUT))
+            );
+            shared_lock(t0 + AUTH_LOCKOUT + pause)
+        };
+        // Evicting table entries in between does not reset it.
+        assert_eq!(
+            run(AUTH_MAX_LOCKOUT - s(1)),
+            Some(AuthFailure::SharedLockedOut(AUTH_LOCKOUT * 2))
+        );
+        assert_eq!(
+            run(AUTH_MAX_LOCKOUT),
+            Some(AuthFailure::SharedLockedOut(AUTH_LOCKOUT))
+        );
+    }
+
+    #[test]
+    fn tokens_examined_beyond_the_table_do_not_grow_with_the_clients() {
+        let t = AuthThrottle::new();
+        let t0 = Instant::now();
+        let at = keep_table_live(&t, t0, t0 + Duration::from_secs(900));
+        // 480 s, a request of another client every 8 ms: a token is
+        // examined when the client is not locked out.
+        let mut examined = 0;
+        for i in 0..60_000 {
+            let now = at + Duration::from_millis(8 * i as u64);
+            if t.blocked_at(further(i), now).is_none() {
+                examined += 1;
+                t.failure_at(further(i), now);
+            }
+        }
+        // Lockouts of 60, 120, 240 and 480 s, ten failures before each.
+        assert_eq!(examined, 4 * AUTH_MAX_FAILURES);
+    }
+
+    #[test]
+    fn the_host_is_never_under_the_shared_limit() {
         let t = AuthThrottle::new();
         let t0 = Instant::now();
         fill(&t, t0);
-        for i in 0..3 * AUTH_MAX_FAILURES {
-            let at = t0 + Duration::from_millis(u64::from(i));
-            // New clients (also a new /64 per attempt) are not counted...
-            assert_eq!(
-                t.failure_at("192.0.2.1".parse().ok(), at),
-                AuthFailure::Untracked
-            );
-            let v6 = format!("2001:db8:{i:x}::1");
-            assert_eq!(t.failure_at(v6.parse().ok(), at), AuthFailure::Untracked);
-            // ... and never locked out, nor is any other new client.
-            assert_eq!(t.blocked_at("192.0.2.1".parse().ok(), at), None);
-            assert_eq!(t.blocked_at("198.51.100.1".parse().ok(), at), None);
-            assert_eq!(t.blocked_at(None, at), None);
+        for i in 0..AUTH_MAX_FAILURES as usize {
+            t.failure_at(further(i), t0);
         }
-        // Tracked clients are still counted and locked out.
-        assert_eq!(lock_out(&t, v4(1), t0), AUTH_LOCKOUT);
+        assert!(t.blocked_at(further(0), t0).is_some());
+        let host = ["127.0.0.1", "::1"].map(|p| Some(p.parse().unwrap()));
+        for peer in [host[0], host[1], None] {
+            assert_eq!(t.blocked_at(peer, t0), None);
+        }
+        // Throttled on its own, each client alone.
+        assert_eq!(lock_out(&t, host[0], t0), AUTH_LOCKOUT);
+        assert!(t.blocked_at("127.9.9.9".parse().ok(), t0).is_some());
+        assert_eq!(t.blocked_at(host[1], t0), None);
+        assert_eq!(lock_out(&t, host[1], t0), AUTH_LOCKOUT);
+        assert_eq!(t.blocked_at(None, t0), None);
+        assert_eq!(lock_out(&t, None, t0), AUTH_LOCKOUT);
+        // Not held as a known client, and within the bound.
+        t.authenticated_at(host[0], t0);
+        t.authenticated_at(None, t0);
         let g = t.lock();
-        assert_eq!(g.clients.len(), AUTH_MAX_CLIENTS);
-        assert!(!g.clients.contains_key(&None), "no shared bucket");
+        assert!(g.known.seen.is_empty());
+        assert_eq!(g.host.entries.len(), AUTH_HOST_CLIENTS);
+        assert_eq!(g.table.entries.len(), AUTH_MAX_CLIENTS);
+    }
+
+    #[test]
+    fn a_known_client_keeps_a_limit_of_its_own() {
+        let t = AuthThrottle::new();
+        let t0 = Instant::now();
+        let (kim, lee) = ("192.0.2.1".parse().ok(), "2001:db8:1::1".parse().ok());
+        t.authenticated_at(kim, t0);
+        t.authenticated_at(lee, t0);
+        fill(&t, t0);
+        for i in 0..AUTH_MAX_FAILURES as usize {
+            t.failure_at(further(i), t0);
+        }
+        let shared = t.blocked_at(further(0), t0);
+        assert_eq!(shared, Some(AUTH_LOCKOUT));
+        assert_eq!(t.blocked_at(kim, t0), None);
+        // An IPv6 client is known by its /64.
+        assert_eq!(t.blocked_at("2001:db8:1::2".parse().ok(), t0), None);
+        // Its wrong tokens lock it alone, as long as any client.
+        assert_eq!(lock_out(&t, kim, t0), AUTH_LOCKOUT);
+        assert_eq!(t.blocked_at(kim, t0), Some(AUTH_LOCKOUT));
+        assert_eq!(t.blocked_at(lee, t0), None);
+        assert_eq!(t.blocked_at(further(0), t0), shared);
+        // Authenticating again does not end a lockout.
+        t.authenticated_at(kim, t0);
+        assert_eq!(t.blocked_at(kim, t0), Some(AUTH_LOCKOUT));
+        assert_eq!(lock_out(&t, kim, t0 + AUTH_LOCKOUT), AUTH_LOCKOUT * 2);
+    }
+
+    #[test]
+    fn known_clients_are_forgotten_after_a_week_and_beyond_the_bound() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let ip = |i: usize| auth_client(further(i).unwrap());
+        let mut k = KnownClients::default();
+        for i in 0..AUTH_MAX_KNOWN {
+            k.remember(ip(i), t0 + s(i as u64));
+        }
+        // Client 0 authenticates again: client 1 is the oldest now.
+        k.remember(ip(0), t0 + s(2_000));
+        assert_eq!(k.seen.len(), AUTH_MAX_KNOWN);
+        k.remember(ip(5_000), t0 + s(2_001));
+        assert_eq!(k.seen.len(), AUTH_MAX_KNOWN);
+        assert_eq!(k.order.len(), AUTH_MAX_KNOWN);
+        let now = t0 + s(2_001);
+        assert!(!k.contains(ip(1), now), "least recently authenticated");
+        for i in [0, 2, 5_000] {
+            assert!(k.contains(ip(i), now), "{i}");
+        }
+        // Seven days after the last time, not the first.
+        let week = AUTH_KNOWN_FOR;
+        assert!(k.contains(ip(0), t0 + s(1_999) + week));
+        assert!(!k.contains(ip(0), t0 + s(2_000) + week));
+        assert!(!k.contains(ip(1_023), t0 + s(1_023) + week));
+        // Dropped from memory by the next one that authenticates.
+        k.remember(ip(6_000), t0 + s(2_000) + week);
+        assert_eq!(k.seen.len(), 2);
+        assert_eq!(k.order.len(), 2);
+
+        // Forgotten: under the shared limit like any further client, also
+        // with an old failure entry.
+        let t = AuthThrottle::new();
+        let kim = "192.0.2.1".parse().ok();
+        t.authenticated_at(kim, t0);
+        assert_eq!(t.failure_at(kim, t0), AuthFailure::Counted);
+        let later = t0 + week - s(1);
+        fill(&t, later);
+        for i in 0..AUTH_MAX_FAILURES as usize {
+            t.failure_at(further(i), later);
+        }
+        assert_eq!(t.blocked_at(kim, later), None);
+        assert_eq!(t.blocked_at(kim, later + s(1)), Some(s(59)));
+    }
+
+    #[test]
+    fn one_credential_used_from_many_addresses_stays_bounded() {
+        let t = AuthThrottle::new();
+        let t0 = Instant::now();
+        fill(&t, t0);
+        // Every client authenticates, then fails until it is locked out.
+        let mut examined = 0;
+        for i in 0..20_000 {
+            t.authenticated_at(further(i), t0);
+            for _ in 0..AUTH_MAX_FAILURES {
+                if t.blocked_at(further(i), t0).is_none() {
+                    examined += 1;
+                    t.failure_at(further(i), t0);
+                }
+            }
+        }
+        assert_eq!(examined, (AUTH_MAX_KNOWN as u32 + 1) * AUTH_MAX_FAILURES);
+        // A client forgotten meanwhile is still locked out.
+        assert!(!t.lock().known.contains(further(0).unwrap(), t0));
+        assert!(t.blocked_at(further(0), t0).is_some());
+    }
+
+    #[test]
+    fn the_structures_stay_within_their_bounds() {
+        let t = AuthThrottle::new();
+        let t0 = Instant::now();
+        for i in 0..100_000 {
+            // Over 200 s, so that entries also expire.
+            let now = t0 + Duration::from_millis(2 * i as u64);
+            if i % 10 == 0 {
+                t.authenticated_at(further(i), now);
+            }
+            t.failure_at(further(i), now);
+            let g = t.lock();
+            assert!(g.table.entries.len() <= AUTH_MAX_CLIENTS);
+            assert!(g.known_table.entries.len() <= AUTH_MAX_KNOWN);
+            assert!(g.known.seen.len() <= AUTH_MAX_KNOWN);
+            assert_eq!(g.known.order.len(), g.known.seen.len());
+            assert!(g.host.entries.is_empty());
+        }
+        let g = t.lock();
+        assert_eq!(g.table.entries.len(), AUTH_MAX_CLIENTS);
+        assert_eq!(g.known.seen.len(), AUTH_MAX_KNOWN);
     }
 
     #[test]
@@ -3499,22 +3943,22 @@ mod tests {
         let new = "192.0.2.1".parse().ok();
         // The first sweep finds nothing to evict and remembers the
         // earliest expiry.
-        assert_eq!(t.failure_at(new, t0 + s(30)), AuthFailure::Untracked);
-        assert_eq!(t.lock().next_expiry, t0 + AUTH_WINDOW);
+        assert_eq!(t.failure_at(new, t0 + s(30)), AuthFailure::Shared);
+        assert_eq!(t.lock().table.next_expiry, t0 + AUTH_WINDOW);
         // The entry that expires first is locked out: its expiry moves
         // later, the bound stays (it is only a lower bound).
         assert_eq!(lock_out(&t, v4(0), t0 + s(10)), AUTH_LOCKOUT);
-        assert_eq!(t.failure_at(new, t0 + s(59)), AuthFailure::Untracked);
-        assert_eq!(t.lock().next_expiry, t0 + AUTH_WINDOW);
+        assert_eq!(t.failure_at(new, t0 + s(59)), AuthFailure::Shared);
+        assert_eq!(t.lock().table.next_expiry, t0 + AUTH_WINDOW);
         // At the bound the sweep runs, evicts nothing and moves the bound.
-        assert_eq!(t.failure_at(new, t0 + s(60)), AuthFailure::Untracked);
-        assert_eq!(t.lock().next_expiry, t0 + s(10) + AUTH_LOCKOUT);
+        assert_eq!(t.failure_at(new, t0 + s(60)), AuthFailure::Shared);
+        assert_eq!(t.lock().table.next_expiry, t0 + s(10) + AUTH_LOCKOUT);
         // Once the lockout is over that entry is evicted.
         assert_eq!(t.failure_at(new, t0 + s(70)), AuthFailure::Counted);
         let g = t.lock();
-        assert!(!g.clients.contains_key(&v4(0)));
-        assert!(g.clients.contains_key(&new.map(auth_client)));
-        assert_eq!(g.clients.len(), AUTH_MAX_CLIENTS);
+        assert!(!g.table.entries.contains_key(&v4(0)));
+        assert!(g.table.entries.contains_key(&new.map(auth_client)));
+        assert_eq!(g.table.entries.len(), AUTH_MAX_CLIENTS);
     }
 
     fn at(secs: i64) -> UtcDateTime {
