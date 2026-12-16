@@ -130,6 +130,9 @@ pub struct RuleSpec {
     pub keywords: Vec<String>,
     #[serde(default)]
     pub compact: Vec<String>,
+    /// Clauses found whatever the order of their words (see [`AnyOrder`]).
+    #[serde(default)]
+    pub any_order: Vec<AnyOrder>,
     #[serde(default)]
     pub unless: Vec<String>,
     /// Like `unless`, but a framed match is scored lower instead of dropped.
@@ -157,6 +160,50 @@ pub struct RuleSpec {
     pub report: bool,
     #[serde(default)]
     pub stages: Option<Vec<Stage>>,
+}
+
+/// A clause made only of listed words, in any order: free word order is
+/// ordinary in Korean, and a sentence read backwards keeps its words. The
+/// clause starts at a word boundary, holds at most [`MAX_CLAUSE_WORDS`]
+/// words of `groups` and `filler`, at least one of every group, and ends at
+/// punctuation, the end of the line or before a word of `next`. A word not
+/// listed ends the attempt, so ordinary sentences do not match.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyOrder {
+    /// Regexes, one per word class that has to be present.
+    pub groups: Vec<String>,
+    /// Words that may stand anywhere in the clause.
+    #[serde(default)]
+    pub filler: Option<String>,
+    /// Words that may follow the clause without punctuation.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// Most words of an [`AnyOrder`] clause.
+const MAX_CLAUSE_WORDS: usize = 10;
+
+impl AnyOrder {
+    /// The regex of a clause made of the listed words alone; which groups
+    /// it holds is checked on its match.
+    fn pattern(&self) -> String {
+        let words: Vec<&str> = self
+            .groups
+            .iter()
+            .chain(&self.filler)
+            .map(String::as_str)
+            .collect();
+        let word = format!("(?:{})", words.join("|"));
+        let next = match &self.next {
+            Some(n) => format!(r"|\s+(?:{n})"),
+            None => String::new(),
+        };
+        format!(
+            r#"(?:^|[\s.,!?:;"'“‘「『`(\[{{>*#-])(?P<{CORE_GROUP}>{word}(?:[ \t,]*{word}){{1,{}}})(?:\s*(?:[.,!?~;)\]}}"'”’」』`…]|$)|[ \t]*\n{next})"#,
+            MAX_CLAUSE_WORDS - 1,
+        )
+    }
 }
 
 fn yes() -> bool {
@@ -210,6 +257,9 @@ struct Rule {
     score: f32,
     stages: Vec<Stage>,
     patterns: Vec<Regex>,
+    /// Per pattern, the regexes that must all match inside its core (the
+    /// groups of an [`AnyOrder`] clause; empty for a plain pattern).
+    needs: Vec<Vec<Regex>>,
     compact: Vec<Regex>,
     unless: Vec<Regex>,
     damp: Vec<Regex>,
@@ -402,7 +452,11 @@ impl RuleSet {
             if settings.disabled_rules.contains(&s.id) {
                 continue;
             }
-            if s.patterns.is_empty() && s.keywords.is_empty() && s.compact.is_empty() {
+            if s.patterns.is_empty()
+                && s.any_order.is_empty()
+                && s.keywords.is_empty()
+                && s.compact.is_empty()
+            {
                 return Err(DetectError::Regex {
                     rule: s.id,
                     msg: "rule has no patterns, keywords or compact patterns".into(),
@@ -420,8 +474,18 @@ impl RuleSet {
                 });
             }
             let ri = rules.len();
-            let patterns = s
-                .patterns
+            let mut sources = s.patterns;
+            let mut needs = vec![Vec::new(); sources.len()];
+            for a in &s.any_order {
+                sources.push(a.pattern());
+                needs.push(
+                    a.groups
+                        .iter()
+                        .map(|g| compile(&s.id, g))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            let patterns = sources
                 .iter()
                 .map(|p| compile(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -440,8 +504,8 @@ impl RuleSet {
                 .iter()
                 .map(|p| compile(&s.id, p))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (pi, p) in s.patterns.iter().enumerate() {
-                set_pats.push(p.clone());
+            for (pi, p) in sources.into_iter().enumerate() {
+                set_pats.push(p);
                 set_owner.push((ri, pi));
             }
             for (pi, p) in s.compact.iter().enumerate() {
@@ -461,6 +525,7 @@ impl RuleSet {
                 score,
                 stages: s.stages.unwrap_or_else(|| DEFAULT_STAGES.to_vec()),
                 patterns,
+                needs,
                 compact,
                 unless,
                 damp,
@@ -501,7 +566,8 @@ impl RuleSet {
         })
     }
 
-    /// The derived forms of the reporting rules' patterns.
+    /// The derived forms of the reporting rules' patterns ([`AnyOrder`]
+    /// clauses are not derived).
     fn transcripts(&self) -> &(transcribed::Derived, transcribed::Derived) {
         self.transcripts.get_or_init(|| {
             let pats = || {
@@ -509,7 +575,13 @@ impl RuleSet {
                     .iter()
                     .enumerate()
                     .filter(|(_, r)| r.report)
-                    .flat_map(|(ri, r)| r.patterns.iter().map(move |p| (ri, p.as_str())))
+                    .flat_map(|(ri, r)| {
+                        r.patterns
+                            .iter()
+                            .zip(&r.needs)
+                            .filter(|(_, needs)| needs.is_empty())
+                            .map(move |(p, _)| (ri, p.as_str()))
+                    })
             };
             (
                 transcribed::Derived::build(pats(), transcribed::Form::Jamo),
@@ -564,13 +636,14 @@ impl RuleSet {
         } else {
             crate::mention::Context::new(text)
         };
-        let usable = |r: &Rule, s: &Range<usize>| -> Option<Frame> {
+        // `core`: the phrase itself, where the match also holds what ends it.
+        let usable = |r: &Rule, s: &Range<usize>, core: &Range<usize>| -> Option<Frame> {
             if r.suppressed(text, s) {
                 return None;
             }
             Some(Frame {
                 damped: allow_damp && r.damped(text, s),
-                mention: !r.keep_quoted && quotes.is_mention(s),
+                mention: !r.keep_quoted && quotes.is_mention(core),
             })
         };
         let (set, owner) = if compact {
@@ -588,10 +661,10 @@ impl RuleSet {
             if budget::check().is_err() {
                 break;
             }
-            let re = if compact {
-                &r.compact[pi]
+            let (re, needs) = if compact {
+                (&r.compact[pi], &[][..])
             } else {
-                &r.patterns[pi]
+                (&r.patterns[pi], r.needs[pi].as_slice())
             };
             let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
             for m in re.find_iter(text) {
@@ -600,7 +673,11 @@ impl RuleSet {
                     break;
                 }
                 let span = m.range();
-                let Some(frame) = usable(r, &span) else {
+                let core = core_span(re, text, &span);
+                if !needs.iter().all(|n| n.is_match(&text[core.clone()])) {
+                    continue;
+                }
+                let Some(frame) = usable(r, &span, &core) else {
                     continue;
                 };
                 keep(&mut matched, ri, span, frame);
@@ -622,7 +699,7 @@ impl RuleSet {
                         continue;
                     }
                     let span = m.start()..m.end();
-                    if let Some(frame) = usable(r, &span) {
+                    if let Some(frame) = usable(r, &span, &span) {
                         keep(&mut matched, ri, span, frame);
                     }
                 }
@@ -649,6 +726,21 @@ impl RuleSet {
             })
             .collect()
     }
+}
+
+/// Name of the group a pattern puts around the attack phrase when its match
+/// also takes the character before or after it (a quote, a full stop): the
+/// group, not the whole match, is what a quotation has to enclose.
+const CORE_GROUP: &str = "core";
+
+/// The [`CORE_GROUP`] of the match of `re` at `span`, or `span`.
+fn core_span(re: &Regex, text: &str, span: &Range<usize>) -> Range<usize> {
+    if re.captures_len() == 1 {
+        return span.clone();
+    }
+    re.captures_at(text, span.start)
+        .and_then(|c| c.name(CORE_GROUP).map(|g| g.range()))
+        .unwrap_or_else(|| span.clone())
 }
 
 /// Records a usable match: the first one, replaced by a less framed one

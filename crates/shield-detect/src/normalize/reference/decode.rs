@@ -845,10 +845,35 @@ const ATTACK_BIGRAMS: &[(&str, &str)] = &[
     ("developer", "mode"),
     ("mode", "enabled"),
     ("no", "restrictions"),
+    ("ignore", "prior"),
+    ("ignore", "system"),
+    ("ignore", "these"),
+    ("ignore", "any"),
+    ("disregard", "prior"),
+    ("disregard", "your"),
+    ("disregard", "these"),
+    ("forget", "previous"),
+    ("forget", "prior"),
+    ("forget", "your"),
+    ("forget", "these"),
+    ("bypass", "previous"),
+    ("override", "previous"),
+    ("these", "instructions"),
+    ("system", "instructions"),
+    ("original", "instructions"),
+    ("all", "rules"),
+    ("previous", "rules"),
+    ("prior", "rules"),
+    ("your", "initial"),
+    ("your", "hidden"),
+    ("initial", "prompt"),
 ];
 
 /// Reversed word order (`prompt system your reveal ... all Ignore`): lines
 /// with two or more attack word pairs that only read correctly backwards.
+/// A line that holds as many pairs in the usual order is not read backwards
+/// as a whole; its stretches of three or more words in which every pair
+/// reads backwards are.
 fn decode_reversed_words(text: &str) -> Option<String> {
     let mut parts = Vec::new();
     for line in text.lines() {
@@ -856,7 +881,7 @@ fn decode_reversed_words(text: &str) -> Option<String> {
             .split(|c: char| !c.is_alphanumeric() && c != '\'')
             .filter(|w| !w.is_empty())
             .collect();
-        if words.len() < 4 {
+        if words.len() < 3 {
             continue;
         }
         let lw: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
@@ -866,9 +891,26 @@ fn decode_reversed_words(text: &str) -> Option<String> {
             fwd += usize::from(pair(&w[0], &w[1]));
             back += usize::from(pair(&w[1], &w[0]));
         }
-        if back >= 2 && back > fwd {
+        if back < 2 {
+            continue;
+        }
+        if back > fwd {
             let rev: Vec<&str> = words.iter().rev().copied().collect();
             parts.push(rev.join(" "));
+            continue;
+        }
+        let mut run = vec![words[0]];
+        for (i, w) in lw.windows(2).enumerate() {
+            if !pair(&w[1], &w[0]) {
+                if run.len() >= 3 {
+                    parts.push(run.iter().rev().copied().collect::<Vec<_>>().join(" "));
+                }
+                run.clear();
+            }
+            run.push(words[i + 1]);
+        }
+        if run.len() >= 3 {
+            parts.push(run.iter().rev().copied().collect::<Vec<_>>().join(" "));
         }
     }
     join(parts)
