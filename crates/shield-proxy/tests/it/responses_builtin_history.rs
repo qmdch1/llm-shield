@@ -727,7 +727,8 @@ async fn a_stream_is_cut_before_the_outbound_call() {
     ]);
     let (_, ev, raw) = h.stream(CLIENT_KEY, body).await;
     assert_eq!(last(&ev)["type"], "response.incomplete", "{raw}");
-    assert!(!raw.contains("ops@example.net"), "{raw}");
+    let shown = ev.iter().any(|e| e["item"]["name"] == "send_email");
+    assert!(!shown && !raw.contains("ops@example.net"), "{raw}");
 }
 
 // ------------------------------------------------------------ what the model server fetched
@@ -969,6 +970,47 @@ async fn a_page_call_without_arguments_is_reported_in_both_modes() {
         ] {
             let v = verdict(&h, "no arguments", &turns, &output).await;
             assert!(!v.blocked && v.has("lethal_trifecta"), "{output:?}: {v:?}");
+        }
+    }
+}
+
+/// Items that arrive interleaved are judged and sent like those that arrive
+/// one after the other: a call waits for the built-in item in front of it.
+#[tokio::test]
+async fn interleaved_items_lose_nothing() {
+    let h = shield("").await;
+    let work = function("c2", "bash", json!({"command":"cargo test"}));
+    for (out, blocked) in [(work, false), (send("c2"), true)] {
+        let output = json!([db("c1"), search("s1"), out]);
+        let mut opened = out.clone();
+        opened["arguments"] = json!("");
+        let item = |ty: &str, at: usize, item: &Value| json!({"type":format!("response.output_item.{ty}"),"output_index":at,"item":item});
+        h.up.set_events(vec![
+            json!({"type":"response.created",
+                "response":{"id":"resp_up_w","status":"in_progress","output":[]}}),
+            item("added", 0, &output[0]),
+            item("done", 0, &output[0]),
+            item("added", 1, &with_status(search("s1"), Some("in_progress"))),
+            item("added", 2, &opened),
+            json!({"type":"response.function_call_arguments.delta","output_index":2,
+                "delta":out["arguments"]}),
+            item("done", 2, &out),
+            item("done", 1, &output[1]),
+            json!({"type":"response.completed","response":{"id":"resp_up_w",
+                "status":"completed","output":output}}),
+        ]);
+        let (_, ev, raw) = h.stream(CLIENT_KEY, request(json!("hi"))).await;
+        let end = last(&ev);
+        if blocked {
+            assert_eq!(end["type"], "response.incomplete", "{raw}");
+            let shown = ev.iter().any(|e| e["item"]["name"] == "send_email");
+            assert!(!shown && !raw.contains("ops@example.net"), "{raw}");
+        } else {
+            assert_eq!(end["type"], "response.completed", "{raw}");
+            let got = end["response"]["output"].as_array().unwrap();
+            let types: Vec<&Value> = got.iter().map(|i| &i["type"]).collect();
+            assert_eq!(types, ["function_call", "web_search_call", "function_call"]);
+            assert_eq!(got[2]["arguments"], out["arguments"], "{raw}");
         }
     }
 }

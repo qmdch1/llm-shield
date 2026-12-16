@@ -186,6 +186,30 @@ struct Forward {
     /// The tool guard of the response, for
     /// [`Forward::private_call_before`].
     policy: Option<ToolPolicy>,
+    /// Built-in tool items (output index) the model server has opened and
+    /// not completed that can change how the calls after them are judged.
+    open_builtins: BTreeSet<u64>,
+    /// Events of calls after such an item ([`Forward::waits`]), in the
+    /// order they came, and their size, which counts toward
+    /// [`Self::limit`].
+    held: Vec<Held>,
+    held_bytes: usize,
+}
+
+/// An event that waits for an earlier item.
+struct Held {
+    /// Its output index.
+    at: u64,
+    bytes: usize,
+    event: Map<String, Value>,
+}
+
+/// Whether an item of this type can change how the calls after it are
+/// judged once it is complete: a built-in call
+/// ([`toolguard::builtin_call`]), fetched content
+/// ([`toolguard::server_fetch`]) included.
+fn decides_later_calls(item_type: &str) -> bool {
+    item_type.ends_with("_call") && !matches!(item_type, "function_call" | "image_generation_call")
 }
 
 impl Stream for Forward {
@@ -252,7 +276,7 @@ impl Forward {
     /// Ends the stream once it keeps more than [`Self::limit`] (the items
     /// are held until the response ends, unlike a chat stream's text).
     fn check_size(&mut self) {
-        if self.written > self.limit && !self.ended {
+        if self.written.saturating_add(self.held_bytes) > self.limit && !self.ended {
             tracing::warn!(
                 limit = self.limit,
                 "upstream Responses stream exceeds upstream.max_response_mb"
@@ -287,6 +311,67 @@ impl Forward {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
+        if let Some(at) = self.waits(&ev) {
+            self.held_bytes = self.held_bytes.saturating_add(data.len());
+            self.held.push(Held {
+                at,
+                bytes: data.len(),
+                event: ev,
+            });
+            return;
+        }
+        let first = self.open_builtins.first().copied();
+        self.take(&ev);
+        if first.is_some() && self.open_builtins.first().copied() != first {
+            self.release();
+        }
+    }
+
+    /// The output index of an event that belongs to a call (a function call
+    /// or a built-in one) behind a built-in item that is still open: it
+    /// waits until that item is complete, which decides how the call is
+    /// judged, so that nothing of the call is sent before. Model servers
+    /// that send one item after the other never have such an event; text
+    /// and reasoning never wait.
+    fn waits(&self, ev: &Map<String, Value>) -> Option<u64> {
+        let at = ev.get("output_index").and_then(Value::as_u64)?;
+        if self.open_builtins.first().is_none_or(|open| *open >= at) {
+            return None;
+        }
+        let call = match ev.get("type").and_then(Value::as_str)? {
+            "response.output_item.added" | "response.output_item.done" => {
+                let ty = ev.get("item")?.get("type")?.as_str()?;
+                ty == "function_call" || decides_later_calls(ty)
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                true
+            }
+            _ => false,
+        };
+        call.then_some(at)
+    }
+
+    /// Takes the events that no longer wait, in the order they came: called
+    /// when a built-in item is complete.
+    fn release(&mut self) {
+        let free = |f: &Self, at: u64| f.open_builtins.first().is_none_or(|open| *open >= at);
+        while self.held.iter().any(|h| free(self, h.at)) {
+            self.held_bytes = 0;
+            for h in std::mem::take(&mut self.held) {
+                if free(self, h.at) {
+                    self.take(&h.event);
+                } else {
+                    self.held_bytes += h.bytes;
+                    self.held.push(h);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, ev: &Map<String, Value>) {
+        if self.ended {
+            return;
+        }
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or_default();
         let idx = ev.get("output_index").and_then(Value::as_u64);
         let delta = ev.get("delta").and_then(Value::as_str).unwrap_or_default();
@@ -516,6 +601,15 @@ impl Forward {
         *opened += 1;
         let mut track = Track::new(kind);
         track.fetch = toolguard::server_fetch(item);
+        let decides = track.fetch.is_some()
+            || (kind == Kind::Other
+                && item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(decides_later_calls));
+        if decides && self.policy.as_ref().is_some_and(ToolPolicy::follows_flow) {
+            self.open_builtins.insert(idx);
+        }
         match kind {
             Kind::Message | Kind::Reasoning => {
                 lock(&self.shared).kinds.insert(idx, kind);
@@ -618,6 +712,7 @@ impl Forward {
             return;
         }
         t.finished = true;
+        self.open_builtins.remove(&idx);
         // An item the response ended without keeps what it was opened as.
         let fetch = if item.contains_key("type") {
             toolguard::server_fetch(item)
@@ -692,6 +787,14 @@ impl Forward {
                     .collect()
             })
             .unwrap_or_default();
+        // Built-in items the response ended without completing, and the
+        // calls that waited for them.
+        while let Some(idx) = self.open_builtins.first().copied() {
+            let item = output.get(idx as usize).unwrap_or(&empty).clone();
+            self.finish_item(idx, &item, t.finish_reason(false));
+            self.open_builtins.remove(&idx);
+            self.release();
+        }
         for (i, item) in output.iter().enumerate() {
             self.ensure(i as u64, item);
             self.reconcile(i as u64, item);
@@ -1844,6 +1947,9 @@ pub(crate) fn stream_body<H: Send + 'static>(
         opened_items: 0,
         opened_calls: 0,
         policy: policy.clone(),
+        open_builtins: BTreeSet::new(),
+        held: Vec::new(),
+        held_bytes: 0,
     };
     let request_id = ctx.request_id;
     let inspector = StreamInspector::new(
@@ -1980,4 +2086,141 @@ where
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_config::{BuiltinToolType, ToolGuardConfig};
+
+    fn forward(limit: usize) -> Forward {
+        let cfg = ToolGuardConfig::default();
+        let source = shield_core::Source::from_peer("127.0.0.1".parse().unwrap());
+        let ctx = InspectCtx::new(uuid::Uuid::nil(), source, Stage::ResponseChunk, "/");
+        Forward {
+            inner: Box::pin(futures::stream::empty()),
+            parser: SseParser::default(),
+            shared: SharedRef::default(),
+            items: BTreeMap::new(),
+            next_call: 0,
+            finishes: 0,
+            ended: false,
+            eof: false,
+            rcfg: ResponsesApiConfig {
+                allow_builtin_tools: vec![BuiltinToolType::Shell, BuiltinToolType::WebSearch],
+                ..Default::default()
+            },
+            bind: None,
+            out: Vec::new(),
+            written: 0,
+            limit,
+            opened_items: 0,
+            opened_calls: 0,
+            policy: ToolPolicy::new(&cfg, &ctx).map(|p| p.tracking_fetches(&cfg)),
+            open_builtins: BTreeSet::new(),
+            held: Vec::new(),
+            held_bytes: 0,
+        }
+    }
+
+    /// Takes one event; what went on to the inspection.
+    fn push(f: &mut Forward, ev: Value) -> String {
+        f.on_event(&ev.to_string());
+        f.check_size();
+        String::from_utf8(std::mem::take(&mut f.out)).unwrap()
+    }
+
+    fn item(ty: &str, at: u64, item: Value) -> Value {
+        json!({"type": format!("response.output_item.{ty}"), "output_index": at, "item": item})
+    }
+
+    fn args(at: u64, delta: &str) -> Value {
+        json!({"type": "response.function_call_arguments.delta", "output_index": at,
+            "delta": delta})
+    }
+
+    fn call(name: &str) -> Value {
+        json!({"type": "function_call", "call_id": name, "name": name, "arguments": ""})
+    }
+
+    fn search(status: &str) -> Value {
+        json!({"type": "web_search_call", "status": status})
+    }
+
+    fn shell() -> Value {
+        json!({"type": "shell_call", "call_id": "s", "action": {"commands": ["ls"]}})
+    }
+
+    /// Items that arrive one after the other go on at once.
+    #[test]
+    fn nothing_waits_when_items_come_in_order() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        assert!(push(&mut f, item("done", 0, search("completed"))).contains("stop"));
+        assert!(push(&mut f, item("added", 1, call("f"))).contains("\"f\""));
+        assert!(push(&mut f, args(1, "{}")).contains("{}"));
+        push(&mut f, item("done", 1, call("f")));
+        push(&mut f, item("added", 2, shell()));
+        assert!(push(&mut f, item("done", 2, shell())).contains("stop"));
+        assert!(push(&mut f, item("added", 3, call("g"))).contains("\"g\""));
+        assert!(f.held.is_empty() && f.open_builtins.is_empty());
+    }
+
+    /// Calls wait for the built-in items in front of them, in their order;
+    /// text does not.
+    #[test]
+    fn calls_wait_for_the_open_item_in_front_of_them() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        for ev in [
+            item("added", 1, shell()),
+            item("added", 2, call("f")),
+            args(2, "{\"a\":"),
+            args(2, "1}"),
+            item("done", 2, call("f")),
+        ] {
+            assert_eq!(push(&mut f, ev), "");
+        }
+        let text = json!({"type": "response.output_text.delta", "output_index": 3,
+            "delta": "still here"});
+        assert!(push(&mut f, text).contains("still here"));
+        // The search is complete: the shell call opens, the function call
+        // waits for it now.
+        assert!(!push(&mut f, item("done", 0, search("completed"))).contains("\"f\""));
+        assert_eq!(f.held.len(), 4);
+        let out = push(&mut f, item("done", 1, shell()));
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s}: {out}"));
+        assert!(at("\"f\"") < at("{\\\"a\\\":") && at("{\\\"a\\\":") < at(":\"1}\""));
+        assert!(f.held.is_empty() && f.held_bytes == 0);
+        assert_eq!(lock(&f.shared).fetched.get(&0), Some(&"web_search"));
+    }
+
+    /// The end of the response completes what is open; what waits counts
+    /// toward the size limit.
+    #[test]
+    fn what_waits_is_bounded_and_ends_with_the_response() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        push(&mut f, item("added", 1, call("f")));
+        push(&mut f, args(1, "{}"));
+        let out = push(
+            &mut f,
+            json!({"type": "response.completed", "response": {"output": [
+                search("completed"), call("f")]}}),
+        );
+        assert!(out.contains("\"f\"") && out.contains("{}") && out.contains("[DONE]"));
+        assert!(f.held.is_empty());
+
+        let mut f = forward(4096);
+        push(&mut f, item("added", 0, search("in_progress")));
+        push(&mut f, item("added", 1, call("f")));
+        let out: String = (0..100)
+            .map(|_| push(&mut f, args(1, &"x".repeat(100))))
+            .collect();
+        assert!(
+            f.ended && out.contains("upstream_response_too_large"),
+            "{out}"
+        );
+        assert!(f.held.len() < 40 && !out.contains("xxx"));
+    }
 }

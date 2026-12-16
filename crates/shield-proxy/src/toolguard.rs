@@ -66,6 +66,10 @@
 //! history like function calls doing the same ([`builtin_call`]), whether
 //! the conversation is continued by id ([`add_output_calls`]) or sent in
 //! full ([`builtin_view_call`]); their results are unknown tool results.
+//! Content the model server fetched itself (`web_search_call`,
+//! `file_search_call`: [`server_fetch`]) has no result item: the item counts
+//! as the result of an untrusted-input tool, classed by the tool's name, for
+//! later turns and for the later calls of the same response.
 //!
 //! * D91 config-write guard (`config_write_guard`, module `config_write`):
 //!   a call that writes to agent config / instruction / hook / CI / shell
@@ -841,6 +845,12 @@ impl ToolPolicy {
     /// Whether the session is tainted.
     pub(crate) fn tainted(&self) -> bool {
         self.flow.is_some()
+    }
+
+    /// Whether the session-flow checks can decide anything in this
+    /// response: the session is tainted or an item can taint it.
+    pub(crate) fn follows_flow(&self) -> bool {
+        self.classing().is_some()
     }
 
     /// The flow policy that classes calls, whether or not it decides.
