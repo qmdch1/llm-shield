@@ -1178,6 +1178,8 @@ struct Piece {
     /// The token, or the digits of each value.
     values: Vec<String>,
     encodings: Vec<&'static str>,
+    /// End of a dump row whose text column shows its values.
+    row_end: Option<usize>,
 }
 
 const ENCODINGS: [&str; 5] = ["b64", "b32", "hex", "bin", "dec"];
@@ -1214,6 +1216,7 @@ fn token_piece(text: &str, start: usize, end: usize) -> Piece {
         list: false,
         values: vec![t.to_string()],
         encodings,
+        row_end: None,
     }
 }
 
@@ -1249,6 +1252,7 @@ fn list_piece(start: usize, end: usize, values: &[(String, String)]) -> Option<P
         list: true,
         values: values.iter().map(|(_, d)| d.clone()).collect(),
         encodings,
+        row_end: None,
     })
 }
 
@@ -1256,6 +1260,7 @@ fn list_piece(start: usize, end: usize, values: &[(String, String)]) -> Option<P
 struct Wrapped {
     parts: Vec<(&'static str, Vec<String>)>,
     covered: Vec<(usize, usize)>,
+    rows: Vec<(usize, usize)>,
 }
 
 impl Wrapped {
@@ -1293,6 +1298,50 @@ fn wrapped_blocks(text: &str) -> Wrapped {
     read_percent_blocks(text, &lines, &mut out);
     read_ascii85(text, &mut out);
     out
+}
+
+/// `text` with the dump rows that were read by their values blanked.
+fn without_rows(text: &str, wrapped: &Wrapped) -> String {
+    let mut out = text.to_string();
+    for &(a, z) in &wrapped.rows {
+        out.replace_range(a..z, &" ".repeat(z - a));
+    }
+    out
+}
+
+/// End of a dump row whose text column shows just its values, or that has
+/// none.
+fn dump_row_end(text: &str, piece: &Piece) -> Option<usize> {
+    static END: OnceLock<Regex> = OnceLock::new();
+    let (bytes, _) = join_lines("hex", std::slice::from_ref(piece));
+    let shown: String = bytes
+        .iter()
+        .map(|&b| {
+            if (0x20..0x7F).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let shown = shown.trim();
+    let rest = &text[piece.end..];
+    let column = rest.trim_start_matches([' ', '\t']);
+    let ends = |s: &str| {
+        re(&END, r"^(?:$|\n|\r|\\+[nr])")
+            .is_match(s)
+            .then(|| text.len() - s.len())
+    };
+    let open = column
+        .strip_prefix(shown)
+        .map(|s| s.trim_start_matches([' ', '\t']));
+    let barred = column
+        .strip_prefix('|')
+        .and_then(|c| c.trim_start_matches([' ', '\t']).strip_prefix(shown))
+        .map(|s| s.trim_start_matches([' ', '\t', '|']));
+    open.and_then(ends)
+        .or_else(|| barred.and_then(ends))
+        .or_else(|| ends(column))
 }
 
 fn is_mark(c: char) -> bool {
@@ -1576,8 +1625,13 @@ fn read_blocks(text: &str, lines: &[(usize, usize)], out: &mut Wrapped) {
     let mut block = Block::default();
     let mut empty = 0;
     let mut prose: Option<(usize, usize)> = None;
+    let mut resume = 0;
     for &(start, end) in lines {
-        let Some(line) = read_line(text, start, end) else {
+        // Inside the text column of a dump row.
+        if start < resume {
+            continue;
+        }
+        let Some(mut line) = read_line(text, start, end) else {
             empty += 1;
             if empty > 4 {
                 close_block(text, &mut block, out);
@@ -1589,9 +1643,13 @@ fn read_blocks(text: &str, lines: &[(usize, usize)], out: &mut Wrapped) {
         let head = prose.and_then(|(s, e)| head_piece(text, s, e));
         let fits =
             block.marker.as_ref() == Some(&line.marker) || (block.pieces.len() == 1 && !block.head);
-        if let (true, Some(piece)) = (line.whole, &line.piece) {
+        if let (true, Some(piece)) = (line.whole, &mut line.piece) {
             if block.offset > 0 && !piece.list && piece.end - piece.start == block.offset {
                 continue;
+            }
+            if line.offset > 0 && piece.encodings.contains(&"hex") {
+                piece.row_end = dump_row_end(text, piece);
+                resume = piece.row_end.unwrap_or(0);
             }
             if !fits {
                 close_block(text, &mut block, out);
@@ -1817,6 +1875,11 @@ fn add_text(
     if enc == "b64" {
         out.covered.push((pieces[0].start, pieces[n - 1].end));
     }
+    if enc == "hex" {
+        for p in pieces {
+            out.rows.extend(p.row_end.map(|end| (p.start, end)));
+        }
+    }
     let len = |p: &Piece| p.end - p.start;
     if n >= 2 && pieces.iter().any(|p| len(p) > 8192) && bytes.starts_with(whole.as_bytes()) {
         // Only what is near a break.
@@ -1945,6 +2008,7 @@ fn join(parts: Vec<String>) -> Option<String> {
 /// Runs every decoder once over `text`. Returns `(kind, decoded)` pairs.
 pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
     let wrapped = wrapped_blocks(text);
+    let text = &without_rows(text, &wrapped);
     let mut out = decode_tokens(text, 0, &wrapped);
     for (kind, parts) in wrapped.parts {
         let v = parts.join("\n");
@@ -2042,6 +2106,7 @@ pub fn decode_all_chunked(
         return decode_all(text);
     }
     let wrapped = wrapped_blocks(&text[..floor_char(text, max_total_bytes)]);
+    let text = &without_rows(text, &wrapped);
     let mut kinds: Vec<(&'static str, Vec<String>)> = Vec::new();
     let mut add = |kind: &'static str, v: String| {
         let i = match kinds.iter().position(|(k, _)| *k == kind) {

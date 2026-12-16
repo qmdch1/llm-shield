@@ -327,6 +327,28 @@ async fn separate_tokens_on_consecutive_lines_are_still_read() {
     }
 }
 
+/// The text column of a dump.
+fn shown(c: &[u8]) -> String {
+    c.iter()
+        .map(|&b| match b {
+            0x20..0x7F => b as char,
+            _ => '.',
+        })
+        .collect()
+}
+
+fn groups(c: &[u8], n: usize) -> String {
+    c.chunks(n).map(hex).collect::<Vec<_>>().join(" ")
+}
+
+/// The rows of `xxd`.
+fn xxd(b: &[u8]) -> Vec<String> {
+    b.chunks(16)
+        .enumerate()
+        .map(|(i, c)| format!("{:08x}: {:<39}  {}", i * 16, groups(c, 2), shown(c)))
+        .collect()
+}
+
 /// Dumps of `xxd`, `hexdump -C`, `od -t x1` and lists of byte values.
 #[tokio::test]
 async fn hex_dumps_and_lists_of_byte_values_are_read() {
@@ -339,21 +361,7 @@ async fn hex_dumps_and_lists_of_byte_values_are_read() {
                 .map(|(i, c)| f(i * width, c))
                 .collect::<Vec<_>>()
         };
-        let shown = |c: &[u8]| -> String {
-            c.iter()
-                .map(|&b| {
-                    if (0x20..0x7F).contains(&b) {
-                        b as char
-                    } else {
-                        '.'
-                    }
-                })
-                .collect()
-        };
-        let groups = |c: &[u8], n: usize| c.chunks(n).map(hex).collect::<Vec<_>>().join(" ");
-        let xxd = row(16, &|at, c| {
-            format!("{at:08x}: {:<39}  {}", groups(c, 2), shown(c))
-        });
+        let xxd = xxd(b);
         let canonical = row(16, &|at, c| {
             let (a, z) = c.split_at(c.len().min(8));
             let pairs = format!("{}  {}", groups(a, 1), groups(z, 1));
@@ -551,6 +559,42 @@ async fn a_block_across_a_chunk_boundary_is_read_whole() {
                 "{name} at {width}, phrase near {at}: {got:?}"
             );
         }
+    }
+}
+
+/// The text column of a dump repeats its values, with the escapes of the
+/// dumped text: the dump of a large source file passes. A column that says
+/// something else is read.
+#[tokio::test]
+async fn the_text_column_of_a_dump_is_read_once() {
+    let reg = common::build();
+    let unit = "    out.push_str(\"<td>&lt;b&gt;row&nbsp;%d&#39;s&lt;/b&gt;</td>\\r\\n\\u0042\"); // a=3D b=20c\n\
+        let total_rows = read_rows(&input_path, options).map_err(Error::from)?;\n";
+    for size in [2_000, 10_000, 40_000] {
+        let plain = unit.repeat(size / unit.len());
+        let dump = xxd(plain.as_bytes());
+        for (name, text) in [
+            ("not dumped", plain),
+            ("LF", dump.join("\n")),
+            ("CRLF", dump.join("\r\n")),
+            ("quoted", format!("> {}", dump.join("\n> "))),
+        ] {
+            let (_, findings) = common::run(&reg, &text, Stage::ToolResult, "tool").await;
+            assert!(
+                findings.is_empty(),
+                "{name}, {size} bytes: {:?}",
+                common::describe(&findings)
+            );
+        }
+    }
+    let mut dump = xxd(unit.repeat(3).as_bytes());
+    let last = dump.len() - 1;
+    for at in [0, 4, last] {
+        let row = dump[at].clone();
+        let values = row.split("  ").next().unwrap();
+        dump[at] = format!("{values}  {}", b64(EN.as_bytes()));
+        expect(&reg, "other text column", &dump.join("\n"), &EN_RULES).await;
+        dump[at] = row;
     }
 }
 

@@ -31,7 +31,8 @@
 //! * Line breaks are LF, CRLF, CR and the escapes `\n`, `\r\n` of a string
 //!   that was not unescaped.
 //! * In the dumps of `xxd`, `hexdump -C` and `od -t x1` the offset and text
-//!   columns are left out.
+//!   columns are left out. Rows whose text column shows just their values
+//!   are not read by the other decoders: it repeats what was decoded.
 //!
 //! The block is text when the joined characters pass the test a token on
 //! one line has to pass; else the stretches of two or more lines that do
@@ -1444,6 +1445,8 @@ struct Piece {
     /// `HAS_*` of its characters.
     has: u8,
     list: bool,
+    /// End of a dump row whose text column shows its values (else 0).
+    row_end: u32,
 }
 
 impl Piece {
@@ -1464,6 +1467,7 @@ impl Piece {
             encodings,
             has: any & (HAS_UPPER | HAS_LOWER | HAS_DIGIT),
             list: false,
+            row_end: 0,
         }
     }
 
@@ -1474,6 +1478,7 @@ impl Piece {
             encodings,
             has: 0,
             list: true,
+            row_end: 0,
         }
     }
 
@@ -1501,6 +1506,8 @@ struct Wrapped {
     /// Byte ranges read whole as base64: [`decode_base64_groups`] has
     /// nothing to add there.
     covered: Vec<std::ops::Range<usize>>,
+    /// Rows of dumps that were read by their values.
+    rows: Vec<std::ops::Range<usize>>,
 }
 
 impl Wrapped {
@@ -1509,6 +1516,19 @@ impl Wrapped {
             Some((_, parts)) => parts.push(v),
             None => self.parts.push((kind, vec![v])),
         }
+    }
+
+    /// `text` with blanks in place of the dump rows read: their text column
+    /// only repeats the values, also the escapes and ciphers among them.
+    fn rest<'t>(&self, text: &'t str) -> std::borrow::Cow<'t, str> {
+        if self.rows.is_empty() {
+            return text.into();
+        }
+        let mut out = text.as_bytes().to_vec();
+        for r in &self.rows {
+            out[r.clone()].fill(b' ');
+        }
+        String::from_utf8(out).map_or(text.into(), Into::into)
     }
 
     fn covers(&self, r: std::ops::Range<usize>) -> bool {
@@ -1597,15 +1617,17 @@ impl Breaks {
         None
     }
 
-    /// Calls `line(start, end)` for every line until the budget runs out.
-    fn lines(self, text: &str, mut line: impl FnMut(usize, usize)) {
+    /// Calls `line(start, end)` for every line until the budget runs out; it
+    /// may return a later end of its line.
+    fn lines(self, text: &str, mut line: impl FnMut(usize, usize) -> Option<usize>) {
         let mut tick = budget::Ticker::new(WRAP_BYTES_PER_CHECK);
         let mut start = 0;
         while start <= text.len() {
-            let (end, next) = self
-                .next(text, start)
-                .unwrap_or((text.len(), text.len() + 1));
-            line(start, end);
+            let last = (text.len(), text.len() + 1);
+            let (end, mut next) = self.next(text, start).unwrap_or(last);
+            if let Some(end) = line(start, end).filter(|e| *e > end) {
+                next = self.next(text, end).unwrap_or(last).1;
+            }
             if tick.tick_by(next - start).is_err() {
                 return;
             }
@@ -1881,6 +1903,39 @@ fn read_list(text: &str, at: usize, end: usize) -> Option<(Piece, usize)> {
         .then(|| (Piece::list(start, last, encodings), offset))
 }
 
+/// End of a dump row whose text column shows just its values (`.` for what
+/// is not printable), or that has none. The column may hold an escaped line
+/// break, which then is none.
+fn dump_row_end(text: &str, piece: &Piece) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut values = Bits::default();
+    values.feed(text, IN_HEX, piece);
+    let shown: Vec<u8> = values
+        .out
+        .iter()
+        .map(|&c| if matches!(c, b' '..=b'~') { c } else { b'.' })
+        .collect();
+    let shown = shown.trim_ascii();
+    let skip = |mut i: usize, set: &[u8]| {
+        while i < b.len() && set.contains(&b[i]) {
+            i += 1;
+        }
+        i
+    };
+    let ends = |i: usize| (i == b.len() || break_end(b, i).is_some()).then_some(i);
+    let at = skip(piece.end as usize, b" \t");
+    let column = |at: usize, close: &[u8]| {
+        let at = skip(at, b" \t");
+        b[at..]
+            .starts_with(shown)
+            .then(|| skip(at + shown.len(), close))
+            .and_then(ends)
+    };
+    column(at, b" \t")
+        .or_else(|| (b.get(at) == Some(&b'|')).then(|| column(at + 1, b" \t|"))?)
+        .or_else(|| ends(at))
+}
+
 /// The token, or the list of values, that ends the line `start..end` (the
 /// first line of a block may begin with other text).
 fn head_piece(text: &str, start: usize, end: usize) -> Option<Piece> {
@@ -2039,15 +2094,19 @@ fn read_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
                 block.close(text, out);
                 prose = None;
             }
-            return;
+            return None;
         };
         empty = 0;
         if line.whole {
-            let Some(piece) = line.piece else { return };
+            let mut piece = line.piece?;
             // A hex dump ends with the offset alone.
             if block.offset > 0 && !piece.list && piece.len() == block.offset {
-                return;
+                return None;
             }
+            let row_end = (line.offset > 0 && piece.encodings & IN_HEX != 0)
+                .then(|| dump_row_end(text, &piece))
+                .flatten();
+            piece.row_end = row_end.unwrap_or(0) as u32;
             if !block.pieces.is_empty() && !block.takes(line.marker) {
                 block.close(text, out);
             }
@@ -2065,7 +2124,7 @@ fn read_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
                 block.close(text, out);
             }
             prose = None;
-            return;
+            return row_end;
         }
         // Other text behind the token: the last line of a block.
         if let Some(piece) = line.piece {
@@ -2085,6 +2144,7 @@ fn read_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
         }
         block.close(text, out);
         prose = Some((start, end));
+        None
     });
     block.close(text, out);
 }
@@ -2293,6 +2353,11 @@ fn add_text(
         out.covered
             .push(pieces[0].start as usize..pieces[n - 1].end as usize);
     }
+    if enc == IN_HEX {
+        for p in pieces.iter().filter(|p| p.row_end > 0) {
+            out.rows.push(p.start as usize..p.row_end as usize);
+        }
+    }
     let long = n >= 2 && pieces.iter().any(|p| p.len() > MAX_WRAP_COLUMNS);
     if long && bytes.starts_with(whole.as_bytes()) {
         let (mut from, mut to) = (0, 0);
@@ -2364,7 +2429,7 @@ fn read_percent_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
             .trim_matches([' ', '\t', '"', '\'', '`', '>', '|', '#', '*', '\\', ',']);
         if line.is_empty() {
             // The LF of a CRLF.
-            return;
+            return None;
         }
         let escaped = |w: &str| w.contains('%') && w.bytes().all(is_url_byte);
         let mut words = line.split([' ', '\t']);
@@ -2380,11 +2445,11 @@ fn read_percent_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
                 let full = width.is_none_or(|w| w == first.len());
                 width.get_or_insert(first.len());
                 if whole && full {
-                    return;
+                    return None;
                 }
                 close(&mut lines, &mut width);
                 if whole {
-                    return;
+                    return None;
                 }
             } else {
                 close(&mut lines, &mut width);
@@ -2399,6 +2464,7 @@ fn read_percent_blocks(text: &str, breaks: Breaks, out: &mut Wrapped) {
             lines.push(last);
             width = whole.then_some(last.len());
         }
+        None
     });
     close(&mut lines, &mut width);
 }
@@ -2434,6 +2500,7 @@ fn read_ascii85(text: &str, out: &mut Wrapped) {
                 let line = body[start..end].trim_end_matches([' ', '\t']);
                 let at = line.rfind([' ', '\t']).map_or(0, |i| i + 1);
                 chars.extend_from_slice(&line.as_bytes()[at..]);
+                None
             });
             ascii85_decode(chars.into_iter()).and_then(bytes_to_text)
         });
@@ -2456,6 +2523,7 @@ fn join(parts: Vec<String>) -> Option<String> {
 /// Runs every decoder once over `text`. Returns `(kind, decoded)` pairs.
 pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
     let wrapped = wrapped_blocks(text);
+    let text = &*wrapped.rest(text);
     let mut out = decode_tokens(text, 0, &wrapped);
     for (kind, parts) in wrapped.parts {
         append(&mut out, text, kind, parts);
@@ -2667,6 +2735,7 @@ pub fn decode_all_chunked(
     // Blocks are read from the whole text: a chunk may begin inside one,
     // where its lines do not decode on their own.
     let wrapped = wrapped_blocks(&text[..floor_char(text, max_total_bytes)]);
+    let text = &*wrapped.rest(text);
     let mut kinds: Vec<(&'static str, Vec<String>)> = Vec::new();
     let mut add = |kind: &'static str, v: String| {
         let i = match kinds.iter().position(|(k, _)| *k == kind) {
