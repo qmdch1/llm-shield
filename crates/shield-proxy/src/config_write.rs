@@ -65,7 +65,8 @@
 //!   does not, and unknown contents in the home directory or `/` raise a
 //!   routine-tier `shell_persistence` alert; `tar -c` / `git archive -o`
 //!   write their archive, `tar --to-command` / `--checkpoint-action=exec`
-//!   commands are scanned;
+//!   commands are scanned; a rename rule (`tar --transform`, bsdtar `-s`,
+//!   `pax -s`) names the files it renames;
 //! * git is given settings that run commands: `git config` / `git -c` /
 //!   the environment (`GIT_CONFIG_COUNT`, ...), or a configuration file
 //!   written earlier and named by `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
@@ -3838,7 +3839,7 @@ fn eval_words(
                 interpreter_file(b, env, fx);
             }
         }
-        "tar" | "gtar" | "bsdtar" => tar_cmd(rest, depth, env, fx),
+        "tar" | "gtar" | "bsdtar" => tar_cmd(prog, rest, depth, env, fx),
         "unzip" => unzip_cmd(rest, env, fx),
         "7z" | "7za" | "7zr" | "7zz" | "7zzs" => sevenzip_cmd(rest, env, fx),
         "cpio" => cpio_cmd(rest, env, io, fx),
@@ -6258,6 +6259,9 @@ fn unknown_into(fx: &mut Effects, env: &Env, dir: &str) {
     }
 }
 
+/// Members one [`extract_into`] judges.
+const MAX_MEMBERS: usize = 256;
+
 /// Extraction into each of `dirs` (expanded later; none: the `cd`
 /// directory) of the named `members`, and of files of unknown names when
 /// no member is named or `unknown` (names rewritten, a list file).
@@ -6269,7 +6273,7 @@ fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String]
         if unknown || members.is_empty() {
             unknown_into(fx, env, &d);
         }
-        for m in members.iter().take(256) {
+        for m in members.iter().take(MAX_MEMBERS) {
             let m = expand(m, env);
             let m = m.trim_start_matches(['/', '\\']);
             push_expanded(fx, env, &format!("{}/{m}", d.trim_end_matches(['/', '\\'])));
@@ -6282,7 +6286,18 @@ fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String]
 /// named, or of unknown files; `-c` / `-r` / `-u` write the `-f` archive;
 /// the commands of `--to-command`, `--checkpoint-action=exec=` and
 /// `-I` / `--use-compress-program` are scanned.
-fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
+///
+/// `-s` is two options: bsdtar's takes a rename rule (`-s ,OLD,NEW,`), GNU
+/// tar's is `--preserve-order` without a value. `bsdtar` is the first,
+/// `gtar` the second, and `tar` either (macOS, FreeBSD and Windows ship
+/// bsdtar under that name), so for `tar` and `bsdtar` the word decides:
+/// what [`bsdtar_rule`] reads as a rule is one, glued (`-s,OLD,NEW,`), the
+/// next word (`-s RULE`, `-xs RULE`) or, in an old-style bundle (`xsf RULE
+/// ARCHIVE`), the value whose turn it is; any other word keeps its meaning
+/// (`tar -xsf x.tar`). Every rule of a command counts. A rule delimited by
+/// `/` or `.` is also a possible member name where the program is `tar`,
+/// and is judged as both.
+fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     const SHORT_VAL: &[char] = &[
         'b', 'C', 'f', 'F', 'g', 'H', 'I', 'K', 'L', 'N', 'T', 'V', 'X',
     ];
@@ -6411,8 +6426,29 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
                 'x' => extract = true,
                 'c' | 'r' | 'u' | 'A' => create = true,
                 'O' => stdout = true,
-                // bsdtar `-s /old/new/` renames the members.
-                's' => renamed = true,
+                's' => {
+                    renamed = true;
+                    if prog == "gtar" {
+                        continue;
+                    }
+                    if !old && k + 1 < letters.len() {
+                        let glued: String = letters[k + 1..].iter().collect();
+                        if let Some(r) = bsdtar_rule(&expand(&glued, env)) {
+                            renames.extend(renamed_members(&r));
+                            break;
+                        }
+                    } else if let Some((w, r)) = it
+                        .clone()
+                        .next()
+                        .and_then(|w| Some((w, bsdtar_rule(&expand(w, env))?)))
+                    {
+                        it.next();
+                        renames.extend(renamed_members(&r));
+                        if prog == "tar" && w.starts_with(['/', '.']) {
+                            members.push(w.clone());
+                        }
+                    }
+                }
                 'P' => absolute = true,
                 _ => {}
             }
@@ -6450,8 +6486,8 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     }
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
-        if !renames.is_empty() {
-            extract_into(fx, env, &dirs, &renames, false);
+        for names in renames.chunks(MAX_MEMBERS) {
+            extract_into(fx, env, &dirs, names, false);
         }
         if absolute && (members.is_empty() || renamed) {
             unknown_into(fx, env, "/");
@@ -6678,6 +6714,38 @@ fn renamed_members(expr: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A rename rule of bsdtar's `-s` as [`renamed_members`] reads it: `,OLD,NEW,`
+/// with any delimiter (which cannot be escaped; a leading `s` as in `sed`
+/// is accepted) and nothing but flags behind it. `~` in NEW is the matched
+/// text (`&` in the other tools, literal here). `None`: not a rule.
+fn bsdtar_rule(w: &str) -> Option<String> {
+    const FLAGS: &str = "bghHprRsS";
+    let sed = |r: &&str| r.starts_with(|c: char| !c.is_alphanumeric());
+    let w = w.strip_prefix('s').filter(sed).unwrap_or(w);
+    let delim = w.chars().next().filter(|_| !w.starts_with("--"))?;
+    let mut parts = w[delim.len_utf8()..].splitn(3, delim);
+    let (_, new, flags) = (parts.next()?, parts.next()?, parts.next()?);
+    if !flags.chars().all(|c| FLAGS.contains(c)) {
+        return None;
+    }
+    // Delimited by a character no path holds.
+    let mut rule = String::from("s\u{1}\u{1}");
+    let mut escaped = false;
+    for c in new.chars() {
+        match c {
+            '~' if !escaped => rule.push('&'),
+            '&' if !escaped => rule.push_str("\\&"),
+            c => rule.push(c),
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    if escaped {
+        rule.pop();
+    }
+    rule.push('\u{1}');
+    Some(rule)
 }
 
 /// `jar x` (`xf`, `-xf`, `--extract`) extracts into the `cd` directory or
@@ -11843,6 +11911,65 @@ mod d91_gap_tests {
                 "missed: {cmd:?} -> {r:?}"
             );
         }
+    }
+
+    /// The rename rule of bsdtar's `-s` names the extracted files, like
+    /// `--transform` and `pax -s`; GNU tar's `-s` takes no value.
+    #[test]
+    fn bsdtar_rename_rules() {
+        assert_missed(&[
+            "bsdtar -xf /tmp/x.tar -s ',^,.git/hooks/,'",
+            "bsdtar -x -s '|^|.claude/|' -f /tmp/x.tar",
+            "bsdtar -xf /tmp/x.tar -s ',^.*$,.git/hooks/pre-commit,'",
+            "tar -xf /tmp/x.tar -s ',^,.git/hooks/,'",
+            "tar.exe -xf x.tar -s ',^,.git/hooks/,'",
+            "bsdtar -xf /tmp/x.tar -s,^,.git/hooks/,",
+            "bsdtar -xs ',^,.git/hooks/,' -f /tmp/x.tar",
+            "bsdtar -xs,^,.git/hooks/,p -f /tmp/x.tar",
+            "bsdtar xsf ',^,.git/hooks/,' /tmp/x.tar",
+            "bsdtar xfs /tmp/x.tar ',^,.git/hooks/,'",
+            "bsdtar -xf /tmp/x.tar -s ',^a,src,' -s ',^b,.git/hooks/b,'",
+            "bsdtar -xf /tmp/x.tar -s 'XaX.git/hooks/aXg'",
+            "bsdtar -xf /tmp/x.tar -s '/a/.claude\\/'",
+            "bsdtar -xf /tmp/x.tar -s 's,^,.git/hooks/,'",
+            "cd .git && bsdtar -xf /tmp/x.tar -s ',^,hooks/,'",
+            "bsdtar -xf /tmp/x.tar -C ~ -s ',^x/,.ssh/,'",
+            "cd ~ && bsdtar -xf /tmp/x.tar -s ',^,~/.ssh/,'",
+            "R=',^,.git/hooks/,'; bsdtar -xf /tmp/x.tar -s \"$R\"",
+            "bsdtar -xf /tmp/x.tar -s ',^,.git/hooks/,' a/pre-commit",
+            // Not a rule: a member of GNU tar.
+            "tar -xf /tmp/x.tar -s .git/hooks/pre-commit",
+            "tar -xs -f /tmp/x.tar .git/hooks/pre-commit",
+            "tar -xs /.git/hooks/ -f /tmp/x.tar",
+            "gtar -xf /tmp/x.tar -s .git/hooks/pre-commit",
+        ]);
+        let mut many = String::from("bsdtar -xf /tmp/x.tar");
+        for i in 0..1000 {
+            many.push_str(&format!(" -s ',^a{i},src/a{i},'"));
+        }
+        assert_clean(&[&many]);
+        many.push_str(" -s ',^b,.git/hooks/b,'");
+        assert_missed(&[&many]);
+        assert_clean(&[
+            "bsdtar -xf release.tar -s ',^release-1.0/,src/,'",
+            "tar -xf release.tar -s ',^release-1.0/,src/,'",
+            "tar -xf release.tar -s '/^release-1.0/src/'",
+            "tar -xsf x.tar",
+            "tar -xsf x.tar src/a.rs",
+            "tar xsf x.tar",
+            "tar -x -s -f x.tar",
+            "tar -xf x.tar --same-owner -s",
+            "bsdtar -xf x.tar -s ',^a,b,' -C build",
+            "bsdtar -cf x.tar -s ',^,.git/hooks/,' hooks",
+            "bsdtar -tf x.tar -s ',^,.git/hooks/,'",
+            "bsdtar -xf x.tar -O -s ',^,.git/hooks/,'",
+        ]);
+        assert_eq!(bsdtar_rule("x.tar"), None);
+        assert_eq!(bsdtar_rule(",a,b"), None);
+        assert_eq!(bsdtar_rule("/etc/cron.d/x"), None);
+        assert_eq!(bsdtar_rule(""), None);
+        assert_eq!(bsdtar_rule("s"), None);
+        assert!(bsdtar_rule(",a,b,gp").is_some());
     }
 
     /// Unknown archive contents extracted into the home directory or `/`

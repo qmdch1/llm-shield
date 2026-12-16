@@ -3506,7 +3506,7 @@ fn eval_words(
                 interpreter_file(b, env, fx);
             }
         }
-        "tar" | "gtar" | "bsdtar" => tar_cmd(rest, depth, env, fx),
+        "tar" | "gtar" | "bsdtar" => tar_cmd(prog, rest, depth, env, fx),
         "unzip" => unzip_cmd(rest, env, fx),
         "7z" | "7za" | "7zr" | "7zz" | "7zzs" => sevenzip_cmd(rest, env, fx),
         "cpio" => cpio_cmd(rest, env, io, fx),
@@ -5641,7 +5641,7 @@ fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String]
 /// named, or of unknown files; `-c` / `-r` / `-u` write the `-f` archive;
 /// the commands of `--to-command`, `--checkpoint-action=exec=` and
 /// `-I` / `--use-compress-program` are scanned.
-fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
+fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     const SHORT_VAL: &[char] = &[
         'b', 'C', 'f', 'F', 'g', 'H', 'I', 'K', 'L', 'N', 'T', 'V', 'X',
     ];
@@ -5770,8 +5770,28 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
                 'x' => extract = true,
                 'c' | 'r' | 'u' | 'A' => create = true,
                 'O' => stdout = true,
-                // bsdtar `-s /old/new/` renames the members.
-                's' => renamed = true,
+                's' => {
+                    renamed = true;
+                    if prog != "gtar" {
+                        // bsdtar `-s /old/new/`: the rest of the word, or
+                        // the next word, when it is a rule.
+                        let glued: String = letters[k + 1..].iter().collect();
+                        let in_word = !old && !glued.is_empty();
+                        let next = it.clone().next().cloned().unwrap_or_default();
+                        let word = if in_word { glued } else { next };
+                        let names = bsdtar_names(&expand(&word, env));
+                        if let Some(names) = names {
+                            renames.extend(names);
+                            if in_word {
+                                break;
+                            }
+                            it.next();
+                            if prog == "tar" && (word.starts_with('/') || word.starts_with('.')) {
+                                members.push(word);
+                            }
+                        }
+                    }
+                }
                 'P' => absolute = true,
                 _ => {}
             }
@@ -5809,8 +5829,10 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     }
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
-        if !renames.is_empty() {
+        while !renames.is_empty() {
+            let rest = renames.split_off(renames.len().min(256));
             extract_into(fx, env, &dirs, &renames, false);
+            renames = rest;
         }
         if absolute && (members.is_empty() || renamed) {
             unknown_into(fx, env, "/");
@@ -6037,6 +6059,54 @@ fn renamed_members(expr: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The names a bsdtar `-s` rule gives (like [`renamed_members`]); `None`
+/// when `w` is not a rule.
+fn bsdtar_names(w: &str) -> Option<Vec<String>> {
+    let mut c: Vec<char> = w.chars().collect();
+    if c.len() > 1 && c[0] == 's' && !c[1].is_alphanumeric() {
+        c.remove(0);
+    }
+    if c.is_empty() || (c[0] == '-' && c.get(1) == Some(&'-')) {
+        return None;
+    }
+    let at: Vec<usize> = (0..c.len()).filter(|&i| c[i] == c[0]).take(3).collect();
+    if at.len() < 3 {
+        return None;
+    }
+    for f in &c[at[2] + 1..] {
+        if !['b', 'g', 'h', 'H', 'p', 'r', 'R', 's', 'S'].contains(f) {
+            return None;
+        }
+    }
+    let mut new = String::new();
+    let mut i = at[1] + 1;
+    while i < at[2] {
+        if c[i] == '\\' {
+            i += 1;
+            if i < at[2] {
+                if c[i].is_ascii_digit() {
+                    new.push(UNKNOWN);
+                } else if !c[i].is_alphabetic() {
+                    new.push(c[i]);
+                }
+            }
+        } else if c[i] == '~' {
+            new.push(UNKNOWN);
+        } else {
+            new.push(c[i]);
+        }
+        i += 1;
+    }
+    let mut names = Vec::new();
+    if new.ends_with('/') {
+        names.push(format!("{new}{UNKNOWN}"));
+    }
+    if !new.is_empty() {
+        names.push(new);
+    }
+    Some(names)
 }
 
 /// `jar x` (`xf`, `-xf`, `--extract`) extracts into the `cd` directory or
