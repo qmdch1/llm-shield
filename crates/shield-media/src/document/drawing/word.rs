@@ -12,6 +12,21 @@ use crate::document::ooxml::hex_color;
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
 
+/// Two readings of a value: as drawn with the theme ([`DRAWN`], what Word
+/// shows), and as stored next to it ([`STORED`], what a reader that does
+/// not apply themes shows). They differ only where they contradict each
+/// other.
+pub(in crate::document) type Both<T> = [T; 2];
+pub(in crate::document) const DRAWN: usize = 0;
+pub(in crate::document) const STORED: usize = 1;
+
+/// Whether a stored colour is another one than `drawn`, not the same one
+/// rounded differently: a channel differs by more than 16 of 255 levels.
+pub(in crate::document) fn contradicts(stored: Rgb, drawn: Rgb) -> bool {
+    let far = |a: u8, b: u8| a.abs_diff(b) > 16;
+    far(stored.0, drawn.0) || far(stored.1, drawn.1) || far(stored.2, drawn.2)
+}
+
 /// Names of `w:themeColor`, the attribute of `w:clrSchemeMapping` that
 /// maps each (if any) and the theme colour it is without a mapping.
 const NAMES: [(&str, &str, &str); 16] = [
@@ -57,19 +72,43 @@ impl WordColors {
         Self(colors)
     }
 
+    /// The same colours by their DrawingML names, for text effects and
+    /// shapes.
+    pub(in crate::document) fn scheme(&self) -> Scheme {
+        let mut out = Scheme::new();
+        for (name, attr, short) in NAMES {
+            let drawing = match attr {
+                "t1" => "tx1",
+                "t2" => "tx2",
+                "bg1" | "bg2" => attr,
+                _ => short,
+            };
+            if let Some(c) = self.0.get(name) {
+                out.insert(drawing.to_string(), *c);
+            }
+        }
+        out
+    }
+
     /// The colour an element gives: the theme colour its attribute
     /// `theme` names, with the tint or shade of `tint` / `shade`, or the
     /// plain value of `plain`.
-    fn color(&self, e: &Start<'_>, plain: &str, [theme, tint, shade]: [&str; 3]) -> Option<Rgb> {
+    fn color(
+        &self,
+        e: &Start<'_>,
+        plain: &str,
+        [theme, tint, shade]: [&str; 3],
+    ) -> Option<Both<Rgb>> {
+        let stored = e.attr(plain).and_then(hex_color);
         let named = e.attr(theme).and_then(|n| self.0.get(n.trim()));
         let Some(base) = named else {
-            return e.attr(plain).and_then(hex_color);
+            return stored.map(|c| [c; 2]);
         };
         let part = |k: &str| {
             let v = u8::from_str_radix(e.attr(k)?.trim(), 16).ok()?;
             Some(f64::from(v) / 255.0)
         };
-        Some(match (part(tint), part(shade)) {
+        let drawn = match (part(tint), part(shade)) {
             (None, None) => *base,
             (tint, shade) => {
                 let [h, s, l] = Model::new(*base).hsl();
@@ -80,22 +119,40 @@ impl WordColors {
                 };
                 Model::Hsl([h, s, l]).to_rgb8()
             }
-        })
+        };
+        let stored = stored.filter(|c| contradicts(*c, drawn));
+        Some([drawn, stored.unwrap_or(drawn)])
     }
 
     /// The colour of `w:color`.
-    pub(in crate::document) fn text(&self, e: &Start<'_>) -> Option<Rgb> {
+    pub(in crate::document) fn text(&self, e: &Start<'_>) -> Option<Both<Rgb>> {
         self.color(e, "val", ["themeColor", "themeTint", "themeShade"])
     }
 
-    /// The colour of `w:background`.
-    pub(in crate::document) fn page(&self, e: &Start<'_>) -> Option<Rgb> {
+    /// The colour of `w:background`, or of the pattern of `w:shd`.
+    pub(in crate::document) fn page(&self, e: &Start<'_>) -> Option<Both<Rgb>> {
         self.color(e, "color", ["themeColor", "themeTint", "themeShade"])
     }
 
-    /// The fill of `w:shd`.
-    pub(in crate::document) fn shading(&self, e: &Start<'_>) -> Option<Rgb> {
-        self.color(e, "fill", ["themeFill", "themeFillTint", "themeFillShade"])
+    /// The fill of `w:shd`: its fill colour, or the colour of its pattern
+    /// where that is solid. Other patterns mix the two and stay unknown.
+    pub(in crate::document) fn shading(&self, e: &Start<'_>) -> Both<Fill> {
+        match e.attr("val") {
+            None | Some("clear") => {
+                let names = ["themeFill", "themeFillTint", "themeFillShade"];
+                let mut fill = self
+                    .color(e, "fill", names)
+                    .map_or([Fill::Clear; 2], |c| c.map(Fill::Solid));
+                if e.attr("fill") == Some("auto") {
+                    fill[STORED] = Fill::Clear;
+                }
+                fill
+            }
+            Some("nil") => [Fill::Clear; 2],
+            // The automatic pattern colour is black.
+            Some("solid") => self.page(e).unwrap_or([(0, 0, 0); 2]).map(Fill::Solid),
+            Some(_) => [Fill::Unknown; 2],
+        }
     }
 }
 
@@ -127,7 +184,7 @@ const MAX_BASED_ON: usize = 16;
 /// The cell shading of a table style.
 #[derive(Debug, Default, Clone)]
 struct Shading {
-    parts: PartFills,
+    parts: Both<PartFills>,
     /// Rows and columns per band.
     band: (Option<usize>, Option<usize>),
 }
@@ -183,13 +240,9 @@ impl WordTableStyles {
             "tcPr" => self.in_tcpr = true,
             "shd" if self.in_tcpr => {
                 if let Some(part) = self.part {
-                    // A pattern mixes two colours: not resolved.
-                    let plain = matches!(e.attr("val"), None | Some("clear" | "nil"));
-                    shading.parts[part] = Some(match colors.shading(e) {
-                        _ if !plain => Fill::Unknown,
-                        Some(c) => Fill::Derived(c),
-                        None => Fill::Clear,
-                    });
+                    for (parts, f) in shading.parts.iter_mut().zip(colors.shading(e)) {
+                        parts[part] = Some(f);
+                    }
                 }
             }
             "tblStyleRowBandSize" => shading.band.0 = number(e),
@@ -225,17 +278,20 @@ impl WordTableStyles {
             let Some(id) = next else { break };
             let style = self.styles.get(id);
             if step == MAX_BASED_ON || (style.is_none() && self.more) {
-                out.parts[Part::Whole as usize] = Some(Fill::Unknown);
+                for parts in &mut out.parts {
+                    parts[Part::Whole as usize] = Some(Fill::Unknown);
+                }
                 break;
             }
             let Some((s, based_on)) = style else { break };
-            for (o, p) in out.parts.iter_mut().zip(s.parts) {
-                *o = o.or(p);
+            let theirs = s.parts.iter().flatten();
+            for (o, p) in out.parts.iter_mut().flatten().zip(theirs) {
+                *o = o.or(*p);
             }
             out.band = (out.band.0.or(s.band.0), out.band.1.or(s.band.1));
             next = based_on.as_deref();
         }
-        out.parts.iter().any(Option::is_some).then_some(out)
+        out.parts[DRAWN].iter().any(Option::is_some).then_some(out)
     }
 }
 
@@ -243,6 +299,27 @@ impl WordTableStyles {
 fn number(e: &Start<'_>) -> Option<usize> {
     e.attr("val")?.trim().parse().ok()
 }
+
+/// Ways in which text of a story is not to be told from what is under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::document) enum Alike {
+    /// The shading of the text or the page.
+    Background,
+    /// The fill of its text box.
+    TextBox,
+    /// The page, under a text box that may lie over something else.
+    Page,
+    /// The background by the stored colours only ([`STORED`]).
+    Stored,
+}
+
+impl Alike {
+    pub(in crate::document) const ALL: [Alike; 4] =
+        [Self::Background, Self::TextBox, Self::Page, Self::Stored];
+}
+
+/// Characters of hidden text, by [`Alike`].
+pub(in crate::document) type Hidden = [usize; Alike::ALL.len()];
 
 /// A table of a story while it is read.
 #[derive(Debug, Default)]
@@ -253,15 +330,15 @@ struct WordTable {
     look: bool,
     rows: usize,
     next_col: usize,
-    /// Characters of text in the current row that are hidden if another
-    /// row follows, and if it is the last one.
-    open: [usize; 2],
+    /// Text in the current row that is hidden if another row follows, and
+    /// if it is the last one.
+    open: [Hidden; 2],
 }
 
 #[derive(Debug)]
 struct WordCell {
-    /// Own shading (`Some(None)`: explicitly none).
-    own: Option<Option<Rgb>>,
+    /// Own shading (`Some(Fill::Clear)`: explicitly none).
+    own: Option<Both<Fill>>,
     at: Spot,
     /// Index of its table, if it is in one.
     table: Option<usize>,
@@ -278,14 +355,14 @@ pub(in crate::document) struct WordTables {
 
 impl WordTables {
     /// An element start; `parent` and `above` are the elements it is in.
-    /// Returns the characters of hidden text in a row that ended.
+    /// Returns the hidden text of a row that ended.
     pub(in crate::document) fn start(
         &mut self,
         e: &Start<'_>,
         parent: &str,
         above: &str,
         styles: &WordTableStyles,
-    ) -> usize {
+    ) -> Hidden {
         match e.local {
             "tbl" => self.tables.push(WordTable::default()),
             "tc" => {
@@ -305,7 +382,7 @@ impl WordTables {
             _ => {}
         }
         let Some(t) = self.tables.last_mut() else {
-            return 0;
+            return Hidden::default();
         };
         match (parent, e.local) {
             (_, "tr") => {
@@ -364,20 +441,20 @@ impl WordTables {
             }
             _ => {}
         }
-        0
+        Hidden::default()
     }
 
     pub(in crate::document) fn end_cell(&mut self) {
         self.cells.pop();
     }
 
-    /// End of a table: the characters of hidden text in its last row.
-    pub(in crate::document) fn end_table(&mut self) -> usize {
-        self.tables.pop().map_or(0, |t| t.open[1])
+    /// End of a table: the hidden text of its last row.
+    pub(in crate::document) fn end_table(&mut self) -> Hidden {
+        self.tables.pop().map_or(Hidden::default(), |t| t.open[1])
     }
 
     /// Shading of the current cell's own.
-    pub(in crate::document) fn shade(&mut self, fill: Option<Rgb>) {
+    pub(in crate::document) fn shade(&mut self, fill: Both<Fill>) {
         if let Some(c) = self.cells.last_mut() {
             c.own = Some(fill);
         }
@@ -385,11 +462,11 @@ impl WordTables {
 
     /// The fill under the text of the current cell (`None`: no cell is
     /// shaded), if its row is followed by another one, and if it is the
-    /// last.
-    pub(in crate::document) fn fill(&self) -> [Option<Fill>; 2] {
+    /// last. `reading`: [`DRAWN`] or [`STORED`].
+    pub(in crate::document) fn fill(&self, reading: usize) -> [Option<Fill>; 2] {
         let mut out = [None; 2];
         for (i, c) in self.cells.iter().rev().enumerate() {
-            let [mut a, mut b] = [false, true].map(|last| self.cell_fill(c, last));
+            let [mut a, mut b] = [false, true].map(|last| self.cell_fill(c, last, reading));
             // A row of an outer table is judged without its place.
             if i > 0 && a != b {
                 (a, b) = (Fill::Unknown, Fill::Unknown);
@@ -406,24 +483,24 @@ impl WordTables {
         out
     }
 
-    fn cell_fill(&self, c: &WordCell, last: bool) -> Fill {
+    fn cell_fill(&self, c: &WordCell, last: bool, reading: usize) -> Fill {
         if let Some(own) = c.own {
-            return own.map_or(Fill::Clear, Fill::Solid);
+            return own[reading];
         }
         let table = c.table.and_then(|i| self.tables.get(i));
         let Some((t, s)) = table.and_then(|t| Some((t, t.style.as_ref()?))) else {
             return Fill::Clear;
         };
+        let parts = &s.parts[reading];
         if t.look {
-            return part_fill(&t.grid, c.at, last, &s.parts);
+            return part_fill(&t.grid, c.at, last, parts);
         }
         let whole = Part::Whole as usize;
-        let only_whole = s
-            .parts
+        let only_whole = parts
             .iter()
             .enumerate()
             .all(|(i, p)| i == whole || p.is_none());
-        match s.parts[whole] {
+        match parts[whole] {
             _ if !only_whole => Fill::Unknown,
             f => f.unwrap_or(Fill::Clear),
         }
@@ -431,10 +508,26 @@ impl WordTables {
 
     /// `n` characters that are hidden only if the row is (`last`), or is
     /// not, the last one.
-    pub(in crate::document) fn defer(&mut self, n: usize, last: bool) {
+    pub(in crate::document) fn defer(&mut self, n: usize, last: bool, why: Alike) {
         if let Some(t) = self.tables.last_mut() {
-            t.open[usize::from(last)] += n;
+            t.open[usize::from(last)][why as usize] += n;
         }
+    }
+
+    /// Starts a text box, whose tables are its own: returns those around
+    /// it, for [`Self::resume`].
+    pub(in crate::document) fn enter_box(&mut self) -> WordTables {
+        let inner = WordTables {
+            styles: std::mem::take(&mut self.styles),
+            ..WordTables::default()
+        };
+        std::mem::replace(self, inner)
+    }
+
+    /// Goes on with the tables around a text box after its end.
+    pub(in crate::document) fn resume(&mut self, outer: WordTables) {
+        let styles = std::mem::take(&mut self.styles);
+        *self = WordTables { styles, ..outer };
     }
 }
 
@@ -473,7 +566,7 @@ mod tests {
                     local: "color",
                     attrs: &attrs,
                 })
-                .expect("colour");
+                .expect("colour")[DRAWN];
             let want = hex_color(want).expect("hex");
             let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
             assert!(

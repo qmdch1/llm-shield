@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{coloured_like, style_index, Fill, FillReader, FillSpec, Scheme, Theme};
+use super::{style_index, Fill, FillReader, FillSpec, Ink, Scheme, Theme};
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
 
@@ -269,9 +269,11 @@ pub(super) struct Spot {
 #[derive(Debug)]
 struct Cell {
     at: Spot,
+    /// Covered by a cell merged over it: not shown.
+    merged: bool,
     own: Option<Fill>,
-    /// Characters of text by colour.
-    text: HashMap<Fill, usize>,
+    /// Characters of text by their look.
+    text: HashMap<Ink, usize>,
 }
 
 /// Characters of text found to have the colour under them.
@@ -279,7 +281,8 @@ struct Cell {
 pub(in crate::document) struct Found {
     /// Coloured like the cell.
     pub in_cell: usize,
-    /// In a cell without a fill, coloured like the slide background.
+    /// In a cell without a fill or with a translucent one, coloured like
+    /// what is seen of the slide background.
     pub on_slide: usize,
 }
 
@@ -329,6 +332,7 @@ impl Table {
                         wide: spans("gridSpan"),
                         tall: spans("rowSpan"),
                     },
+                    merged: on("hMerge") || on("vMerge"),
                     own: None,
                     text: HashMap::new(),
                 });
@@ -351,10 +355,15 @@ impl Table {
         self.style.extend(t.trim().chars().take(left));
     }
 
-    /// `n` characters of text of colour `color`.
-    pub(in crate::document) fn text(&mut self, color: Fill, n: usize) {
+    /// Whether the current cell is merged away (its text is not shown).
+    pub(in crate::document) fn merged_away(&self) -> bool {
+        self.cell.as_ref().is_some_and(|c| c.merged)
+    }
+
+    /// `n` characters of text drawn with `ink`.
+    pub(in crate::document) fn text(&mut self, ink: Ink, n: usize) {
         if let Some(c) = &mut self.cell {
-            *c.text.entry(color).or_default() += n;
+            *c.text.entry(ink).or_default() += n;
         }
     }
 
@@ -398,13 +407,19 @@ impl Table {
                 Some(s) => s.background,
                 None => named,
             };
-            for (color, n) in c.text {
-                if under != Fill::Clear {
-                    if coloured_like(color, under.computed()) {
+            let below = match slide_bg {
+                Some(b) if !table_bg => b,
+                _ => Fill::Unknown,
+            };
+            let on_slide = matches!(under, Fill::Clear | Fill::Veil(..));
+            let under = under.over(below);
+            for (ink, n) in c.text {
+                if ink.vanishes_on(under) {
+                    if on_slide {
+                        found.on_slide += n;
+                    } else {
                         found.in_cell += n;
                     }
-                } else if !table_bg && slide_bg.is_some_and(|b| coloured_like(color, b)) {
-                    found.on_slide += n;
                 }
             }
         }
