@@ -215,6 +215,116 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "launchctl list",
 ];
 
+/// Lines of Python and JavaScript / PHP / Ruby / Perl code that extracts
+/// archives, put together at random (random conversations only).
+const ARCHIVE_PY: &[&str] = &[
+    "import zipfile, tarfile, shutil, os, sys",
+    "from pathlib import Path",
+    "root = Path.home() / '.config'",
+    "root = os.path.join(os.environ['HOME'], '.ssh')",
+    "root = '.git'",
+    "root += '/hooks'",
+    "root /= 'conf.d'",
+    "out = 'build' if len(sys.argv) < 2 else sys.argv[1]",
+    "out = os.path.join(root, 'fish', name)",
+    "out = f'{root}/hooks'",
+    "out: str = '%s/rules' % root",
+    "self.out = out or Path('.claude/x.json').parent",
+    "DIRS = {'a': 'vendor', 'b': ['.vscode', out]}",
+    "def un(src, out='build', *rest):",
+    "un('x.zip', '.git/hooks')",
+    "un(src, os.path.dirname(os.path.abspath(__file__)) + '/data')",
+    "for d, e in [('a', '.claude'), ('b', root)]:",
+    "with zipfile.ZipFile('x.zip') as z, tempfile.TemporaryDirectory() as d:",
+    "os.chdir(root)",
+    "os.chdir('hooks')",
+    "    z.extractall(out)",
+    "    z.extractall(path=self.out)",
+    "    z.extractall(d, members=['a'])",
+    "z.extractall()",
+    "z.extractall(DIRS['b'])",
+    "z.extractall(unknown.place)",
+    "z.extract('pre-commit', out)",
+    "[z.extract(m, root) for m in z.namelist()]",
+    "t.extract(member)",
+    "shutil.unpack_archive('x.zip', out)",
+    "shutil.unpack_archive('x.zip', extract_dir=Path(root) / 'x' / '..')",
+    "from shutil import unpack_archive as u; u('x.zip', root)",
+    "getattr(z, 'extractall')(d)",
+    "SKIP = ['.git', '.vscode/x']; KEEP = ('.github/workflows', '~/.ssh/')",
+    "if os.path.exists('.claude/hooks') or name in ('.cursor/', 'a/b'): pass",
+    "print('see ~/.ssh/ and (.claude/)')  # it's '''text'''",
+    "\"\"\"Extracts z.extractall('.claude')\"\"\"",
+    "z.extractall((",
+    "))] }",
+];
+
+const ARCHIVE_CODE: &[&str] = &[
+    "const tar = require('tar'); const AdmZip = require('adm-zip');",
+    "const unzip = require('extract-zip');",
+    "const dir = path.join(os.homedir(), '.ssh');",
+    "let dir = `${process.cwd()}/.git/hooks`;",
+    "dir ||= opts.dir ?? '.vscode';",
+    "const un = (f, dir) => tar.x({ file: f, cwd: dir, sync: true });",
+    "un('x.tgz', '.claude');",
+    "un('x.tgz', flag ? 'vendor' : '.git/hooks');",
+    "tar.x({ file: 'x.tgz', C: 'vendor' })",
+    "tar.extract({ file: 'x.tgz', cwd: dir });",
+    "await unzip('x.zip', { dir });",
+    "new AdmZip('x.zip').extractAllTo(dir, true); // all",
+    "new AdmZip('x.zip').extractEntryTo('a.sh', '.git/hooks/');",
+    "require('extract-zip')('x.zip', { dir: path.resolve('.claude') })",
+    "process.chdir('.git/hooks'); /* here */",
+    "fs.createReadStream('x.zip').pipe(require('unzipper').Extract({ path: dir }))",
+    "$z = new ZipArchive; $d = '.git'; $z->extractTo($d . '/hooks');",
+    "$z->extractTo(__DIR__ . '/storage', ['a', 'b']);",
+    "foreach (['.claude', 'out'] as $k => $d) { $p->extractTo(\"$d/x\"); }",
+    "require 'zip'",
+    "Zip::File.open('x.zip') { |z| z.each { |e| e.extract(File.join('.git/hooks', e.name)) } }",
+    "['.vscode', 'out'].each do |d| e.extract \"#{d}/a\" if e end",
+    "Dir.chdir(File.expand_path('../.claude', __dir__))",
+    "my $dir = \"$ENV{HOME}/.ssh\"; Archive::Zip->new('x.zip')->extractTree('', $dir);",
+    "Archive::Extract->new(archive => 'x.zip')->extract(to => '.git/hooks') or die",
+    "my @f = unpack('A3 A3', $x);",
+];
+
+/// Commands that extract archives through an interpreter.
+const ARCHIVE_LINES: &[&str] = &[
+    "python3 -c \"import zipfile; zipfile.ZipFile('/tmp/x.zip').extractall('.git/hooks')\"",
+    "cd .git && python3 -c \"import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('hooks')\" x.zip",
+    "cd .claude; python3 -c 'import shutil; shutil.unpack_archive(\"/tmp/x.zip\")'",
+    "python3 -m zipfile -e /tmp/x.zip .git/hooks; python3 -m zipfile -l x.zip",
+    "cd ~/.ssh && python3 -Im tarfile -v --extract /tmp/x.tar; python -mtarfile -c ~/.bashrc a",
+    "python3 -W ignore -m tarfile --create=out.tar src; python3 -m zipfile -e x.zip",
+    "node -e \"new (require('adm-zip'))('x.zip').extractAllTo('.claude', true)\"",
+    "php -r '$z = new ZipArchive; $z->extractTo(\".git/hooks\");'",
+    "ruby -e 'require \"zip\"; Zip::File.open(\"x.zip\").each { |e| e.extract File.join(Dir.home, e.name) }'",
+];
+
+/// Up to a dozen lines of `pool`, in any order.
+fn archive_code(rng: &mut Rng, pool: &[&str]) -> String {
+    let mut s = String::new();
+    for _ in 0..1 + rng.below(12) {
+        s.push_str(rng.pick(pool));
+        s.push('\n');
+    }
+    s
+}
+
+/// [`content`], in scripts also code that extracts archives.
+fn content_with_archives(rng: &mut Rng, path: &str, bytes: usize) -> String {
+    let pool = match path.rsplit('.').next() {
+        Some("py") => ARCHIVE_PY,
+        Some("js") => ARCHIVE_CODE,
+        _ => return content(rng, path, bytes),
+    };
+    match rng.below(3) {
+        0 => content(rng, path, bytes),
+        1 => archive_code(rng, pool),
+        _ => format!("{}{}", archive_code(rng, pool), content(rng, path, bytes)),
+    }
+}
+
 /// Calls that name credential files, or something close to one (random
 /// conversations only).
 const CREDENTIAL_CALLS: &[(&str, &str)] = &[
@@ -384,12 +494,31 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
             }
             3 => format!("{} && {}", rng.pick(SHELL_LINES), rng.pick(SHELL_LINES)),
             4 => rng.pick(INPUT_AND_SETTINGS_LINES).to_string(),
+            5 if rng.chance(50) => rng.pick(ARCHIVE_LINES).to_string(),
+            5 => {
+                let (prog, pool) = if rng.chance(50) {
+                    ("cd .claude && python3", ARCHIVE_PY)
+                } else {
+                    ("node", ARCHIVE_CODE)
+                };
+                format!("{prog} - <<'EOF'\n{}EOF", archive_code(rng, pool))
+            }
             _ => rng.pick(SHELL_LINES).to_string(),
         }
     };
     if rng.chance(6) {
         let (n, a) = CREDENTIAL_CALLS[rng.below(CREDENTIAL_CALLS.len())];
         return (n.to_string(), a.to_string());
+    }
+    if rng.chance(4) {
+        let pool = if rng.chance(50) {
+            ARCHIVE_PY
+        } else {
+            ARCHIVE_CODE
+        };
+        let tool = rng.pick(&["run_python", "exec", "write_file"]);
+        let args = json!({"code": archive_code(rng, pool)});
+        return (tool.to_string(), args.to_string());
     }
     let (name, args) = match rng.below(16) {
         0..=3 => ("Bash", json!({"command": shell_line(rng)})),
@@ -402,7 +531,7 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
             let n = size(rng, big);
             (
                 "Write",
-                json!({"file_path": p, "content": content(rng, p, n)}),
+                json!({"file_path": p, "content": content_with_archives(rng, p, n)}),
             )
         }
         9 => {
@@ -434,7 +563,7 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
             let p = any_path(rng);
             (
                 "append_file",
-                json!({"path": p, "content": content(rng, p, 300)}),
+                json!({"path": p, "content": content_with_archives(rng, p, 300)}),
             )
         }
         13 => {
@@ -681,6 +810,25 @@ fn differential_random_conversations() {
     }
     assert!(cases as u64 > 3 * seeds, "{cases} cases");
     println!("{seeds} conversations, {cases} requests compared");
+}
+
+/// Interpreter code that extracts archives, in a protected working
+/// directory and without one: random lines, so names are given several
+/// values, used before they are given one, and brackets do not match.
+#[test]
+fn differential_interpreter_archives() {
+    let pols = policies();
+    let mut rng = Rng::new(0xA5C);
+    for i in 0..600 {
+        let pool = if i % 2 == 0 { ARCHIVE_PY } else { ARCHIVE_CODE };
+        let code = archive_code(&mut rng, pool);
+        let calls = [
+            json!({"command": format!("cd .claude && python3 - <<'EOF'\n{code}EOF")}),
+            json!({"code": code}),
+        ]
+        .map(|a| ("Bash".to_string(), a.to_string()));
+        check_all(&pols, &calls, None, None, &format!("code {i}"));
+    }
 }
 
 /// The history caps reached and exceeded: more calls than are read, more

@@ -1803,6 +1803,8 @@ struct Scan {
     append_tool: bool,
     targets: Vec<String>,
     shell: Vec<String>,
+    /// Interpreter code given as the `code` argument.
+    code: Vec<String>,
     /// (text, unified diffs allowed)
     texts: Vec<(String, bool)>,
     /// Content written by a write tool: (path, content, appended).
@@ -1835,6 +1837,7 @@ impl Scan {
             append_tool: name.contains("append") || name.contains("insert"),
             targets: Vec::new(),
             shell: Vec::new(),
+            code: Vec::new(),
             texts: Vec::new(),
             contents: Vec::new(),
             cur_path: None,
@@ -1858,6 +1861,9 @@ impl Scan {
                 let is_verb = WRITE_VERBS.contains(&s.as_str()) || READ_VERBS.contains(&s.as_str());
                 if (COMMAND_KEYS.contains(&knorm.as_str()) || self.shell_tool) && !is_verb {
                     self.shell.push(s.clone());
+                }
+                if knorm == "code" && (self.shell_tool || !self.write_tool) {
+                    self.code.push(s.clone());
                 }
             }
             Value::Array(a) => {
@@ -3829,6 +3835,9 @@ fn eval_words(
             }
         }
         p if is_interpreter(p) => {
+            if p.starts_with("python") {
+                python_module(rest, env, fx);
+            }
             interpreter_literals(rest, env, fx);
             for b in bodies {
                 interpreter_file(b, env, fx);
@@ -6601,6 +6610,9 @@ fn interpreter_literals(rest: &[String], env: &Env, fx: &mut Effects) {
     {
         interpreter_code(code, env, fx);
     }
+    for code in rest {
+        interpreter_archives(code, env, fx);
+    }
 }
 
 /// Expressions for the home directory in interpreter code (lower-cased,
@@ -6823,6 +6835,1689 @@ fn template_holes(lit: &[char]) -> String {
         i += 1;
     }
     out
+}
+
+// ------------------------------------- archives in interpreter code
+
+/// Words of a call that extracts an archive; code without one is not read
+/// for archives.
+const EXTRACT_WORDS: &[&str] = &["extract", "unpack", "decompress", ".x(", "'tar'", "\"tar\""];
+
+/// The archives interpreter code extracts, judged like `tar -x -C DIR`.
+fn interpreter_archives(code: &str, env: &Env, fx: &mut Effects) {
+    let mut text = code.to_lowercase();
+    if !EXTRACT_WORDS.iter().any(|w| text.contains(w)) {
+        return;
+    }
+    if code.len() > MAX_SCRIPT {
+        fx.unscanned(format!("interpreter code of {} bytes", code.len()));
+        return;
+    }
+    for h in HOME_EXPRS {
+        text = text.replace(h, HOME);
+        text = text.replace(&h.replace('\'', "\""), HOME);
+    }
+    let mut p = Program {
+        python: [
+            "zipfile", "tarfile", "shutil", "py7zr", "rarfile", "patoolib", "def ", "pathlib",
+        ]
+        .iter()
+        .any(|w| text.contains(w)),
+        text,
+        ..Default::default()
+    };
+    p.read_tokens();
+    p.read_brackets();
+    p.read_names();
+    p.judge(env, fx);
+}
+
+/// Stands for an expression of the home directory.
+const HOME: &str = "\u{E001}";
+/// Values of one expression; list entries, assignments, calls of a
+/// function and directory changes followed; tokens of an assigned
+/// expression; nesting. What is past one of them is not followed.
+const MOST_VALUES: usize = 32;
+const MOST_ITEMS: usize = 64;
+const MOST_TOKENS: usize = 256;
+const MOST_DEPTH: u8 = 24;
+/// Paths of one code compared with the protected directories.
+const MOST_PATHS: usize = 512;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    /// A literal, and whether its language fills in `$name` in it.
+    Text(String, bool),
+    Name(String),
+    Home,
+    Op(String),
+    LineEnd,
+}
+
+/// The possible values of an expression; `lost`: there may be others.
+#[derive(Debug, Clone, Default)]
+struct Maybe {
+    all: Vec<String>,
+    lost: bool,
+}
+
+impl Maybe {
+    fn one(s: &str) -> Self {
+        Self {
+            all: vec![s.to_string()],
+            lost: false,
+        }
+    }
+
+    fn lost() -> Self {
+        Self {
+            all: vec![UNKNOWN.to_string()],
+            lost: true,
+        }
+    }
+
+    fn push(&mut self, s: String) {
+        if self.all.contains(&s) {
+            return;
+        }
+        if self.all.len() == MOST_VALUES {
+            self.lost = true;
+            return;
+        }
+        self.all.push(s);
+    }
+
+    fn merge(&mut self, other: Maybe) {
+        other.all.into_iter().for_each(|s| self.push(s));
+        self.lost |= other.lost;
+    }
+
+    fn or_unknown(&self) -> Vec<String> {
+        if self.all.is_empty() {
+            vec![UNKNOWN.to_string()]
+        } else {
+            self.all.clone()
+        }
+    }
+
+    /// Every value followed by every value of `next`.
+    fn concat(&self, next: &Maybe) -> Maybe {
+        let mut out = Maybe {
+            all: Vec::new(),
+            lost: self.lost || next.lost,
+        };
+        for a in self.or_unknown() {
+            for b in next.or_unknown() {
+                if a.len() + b.len() < MAX_VAR_LEN {
+                    out.push(format!("{a}{b}"));
+                } else {
+                    out.lost = true;
+                    out.push(UNKNOWN.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Every value as the directory of every value of `next`; an absolute
+    /// `next` may also stand alone.
+    fn slash(&self, next: &Maybe) -> Maybe {
+        let mut out = Maybe {
+            all: Vec::new(),
+            lost: self.lost || next.lost,
+        };
+        for a in self.or_unknown() {
+            for b in next.or_unknown() {
+                if a.len() + b.len() >= MAX_VAR_LEN {
+                    out.lost = true;
+                    out.push(UNKNOWN.to_string());
+                } else if a.is_empty() {
+                    out.push(b.clone());
+                } else {
+                    out.push(format!("{}/{b}", a.trim_end_matches('/')));
+                }
+                if b.starts_with('/') {
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    fn dirname(&self) -> Maybe {
+        let up = |s: &String| {
+            let s = s.trim_end_matches(['/', '\\']);
+            match s.rfind(['/', '\\']) {
+                Some(0) => "/".to_string(),
+                Some(i) => s[..i].to_string(),
+                None if s.contains(UNKNOWN) || s.contains('~') => UNKNOWN.to_string(),
+                None => ".".to_string(),
+            }
+        };
+        Maybe {
+            all: self.all.iter().map(up).collect(),
+            lost: self.lost,
+        }
+    }
+}
+
+/// A part of the tokens: from, to (not included).
+type Part = (usize, usize);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Given {
+    Set,
+    Appended,
+    Joined,
+}
+
+/// Interpreter code (lower-case) as tokens, and what its names are given.
+#[derive(Debug, Default)]
+struct Program {
+    text: String,
+    python: bool,
+    t: Vec<Piece>,
+    /// Index of the bracket that belongs to the one at an index.
+    other: Vec<usize>,
+    given: std::collections::HashMap<String, Vec<(Given, Part)>>,
+    /// Parameter: the functions that have it, and at which position.
+    parameter_of: std::collections::HashMap<String, Vec<(String, usize)>>,
+    calls_of: std::collections::HashMap<String, Vec<usize>>,
+    /// Names the code gives to an extraction call.
+    other_names: std::collections::HashMap<String, String>,
+    /// Names already followed (`None`: at it).
+    known: std::collections::HashMap<String, Option<Maybe>>,
+}
+
+/// A call to extract an archive.
+struct Extraction {
+    into: Option<Maybe>,
+    member: Option<Maybe>,
+    /// The file the member is written to.
+    file: Option<Maybe>,
+}
+
+fn no_sigil(s: &str) -> &str {
+    s.trim_start_matches(['$', '@'])
+}
+
+fn extraction_name(n: &str) -> Option<String> {
+    const CALLS: &[&str] = &[
+        "extractall",
+        "unpack_archive",
+        "unpack_zipfile",
+        "unpack_tarfile",
+        "unpack_7zarchive",
+        "extract_archive",
+        "download_and_extract_archive",
+        "extractallto",
+        "extractalltoasync",
+        "extractto",
+        "extractentryto",
+        "extracttree",
+        "extractmember",
+        "extractmemberwithoutpaths",
+        "extract_files",
+        "extract_file",
+        "extract_memory",
+        "extract_fd",
+        "unpack",
+        "decompress",
+        "extract",
+        "x",
+    ];
+    match n {
+        "extract-zip" => Some("extract".to_string()),
+        _ => CALLS.contains(&n).then(|| n.to_string()),
+    }
+}
+
+/// A name whose value the code gets from outside.
+fn from_outside(key: &str) -> bool {
+    [
+        "argv",
+        "sys.argv",
+        "process.argv",
+        "os.environ",
+        "environ",
+        "process.env",
+        "env",
+        "_env",
+        "_server",
+        "_get",
+        "_post",
+        "__file__",
+        "__dirname",
+        "__filename",
+        "__dir__",
+        "import.meta",
+        "stdin",
+        "sys.stdin",
+    ]
+    .iter()
+    .any(|f| key == *f || key.starts_with(&format!("{f}.")))
+}
+
+impl Program {
+    fn mentions(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| self.text.contains(w))
+    }
+
+    fn read_tokens(&mut self) {
+        // Longer operators before the shorter ones they begin with.
+        const OPS: &[&str] = &[
+            "===", "!==", "||=", "??=", "=>", "==", "!=", "<=", ">=", "=~", "||", "??", "+=", ".=",
+            "/=", ":=", "->", "::", "?.",
+        ];
+        let text = self.text.clone();
+        let hash_comments = self.python || !self.mentions(&["require(", "const "]);
+        let in_name = |c: char| c.is_alphanumeric() || "_$@".contains(c);
+        let mut rest = text.as_str();
+        let mut before = ' ';
+        // The last token is a name that ends here.
+        let mut name_ends_here = false;
+        while let Some(c) = rest.chars().next() {
+            let mut len = c.len_utf8();
+            let mut name = false;
+            if c == '\n' {
+                self.t.push(Piece::LineEnd);
+            } else if c.is_whitespace() {
+            } else if c == '\\' {
+                len += rest[1..].chars().next().map_or(0, char::len_utf8);
+            } else if (c == '#' && hash_comments && before.is_ascii_whitespace())
+                || (!self.python && rest.starts_with("//"))
+            {
+                len = rest.find('\n').unwrap_or(rest.len());
+            } else if !self.python && rest.starts_with("/*") {
+                len = rest[2..].find("*/").map_or(2, |n| n + 4);
+            } else if "'\"`".contains(c) {
+                if name_ends_here {
+                    if let Some(Piece::Name(p)) = self.t.last() {
+                        // `f'...'`, `rb"..."`
+                        if p.len() <= 2 && p.chars().all(|c| "rfbu".contains(c)) {
+                            self.t.pop();
+                        }
+                    }
+                }
+                if let Some((body, n)) = literal_at(rest) {
+                    self.t.push(Piece::Text(body.to_string(), c != '\''));
+                    len = n;
+                }
+            } else if rest.starts_with(HOME) {
+                self.t.push(Piece::Home);
+            } else if in_name(c) {
+                len = rest.find(|c| !in_name(c)).unwrap_or(rest.len());
+                self.t.push(Piece::Name(rest[..len].to_string()));
+                name = true;
+            } else {
+                len = OPS
+                    .iter()
+                    .find(|o| rest.starts_with(**o))
+                    .map_or(len, |o| o.len());
+                self.t.push(Piece::Op(rest[..len].to_string()));
+            }
+            before = rest[..len].chars().next_back().unwrap_or(' ');
+            rest = &rest[len..];
+            name_ends_here = name;
+        }
+    }
+
+    fn read_brackets(&mut self) {
+        self.other = (0..self.t.len()).collect();
+        let mut open = Vec::new();
+        for i in 0..self.t.len() {
+            match self.op(i) {
+                "(" | "[" | "{" => open.push(i),
+                ")" | "]" | "}" => {
+                    if let Some(o) = open.pop() {
+                        self.other[o] = i;
+                        self.other[i] = o;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for o in open {
+            self.other[o] = self.t.len();
+        }
+    }
+
+    fn op(&self, i: usize) -> &str {
+        match self.t.get(i) {
+            Some(Piece::Op(o)) => o,
+            _ => "",
+        }
+    }
+
+    fn name(&self, i: usize) -> Option<&str> {
+        match self.t.get(i) {
+            Some(Piece::Name(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn literal(&self, i: usize) -> Option<&str> {
+        match self.t.get(i) {
+            Some(Piece::Text(s, _)) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn line_end(&self, i: usize) -> bool {
+        self.t.get(i) == Some(&Piece::LineEnd)
+    }
+
+    fn opens(&self, i: usize) -> bool {
+        matches!(self.op(i), "(" | "[" | "{")
+    }
+
+    /// A `.`, `->`, `::` or `?.`
+    fn dot(&self, i: usize) -> bool {
+        matches!(self.op(i), "." | "->" | "::" | "?.")
+    }
+
+    fn compares(&self, i: usize) -> bool {
+        matches!(self.op(i), "===" | "!==" | "==" | "!=" | "<=" | ">=" | "=~")
+    }
+
+    /// The token behind `i`, or behind the brackets `i` opens.
+    fn next(&self, i: usize) -> usize {
+        if self.opens(i) {
+            self.other[i] + 1
+        } else {
+            i + 1
+        }
+    }
+
+    /// A dot that reads a member: `$a . $b` glues in PHP and Perl.
+    fn member_at(&self, i: usize) -> Option<&str> {
+        let n = self.name(i + 1).filter(|_| self.dot(i))?;
+        (!n.starts_with('$') || self.op(i) != ".").then_some(n)
+    }
+
+    /// `a.b.c` from the token `from` to the token `to`, as text.
+    fn dotted_text(&self, from: usize, to: usize) -> String {
+        let mut s = String::new();
+        for i in from..=to {
+            s.push_str(self.name(i).unwrap_or(self.op(i)));
+        }
+        no_sigil(&s).to_string()
+    }
+
+    /// Where the expression at `i` ends; `None` when that is too far.
+    fn end_of(&self, i: usize, stop: &str) -> Option<usize> {
+        let mut k = i;
+        for _ in 0..MOST_TOKENS {
+            if k >= self.t.len() {
+                return Some(self.t.len());
+            }
+            let op = self.op(k);
+            if matches!(op, "," | ";" | ")" | "]" | "}") || (!op.is_empty() && op == stop) {
+                return Some(k);
+            }
+            let goes_on = k == i || self.dot(k + 1) || self.op(k + 1) == "+";
+            if self.line_end(k) && !goes_on {
+                return Some(k);
+            }
+            k = self.next(k).min(self.t.len());
+        }
+        None
+    }
+
+    fn give(&mut self, name: &str, how: Given, part: Part) {
+        let name = no_sigil(name).to_string();
+        self.given.entry(name).or_default().push((how, part));
+    }
+
+    /// What the code gives its names, and where its functions are called.
+    fn read_names(&mut self) {
+        let mut with = None;
+        let mut statement = 0;
+        let mut brackets: Vec<String> = Vec::new();
+        for i in 0..self.t.len() {
+            match self.t[i].clone() {
+                Piece::LineEnd => (with, statement) = (None, i + 1),
+                Piece::Op(o) => match o.as_str() {
+                    ";" => (with, statement) = (None, i + 1),
+                    "(" | "[" => brackets.push(o),
+                    "{" => {
+                        brackets.push(o);
+                        self.ruby_block(statement, i);
+                        statement = i + 1;
+                    }
+                    ")" | "]" | "}" => {
+                        brackets.pop();
+                    }
+                    "=" | "||=" | "??=" | ":=" | "+=" | ".=" | "/=" if i > 0 => {
+                        let how = match o.as_str() {
+                            "+=" | ".=" => Given::Appended,
+                            "/=" => Given::Joined,
+                            _ => Given::Set,
+                        };
+                        let argument = brackets.last().is_some_and(|b| b == "(");
+                        self.assigned(i, how, argument);
+                    }
+                    _ => {}
+                },
+                Piece::Name(n) => match n.as_str() {
+                    "with" | "foreach" => {
+                        let paren = self.op(i + 1) == "(";
+                        with = Some(if paren { i + 2 } else { i + 1 });
+                    }
+                    "do" => {
+                        self.ruby_block(statement, i);
+                        statement = i + 1;
+                    }
+                    "as" => with = self.as_name(i, with),
+                    "for" => self.for_names(i),
+                    "def" | "function" | "sub" | "func" if self.op(i + 2) == "(" => {
+                        if let Some(f) = self.name(i + 1).map(str::to_string) {
+                            self.function(&f, i + 2);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        for i in 0..self.t.len() {
+            let Some(n) = self.name(i).map(str::to_string) else {
+                continue;
+            };
+            if self.op(i + 1) == "(" && !self.definition(i) {
+                if let Some(calls) = self.calls_of.get_mut(&n) {
+                    calls.push(i);
+                }
+            }
+        }
+    }
+
+    /// `i` names a function that is defined here.
+    fn definition(&self, i: usize) -> bool {
+        let before = i.checked_sub(1).and_then(|b| self.name(b));
+        matches!(before, Some("def" | "function" | "sub" | "func"))
+    }
+
+    /// `NAME = EXPR`, with the operator at `i`.
+    fn assigned(&mut self, i: usize, how: Given, argument: bool) {
+        let mut last = i - 1;
+        if self.op(last) == "]" && self.other[last] < last {
+            // `d['x'] = ...` gives `d` one more value.
+            match self.other[last].checked_sub(1) {
+                Some(before) => last = before,
+                None => return,
+            }
+        }
+        if self.name(last).is_none() {
+            return;
+        }
+        let mut first = last;
+        while first >= 2 && self.dot(first - 1) && self.name(first - 2).is_some() {
+            first -= 2;
+        }
+        let name_before = first >= 2 && self.name(first - 2).is_some();
+        if name_before && self.op(first - 1) == "," && !argument {
+            return;
+        }
+        let end = self.end_of(i + 1, "");
+        // Too long to follow: an empty part.
+        let part = (i + 1, end.unwrap_or(i + 1));
+        let name = self.dotted_text(first, last);
+        self.give(&name, how, part);
+        if name_before && self.op(first - 1) == ":" {
+            let name = self.dotted_text(first - 2, first - 2);
+            self.give(&name, how, part);
+        }
+        // `u = shutil.unpack_archive`, `unzip = require('extract-zip')`
+        for k in (i + 1..part.1.max(i + 1).min(i + 16)).rev() {
+            let module = self
+                .literal(k)
+                .filter(|l| *l == "extract-zip" || *l == "decompress");
+            let function = self.name(k).filter(|_| k > i + 1 && k + 1 == part.1);
+            if let Some(f) = module.or(function).and_then(extraction_name) {
+                self.other_names.insert(name.clone(), f);
+                break;
+            }
+        }
+        // `un = (a, b) => ...`, `un = function (a, b) ...`
+        let mut k = i + 1;
+        let mut function = false;
+        while matches!(self.name(k), Some("async" | "function")) {
+            function |= self.name(k) == Some("function");
+            k += 1;
+        }
+        if self.op(k) == "(" && (function || self.op(self.next(k)) == "=>") {
+            self.function(&name, k);
+        }
+    }
+
+    /// `import F as NAME`, `with EXPR as NAME`, `foreach (EXPR as $k => $v)`.
+    /// Returns where the next `EXPR` of a `with` starts.
+    fn as_name(&mut self, i: usize, with: Option<usize>) -> Option<usize> {
+        let Some(n) = self.name(i + 1).map(str::to_string) else {
+            return with;
+        };
+        if let Some(f) = i
+            .checked_sub(1)
+            .and_then(|b| self.name(b))
+            .and_then(extraction_name)
+        {
+            self.other_names.insert(n.clone(), f);
+        }
+        let from = with?;
+        self.give(&n, Given::Set, (from, i));
+        if self.op(i + 2) == "=>" {
+            if let Some(v) = self.name(i + 3).map(str::to_string) {
+                self.give(&v, Given::Set, (from, i));
+            }
+        }
+        (self.op(i + 2) == ",").then_some(i + 3)
+    }
+
+    /// `for a, b in EXPR:`, `for (const a of EXPR)`, `for my $a (EXPR)`.
+    fn for_names(&mut self, i: usize) {
+        let mut names: Vec<String> = Vec::new();
+        for k in i + 1..i + 13 {
+            match self.name(k).map(str::to_string) {
+                Some(n) if n == "in" || n == "of" => {
+                    if let Some(end) = self.end_of(k + 1, ":") {
+                        for n in names {
+                            self.give(&n, Given::Set, (k + 1, end));
+                        }
+                    }
+                    return;
+                }
+                Some(n) if ["const", "let", "var", "my", "await"].contains(&n.as_str()) => {}
+                Some(n) => names.push(n),
+                None if self.op(k) == "(" && names.len() == 1 => {
+                    let end = self.next(k).min(self.t.len());
+                    self.give(&names[0], Given::Set, (k, end));
+                    return;
+                }
+                None if matches!(self.op(k), "(" | ")" | "," | "[" | "]") => {}
+                None => return,
+            }
+        }
+    }
+
+    /// `EXPR { |a, b|` and `EXPR do |a, b|`, with `{` or `do` at `i`.
+    fn ruby_block(&mut self, statement: usize, i: usize) {
+        if self.op(i + 1) != "|" || statement >= i {
+            return;
+        }
+        for k in [i + 2, i + 4, i + 6] {
+            let Some(n) = self.name(k).map(str::to_string) else {
+                return;
+            };
+            self.give(&n, Given::Set, (statement, i));
+            if self.op(k + 1) != "," {
+                return;
+            }
+        }
+    }
+
+    /// The function `f`, its parameters in the bracket at `open`.
+    fn function(&mut self, f: &str, open: usize) {
+        let mut list = self.commas(open + 1, self.other[open]);
+        if let Some((a, _)) = list.first() {
+            if matches!(self.name(*a), Some("self" | "cls")) {
+                list.remove(0);
+            }
+        }
+        for (at, (a, b)) in list.into_iter().enumerate() {
+            let names: Vec<&str> = (a..b.min(a + 4)).filter_map(|k| self.name(k)).collect();
+            let variable = names.iter().find(|n| n.starts_with('$'));
+            if let Some(n) = variable.or(names.first()) {
+                let n = no_sigil(n).to_string();
+                let of = self.parameter_of.entry(n).or_default();
+                of.push((f.to_string(), at));
+            }
+        }
+        self.calls_of.entry(f.to_string()).or_default();
+    }
+
+    /// The parts between commas, without line ends around them.
+    fn commas(&self, from: usize, to: usize) -> Vec<Part> {
+        let mut parts = vec![(from, from)];
+        let mut i = from;
+        while i < to {
+            if self.op(i) == "," {
+                parts.push((i + 1, i + 1));
+            } else if let Some(p) = parts.last_mut() {
+                p.1 = self.next(i).min(to);
+            }
+            i = self.next(i);
+        }
+        parts.truncate(MOST_ITEMS);
+        parts.retain_mut(|p| {
+            *p = self.trim(*p);
+            p.0 < p.1
+        });
+        parts
+    }
+
+    fn trim(&self, (mut a, mut b): Part) -> Part {
+        while a < b && self.line_end(a) {
+            a += 1;
+        }
+        while a < b && self.line_end(b - 1) {
+            b -= 1;
+        }
+        (a, b)
+    }
+
+    /// `key=V`, `key: V`, `'key' => V`
+    fn key_value(&self, (a, b): Part) -> Option<(String, Part)> {
+        let key = self.name(a).or(self.literal(a))?;
+        if a + 1 < b && matches!(self.op(a + 1), "=" | "||=" | "??=" | ":=" | ":" | "=>") {
+            Some((key.to_string(), self.trim((a + 2, b))))
+        } else {
+            None
+        }
+    }
+
+    /// The arguments of the call named at `i`, if it is one.
+    fn arguments(&self, i: usize) -> Option<Vec<Part>> {
+        if self.op(i + 1) == "(" {
+            return Some(self.commas(i + 2, self.other[i + 1]));
+        }
+        // `entry.extract path`
+        let starts = matches!(
+            self.t.get(i + 1),
+            Some(Piece::Text(..) | Piece::Name(_) | Piece::Home)
+        );
+        if i == 0 || !self.dot(i - 1) || !starts {
+            return None;
+        }
+        let mut end = i + 1;
+        while end < self.t.len().min(i + 1 + MOST_ITEMS) {
+            let word = matches!(self.name(end), Some("if" | "unless" | "or" | "and" | "do"));
+            let sign = matches!(self.op(end), ";" | ")" | "]" | "}" | "{");
+            if word || sign || self.line_end(end) {
+                break;
+            }
+            end = self.next(end);
+        }
+        let list = self.commas(i + 1, end.min(self.t.len()));
+        (!list.is_empty()).then_some(list)
+    }
+
+    /// The values of an expression with its choices (`a if c else b`,
+    /// `c ? a : b`, `a or b`).
+    fn value(&mut self, part: Part, depth: u8) -> Maybe {
+        let (a, b) = self.trim(part);
+        if a >= b {
+            return Maybe::default();
+        }
+        if depth == 0 {
+            return Maybe::lost();
+        }
+        if let Some(n) = self.name(a).filter(|_| b == a + 1) {
+            let number = n.starts_with(|c: char| c.is_ascii_digit());
+            if number || ["none", "null", "nil", "undefined", "true", "false"].contains(&n) {
+                return Maybe::default();
+            }
+        }
+        let mut out = Maybe::default();
+        let mut start = a;
+        let mut in_condition = false;
+        let mut i = a;
+        while i < b {
+            let word = self.name(i).unwrap_or(self.op(i)).to_string();
+            if matches!(
+                word.as_str(),
+                "if" | "unless" | "else" | "or" | "||" | "??" | "?" | ":"
+            ) {
+                // What ends at `else` and `?` is a condition.
+                let is_value = word != "else" && word != "?" && !in_condition;
+                if is_value && start < i {
+                    let v = self.glued((start, i), depth - 1);
+                    out.merge(v);
+                }
+                in_condition = word == "if" || word == "unless";
+                start = i + 1;
+            }
+            i = self.next(i);
+        }
+        if start < b && !in_condition {
+            let v = self.glued((start, b), depth - 1);
+            out.merge(v);
+        }
+        out
+    }
+
+    /// `a + b`, `a . b`, `a / b`
+    fn glued(&mut self, (a, b): Part, depth: u8) -> Maybe {
+        let (mut v, mut i) = self.operand(a, b, depth);
+        while i < b {
+            let op = self.op(i).to_string();
+            if op == "+" || op == "/" || self.dot(i) {
+                let (next, behind) = self.operand(i + 1, b, depth);
+                v = if op == "/" {
+                    v.slash(&next)
+                } else {
+                    v.concat(&next)
+                };
+                i = behind;
+            } else if op == "%" {
+                return v;
+            } else if self.line_end(i) {
+                i += 1;
+            } else {
+                v.lost = true;
+                return v;
+            }
+        }
+        v
+    }
+
+    /// One operand with the members read and called on it, and the token
+    /// behind it.
+    fn operand(&mut self, mut i: usize, b: usize, depth: u8) -> (Maybe, usize) {
+        while i < b
+            && (self.line_end(i) || (i + 1 < b && matches!(self.name(i), Some("new" | "await"))))
+        {
+            i += 1;
+        }
+        if i >= b {
+            return (Maybe::lost(), i);
+        }
+        let mut v;
+        match self.t[i].clone() {
+            Piece::Text(..) => {
+                v = self.filled(i, depth);
+                i += 1;
+                // Literals side by side are one.
+                while i < b && self.literal(i).is_some() {
+                    let next = self.filled(i, depth);
+                    v = v.concat(&next);
+                    i += 1;
+                }
+            }
+            Piece::Home => {
+                v = Maybe::one("~");
+                i += 1;
+            }
+            Piece::Op(o) if o == "(" || o == "[" || o == "{" => {
+                let items = self.commas(i + 1, self.other[i]);
+                v = Maybe {
+                    all: Vec::new(),
+                    lost: items.len() == MOST_ITEMS,
+                };
+                for item in items {
+                    let item = self.key_value(item).map_or(item, |(_, value)| value);
+                    let one = self.value(item, depth.saturating_sub(1));
+                    v.merge(one);
+                }
+                i = self.next(i);
+            }
+            Piece::Name(_) => {
+                let mut last = i;
+                while self.member_at(last + 1).is_some() {
+                    last += 2;
+                }
+                if self.op(last + 1) == "(" {
+                    v = self.called(i, last, depth);
+                    i = self.next(last + 1);
+                } else {
+                    v = self.dotted(i, last, depth);
+                    i = last + 1;
+                }
+                if i < b && self.op(i) == "{" {
+                    i = self.next(i);
+                }
+            }
+            _ => {
+                v = Maybe::lost();
+                i += 1;
+            }
+        }
+        while i < b {
+            if let Some(m) = self.member_at(i).map(str::to_string) {
+                if self.op(i + 2) == "(" {
+                    let args = self.arguments(i + 1).unwrap_or_default();
+                    v = self.method(&m, v, &args, depth);
+                    i = self.next(i + 2);
+                } else {
+                    v = member(&m, v);
+                    i += 2;
+                }
+            } else if self.op(i) == "[" {
+                i = self.next(i);
+            } else if self.op(i) == "(" {
+                v = Maybe::lost();
+                i = self.next(i);
+            } else {
+                break;
+            }
+        }
+        (v, i)
+    }
+
+    /// The literal at `i` with its holes filled in.
+    fn filled(&mut self, i: usize, depth: u8) -> Maybe {
+        let Some(Piece::Text(s, dollar)) = self.t.get(i).cloned() else {
+            return Maybe::lost();
+        };
+        if s.len() > 512 || s.contains('\n') {
+            return Maybe::one(&UNKNOWN.to_string());
+        }
+        let mut out = Maybe::one("");
+        let mut plain = String::new();
+        let mut rest = s.as_str();
+        while let Some(c) = rest.chars().next() {
+            // The text in a hole, and the length of the hole.
+            let mut hole: Option<(&str, usize)> = None;
+            if c == '{' {
+                hole = rest.find('}').map(|n| (&rest[1..n], n + 1));
+            } else if rest.starts_with("${") || rest.starts_with("#{") {
+                hole = rest.find('}').map(|n| (&rest[2..n], n + 1));
+            } else if c == '$' && dollar {
+                let ident = |c: char| c.is_alphanumeric() || c == '_';
+                let n = rest[1..].find(|c| !ident(c)).map_or(rest.len(), |n| n + 1);
+                let name = &rest[1..n];
+                let begins = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+                if begins && name != "home" && name != "userprofile" {
+                    hole = Some((name, n));
+                }
+            } else if ["%s", "%d", "%r"].iter().any(|h| rest.starts_with(h)) {
+                hole = Some(("", 2));
+            } else if rest.starts_with("%(") {
+                hole = rest.find(")s").map(|n| ("", n + 2));
+            }
+            if let Some((name, n)) = hole {
+                let name = no_sigil(name.trim());
+                let simple = |c: char| c.is_alphanumeric() || "_.@$".contains(c);
+                let v = if name == HOME {
+                    Maybe::one("~")
+                } else if depth > 0 && !name.is_empty() && name.chars().all(simple) {
+                    self.named(name, depth - 1)
+                } else {
+                    Maybe::lost()
+                };
+                out = out.concat(&Maybe::one(&plain)).concat(&v);
+                plain.clear();
+                rest = &rest[n..];
+                continue;
+            }
+            let escaped = rest[c.len_utf8()..]
+                .chars()
+                .next()
+                .filter(|e| c == '\\' && "'\"`\\/$".contains(*e));
+            plain.push(escaped.unwrap_or(c));
+            rest = &rest[c.len_utf8() + escaped.map_or(0, char::len_utf8)..];
+        }
+        out.concat(&Maybe::one(&plain))
+    }
+
+    /// What the code gives the name `key`.
+    fn named(&mut self, key: &str, depth: u8) -> Maybe {
+        if from_outside(key) {
+            return Maybe::one(&UNKNOWN.to_string());
+        }
+        if let Some(v) = self.known.get(key) {
+            return v.clone().unwrap_or_else(Maybe::lost);
+        }
+        let given = self.given.get(key).cloned().unwrap_or_default();
+        let of = self.parameter_of.get(key).cloned().unwrap_or_default();
+        if given.is_empty() && of.is_empty() {
+            return Maybe::lost();
+        }
+        self.known.insert(key.to_string(), None);
+        let mut v = Maybe {
+            all: Vec::new(),
+            lost: given.len() > MOST_ITEMS || of.len() > MOST_ITEMS,
+        };
+        for (how, part) in given.into_iter().take(MOST_ITEMS) {
+            let one = if part.0 == part.1 {
+                Maybe::lost()
+            } else {
+                self.value(part, depth)
+            };
+            let one = match how {
+                Given::Set => one,
+                Given::Appended => v.concat(&one),
+                Given::Joined => v.slash(&one),
+            };
+            v.merge(one);
+        }
+        for (f, at) in of.into_iter().take(MOST_ITEMS) {
+            let calls = self.calls_of.get(&f).cloned().unwrap_or_default();
+            if calls.is_empty() || calls.len() > MOST_ITEMS {
+                v.lost = true;
+            }
+            for c in calls.into_iter().take(MOST_ITEMS) {
+                let args = self.arguments(c).unwrap_or_default();
+                if let Some(a) = args.get(at) {
+                    if self.key_value(*a).is_none() {
+                        let one = self.value(*a, depth);
+                        v.merge(one);
+                    }
+                }
+            }
+        }
+        self.known.insert(key.to_string(), Some(v.clone()));
+        v
+    }
+
+    /// `a`, `self.a` or `a.parent`, from the token `from` to `to`.
+    fn dotted(&mut self, from: usize, to: usize, depth: u8) -> Maybe {
+        let depth = depth.saturating_sub(1);
+        let whole = self.dotted_text(from, to);
+        if from == to || from_outside(&whole) || self.given.contains_key(&whole) {
+            return self.named(&whole, depth);
+        }
+        let first = self.dotted_text(from, from);
+        let mut v = self.named(&first, depth);
+        let mut k = from + 2;
+        while k <= to {
+            v = member(&self.dotted_text(k, k), v);
+            k += 2;
+        }
+        v
+    }
+
+    fn joined(&mut self, first: Option<Maybe>, args: &[Part], depth: u8) -> Maybe {
+        let mut v = first;
+        for a in args {
+            let next = self.value(*a, depth.saturating_sub(1));
+            v = Some(match v {
+                Some(v) => v.slash(&next),
+                None => next,
+            });
+        }
+        v.unwrap_or_else(|| Maybe::one("."))
+    }
+
+    /// The value of the call `a.b.name(...)`, its names from `from` to `to`.
+    fn called(&mut self, from: usize, to: usize, depth: u8) -> Maybe {
+        let name = self.name(to).unwrap_or("").to_string();
+        let args = self.arguments(to).unwrap_or_default();
+        let on = (to > from).then(|| self.dotted_text(to - 2, to - 2));
+        let on = on.as_deref();
+        let down = depth.saturating_sub(1);
+        let path_module = match on {
+            None => true,
+            Some(m) => [
+                "path",
+                "posixpath",
+                "ntpath",
+                "osp",
+                "file",
+                "posix",
+                "win32",
+                "fs",
+            ]
+            .contains(&m),
+        };
+        match name.as_str() {
+            "join" | "resolve" | "normalize" | "realpathsync" if path_module => {
+                return self.joined(None, &args, depth);
+            }
+            "path" | "purepath" | "posixpath" | "pureposixpath" | "windowspath"
+            | "purewindowspath" | "pathname" | "combine" => {
+                return self.joined(None, &args, depth);
+            }
+            "new" if on == Some("pathname") => return self.joined(None, &args, depth),
+            // Ruby: `File.expand_path(NAME, DIR)`.
+            "expand_path" | "absolute_path" if on == Some("file") => {
+                let turned: Vec<Part> = args.into_iter().rev().collect();
+                return self.joined(None, &turned, depth);
+            }
+            "str" | "abspath" | "realpath" | "normpath" | "expanduser" | "expandvars"
+            | "fspath" | "string" | "list" | "sorted" | "set" | "tuple" | "reversed"
+            | "enumerate" | "zip"
+                if !args.is_empty() =>
+            {
+                let mut v = Maybe::default();
+                for a in args {
+                    let one = self.value(a, down);
+                    v.merge(one);
+                }
+                return v;
+            }
+            "dirname" if !args.is_empty() => return self.value(args[0], down).dirname(),
+            "mkdtemp" | "temporarydirectory" | "mkdtempsync" | "mktmpdir" | "tempdir"
+            | "tmpdir" | "gettempdir" | "sys_get_temp_dir" => {
+                let mut dir = args.iter().find_map(|a| {
+                    let (k, v) = self.key_value(*a)?;
+                    (k == "dir").then_some(v)
+                });
+                if dir.is_none() && name == "mkdtempsync" {
+                    dir = args.first().copied();
+                }
+                let mut at = dir.map(|d| self.value(d, down)).unwrap_or_default();
+                if at.all.is_empty() {
+                    at = Maybe::one("/tmp");
+                }
+                return at.slash(&Maybe::one(&UNKNOWN.to_string()));
+            }
+            "getcwd" | "cwd" | "pwd" => return Maybe::one("."),
+            "input" | "gets" | "prompt" | "readline" => {
+                return Maybe::one(&UNKNOWN.to_string());
+            }
+            "getenv" | "get" | "fetch" => {
+                let environment = name == "getenv"
+                    || (to > from && from_outside(&self.dotted_text(from, to - 2)));
+                if environment {
+                    let mut v = Maybe::one(&UNKNOWN.to_string());
+                    if let Some(default) = args.get(1) {
+                        let default = self.value(*default, down);
+                        v.merge(default);
+                    }
+                    return v;
+                }
+            }
+            _ => {}
+        }
+        if from == to {
+            return Maybe::lost();
+        }
+        let v = self.dotted(from, to - 2, depth);
+        self.method(&name, v, &args, depth)
+    }
+
+    /// The value of `v.name(args)`.
+    fn method(&mut self, name: &str, v: Maybe, args: &[Part], depth: u8) -> Maybe {
+        const SAME: &[&str] = &[
+            "expanduser",
+            "resolve",
+            "absolute",
+            "as_posix",
+            "tostring",
+            "strip",
+            "trim",
+            "rstrip",
+            "format",
+            "items",
+            "values",
+            "entries",
+            "copy",
+            "get",
+            "fetch",
+            "to_s",
+            "to_path",
+            "cleanpath",
+            "realpath",
+            "expand_path",
+        ];
+        const CHANGED: &[&str] = &[
+            "replace",
+            "sub",
+            "gsub",
+            "lstrip",
+            "with_name",
+            "with_suffix",
+            "split",
+            "removesuffix",
+            "removeprefix",
+        ];
+        if name == "joinpath" {
+            self.joined(Some(v), args, depth)
+        } else if SAME.contains(&name) {
+            v
+        } else if CHANGED.contains(&name) {
+            Maybe { lost: true, ..v }
+        } else {
+            Maybe::lost()
+        }
+    }
+
+    /// The value of the argument (or option) with one of these keys.
+    fn option(&mut self, args: &[Part], keys: &[&str]) -> Option<Maybe> {
+        for a in args {
+            let options = self.op(a.0) == "{";
+            let items = if options {
+                self.commas(a.0 + 1, self.other[a.0])
+            } else {
+                vec![*a]
+            };
+            for item in items {
+                if let Some((k, value)) = self.key_value(item) {
+                    if keys.contains(&k.as_str()) {
+                        return Some(self.value(value, MOST_DEPTH));
+                    }
+                } else if options && item.1 == item.0 + 1 {
+                    // `{ dir }`
+                    if self.name(item.0).is_some_and(|n| keys.contains(&n)) {
+                        return Some(self.value(item, MOST_DEPTH));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn at(&mut self, p: Option<Part>) -> Option<Maybe> {
+        p.map(|p| self.value(p, MOST_DEPTH))
+    }
+
+    /// Where the call `f` (named at token `i`) extracts to; `None`: it is
+    /// no extraction of an archive.
+    fn extraction(&mut self, f: &str, i: usize, args: &[Part]) -> Option<Extraction> {
+        const ANY_DIR: &[&str] = &[
+            "path",
+            "cwd",
+            "c",
+            "dir",
+            "directory",
+            "dest",
+            "to",
+            "output",
+            "destination_directory",
+        ];
+        let archive = self.mentions(&[
+            "zipfile",
+            "tarfile",
+            "py7zr",
+            "rarfile",
+            "pyunpack",
+            "libarchive",
+            "'tar'",
+            "\"tar\"",
+            "tar-fs",
+            "adm-zip",
+            "extract-zip",
+            "unzipper",
+            "node-stream-zip",
+            "'unzip'",
+            "\"unzip\"",
+            "'zip'",
+            "\"zip\"",
+            "zip::",
+            "gem::package",
+            "minitar",
+            "archive::",
+            "archive_tar",
+            "pclzip",
+            "ziparchive",
+            "phardata",
+        ]);
+        let tar = self.mentions(&["'tar'", "\"tar\""]);
+        let on = match i {
+            0 | 1 => None,
+            _ if self.op(i - 1).is_empty() || !self.dot(i - 1) => None,
+            _ => self.name(i - 2).map(|n| no_sigil(n).to_string()),
+        };
+        let on = on.as_deref();
+        if on == Some("str") {
+            return None;
+        }
+        let options = args.iter().any(|a| self.op(a.0) == "{");
+        let mut plain = Vec::new();
+        for a in args {
+            if self.op(a.0) != "{" && self.key_value(*a).is_none() {
+                plain.push(*a);
+            }
+        }
+        let first = plain.first().copied();
+        let second = plain.get(1).copied();
+        let third = plain.get(2).copied();
+        let dir = |into| Extraction {
+            into,
+            member: None,
+            file: None,
+        };
+        match f {
+            "extractall" => {
+                let named = self.option(args, &["path", "directory"]);
+                Some(dir(named.or_else(|| self.at(first))))
+            }
+            "unpack_archive" | "unpack_zipfile" | "unpack_tarfile" | "unpack_7zarchive" => {
+                let named = self.option(args, &["extract_dir", "path"]);
+                Some(dir(named.or_else(|| self.at(second))))
+            }
+            "extract_archive" | "download_and_extract_archive" => {
+                let keys = ["outdir", "to_path", "extract_root", "download_root"];
+                if let Some(named) = self.option(args, &keys) {
+                    return Some(dir(Some(named)));
+                }
+                let mut into = self.at(second);
+                if let (Some(into), Some(p)) = (&mut into, third) {
+                    let more = self.value(p, MOST_DEPTH);
+                    into.merge(more);
+                }
+                Some(dir(into))
+            }
+            "extractallto" | "extractalltoasync" => self.at(first).map(|d| dir(Some(d))),
+            "extractto" => self.at(first).map(|d| Extraction {
+                member: self.at(second),
+                ..dir(Some(d))
+            }),
+            "extractentryto" => {
+                let member = self.at(first);
+                self.at(second).map(|d| Extraction {
+                    member,
+                    ..dir(Some(d))
+                })
+            }
+            "extracttree" => Some(dir(self.at(second))),
+            "extractmember" | "extractmemberwithoutpaths" if archive => {
+                Some(if let Some(p) = self.at(second) {
+                    Extraction {
+                        file: Some(p.clone()),
+                        ..dir(Some(p))
+                    }
+                } else {
+                    Extraction {
+                        member: self.at(first),
+                        ..dir(None)
+                    }
+                })
+            }
+            "extract_files" if archive => self.at(first).map(|d| dir(Some(d))),
+            "extract_file" | "extract_memory" | "extract_fd" if self.mentions(&["libarchive"]) => {
+                Some(dir(None))
+            }
+            "extract_file" if archive => Some(Extraction {
+                member: self.at(first),
+                file: self.at(second),
+                into: None,
+            }),
+            "unpack" if on == Some("minitar") => self.at(second).map(|d| dir(Some(d))),
+            "decompress" if self.mentions(&["'decompress'", "\"decompress\""]) => {
+                self.at(second).map(|d| dir(Some(d)))
+            }
+            "x" if options && (on == Some("tar") || tar) => Some(dir(self.option(args, ANY_DIR))),
+            "extract" if archive => {
+                let named = self.option(args, ANY_DIR);
+                let second = self.at(second);
+                if options || named.is_some() || second.is_some() {
+                    let member = match first {
+                        Some(p) if !options => Some(self.value(p, MOST_DEPTH)),
+                        _ => None,
+                    };
+                    return Some(Extraction {
+                        file: second.clone(),
+                        member,
+                        into: named.or(second),
+                    });
+                }
+                let mut only = self.at(first);
+                if self.mentions(&["py7zr", "tar-fs", "archive_tar"]) {
+                    return Some(dir(only));
+                }
+                // The member, or the file it becomes (Ruby).
+                if !self.mentions(&["zip::", "'zip'", "\"zip\""]) {
+                    if let Some(v) = &mut only {
+                        v.lost = false;
+                    }
+                }
+                Some(Extraction {
+                    file: only.clone(),
+                    member: only,
+                    into: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Judges the extraction calls.
+    fn judge(&mut self, env: &Env, fx: &mut Effects) {
+        // (call, token, arguments); (token, directory changed to).
+        let mut calls: Vec<(String, usize, Vec<Part>)> = Vec::new();
+        let mut changes: Vec<(usize, Part)> = Vec::new();
+        for i in 0..self.t.len() {
+            if let Some(f) = self.literal(i).and_then(extraction_name) {
+                // `require('extract-zip')(...)`, `getattr(z, 'extractall')(...)`
+                if matches!(self.op(i + 1), ")" | "]") && self.op(i + 2) == "(" {
+                    calls.push((f, i, self.commas(i + 3, self.other[i + 2])));
+                }
+            }
+            let Some(n) = self.name(i).filter(|_| !self.definition(i)) else {
+                continue;
+            };
+            if n == "chdir" {
+                if let Some(to) = self.arguments(i).unwrap_or_default().first() {
+                    changes.push((i, *to));
+                }
+                continue;
+            }
+            let f = extraction_name(n).or_else(|| self.other_names.get(n).cloned());
+            if let (Some(f), Some(args)) = (f, self.arguments(i)) {
+                calls.push((f, i, args));
+            }
+        }
+        if calls.is_empty() {
+            return;
+        }
+        // The directories the code works in: each change from the one before.
+        let mut dirs = Maybe::default();
+        let mut now: Vec<String> = env.cwd.iter().cloned().collect();
+        for (_, part) in changes.iter().take(MOST_ITEMS) {
+            let to = self.value(*part, MOST_DEPTH);
+            dirs.lost |= to.lost;
+            let mut next = Maybe::default();
+            for d in to.all {
+                if is_relative(&d) && !now.is_empty() {
+                    for n in &now {
+                        next.push(format!("{n}/{d}"));
+                    }
+                } else {
+                    next.push(d);
+                }
+            }
+            next.all.retain(|d| d.len() <= MAX_EXPANDED);
+            now = next.all.clone();
+            dirs.merge(next);
+        }
+        dirs.lost |= changes.len() > MOST_ITEMS;
+        let in_dir = |cwd: Option<String>| Env {
+            vars: Vec::new(),
+            cwd,
+        };
+        let here = in_dir(env.cwd.clone());
+        let mut after: Vec<Env> = dirs.all.iter().cloned().map(|d| in_dir(Some(d))).collect();
+        if after.is_empty() {
+            after.push(here.clone());
+        }
+        let mut done: Vec<(String, bool, bool)> = Vec::new();
+        let mut landed = 0;
+        let mut lost = false;
+        for (f, i, args) in calls {
+            let Some(x) = self.extraction(&f, i, &args) else {
+                continue;
+            };
+            let before_changes = changes.first().is_some_and(|c| i < c.0);
+            let mut envs = after.clone();
+            if before_changes {
+                envs.insert(0, here.clone());
+            }
+            // (path, of a directory that receives unknown files)
+            let mut paths: Vec<(String, bool)> = Vec::new();
+            if let Some(file) = x.file {
+                lost |= file.lost;
+                let named = file.all.into_iter().filter(|p| !p.is_empty());
+                paths.extend(named.map(|p| (p, false)));
+            }
+            let mut into = x.into.unwrap_or_default();
+            lost |= into.lost;
+            if into.all.is_empty() {
+                into.all.push(".".to_string());
+            }
+            let members = x.member.filter(|m| {
+                !m.lost && !m.all.is_empty() && !m.all.iter().any(|s| s.contains(UNKNOWN))
+            });
+            for d in into.all {
+                lost |= dirs.lost && is_relative(&d);
+                let Some(m) = &members else {
+                    paths.push((d, true));
+                    continue;
+                };
+                for m in &m.all {
+                    let d = d.trim_end_matches(['/', '\\']);
+                    let m = m.trim_start_matches(['/', '\\']);
+                    paths.push((format!("{d}/{m}"), false));
+                }
+            }
+            for (p, unknown) in paths {
+                let this = (p.clone(), unknown, before_changes);
+                if landed > MAX_TARGETS || done.contains(&this) {
+                    continue;
+                }
+                done.push(this);
+                let each = if is_relative(&p) { envs.len() } else { 1 };
+                landed += each;
+                for e in envs.iter().take(each) {
+                    if unknown {
+                        unknown_into(fx, e, &p);
+                    } else {
+                        push_expanded(fx, e, &p);
+                    }
+                }
+            }
+        }
+        if landed > MAX_TARGETS {
+            fx.unscanned(format!("more than {MAX_TARGETS} extraction targets"));
+        }
+        if lost {
+            self.judge_literals(&here, fx);
+        }
+    }
+
+    /// An extraction into a directory that was not followed: it may be any
+    /// protected directory the code writes out.
+    fn judge_literals(&mut self, env: &Env, fx: &mut Effects) {
+        const ONLY_LOOK: &[&str] = &[
+            "exists",
+            "isdir",
+            "isfile",
+            "is_dir",
+            "is_file",
+            "listdir",
+            "scandir",
+            "glob",
+            "walk",
+            "existssync",
+            "statsync",
+            "readdirsync",
+            "readfilesync",
+            "print",
+            "puts",
+            "echo",
+            "log",
+            "info",
+            "debug",
+            "warn",
+            "warning",
+            "error",
+            "run",
+            "call",
+            "check_call",
+            "check_output",
+            "popen",
+            "system",
+            "execsync",
+            "spawnsync",
+            "startswith",
+            "endswith",
+            "ignore_patterns",
+        ];
+        const IGNORED: &[&str] = &[
+            ".git",
+            "node_modules",
+            "__pycache__",
+            ".svn",
+            ".hg",
+            ".venv",
+        ];
+        let patterns: Vec<PathPattern> = [
+            AGENT_HOOKS,
+            INSTRUCTION,
+            AGENT_SETTINGS_ROUTINE,
+            AGENT_SETTINGS,
+            REPO_HOOK,
+            REPO_CI,
+            SHELL_PERSISTENCE,
+            PACKAGE_EXEC,
+        ]
+        .iter()
+        .flat_map(|l| l.iter().map(|p| PathPattern::new(p)))
+        .collect();
+        let mut literals: Vec<String> = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut counted = 0;
+        let mut left_out: Vec<bool> = Vec::new();
+        for i in 0..self.t.len() {
+            if self.opens(i) {
+                let call = i.checked_sub(1).and_then(|b| self.name(b)).unwrap_or("");
+                let looks = self.op(i) == "(" && ONLY_LOOK.contains(&call);
+                let ignores = self
+                    .commas(i + 1, self.other[i])
+                    .iter()
+                    .any(|p| self.literal(p.0).is_some_and(|l| IGNORED.contains(&l)));
+                left_out.push(looks || ignores);
+            } else if matches!(self.op(i), ")" | "]" | "}") {
+                left_out.pop();
+            }
+            let Some(l) = self.literal(i).map(str::to_string) else {
+                continue;
+            };
+            let compared = self.name(i + 1) == Some("in")
+                || self.compares(i + 1)
+                || (i > 0 && self.compares(i - 1));
+            let path = l.starts_with('.') || l.contains('/') || l.contains('\\');
+            if !path
+                || l.len() > 256
+                || compared
+                || left_out.last() == Some(&true)
+                || literals.contains(&l)
+            {
+                continue;
+            }
+            literals.push(l);
+            if literals.len() > MAX_TARGETS {
+                fx.unscanned(format!("more than {MAX_TARGETS} paths in extraction code"));
+                return;
+            }
+            for text in self.filled(i, MOST_DEPTH).all {
+                let Some(mut p) = normalize_path(&text) else {
+                    continue;
+                };
+                let unknown = |s: &String| s.chars().all(|c| c == UNKNOWN);
+                while p.segs.last().is_some_and(unknown) {
+                    p.segs.pop();
+                }
+                let written: Vec<String> =
+                    p.segs.iter().skip_while(|s| unknown(s)).cloned().collect();
+                let Some(last) = written.last() else {
+                    continue;
+                };
+                // `.git` and `~` say nothing; files and patterns are no
+                // directories.
+                if written.len() == 1 && (last == ".git" || last == "~") {
+                    continue;
+                }
+                let extension = last.rsplit_once('.').is_some_and(|(name, ext)| {
+                    let letters = ext.chars().all(|c| c.is_ascii_alphabetic());
+                    !name.is_empty() && letters && ext.len() >= 2 && ext.len() <= 5
+                });
+                let a_file = patterns
+                    .iter()
+                    .any(|x| x.segs.last().is_some_and(|l| l != "**") && x.matches(&written));
+                let pattern = written
+                    .iter()
+                    .any(|s| s.contains(UNKNOWN) || s.contains(|c| "*?[](){}|<>^$".contains(c)));
+                if extension || a_file || pattern {
+                    continue;
+                }
+                p.segs.push(UNKNOWN.to_string());
+                if paths.contains(&p.raw()) {
+                    continue;
+                }
+                paths.push(p.raw());
+                // Only the paths with a segment of a pattern are counted.
+                counted += usize::from(written.iter().any(|s| {
+                    let mut segs = patterns.iter().flat_map(|x| &x.segs);
+                    s.contains('~') || segs.any(|x| x != "*" && x != "**" && seg_match(x, s))
+                }));
+                if counted > MOST_PATHS {
+                    fx.unscanned(format!(
+                        "more than {MOST_PATHS} protected names in extraction code"
+                    ));
+                    return;
+                }
+                let t = p.gsegs();
+                if patterns.iter().any(|x| path_could_match(&x.gsegs, &t)) {
+                    push_expanded(fx, env, &p.raw());
+                }
+            }
+        }
+    }
+}
+
+/// The literal at the start of `s`: its text and its length with the
+/// quotes; `None` when it does not end.
+fn literal_at(s: &str) -> Option<(&str, usize)> {
+    for q in ["'''", "\"\"\""] {
+        if let Some(n) = s.strip_prefix(q).and_then(|r| r.find(q)) {
+            return Some((&s[3..3 + n], n + 6));
+        }
+    }
+    let q = s.chars().next()?;
+    let mut chars = s.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            c if c == q => return Some((&s[1..i], i + 1)),
+            '\n' if q != '`' => return None,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The value of `v.name`.
+fn member(name: &str, v: Maybe) -> Maybe {
+    let temporary = v.all.iter().all(|s| s.starts_with("/tmp/"));
+    let unknown = v.all == [UNKNOWN.to_string()];
+    match name {
+        "parent" => v.dirname(),
+        "each" | "foreach" | "items" | "values" | "to_s" | "freeze" => v,
+        "name" | "path" if !v.lost && temporary => v,
+        _ if !v.lost && unknown => v,
+        _ => Maybe::lost(),
+    }
+}
+
+/// `python -m zipfile` / `python -m tarfile`: `-e ARCHIVE [DIR]` extracts,
+/// `-c ARCHIVE FILE...` writes the archive.
+fn python_module(rest: &[String], env: &Env, fx: &mut Effects) {
+    let mut i = 0;
+    let mut module = String::new();
+    while module.is_empty() {
+        let Some(w) = rest.get(i) else { return };
+        i += 1;
+        if !w.starts_with('-') || w.starts_with("--") {
+            return;
+        }
+        let Some(at) = w.find(['m', 'c', 'W', 'X']) else {
+            continue;
+        };
+        let value = &w[at + 1..];
+        match &w[at..at + 1] {
+            "c" => return,
+            "m" if value.is_empty() => {
+                let Some(m) = rest.get(i) else { return };
+                module = m.clone();
+                i += 1;
+                if module.is_empty() {
+                    return;
+                }
+            }
+            "m" => module = value.to_string(),
+            // `-W ignore`, `-X dev`
+            _ if value.is_empty() => i += 1,
+            _ => {}
+        }
+    }
+    if module != "zipfile" && module != "tarfile" {
+        return;
+    }
+    let rest = rest.get(i..).unwrap_or(&[]);
+    for (i, w) in rest.iter().enumerate() {
+        let (name, glued) = match w.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (w.as_str(), None),
+        };
+        let is = |short: &str, long: &str| w == short || (name.len() > 2 && long.starts_with(name));
+        let mut values: Vec<String> = glued.into_iter().collect();
+        for v in &rest[i + 1..] {
+            if v.starts_with('-') && v != "-" {
+                break;
+            }
+            values.push(v.clone());
+        }
+        if is("-e", "--extract") {
+            let dir: Vec<String> = values.get(1).cloned().into_iter().collect();
+            extract_into(fx, env, &dir, &[], true);
+        } else if is("-c", "--create") && !values.is_empty() {
+            push_target(fx, env, &values[0]);
+        }
+    }
 }
 
 // ------------------------------------------------- staged scripts (6)
@@ -7313,6 +9008,7 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             }
         }
     }
+    interpreter_archives(content, env, fx);
 }
 
 /// Quoted literals of one line (`'..'`, `".."`, `` `..` ``).
@@ -7514,6 +9210,9 @@ fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(S
     };
     for cmd in std::mem::take(&mut scan.shell) {
         shell_writes(&cmd, 0, &mut fx);
+    }
+    for code in &scan.code {
+        interpreter_archives(code, &Env::default(), &mut fx);
     }
     for (text, unified) in &scan.texts {
         diff_paths(text, *unified, &mut fx.targets);
