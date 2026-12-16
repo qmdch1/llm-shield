@@ -23,6 +23,8 @@ const MAX_OPS: usize = 64;
 const MAX_STYLE_OPS: usize = 8;
 /// Fill styles read from each list of a theme (Office writes three).
 const MAX_STYLES: usize = 64;
+/// Stops read of one gradient (PowerPoint's editor allows ten).
+const MAX_STOPS: usize = 16;
 
 /// A DrawingML fill as far as the text-colour check needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,7 +35,9 @@ pub(super) enum Fill {
     Solid(Rgb),
     /// A computed colour: through transforms or another colour model.
     Derived(Rgb),
-    /// A gradient, picture or pattern, or a colour Shield does not resolve.
+    /// A gradient between similar colours: its darkest and lightest stop.
+    Range(Rgb, Rgb),
+    /// Any other gradient, a picture or pattern, or a colour Shield does not resolve.
     Unknown,
 }
 
@@ -53,6 +57,13 @@ impl Fill {
 /// different hue (red on dark blue) are told apart by the reader and do
 /// not count.
 pub(super) fn coloured_like(text: Fill, under: Fill) -> bool {
+    // All of a gradient has to be close to the other colour.
+    if let Fill::Range(a, b) = text {
+        return coloured_like(Fill::Derived(a), under) && coloured_like(Fill::Derived(b), under);
+    }
+    if let Fill::Range(a, b) = under {
+        return coloured_like(text, Fill::Derived(a)) && coloured_like(text, Fill::Derived(b));
+    }
     let (a, b, computed) = match (text, under) {
         (Fill::Solid(a), Fill::Solid(b)) => (a, b, false),
         (Fill::Solid(a) | Fill::Derived(a), Fill::Solid(b) | Fill::Derived(b)) => (a, b, true),
@@ -313,12 +324,14 @@ enum Base {
 }
 
 /// A colour as written: the base colour and its transforms, in document
-/// order. Opacity (`a:alpha`) is not part of it: a translucent colour
+/// order. Opacity (`a:alpha`) does not change it: a translucent colour
 /// counts as the colour.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ColorSpec {
     base: Base,
     ops: Vec<Op>,
+    /// The colour has an `a:alpha`.
+    alpha: bool,
 }
 
 /// The DrawingML colour elements.
@@ -359,18 +372,28 @@ impl ColorSpec {
         Self {
             base: base.unwrap_or(Base::Unknown),
             ops: Vec::new(),
+            alpha: false,
         }
     }
 
     /// A child element of the colour.
     fn child(&mut self, e: &Start<'_>) {
-        if e.ns != Ns::A || e.local == "alpha" {
+        if e.ns != Ns::A {
+            return;
+        }
+        if e.local == "alpha" {
+            self.alpha = true;
             return;
         }
         match Op::parse(e) {
             Some(op) if self.ops.len() < MAX_OPS => self.ops.push(op),
             _ => self.base = Base::Unknown,
         }
+    }
+
+    /// Estimated bytes held.
+    fn held(&self) -> usize {
+        128 + self.ops.len() * size_of::<Op>()
     }
 
     /// The colour with theme colours `scheme`; `ph` stands for the
@@ -382,7 +405,7 @@ impl ColorSpec {
             Base::Scheme(n) if n == "phClr" => match ph {
                 Fill::Solid(c) => (c, false),
                 Fill::Derived(c) => (c, true),
-                Fill::Clear | Fill::Unknown => return Fill::Unknown,
+                _ => return Fill::Unknown,
             },
             Base::Scheme(n) => match scheme.get(n) {
                 Some(c) => (*c, false),
@@ -409,7 +432,8 @@ impl ColorSpec {
 pub(super) enum FillSpec {
     Clear,
     Color(ColorSpec),
-    /// A gradient, picture, pattern or group fill.
+    Gradient(Vec<ColorSpec>),
+    /// A picture, pattern or group fill.
     Other,
 }
 
@@ -419,6 +443,7 @@ impl FillSpec {
         match self {
             FillSpec::Clear => Fill::Clear,
             FillSpec::Color(c) => c.resolve(scheme, ph),
+            FillSpec::Gradient(stops) => gradient(stops, scheme, ph),
             FillSpec::Other => Fill::Unknown,
         }
     }
@@ -427,6 +452,9 @@ impl FillSpec {
     fn bounded(self) -> Self {
         match self {
             FillSpec::Color(c) if c.ops.len() > MAX_STYLE_OPS => FillSpec::Other,
+            FillSpec::Gradient(s) if s.iter().any(|c| c.ops.len() > MAX_STYLE_OPS) => {
+                FillSpec::Other
+            }
             other => other,
         }
     }
@@ -434,10 +462,34 @@ impl FillSpec {
     /// Estimated bytes held.
     pub(super) fn held(&self) -> usize {
         match self {
-            FillSpec::Color(c) => 128 + c.ops.len() * size_of::<Op>(),
+            FillSpec::Color(c) => c.held(),
+            FillSpec::Gradient(s) => 64 + s.iter().map(ColorSpec::held).sum::<usize>(),
             _ => 64,
         }
     }
+}
+
+/// A gradient between colours a reader does not tell apart by hue, as the
+/// range of its stops. One translucent or unresolved stop leaves it
+/// unknown (what is below shows through a fading gradient).
+fn gradient(stops: &[ColorSpec], scheme: &Scheme, ph: Fill) -> Fill {
+    let mut range: Option<(Rgb, Rgb)> = None;
+    for s in stops {
+        let (Fill::Solid(c) | Fill::Derived(c)) = s.resolve(scheme, ph) else {
+            return Fill::Unknown;
+        };
+        if s.alpha {
+            return Fill::Unknown;
+        }
+        range = Some(match range {
+            None => (c, c),
+            Some((lo, hi)) if hues_differ(lo, c) || hues_differ(hi, c) => return Fill::Unknown,
+            Some((lo, hi)) if luminance(c) < luminance(lo) => (c, hi),
+            Some((lo, hi)) if luminance(c) > luminance(hi) => (lo, c),
+            Some(same) => same,
+        });
+    }
+    range.map_or(Fill::Unknown, |(lo, hi)| Fill::Range(lo, hi))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +497,7 @@ enum FillKind {
     Clear,
     /// `a:solidFill`, or a colour element where a reference takes one.
     Color,
+    Gradient,
     Other,
 }
 
@@ -457,7 +510,9 @@ pub(super) struct FillReader {
     depth: usize,
     /// The colour being read and the depth of its element.
     open: Option<(usize, ColorSpec)>,
-    color: Option<ColorSpec>,
+    /// The colours read: the last one of a solid fill, the stops of a
+    /// gradient (one more than the limit at most).
+    colors: Vec<ColorSpec>,
 }
 
 impl FillReader {
@@ -466,7 +521,8 @@ impl FillReader {
         let kind = match (e.ns, e.local) {
             (Ns::A, "noFill") => FillKind::Clear,
             (Ns::A, "solidFill") => FillKind::Color,
-            (Ns::A, "gradFill" | "blipFill" | "pattFill" | "grpFill") => FillKind::Other,
+            (Ns::A, "gradFill") => FillKind::Gradient,
+            (Ns::A, "blipFill" | "pattFill" | "grpFill") => FillKind::Other,
             _ if is_color(e) => FillKind::Color,
             _ => return None,
         };
@@ -474,7 +530,7 @@ impl FillReader {
             kind,
             depth: 0,
             open: None,
-            color: None,
+            colors: Vec::new(),
         };
         r.start(e);
         Some(r)
@@ -483,7 +539,7 @@ impl FillReader {
     /// An element start inside the fill.
     pub(super) fn start(&mut self, e: &Start<'_>) {
         self.depth += 1;
-        if self.kind != FillKind::Color {
+        if !matches!(self.kind, FillKind::Color | FillKind::Gradient) {
             return;
         }
         match &mut self.open {
@@ -500,17 +556,25 @@ impl FillReader {
     /// An element end. `true` when the fill itself ended.
     pub(super) fn end(&mut self) -> bool {
         if self.open.as_ref().is_some_and(|(d, _)| *d == self.depth) {
-            self.color = self.open.take().map(|(_, c)| c);
+            let read = self.open.take().map(|(_, c)| c);
+            if self.kind == FillKind::Color {
+                self.colors.clear();
+            }
+            if self.colors.len() <= MAX_STOPS {
+                self.colors.extend(read);
+            }
         }
         self.depth = self.depth.saturating_sub(1);
         self.depth == 0
     }
 
     /// The fill read (`None`: a solid fill that names no colour).
-    pub(super) fn finish(self) -> Option<FillSpec> {
+    pub(super) fn finish(mut self) -> Option<FillSpec> {
         match self.kind {
             FillKind::Clear => Some(FillSpec::Clear),
-            FillKind::Color => self.color.map(FillSpec::Color),
+            FillKind::Color => self.colors.pop().map(FillSpec::Color),
+            FillKind::Gradient if self.colors.len() > MAX_STOPS => Some(FillSpec::Other),
+            FillKind::Gradient => Some(FillSpec::Gradient(self.colors)),
             FillKind::Other => Some(FillSpec::Other),
         }
     }
@@ -668,6 +732,7 @@ mod tests {
         let spec = ColorSpec {
             base: Base::Rgb(hex_color(base).expect("hex")),
             ops: ops.iter().map(|&(kind, v)| Op { kind, v }).collect(),
+            alpha: false,
         };
         spec.resolve(&Scheme::new(), Fill::Unknown)
     }

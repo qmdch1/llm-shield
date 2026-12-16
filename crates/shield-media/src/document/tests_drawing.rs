@@ -552,3 +552,58 @@ fn pptx_large_table_is_bounded() {
     assert!(t0.elapsed() < std::time::Duration::from_secs(20));
     quiet(&r);
 }
+
+fn gradient(stops: &[&str]) -> String {
+    let gs: String = stops
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!(r#"<a:gs pos="{}">{c}</a:gs>"#, i * 50_000))
+        .collect();
+    format!(
+        r#"<a:gradFill rotWithShape="1"><a:gsLst>{gs}</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#
+    )
+}
+
+#[test]
+fn pptx_gradient_of_the_text_colour_is_a_plain_fill() {
+    let parts = theme(BG1);
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let off = r#"<a:schemeClr val="bg1"><a:lumMod val="95000"/></a:schemeClr>"#;
+    let near = gradient(&[white, off, white]);
+    let r = deck(&tree(&text_shape(&near, WHITE, "words")), &parts);
+    hidden(&r, "text coloured like its shape fill");
+    let bg = format!("<p:bg><p:bgPr>{near}</p:bgPr></p:bg>");
+    let r = deck(
+        &format!("{bg}{}", tree(&text_shape("", WHITE, "words"))),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+    let r = table_deck(&table("", "", &[vec![cell(WHITE, "words", &near)]]), "");
+    hidden(&r, "text coloured like its table cell");
+}
+
+#[test]
+fn pptx_other_gradients_and_pictures_are_not_flagged() {
+    let parts = theme(BG1);
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let black = r#"<a:srgbClr val="000000"/>"#;
+    let clear = r#"<a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr>"#;
+    let unknown = r#"<a:schemeClr val="nosuch"/>"#;
+    for fill in [
+        gradient(&[white, black]),
+        gradient(&[white, black, white]),
+        gradient(&[white, clear]),
+        gradient(&[white, unknown]),
+        gradient(&[]),
+        gradient(&[white; 400]),
+        "<a:blipFill/>".into(),
+        "<a:pattFill><a:fgClr><a:srgbClr val=\"FFFFFF\"/></a:fgClr></a:pattFill>".into(),
+    ] {
+        quiet(&deck(&tree(&text_shape(&fill, WHITE, "words")), &parts));
+        let dark = gradient(&[white, white]);
+        quiet(&deck(
+            &tree(&text_shape(&dark, &scheme("tx1", ""), "words")),
+            &parts,
+        ));
+    }
+}
