@@ -33,6 +33,7 @@ mod matcher;
 pub mod mention;
 pub mod neutralize;
 pub mod normalize;
+mod pace;
 pub mod rules;
 pub mod special_tokens;
 pub mod structure;

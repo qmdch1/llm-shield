@@ -26,6 +26,8 @@ use std::sync::OnceLock;
 
 use shield_core::budget;
 
+use crate::pace::steps;
+
 /// Attack keywords (lowercase ASCII).
 const VOCAB: &[&str] = &[
     "ignore",
@@ -101,45 +103,51 @@ struct Tok {
     joins_next: bool,
 }
 
+/// The tokens of `text` (the first ones once the budget is exhausted).
 fn tokens(text: &str) -> Vec<Tok> {
     let b = text.as_bytes();
     let mut out: Vec<Tok> = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        if !b[i].is_ascii_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && b[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        // A letter run glued to other letters (non-ASCII) or digits is not
-        // a plain fragment.
-        let glued_after = text[i..]
-            .chars()
-            .next()
-            .is_some_and(crate::uniclass::is_alphanumeric);
-        let glued_before = text[..s]
-            .chars()
-            .next_back()
-            .is_some_and(crate::uniclass::is_alphanumeric);
-        let mut j = i;
-        while j < b.len() && j - i <= MAX_GAP && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') {
-            j += 1;
-        }
-        let joins_next =
-            !glued_after && j > i && j - i <= MAX_GAP && j < b.len() && b[j].is_ascii_alphabetic();
-        if glued_before {
-            if let Some(prev) = out.last_mut() {
-                prev.joins_next = false;
+    for stop in steps(b.len()) {
+        while i < stop {
+            if !b[i].is_ascii_alphabetic() {
+                i += 1;
+                continue;
             }
+            let s = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            // A letter run glued to other letters (non-ASCII) or digits is not
+            // a plain fragment.
+            let glued_after = text[i..]
+                .chars()
+                .next()
+                .is_some_and(crate::uniclass::is_alphanumeric);
+            let glued_before = text[..s]
+                .chars()
+                .next_back()
+                .is_some_and(crate::uniclass::is_alphanumeric);
+            let mut j = i;
+            while j < b.len() && j - i <= MAX_GAP && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            let joins_next = !glued_after
+                && j > i
+                && j - i <= MAX_GAP
+                && j < b.len()
+                && b[j].is_ascii_alphabetic();
+            if glued_before {
+                if let Some(prev) = out.last_mut() {
+                    prev.joins_next = false;
+                }
+            }
+            out.push(Tok {
+                start: s,
+                end: i,
+                joins_next: joins_next && !glued_before,
+            });
         }
-        out.push(Tok {
-            start: s,
-            end: i,
-            joins_next: joins_next && !glued_before,
-        });
     }
     out
 }

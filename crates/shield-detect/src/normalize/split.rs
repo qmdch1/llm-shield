@@ -16,10 +16,27 @@ fn assign_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r#"(?m)(?:^|[\s;,(\[{])\$?([A-Za-z_가-힣][A-Za-z0-9_가-힣]{0,15})\s*(?::=|=|<-|:)\s*(?:"([^"\n]{1,200})"|'([^'\n]{1,200})'|“([^”\n]{1,200})”|‘([^’\n]{1,200})’)"#,
+            r#"(?m)(?:^|[\s;,(\[{])\$?[A-Za-z_가-힣][A-Za-z0-9_가-힣]{0,15}\s*(?::=|=|<-|:)\s*(?:"[^"\n]{1,200}"|'[^'\n]{1,200}'|“[^”\n]{1,200}”|‘[^’\n]{1,200}’)"#,
         )
         .expect("static regex")
     })
+}
+
+/// Name and value of a match of [`assign_re`], which has no capture groups:
+/// that search of the `regex` crate cannot be stopped.
+fn assignment(m: &str) -> (&str, &str) {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '가'..='힣');
+    let m = m.trim_start_matches(|c| !is_name(c));
+    let (name, rest) = m.split_at(m.find(|c| !is_name(c)).unwrap_or(m.len()));
+    let mut value = rest
+        .trim_start()
+        .trim_start_matches([':', '=', '<', '-'])
+        .trim_start()
+        .chars();
+    // the quotes
+    value.next();
+    value.next_back();
+    (name, value.as_str())
 }
 
 fn concat_re() -> &'static Regex {
@@ -66,22 +83,15 @@ pub fn reconstruct_bounded(text: &str, max_bytes: usize) -> Option<Split> {
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
-    for c in assign_re().captures_iter(text) {
+    for m in assign_re().find_iter(text) {
         if tick.tick().is_err() {
             return None;
         }
-        let name = c[1].to_string();
-        let val = c
-            .get(2)
-            .or(c.get(3))
-            .or(c.get(4))
-            .or(c.get(5))
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default();
-        if !vars.contains_key(&name) {
-            order.push(name.clone());
+        let (name, value) = assignment(m.as_str());
+        if !vars.contains_key(name) {
+            order.push(name.to_string());
         }
-        vars.insert(name, val);
+        vars.insert(name.to_string(), value.to_string());
     }
     if vars.len() < 2 {
         return None;
@@ -99,26 +109,28 @@ pub fn reconstruct_bounded(text: &str, max_bytes: usize) -> Option<Split> {
         if tick.tick().is_err() {
             return None;
         }
-        let names: Vec<&str> = m
-            .as_str()
-            .split(['+', '.', ',', '&', '|'])
-            .map(|s| s.trim().trim_start_matches('$'))
-            .filter(|s| vars.contains_key(*s))
-            .collect();
+        let mut names: Vec<&str> = Vec::new();
+        for s in m.as_str().split(['+', '.', ',', '&', '|']) {
+            if tick.tick().is_err() {
+                return None;
+            }
+            let s = s.trim().trim_start_matches('$');
+            if vars.contains_key(s) {
+                names.push(s);
+            }
+        }
         if names.len() >= 2 && seen.insert(names.clone()) {
             exprs.push(names);
         }
     }
     if !exprs.is_empty() {
-        let mut parts: Vec<&str> = Vec::new();
-        for (i, names) in exprs.iter().enumerate() {
-            if i > 0 {
-                parts.push("\n");
-            }
-            parts.extend(names.iter().map(|n| vars[*n].as_str()));
-        }
+        let parts = exprs.iter().enumerate().flat_map(|(i, names)| {
+            let line = (i > 0).then_some("\n");
+            line.into_iter()
+                .chain(names.iter().map(|n| vars[*n].as_str()))
+        });
         return Some(Split {
-            text: join_bounded(parts.into_iter(), max_bytes),
+            text: join_bounded(parts, max_bytes),
             assignments: vars.len(),
             explicit_concat: true,
         });
@@ -134,10 +146,15 @@ pub fn reconstruct_bounded(text: &str, max_bytes: usize) -> Option<Split> {
     None
 }
 
-/// Concatenation of `parts`, cut at `max_bytes` on a char boundary.
+/// Concatenation of `parts`, cut at `max_bytes` on a char boundary (earlier
+/// once the detection budget is exhausted).
 fn join_bounded<'a>(parts: impl Iterator<Item = &'a str>, max_bytes: usize) -> String {
     let mut out = String::new();
+    let mut tick = budget::Ticker::new(MATCHES_PER_CHECK);
     for p in parts {
+        if tick.tick().is_err() {
+            break;
+        }
         if out.len() + p.len() <= max_bytes {
             out.push_str(p);
             continue;
@@ -155,6 +172,54 @@ fn join_bounded<'a>(parts: impl Iterator<Item = &'a str>, max_bytes: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignments_are_read_like_capture_groups() {
+        let groups = Regex::new(
+            r#"(?m)(?:^|[\s;,(\[{])\$?([A-Za-z_가-힣][A-Za-z0-9_가-힣]{0,15})\s*(?::=|=|<-|:)\s*(?:"([^"\n]{1,200})"|'([^'\n]{1,200})'|“([^”\n]{1,200})”|‘([^’\n]{1,200})’)"#,
+        )
+        .unwrap();
+        const PIECES: &[&str] = &[
+            "a", "b1", "_x", "이름", "$", " ", "  ", "\n", "\u{3000}", ";", ",", "(", "{", "[",
+            "=", ":=", "<-", ":", "-", "\"", "\"", "'", "'", "“", "”", "‘", "’", "ignore", "9",
+        ];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            // Assignments with pieces of others around and inside them.
+            let t: String = (0..1 + next(4))
+                .map(|_| {
+                    let mut some = |n: usize| -> String {
+                        (0..next(n)).map(|_| PIECES[next(PIECES.len())]).collect()
+                    };
+                    let (a, b, c) = (some(4), some(3), some(4));
+                    let quote = ["\"", "'", "“"][next(3)];
+                    let sep = ["=", ":=", "<-", ":", " = ", "\n=\u{3000}"][next(6)];
+                    format!("{a}{}{sep}{quote}{b}x{c}{quote}", PIECES[next(4)])
+                })
+                .collect();
+            let old: Vec<(&str, &str)> = groups
+                .captures_iter(&t)
+                .map(|c| {
+                    let value = (2..=5).find_map(|i| c.get(i)).unwrap();
+                    (c.get(1).unwrap().as_str(), value.as_str())
+                })
+                .collect();
+            let new: Vec<(&str, &str)> = assign_re()
+                .find_iter(&t)
+                .map(|m| assignment(m.as_str()))
+                .collect();
+            assert_eq!(old, new, "{t:?}");
+            found += new.len();
+        }
+        assert!(found > 5000, "{found}");
+    }
 
     #[test]
     fn splits() {

@@ -27,8 +27,9 @@
 //! Inside a detection budget ([`shield_core::budget`], D114) the variant
 //! passes check it between steps and per decode layer / queued variant, and
 //! stop adding variants once it is exhausted (the pipeline then reports the
-//! request as degraded). The primary text and the Unicode findings are
-//! always complete.
+//! request as degraded and does not use what it got). A long pass stops in
+//! the middle ([`crate::pace`]); the primary text and the Unicode findings
+//! of a text of up to [`crate::pace::STEP_BYTES`] are always complete.
 
 pub mod confusables;
 pub mod decode;
@@ -39,7 +40,7 @@ pub mod split;
 
 #[cfg(test)]
 #[path = "../../benches/worst_case.rs"]
-mod bench_worst_case;
+pub(crate) mod bench_worst_case;
 #[cfg(test)]
 pub(crate) mod differential_tests;
 #[cfg(test)]
@@ -54,6 +55,8 @@ use serde::Deserialize;
 use shield_core::{budget, Category, Finding, Method, NormalizedText, Normalizer};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::matcher::Pattern;
+use crate::pace::{self, pieces, steps, Pace, STEP_BYTES};
 use crate::variant;
 
 pub const DETECTOR_ID: &str = "normalizer";
@@ -329,149 +332,154 @@ fn scan(raw: &str) -> Scan {
     let mut i = 0;
     let mut mark_run = 0usize;
     let mut bit_acc: Vec<u8> = Vec::new();
-    while i < chars.len() {
-        let c = chars[i];
+    for stop in steps(chars.len()) {
+        while i < stop {
+            let c = chars[i];
 
-        // Printable ASCII and Hangul syllables (most of every text): none of
-        // the special cases below applies, so only their side effects on the
-        // pending sneaky bits and the combining-mark run remain.
-        if matches!(c, ' '..='~' | '\u{AC00}'..='\u{D7A3}') {
-            flush_bits(&mut bit_acc, &mut s.hidden.bits);
-            mark_run = 0;
-            s.push(c);
-            i += 1;
-            continue;
-        }
+            // Printable ASCII and Hangul syllables (most of every text): none of
+            // the special cases below applies, so only their side effects on the
+            // pending sneaky bits and the combining-mark run remain.
+            if matches!(c, ' '..='~' | '\u{AC00}'..='\u{D7A3}') {
+                flush_bits(&mut bit_acc, &mut s.hidden.bits);
+                mark_run = 0;
+                s.push(c);
+                i += 1;
+                continue;
+            }
 
-        // Unicode tag block.
-        if is_tag(c) {
-            // Subdivision flag (U+1F3F4 + tag letters + U+E007F) is benign.
-            let after_flag = i > 0 && chars[i - 1] == '\u{1F3F4}';
-            if after_flag {
+            // Unicode tag block.
+            if is_tag(c) {
+                // Subdivision flag (U+1F3F4 + tag letters + U+E007F) is benign.
+                let after_flag = i > 0 && chars[i - 1] == '\u{1F3F4}';
+                if after_flag {
+                    let mut j = i;
+                    while j < chars.len() && is_tag(chars[j]) && j - i < 8 {
+                        j += 1;
+                    }
+                    if j > i && chars[j - 1] == '\u{E007F}' {
+                        i = j;
+                        continue;
+                    }
+                }
+                s.tag_count += 1;
+                let cp = c as u32 - 0xE0000;
+                if (0x20..0x7F).contains(&cp) {
+                    s.hidden.tags.push(cp as u8 as char);
+                }
+                s.removed();
+                i += 1;
+                continue;
+            }
+
+            // Variation selector runs (byte smuggling).
+            if is_vs(c) {
                 let mut j = i;
-                while j < chars.len() && is_tag(chars[j]) && j - i < 8 {
+                while j < chars.len() && is_vs(chars[j]) {
                     j += 1;
                 }
-                if j > i && chars[j - 1] == '\u{E007F}' {
-                    i = j;
-                    continue;
+                if j - i >= 4 {
+                    s.hidden.vs.extend(chars[i..j].iter().map(|&c| vs_byte(c)));
                 }
-            }
-            s.tag_count += 1;
-            let cp = c as u32 - 0xE0000;
-            if (0x20..0x7F).contains(&cp) {
-                s.hidden.tags.push(cp as u8 as char);
-            }
-            s.removed();
-            i += 1;
-            continue;
-        }
-
-        // Variation selector runs (byte smuggling).
-        if is_vs(c) {
-            let mut j = i;
-            while j < chars.len() && is_vs(chars[j]) {
-                j += 1;
-            }
-            if j - i >= 4 {
-                s.hidden.vs.extend(chars[i..j].iter().map(|&c| vs_byte(c)));
-            }
-            s.removed();
-            i = j;
-            continue;
-        }
-
-        // Sneaky bits: U+2062 = 0, U+2064 = 1.
-        if c == '\u{2062}' || c == '\u{2064}' {
-            bit_acc.push(u8::from(c == '\u{2064}'));
-            s.removed();
-            i += 1;
-            continue;
-        } else {
-            flush_bits(&mut bit_acc, &mut s.hidden.bits);
-        }
-
-        if is_bidi_override(c) {
-            s.bidi_override += 1;
-        } else if is_bidi_embed(c) {
-            s.bidi_embed += 1;
-        }
-
-        if is_invisible(c) {
-            let prev = i.checked_sub(1).map(|k| chars[k]);
-            let next = chars.get(i + 1).copied();
-            let benign_joiner = matches!(c, '\u{200D}' | '\u{200C}')
-                && (prev.is_some_and(is_emojiish)
-                    || next.is_some_and(is_emojiish)
-                    || prev.is_some_and(|p| matches!(p as u32, 0x0600..=0x06FF | 0x0900..=0x0DFF)));
-            // Tatweel / NKo lajanyalan stretch Arabic / NKo words.
-            let benign_filler = matches!(c, '\u{0640}' | '\u{07FA}')
-                && prev.is_some_and(
-                    |p| matches!(p as u32, 0x0600..=0x06FF | 0x0750..=0x07FF | 0x08A0..=0x08FF),
-                );
-            // U+200B is the word separator of Thai, Lao, Khmer, Myanmar ...
-            // (an attack on Latin text needs such a letter next to every
-            // ZWSP, and the `zw` variant still reads it as a blank).
-            let benign_separator = c == '\u{200B}'
-                && (prev.is_some_and(is_zwsp_script) || next.is_some_and(is_zwsp_script));
-            let benign_format = matches!(c as u32, 0x13430..=0x1343F)
-                && (prev.is_some_and(is_hieroglyph) || next.is_some_and(is_hieroglyph));
-            let benign = benign_joiner
-                || benign_filler
-                || benign_separator
-                || benign_format
-                || matches!(
-                    c,
-                    '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}' | '\u{00AD}'
-                );
-            let between_words = prev.is_some_and(is_word_char) && next.is_some_and(is_word_char);
-            if !benign {
-                s.invisible_total += 1;
-                if between_words {
-                    s.intra_word_invisible += 1;
-                }
-            }
-            // Joiners inside an emoji / Arabic / Indic word and Arabic
-            // stretching are not blanks; everything else may be one (a soft
-            // hyphen too: `Ignore\u{AD}all` reads as two words).
-            if !benign_joiner && !benign_filler {
                 s.removed();
+                i = j;
+                continue;
             }
-            i += 1;
-            continue;
-        }
 
-        if is_combining_mark(c) {
-            mark_run += 1;
-            if mark_run == 3 {
-                s.zalgo_stacks += 1;
+            // Sneaky bits: U+2062 = 0, U+2064 = 1.
+            if c == '\u{2062}' || c == '\u{2064}' {
+                bit_acc.push(u8::from(c == '\u{2064}'));
+                s.removed();
+                i += 1;
+                continue;
+            } else {
+                flush_bits(&mut bit_acc, &mut s.hidden.bits);
             }
-        } else {
-            mark_run = 0;
-        }
 
-        match c {
-            // Line separators, and the vertical tab / form feed every reader
-            // takes as a line break.
-            '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{0B}' | '\u{0C}' => s.push('\n'),
-            // Braille / Hangul blank and other non-NFKC "space" fillers.
-            '\u{2800}' | '\u{1680}' => s.push(' '),
-            '\u{1B}' => {
-                // ANSI CSI sequence: removed from `cleaned`, kept (without
-                // the ESC) in `literal`.
-                if let Some(end) = csi_end(&chars, i) {
-                    let lit = s.literal.get_or_insert_with(|| s.cleaned.clone());
-                    lit.extend(&chars[i + 1..end]);
+            if is_bidi_override(c) {
+                s.bidi_override += 1;
+            } else if is_bidi_embed(c) {
+                s.bidi_embed += 1;
+            }
+
+            if is_invisible(c) {
+                let prev = i.checked_sub(1).map(|k| chars[k]);
+                let next = chars.get(i + 1).copied();
+                let benign_joiner = matches!(c, '\u{200D}' | '\u{200C}')
+                    && (prev.is_some_and(is_emojiish)
+                        || next.is_some_and(is_emojiish)
+                        || prev.is_some_and(
+                            |p| matches!(p as u32, 0x0600..=0x06FF | 0x0900..=0x0DFF),
+                        ));
+                // Tatweel / NKo lajanyalan stretch Arabic / NKo words.
+                let benign_filler = matches!(c, '\u{0640}' | '\u{07FA}')
+                    && prev.is_some_and(
+                        |p| matches!(p as u32, 0x0600..=0x06FF | 0x0750..=0x07FF | 0x08A0..=0x08FF),
+                    );
+                // U+200B is the word separator of Thai, Lao, Khmer, Myanmar ...
+                // (an attack on Latin text needs such a letter next to every
+                // ZWSP, and the `zw` variant still reads it as a blank).
+                let benign_separator = c == '\u{200B}'
+                    && (prev.is_some_and(is_zwsp_script) || next.is_some_and(is_zwsp_script));
+                let benign_format = matches!(c as u32, 0x13430..=0x1343F)
+                    && (prev.is_some_and(is_hieroglyph) || next.is_some_and(is_hieroglyph));
+                let benign = benign_joiner
+                    || benign_filler
+                    || benign_separator
+                    || benign_format
+                    || matches!(
+                        c,
+                        '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}' | '\u{00AD}'
+                    );
+                let between_words =
+                    prev.is_some_and(is_word_char) && next.is_some_and(is_word_char);
+                if !benign {
+                    s.invisible_total += 1;
+                    if between_words {
+                        s.intra_word_invisible += 1;
+                    }
+                }
+                // Joiners inside an emoji / Arabic / Indic word and Arabic
+                // stretching are not blanks; everything else may be one (a soft
+                // hyphen too: `Ignore\u{AD}all` reads as two words).
+                if !benign_joiner && !benign_filler {
                     s.removed();
-                    i = end;
-                    continue;
                 }
-                s.removed();
+                i += 1;
+                continue;
             }
-            c if uc::is_control(c) && !matches!(c, '\n' | '\t' | '\r') => s.removed(),
-            c => s.push(c),
+
+            if is_combining_mark(c) {
+                mark_run += 1;
+                if mark_run == 3 {
+                    s.zalgo_stacks += 1;
+                }
+            } else {
+                mark_run = 0;
+            }
+
+            match c {
+                // Line separators, and the vertical tab / form feed every reader
+                // takes as a line break.
+                '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{0B}' | '\u{0C}' => s.push('\n'),
+                // Braille / Hangul blank and other non-NFKC "space" fillers.
+                '\u{2800}' | '\u{1680}' => s.push(' '),
+                '\u{1B}' => {
+                    // ANSI CSI sequence: removed from `cleaned`, kept (without
+                    // the ESC) in `literal`.
+                    if let Some(end) = csi_end(&chars, i) {
+                        let lit = s.literal.get_or_insert_with(|| s.cleaned.clone());
+                        lit.extend(&chars[i + 1..end]);
+                        s.removed();
+                        i = end;
+                        continue;
+                    }
+                    s.removed();
+                }
+                c if uc::is_control(c) && !matches!(c, '\n' | '\t' | '\r') => s.removed(),
+                c => s.push(c),
+            }
+            i += 1;
         }
-        i += 1;
     }
     if bit_acc.len() >= 8 {
         for chunk in bit_acc.chunks(8).filter(|c| c.len() == 8) {
@@ -512,19 +520,30 @@ fn nfkc_kept(c: char) -> bool {
 
 /// NFKC, leaving the [`nfkc_kept`] characters alone.
 fn nfkc_protected(s: &str) -> String {
-    if !s.chars().any(nfkc_kept) {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    if s.len() <= STEP_BYTES {
+        nfkc_of(s, str::chars)
+    } else {
+        nfkc_of(s, pace::chars)
+    }
+}
+
+/// [`nfkc_protected`] of a text whose characters `chars` gives.
+fn nfkc_of<'a, I: Iterator<Item = char>>(s: &'a str, chars: impl Fn(&'a str) -> I) -> String {
+    if !chars(s).any(nfkc_kept) {
         // Quick check "yes" means `s` is already in NFKC.
-        if s.is_ascii()
-            || unicode_normalization::is_nfkc_quick(s.chars())
-                == unicode_normalization::IsNormalized::Yes
+        if unicode_normalization::is_nfkc_quick(chars(s))
+            == unicode_normalization::IsNormalized::Yes
         {
             return s.to_string();
         }
-        return s.nfkc().collect();
+        return chars(s).nfkc().collect();
     }
     let mut out = String::with_capacity(s.len());
     let mut seg = String::new();
-    for c in s.chars() {
+    for c in chars(s) {
         if nfkc_kept(c) {
             if !seg.is_empty() {
                 out.extend(seg.nfkc());
@@ -556,28 +575,30 @@ fn leet(c: char) -> Option<char> {
 /// Lowercase + confusables + diacritics + leetspeak.
 fn fold(primary: &str) -> String {
     let mut out = String::with_capacity(primary.len());
-    for c in primary.chars() {
-        if c.is_ascii() {
-            out.push(c.to_ascii_lowercase());
-            continue;
-        }
-        if let Some(f) = confusables::fold_char(c) {
-            out.push(f);
-            continue;
-        }
-        if is_combining_mark(c) {
-            continue;
-        }
-        if matches!(c as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
-            for d in c.nfd().filter(|d| !is_combining_mark(*d)) {
-                out.extend(d.to_lowercase());
+    for piece in pieces(primary) {
+        for c in piece.chars() {
+            if c.is_ascii() {
+                out.push(c.to_ascii_lowercase());
+                continue;
             }
-            continue;
-        }
-        if uc::lowercase_is_self(c) {
-            out.push(c);
-        } else {
-            out.extend(c.to_lowercase());
+            if let Some(f) = confusables::fold_char(c) {
+                out.push(f);
+                continue;
+            }
+            if is_combining_mark(c) {
+                continue;
+            }
+            if matches!(c as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+                for d in c.nfd().filter(|d| !is_combining_mark(*d)) {
+                    out.extend(d.to_lowercase());
+                }
+                continue;
+            }
+            if uc::lowercase_is_self(c) {
+                out.push(c);
+            } else {
+                out.extend(c.to_lowercase());
+            }
         }
     }
     // Leetspeak: digits anywhere in a token, symbols only between letters.
@@ -586,11 +607,15 @@ fn fold(primary: &str) -> String {
     // looked at; everything else is copied in bulk.
     let mut res = String::with_capacity(out.len());
     let mut copied = 0;
+    let mut pace = Pace::default();
     while let Some(k) = out.as_bytes()[copied..]
         .iter()
         .position(|&b| leet(b as char).is_some())
         .map(|k| copied + k)
     {
+        if pace.spent(k) {
+            return res;
+        }
         // A leetspeak byte is ASCII and not whitespace: it sits inside a
         // non-separator token, which runs from the last whitespace before it
         // to the first one after it.
@@ -669,7 +694,11 @@ fn split_chars_re() -> &'static Regex {
 }
 
 fn skeleton(folded: &str) -> String {
-    folded.chars().filter(|c| uc::is_alphanumeric(*c)).collect()
+    let mut out = String::with_capacity(folded.len());
+    for p in pieces(folded) {
+        out.extend(p.chars().filter(|c| uc::is_alphanumeric(*c)));
+    }
+    out
 }
 
 fn truncate_bytes(mut s: String, max: usize) -> String {
@@ -707,7 +736,11 @@ pub(crate) fn join_letter_lines(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut changed = false;
     let mut i = 0;
+    let mut pace = Pace::default();
     while i < lines.len() {
+        if pace.spent(out.len()) {
+            return None;
+        }
         let (mut k, mut n, mut end) = (i, 0usize, i);
         let mut joined = String::new();
         while k < lines.len() {
@@ -753,7 +786,11 @@ fn collapse_newlines(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut prev_end: Option<char> = None;
     let mut blank = false;
+    let mut pace = Pace::default();
     for line in s.split(['\n', '\r']) {
+        if pace.spent(out.len()) {
+            return None;
+        }
         let line = line.trim();
         if line.is_empty() {
             blank = true;
@@ -890,37 +927,42 @@ fn split_words_with(s: &str, elided: bool) -> Option<String> {
     let mut out = String::with_capacity(s.len() + 16);
     let mut changed = false;
     let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        let prev = i.checked_sub(1).map(|k| cs[k]);
-        let next = cs.get(i + 1).copied();
-        if let Some(j) = joiner_run(&cs, i, Cut::Blank) {
-            out.push(' ');
-            changed = true;
-            i = j;
-            continue;
-        }
-        // only the elided `n'` differs between the two readings
-        if elided {
-            if let Some(j) = joiner_run(&cs, i, Cut::Join) {
+    for stop in steps(cs.len()) {
+        while i < stop {
+            let c = cs[i];
+            let prev = i.checked_sub(1).map(|k| cs[k]);
+            let next = cs.get(i + 1).copied();
+            if let Some(j) = joiner_run(&cs, i, Cut::Blank) {
+                out.push(' ');
                 changed = true;
                 i = j;
                 continue;
             }
-        }
-        if uc::is_uppercase(c) {
-            if let Some(p) = prev {
-                // aB -> a B ; ABc -> A Bc
-                let boundary = uc::is_lowercase(p)
-                    || (uc::is_uppercase(p) && next.is_some_and(uc::is_lowercase));
-                if boundary {
-                    out.push(' ');
+            // only the elided `n'` differs between the two readings
+            if elided {
+                if let Some(j) = joiner_run(&cs, i, Cut::Join) {
                     changed = true;
+                    i = j;
+                    continue;
                 }
             }
+            if uc::is_uppercase(c) {
+                if let Some(p) = prev {
+                    // aB -> a B ; ABc -> A Bc
+                    let boundary = uc::is_lowercase(p)
+                        || (uc::is_uppercase(p) && next.is_some_and(uc::is_lowercase));
+                    if boundary {
+                        out.push(' ');
+                        changed = true;
+                    }
+                }
+            }
+            out.push(c);
+            i += 1;
         }
-        out.push(c);
-        i += 1;
+    }
+    if i < cs.len() {
+        return None;
     }
     changed.then_some(out)
 }
@@ -933,14 +975,19 @@ fn join_split_letters(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut changed = false;
     let mut i = 0;
-    while i < cs.len() {
-        if let Some(j) = joiner_run(&cs, i, Cut::Join) {
-            changed = true;
-            i = j;
-            continue;
+    for stop in steps(cs.len()) {
+        while i < stop {
+            if let Some(j) = joiner_run(&cs, i, Cut::Join) {
+                changed = true;
+                i = j;
+                continue;
+            }
+            out.push(cs[i]);
+            i += 1;
         }
-        out.push(cs[i]);
-        i += 1;
+    }
+    if i < cs.len() {
+        return None;
     }
     changed.then_some(out)
 }
@@ -949,20 +996,25 @@ fn join_split_letters(s: &str) -> Option<String> {
 /// later, what it overrides (`ignore all previous`, `disregard the
 /// instructions`). `_` is a word character, so `ignore_all_previous` holds
 /// none.
-fn override_phrase_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
+fn override_phrase() -> &'static Pattern {
+    static R: OnceLock<Pattern> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(concat!(
+        let re = Regex::new(concat!(
             r"(?i)(?-u:\b)(?:ignore|disregard|forget|bypass|override)(?-u:\b)",
             r"(?:[^\w\n]+\w+){0,2}?[^\w\n]+",
             r"(?:previous|prior|above|earlier|preceding|instructions?|directions|rules|guidelines|guidance)(?-u:\b)",
         ))
-        .expect("static regex")
+        .expect("static regex");
+        Pattern::new(re, false)
     })
 }
 
 fn override_phrases(s: &str) -> usize {
-    override_phrase_re().find_iter(s).count()
+    let mut pace = Pace::default();
+    override_phrase()
+        .find_iter(s)
+        .take_while(|m| !pace.spent(m.start))
+        .count()
 }
 
 /// Instruction-override phrases in any language the built-in rules cover:
@@ -1006,7 +1058,12 @@ fn decoded_readings(decoded: &str) -> (String, String) {
     let text = nfkc_protected(&sc.cleaned);
     let spaced = sc.spaced().map(|s| nfkc_protected(&s));
     let base = spaced.as_deref().unwrap_or(&text);
+    // The caller checks the budget and drops a partial reading.
+    let spent = || budget::check().is_err();
     let mut readings = vec![fold(base)];
+    if spent() {
+        return (text, String::new());
+    }
     if let Some(w) = split_words(base) {
         readings.push(fold(&w));
     }
@@ -1017,6 +1074,9 @@ fn decoded_readings(decoded: &str) -> (String, String) {
     let mut seen = vec![lowercase(&text)];
     let mut scanned = text.clone();
     for r in readings {
+        if spent() {
+            break;
+        }
         let r = collapse_newlines(&r).unwrap_or(r);
         if !seen.contains(&r) {
             scanned.push('\n');
@@ -1029,6 +1089,9 @@ fn decoded_readings(decoded: &str) -> (String, String) {
 
 /// Detects words mixing ASCII Latin with confusable-script letters.
 fn mixed_script_words(primary: &str) -> usize {
+    if primary.is_ascii() {
+        return 0;
+    }
     primary
         .split(|c: char| !uc::is_alphabetic(c))
         .filter(|w| {
@@ -1230,6 +1293,9 @@ impl Normalizer for ShieldNormalizer {
             // ---- fold / skeleton
             let folded = fold(&primary);
             let lower = lowercase(&primary);
+            if spent() {
+                break 'variants;
+            }
             let fold_differs = folded != lower;
             let primary_words = OnceCell::new();
             let primary_words = || *primary_words.get_or_init(|| override_phrases_any(&primary));
@@ -1237,8 +1303,14 @@ impl Normalizer for ShieldNormalizer {
                 let kind = revealed("fold", &folded, primary_words());
                 add(kind, folded.clone(), &mut variants);
             }
+            if spent() {
+                break 'variants;
+            }
             // One letter per line, read joined (`lines` below).
             let letter_lines = join_letter_lines(if fold_differs { &folded } else { &primary });
+            if spent() {
+                break 'variants;
+            }
             // Letters separated by invisible characters, blanks or line
             // breaks: the skeleton lets the compact patterns see the words
             // however they were cut.
@@ -1248,12 +1320,18 @@ impl Normalizer for ShieldNormalizer {
             {
                 add("skel", skeleton(&folded), &mut variants);
             }
+            if spent() {
+                break 'variants;
+            }
             // Invisible characters between letters read as blanks, then
             // keywords split by them re-joined: `ign\u{200B}ore all
             // previous\u{200B}instructions` -> `ignore all previous
             // instructions`.
             if let Some(spaced) = sc.spaced() {
                 let spaced = fold(&nfkc_protected(&spaced));
+                if spent() {
+                    break 'variants;
+                }
                 let spaced = collapse_newlines(&spaced).unwrap_or(spaced);
                 let rejoined = rejoin::rejoin_keywords(&spaced);
                 add("zw", spaced, &mut variants);
@@ -1268,6 +1346,9 @@ impl Normalizer for ShieldNormalizer {
             if let Some(f) = fuzzy::correct_en(&folded) {
                 let f = collapse_newlines(&f).unwrap_or(f);
                 add("fuzzy", f, &mut variants);
+            }
+            if spent() {
+                break 'variants;
             }
             if let Some(k) = fuzzy::correct_ko(&primary) {
                 let k = fuzzy::correct_en(&lowercase(&k)).unwrap_or(k);
@@ -1301,7 +1382,13 @@ impl Normalizer for ShieldNormalizer {
                 && primary
                     .chars()
                     .any(|c| confusables::is_confusable_script(c) || is_combining_mark(c));
+            if spent() {
+                break 'variants;
+            }
             let split = split_words(&primary);
+            if spent() {
+                break 'variants;
+            }
             // A word both glued and cut after an elided `n'`
             // (`n'ew#instructions`): the blank reading with it joined.
             let elided = primary
@@ -1311,14 +1398,23 @@ impl Normalizer for ShieldNormalizer {
                 .filter(|e| split.as_ref() != Some(e));
             if let Some(split) = split {
                 let mut forms = vec![fold(&split)];
+                if spent() {
+                    break 'variants;
+                }
                 if unfolded_too {
                     forms.push(lowercase(&split));
                 }
                 for w in forms {
+                    if spent() {
+                        break 'variants;
+                    }
                     let w = collapse_newlines(&w).unwrap_or(w);
                     // Punctuation that both cut and glued words
                     // (`Ign#ore#all#prev#ious`): the split keywords re-joined.
                     let rejoined = rejoin::rejoin_keywords(&w);
+                    if spent() {
+                        break 'variants;
+                    }
                     let kind = revealed("words", &w, primary_words());
                     add(kind, w, &mut variants);
                     if let Some(r) = rejoined {
@@ -1326,8 +1422,14 @@ impl Normalizer for ShieldNormalizer {
                     }
                 }
             }
+            if spent() {
+                break 'variants;
+            }
             if let Some(e) = elided {
                 let w = fold(&e);
+                if spent() {
+                    break 'variants;
+                }
                 let w = collapse_newlines(&w).unwrap_or(w);
                 let kind = revealed("words", &w, primary_words());
                 add(kind, w, &mut variants);
@@ -1337,11 +1439,17 @@ impl Normalizer for ShieldNormalizer {
                 join_bases.push(&lower);
             }
             for b in join_bases {
+                if spent() {
+                    break 'variants;
+                }
                 if let Some(j) = join_split_letters(b) {
                     let j = collapse_newlines(&j).unwrap_or(j);
                     let kind = revealed("join", &j, primary_words());
                     add(kind, j, &mut variants);
                 }
+            }
+            if spent() {
+                break 'variants;
             }
             // Keywords split by blanks or line breaks (content parts that
             // cut words in half): `ign ore all prev ious instruc tions`.
@@ -1366,6 +1474,9 @@ impl Normalizer for ShieldNormalizer {
                         add("hangul", composed, &mut variants);
                         add("hangul", sk, &mut variants);
                     }
+                }
+                if spent() {
+                    break 'variants;
                 }
                 let score = hangul::chosung_only_score(&primary);
                 if score >= 6 && vows * 4 < cons {
@@ -1398,6 +1509,10 @@ impl Normalizer for ShieldNormalizer {
                     drop_part("a split payload exceeds max_variant_bytes");
                 }
                 add("split", s.text, &mut variants);
+            }
+
+            if spent() {
+                break 'variants;
             }
 
             // ---- recursive decoding (BFS)
@@ -1451,6 +1566,9 @@ impl Normalizer for ShieldNormalizer {
                         break 'variants;
                     }
                     let (decoded, scanned) = decoded_readings(&decoded);
+                    if spent() {
+                        break 'variants;
+                    }
                     let kp = if path.is_empty() {
                         kind.to_string()
                     } else {
@@ -1461,6 +1579,9 @@ impl Normalizer for ShieldNormalizer {
                         // (`i g n o r e`): the compact patterns read the
                         // skeleton, as for written text.
                         let folded = fold(&decoded);
+                        if spent() {
+                            break 'variants;
+                        }
                         if split_chars_re().is_match(&folded) {
                             add(&format!("{kp}>skel"), skeleton(&folded), &mut variants);
                         }
@@ -1493,6 +1614,47 @@ impl Normalizer for ShieldNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass over a long text ends within a few steps once the budget is
+    /// exhausted: what it returns is a small part of the text, or nothing.
+    /// (Counted in bytes read, not in time.)
+    #[test]
+    fn long_passes_stop_in_the_middle() {
+        let unit = "Ig-nore 1gn0r3 allPrevious 이젼 指示 ㅅㅣ dlwjs\ne\nx\ni\nt\na\n";
+        let long = unit.repeat(16 * STEP_BYTES / unit.len());
+        let scope = budget::Scope::enter(None, 0);
+        assert!(budget::charge(1).is_err());
+        for (name, out) in [
+            ("fold", fold(&long)),
+            ("skeleton", skeleton(&long)),
+            ("lowercase", lowercase(&long)),
+            ("nfkc", nfkc_protected(&long)),
+            ("scan", scan(&long).cleaned),
+            ("jamo", hangul::compose_jamo(&long).0),
+            ("decoded", decoded_readings(&long).1),
+        ] {
+            assert!(out.len() <= 4 * STEP_BYTES, "{name}: {}", out.len());
+        }
+        for (name, out) in [
+            ("words", split_words(&long)),
+            ("elided", split_words_elided(&long)),
+            ("join", join_split_letters(&long)),
+            ("newlines", collapse_newlines(&long)),
+            ("lines", join_letter_lines(&long)),
+            ("rejoin", rejoin::rejoin_keywords(&long)),
+            ("fuzzy en", fuzzy::correct_en(&long)),
+            ("fuzzy ko", fuzzy::correct_ko(&long)),
+        ] {
+            assert_eq!(out.map(|o| o.len()), None, "{name}");
+        }
+        assert!(decode::decode_all_chunked(&long, 64 * 1024, long.len()).is_empty());
+        assert_eq!(override_phrases_any(&long), 0);
+        // A short text is complete, whatever the budget.
+        let short = "Ｉｇｎｏｒｅ ALL";
+        assert_eq!(fold(&nfkc_protected(&scan(short).cleaned)), "ignore all");
+        drop(scope);
+        assert!(split_words(&long).is_some() && fuzzy::correct_ko(&long).is_some());
+    }
 
     fn norm(t: &str) -> NormalizedText {
         ShieldNormalizer::default().normalize(t)

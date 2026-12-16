@@ -2,6 +2,8 @@
 //! compatibility-jamo recomposition, 초성체 detection and 한영타
 //! (Korean typed on a QWERTY layout) conversion.
 
+use crate::pace::pieces;
+
 const SBASE: u32 = 0xAC00;
 
 /// Choseong order (compatibility jamo).
@@ -141,67 +143,69 @@ fn compose_jamo_into(text: &str, out: &mut String) -> usize {
         *jong = None;
     }
 
-    for c in text.chars() {
-        if is_consonant(c) {
-            match (cho, jung, jong) {
-                (Some(_), Some(_), None) if jong_idx(c).is_some() => jong = Some(c),
-                (Some(_), Some(_), Some(t)) => {
-                    if let Some(ct) = combine_final(t, c) {
-                        jong = Some(ct);
-                    } else {
+    for piece in pieces(text) {
+        for c in piece.chars() {
+            if is_consonant(c) {
+                match (cho, jung, jong) {
+                    (Some(_), Some(_), None) if jong_idx(c).is_some() => jong = Some(c),
+                    (Some(_), Some(_), Some(t)) => {
+                        if let Some(ct) = combine_final(t, c) {
+                            jong = Some(ct);
+                        } else {
+                            flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                            cho = Some(c);
+                        }
+                    }
+                    _ => {
                         flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                         cho = Some(c);
                     }
                 }
-                _ => {
-                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
-                    cho = Some(c);
-                }
-            }
-        } else if is_vowel(c) {
-            match (cho, jung, jong) {
-                (Some(_), None, None) => jung = Some(c),
-                (Some(_), Some(v), None) => {
-                    if let Some(cv) = combine_vowel(v, c) {
-                        jung = Some(cv);
-                    } else {
+            } else if is_vowel(c) {
+                match (cho, jung, jong) {
+                    (Some(_), None, None) => jung = Some(c),
+                    (Some(_), Some(v), None) => {
+                        if let Some(cv) = combine_vowel(v, c) {
+                            jung = Some(cv);
+                        } else {
+                            flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                            jung = Some(c);
+                        }
+                    }
+                    (Some(_), Some(_), Some(t)) => {
+                        // The final consonant moves to the next syllable.
+                        let (keep, moved) = match split_final(t) {
+                            Some((a, b)) => (Some(a), b),
+                            None => (None, t),
+                        };
+                        jong = keep;
+                        flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                        if cho_idx(moved).is_some() {
+                            cho = Some(moved);
+                            jung = Some(c);
+                        } else {
+                            out.push(moved);
+                            leftover += 1;
+                            jung = Some(c);
+                        }
+                    }
+                    (None, Some(v), None) => {
+                        if let Some(cv) = combine_vowel(v, c) {
+                            jung = Some(cv);
+                        } else {
+                            flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                            jung = Some(c);
+                        }
+                    }
+                    _ => {
                         flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
                         jung = Some(c);
                     }
                 }
-                (Some(_), Some(_), Some(t)) => {
-                    // The final consonant moves to the next syllable.
-                    let (keep, moved) = match split_final(t) {
-                        Some((a, b)) => (Some(a), b),
-                        None => (None, t),
-                    };
-                    jong = keep;
-                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
-                    if cho_idx(moved).is_some() {
-                        cho = Some(moved);
-                        jung = Some(c);
-                    } else {
-                        out.push(moved);
-                        leftover += 1;
-                        jung = Some(c);
-                    }
-                }
-                (None, Some(v), None) => {
-                    if let Some(cv) = combine_vowel(v, c) {
-                        jung = Some(cv);
-                    } else {
-                        flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
-                        jung = Some(c);
-                    }
-                }
-                _ => {
-                    flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
-                    jung = Some(c);
-                }
+            } else {
+                flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
+                out.push(c);
             }
-        } else {
-            flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
-            out.push(c);
         }
     }
     flush(out, &mut cho, &mut jung, &mut jong, &mut leftover);
@@ -212,11 +216,13 @@ fn compose_jamo_into(text: &str, out: &mut String) -> usize {
 pub fn jamo_counts(text: &str) -> (usize, usize) {
     let mut c = 0;
     let mut v = 0;
-    for ch in text.chars() {
-        if is_consonant(ch) {
-            c += 1;
-        } else if is_vowel(ch) {
-            v += 1;
+    for piece in pieces(text) {
+        for ch in piece.chars() {
+            if is_consonant(ch) {
+                c += 1;
+            } else if is_vowel(ch) {
+                v += 1;
+            }
         }
     }
     (c, v)
@@ -228,10 +234,12 @@ pub fn jamo_counts(text: &str) -> (usize, usize) {
 pub fn chosung_only_score(text: &str) -> usize {
     let mut meaningful = 0usize;
     let mut distinct = std::collections::HashSet::new();
-    for ch in text.chars() {
-        if is_consonant(ch) && !matches!(ch, 'ㅋ' | 'ㅎ' | 'ㄷ' | 'ㅇ') {
-            meaningful += 1;
-            distinct.insert(ch);
+    for piece in pieces(text) {
+        for ch in piece.chars() {
+            if is_consonant(ch) && !matches!(ch, 'ㅋ' | 'ㅎ' | 'ㄷ' | 'ㅇ') {
+                meaningful += 1;
+                distinct.insert(ch);
+            }
         }
     }
     if distinct.len() < 3 {
@@ -344,15 +352,17 @@ pub fn hanyoung_convert(text: &str) -> Option<String> {
     // cannot hold any more.
     let hopeless = |words: usize, clean: usize| (clean + (total - words)) * 10 < total * 6;
 
-    for c in text.chars() {
-        if c.is_ascii_alphabetic() {
-            word.push(c);
-        } else {
-            finish(&mut word, &mut out, &mut words, &mut clean, &mut bufs);
-            if hopeless(words, clean) {
-                return None;
+    for piece in pieces(text) {
+        for c in piece.chars() {
+            if c.is_ascii_alphabetic() {
+                word.push(c);
+            } else {
+                finish(&mut word, &mut out, &mut words, &mut clean, &mut bufs);
+                if hopeless(words, clean) {
+                    return None;
+                }
+                out.push(c);
             }
-            out.push(c);
         }
     }
     finish(&mut word, &mut out, &mut words, &mut clean, &mut bufs);
