@@ -22,12 +22,18 @@
 //! [`Tables`] reads text in order and keeps its state between pieces, so a
 //! streamed table is followed after its header has been released; a cell
 //! of a name column is held until it ends ([`Tables::open_cell`]). A cell
-//! still open at the end of the text read is judged as it stands.
+//! still open at the end of the text read is judged as it stands. Nothing
+//! else is held: not a tag being read, since a name can only follow its `>`.
 //!
 //! Bounds: the work is linear in the text. A Korean name is read in a line of
-//! at most [`MAX_CELL`] chars, a Latin one of at most [`MAX_LATIN`]; a cell
-//! shows at most [`MAX_SHOWN`] chars, a Markdown cell is at most
-//! [`MAX_SOURCE`] chars of source, and [`MAX_COLS`] columns are tracked.
+//! at most [`MAX_CELL`] chars, a Latin one of at most [`MAX_LATIN`], and
+//! [`MAX_COLS`] columns are tracked. A cell is held for at most
+//! [`MAX_CELL_SOURCE`] chars of the text: a Markdown cell of more than
+//! [`MAX_SOURCE`] is not read, and a cell that shows more than [`MAX_SHOWN`]
+//! chars is not read. An HTML cell that goes on past [`MAX_CELL_SOURCE`] is
+//! judged on what it showed up to there and not looked at again; one that has
+//! shown nothing yet is read on, and held from there. A tag longer than
+//! [`MAX_TAG_BODY`] is text from there on.
 
 use crate::address::is_hangul;
 use crate::names::Column;
@@ -41,6 +47,14 @@ pub(crate) const MAX_LATIN: usize = 64;
 const MAX_SHOWN: usize = 128;
 /// Longest source of a Markdown cell (chars), markup included.
 const MAX_SOURCE: usize = 512;
+/// Longest source of an HTML cell (chars) behind its opening tag, markup
+/// included: the most the table reader holds back of a stream.
+const MAX_CELL_SOURCE: usize = 2048;
+/// Longest tag (chars behind its name): attributes as pasted documents
+/// write them.
+const MAX_TAG_BODY: usize = 1024;
+/// The tags read outside a cell. Inside a cell every tag is markup.
+const TABLE_TAGS: &[&str] = &["table", "/table", "tr", "/tr", "td", "/td", "th", "/th"];
 /// Columns tracked per row.
 pub(crate) const MAX_COLS: usize = 64;
 /// Longest tag name read (`<tr`, `</td`, ...).
@@ -83,16 +97,22 @@ struct Cell {
     text: String,
     shown: usize,
     pieces: Vec<Piece>,
-    /// Stream offset right after the tag that opened the cell (HTML).
-    opened: usize,
+    /// Stream offset right after the tag that opened the cell (HTML); `None`
+    /// while that tag is being read.
+    opened: Option<usize>,
     /// Longer than [`MAX_SHOWN`].
     spoiled: bool,
+    /// Chars of source read behind the opening tag (HTML).
+    source: usize,
+    /// Judged because it went on too long: nothing more is added.
+    done: bool,
 }
 
 impl Cell {
     fn push(&mut self, c: char, src: usize) {
         // leading blanks and runs of blanks count once
         if self.spoiled
+            || self.done
             || (c.is_whitespace()
                 && self
                     .text
@@ -123,7 +143,7 @@ impl Cell {
     }
 
     fn line_break(&mut self) {
-        if !self.spoiled && !self.text.is_empty() && !self.text.ends_with('\n') {
+        if !self.spoiled && !self.done && !self.text.is_empty() && !self.text.ends_with('\n') {
             self.shown += 1;
             self.text.push('\n');
         }
@@ -261,7 +281,7 @@ fn judge(
     origin: Origin,
     out: &mut Vec<Cand>,
 ) {
-    if column == Column::Other || cell.spoiled {
+    if column == Column::Other || cell.spoiled || cell.done {
         return;
     }
     let markup = |c: char| c.is_whitespace() || "*_`~[]".contains(c);
@@ -350,8 +370,9 @@ pub(crate) struct Tables {
     /// A line without `|` was read in the table: another may start here.
     md_prose: bool,
     // --- HTML
+    /// Name of the tag being read; chars read behind it.
     tag: Option<String>,
-    tag_at: usize,
+    tag_body: usize,
     in_tag_body: bool,
     html_col: usize,
     html_cell: Option<(bool, Cell)>,
@@ -402,12 +423,12 @@ impl Tables {
             .html_cell
             .as_ref()
             .filter(|(th, c)| {
-                !th && !c.spoiled && column_at(&self.html_names, self.html_col) != Column::Other
+                !th && !c.spoiled
+                    && !c.done
+                    && column_at(&self.html_names, self.html_col) != Column::Other
             })
-            .map(|(_, c)| c.opened);
-        // a tag being read may open a name cell
-        let tag = self.tag.as_ref().map(|_| self.tag_at);
-        [md, html, tag]
+            .and_then(|(_, c)| c.opened);
+        [md, html]
             .into_iter()
             .flatten()
             .min()
@@ -433,7 +454,7 @@ impl Tables {
         for (i, ch) in text[skip..].char_indices() {
             let at = stream + skip + i;
             let next = at + ch.len_utf8();
-            self.html_char(ch, at, next, &mut out);
+            self.html_char(ch, next, &mut out);
             self.md_char(ch, at, next, &mut out);
         }
         // a cell that is still open, judged as it stands: the text may end
@@ -577,42 +598,99 @@ impl Tables {
         self.md_prose = false;
     }
 
-    fn html_char(&mut self, ch: char, at: usize, next: usize, out: &mut Option<&mut Vec<Cand>>) {
-        if let Some(tag) = &mut self.tag {
-            if ch == '>' || (!self.in_tag_body && ch.is_whitespace()) {
-                if !self.in_tag_body {
-                    let name = std::mem::take(tag);
-                    self.in_tag_body = true;
-                    self.html_tag(&name, out);
-                }
-                if ch == '>' {
-                    self.tag = None;
-                    self.in_tag_body = false;
-                    if let Some((_, c)) = &mut self.html_cell {
-                        if c.text.is_empty() {
-                            c.opened = next;
-                        }
+    fn html_char(&mut self, ch: char, next: usize, out: &mut Option<&mut Vec<Cand>>) {
+        if let Some((false, c)) = &mut self.html_cell {
+            if c.opened.is_some() && !c.done {
+                c.source += 1;
+                if c.source > MAX_CELL_SOURCE {
+                    if c.text.is_empty() {
+                        // nothing shown yet: a name can only start from here
+                        c.opened = Some(next - ch.len_utf8());
+                        c.source = 0;
+                    } else {
+                        self.html_give_up(out);
                     }
                 }
-            } else if !self.in_tag_body {
+            }
+        }
+        if self.in_tag_body {
+            if ch == '>' {
+                self.html_tag_end(next);
+            } else {
+                self.tag_body += 1;
+                if self.tag_body > MAX_TAG_BODY {
+                    // no tag after all: text from here on
+                    self.tag = None;
+                    self.in_tag_body = false;
+                    self.html_give_up(out);
+                }
+            }
+            return;
+        }
+        if let Some(tag) = &mut self.tag {
+            if ch == '>' || ch.is_whitespace() {
+                let name = std::mem::take(tag);
+                if name.is_empty() && ch != '>' {
+                    // `a < b`
+                    self.tag = None;
+                } else if !self.reads_cell() && !TABLE_TAGS.contains(&name.as_str()) {
+                    self.tag = None;
+                    return;
+                } else {
+                    self.in_tag_body = true;
+                    self.tag_body = 0;
+                    self.html_tag(&name, out);
+                    if ch == '>' {
+                        self.html_tag_end(next);
+                    }
+                    return;
+                }
+            } else {
                 if tag.chars().count() >= MAX_TAG || !(ch.is_ascii_alphanumeric() || ch == '/') {
                     // not a tag name: the `<` was text
                     self.tag = None;
                 } else {
                     tag.push(ch.to_ascii_lowercase());
                 }
+                return;
             }
-            return;
         }
         if ch == '<' {
             self.tag = Some(String::new());
-            self.tag_at = at;
-            self.in_tag_body = false;
             return;
         }
         if let Some((_, c)) = &mut self.html_cell {
-            c.push(ch, at);
+            c.push(ch, next - ch.len_utf8());
         }
+    }
+
+    /// Whether an HTML cell is open whose text is still taken.
+    fn reads_cell(&self) -> bool {
+        self.html_cell
+            .as_ref()
+            .is_some_and(|(_, c)| !c.done && !c.spoiled)
+    }
+
+    fn html_tag_end(&mut self, next: usize) {
+        self.tag = None;
+        self.in_tag_body = false;
+        if let Some((_, c)) = &mut self.html_cell {
+            if c.text.is_empty() {
+                c.opened = Some(next);
+            }
+        }
+    }
+
+    /// Judges the open cell on what it has shown, and leaves it at that.
+    fn html_give_up(&mut self, out: &mut Option<&mut Vec<Cand>>) {
+        let column = column_at(&self.html_names, self.html_col);
+        let Some((th, cell)) = &mut self.html_cell else {
+            return;
+        };
+        if let (false, Some(out)) = (*th, out.as_deref_mut()) {
+            judge(cell, column, false, None, self.origin, out);
+        }
+        cell.done = true;
     }
 
     fn html_close_cell(&mut self, out: &mut Option<&mut Vec<Cand>>) {
@@ -741,6 +819,34 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_reader_holds_at_most_its_longest_cell() {
+        let prose = "그리고 설명이 이어집니다. ".repeat(400);
+        let head = "<table><tr><th>성명</th></tr><tr><td>";
+        for text in [
+            format!("a<b {prose}"),
+            format!("<td title=\"{prose}"),
+            format!("{head}<span {prose}"),
+            format!("{head}홍길동{}", "<b></b>".repeat(1000)),
+            format!("{head}{}", " ".repeat(8000)),
+            format!("{head}{}홍길동", "<b></b>".repeat(1000)),
+            format!("{head}{}", "<".repeat(8000)),
+            format!("| 성명 |\n|---|\n| {}", " ".repeat(8000)),
+        ] {
+            let mut t = Tables::default();
+            let (mut read, mut worst) = (0, 0);
+            for c in text.chars() {
+                t.feed(c.encode_utf8(&mut [0; 4]), read, None);
+                read += c.len_utf8();
+                if let Some(open) = t.open_cell() {
+                    worst = worst.max(text[open..read].chars().count());
+                }
+            }
+            let start: String = text.chars().take(60).collect();
+            assert!(worst <= MAX_CELL_SOURCE + 1, "{worst}: {start:?}");
         }
     }
 
