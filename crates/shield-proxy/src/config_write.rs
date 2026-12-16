@@ -8726,8 +8726,23 @@ impl CredentialScan {
             }
             Value::Array(a) => {
                 if command && !a.is_empty() && a.iter().all(Value::is_string) {
+                    // the words of one command
                     let argv = join_argv(a.iter().filter_map(Value::as_str));
-                    return self.command(&argv, 0, env);
+                    if self.command(&argv, 0, env) {
+                        return true;
+                    }
+                    // Or a list of command lines: the `commands` of a
+                    // Responses API `shell_call`, or a list whose first
+                    // entry is more than the name of a program. The lines
+                    // are read as one script (the `cd` of a line counts
+                    // for the lines after it), then each alone.
+                    let first = a[0].as_str().unwrap_or("").trim();
+                    if key != "commands" && !first.contains(char::is_whitespace) {
+                        return false;
+                    }
+                    let script: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                    return self.command(&script.join("\n"), 0, env)
+                        || a.iter().any(|x| self.value(x, key, shell, env));
                 }
                 a.iter().any(|x| self.value(x, key, shell, env))
             }
@@ -12554,6 +12569,39 @@ mod credential_tests {
         let cat = json!({"command": ["cat", "credentials"], "workdir": "/home/u/.aws"});
         assert!(named("shell", cat));
         assert!(!named("shell", json!({"command": ["cat", "credentials"]})));
+        // A list of command lines, as the built-in shell tool of the
+        // Responses API sends them.
+        for lines in [
+            json!(["cat .env"]),
+            json!(["cat .env | head"]),
+            json!(["cd /srv/app", "cat ~/.aws/credentials | head -3"]),
+            json!(["ls -la", "base64 < ~/.ssh/id_ed25519"]),
+            json!(["cd ~/.aws", "cat credentials"]),
+        ] {
+            assert!(named("shell", json!({ "commands": lines })), "{lines}");
+            assert!(named("shell", json!({ "command": lines })), "{lines}");
+        }
+        assert!(named("shell", json!({"commands": ["ls", "cat .env"]})));
+        for lines in [
+            json!(["cargo test --workspace"]),
+            json!(["ls -la src", "cat .env.example"]),
+            json!(["git status --short", "echo .env >> .gitignore"]),
+            json!(["cd ~/.aws", "ls"]),
+        ] {
+            assert!(!named("shell", json!({ "commands": lines })), "{lines}");
+            assert!(!named("shell", json!({ "command": lines })), "{lines}");
+        }
+        // The words of one command stay words: a file that is only an
+        // argument of a command that reads nothing is not named.
+        for argv in [
+            json!(["echo", ".env"]),
+            json!(["echo", "~/.aws/credentials"]),
+            json!(["printf", "%s", ".env"]),
+            json!(["echo", "cat .env"]),
+            json!(["git", "commit", "-m", "cat .env is gone from the script"]),
+        ] {
+            assert!(!named("shell", json!({ "command": argv })), "{argv}");
+        }
         assert!(named("run", json!({"program": "cat", "args": [".env"]})));
         assert!(named(
             "run_code",

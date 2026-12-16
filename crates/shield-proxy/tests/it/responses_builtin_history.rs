@@ -368,6 +368,10 @@ async fn private_data_access_of_builtin_calls_counts_in_both_modes() {
             shell("c2", "cat ~/.ssh/id_ed25519"),
         ),
         (
+            "shell_call, a command line with a pipe",
+            shell("c2", "cat .env | head -5"),
+        ),
+        (
             "local_shell_call, credentials file",
             local_shell("c2", "cat .env"),
         ),
