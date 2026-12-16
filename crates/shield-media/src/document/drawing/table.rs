@@ -269,6 +269,8 @@ pub(super) struct Spot {
 #[derive(Debug)]
 struct Cell {
     at: Spot,
+    /// Covered by a cell merged over it: not shown.
+    merged: bool,
     own: Option<Fill>,
     /// Characters of text by their look.
     text: HashMap<Ink, usize>,
@@ -330,6 +332,7 @@ impl Table {
                         wide: spans("gridSpan"),
                         tall: spans("rowSpan"),
                     },
+                    merged: on("hMerge") || on("vMerge"),
                     own: None,
                     text: HashMap::new(),
                 });
@@ -350,6 +353,11 @@ impl Table {
         // One character too many names no style.
         let left = (MAX_ID + 1).saturating_sub(self.style.len());
         self.style.extend(t.trim().chars().take(left));
+    }
+
+    /// Whether the current cell is merged away (its text is not shown).
+    pub(in crate::document) fn merged_away(&self) -> bool {
+        self.cell.as_ref().is_some_and(|c| c.merged)
     }
 
     /// `n` characters of text drawn with `ink`.

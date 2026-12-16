@@ -1147,3 +1147,34 @@ fn pptx_highlighted_text_is_compared_with_its_highlight() {
         "text coloured like the slide background",
     );
 }
+
+/// A cell that is part of a merged one is not shown; PowerPoint leaves it
+/// empty when it merges.
+#[test]
+fn pptx_text_in_merged_away_cells_is_hidden() {
+    let with = |attrs: &str, c: String| c.replacen("<a:tc>", &format!("<a:tc {attrs}>"), 1);
+    let black = srgb("000000");
+    let head = with(r#"gridSpan="2""#, cell(WHITE, "header", &srgb("203864")));
+    let deck = |gone: &str| {
+        let rows = [
+            vec![head.clone(), gone.to_string()],
+            vec![cell(&black, "a", ""), cell(&black, "b", "")],
+        ];
+        table_deck(&table("", STYLE_ID, &rows), "")
+    };
+    for attrs in [
+        r#"hMerge="1""#,
+        r#"vMerge="true""#,
+        r#"hMerge="1" vMerge="1""#,
+    ] {
+        // The colour does not matter, nor whether one is given.
+        for rpr in ["", black.as_str()] {
+            let r = deck(&with(attrs, cell(rpr, "unseen", "")));
+            assert!(fwd(&r).contains("unseen"));
+            hidden(&r, "text in a merged table cell that is not shown: 6 chars");
+        }
+        quiet(&deck(&with(attrs, cell("", "", ""))));
+        quiet(&deck(&with(attrs, cell("", " ", ""))));
+    }
+    quiet(&deck(&with(r#"hMerge="0""#, cell("", "shown", ""))));
+}

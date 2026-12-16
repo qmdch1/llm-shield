@@ -1104,6 +1104,13 @@ impl<'s> OfficeText<'s> {
                     }
                 }
             }
+            Some((Ns::A, "t")) if self.table.as_ref().is_some_and(Table::merged_away) => {
+                cx.hidden.add(
+                    "text in a merged table cell that is not shown",
+                    n,
+                    self.location.clone(),
+                );
+            }
             Some((Ns::A, "t")) if self.a_sz.is_some_and(|s| s < 200) => {
                 cx.hidden
                     .add("tiny text (< 2 pt)", n, self.location.clone());
