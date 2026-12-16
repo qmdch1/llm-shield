@@ -35,7 +35,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
-use crate::util::{char_at, char_before, look_back, mask_digits, trailing_run_start};
+use crate::util::{char_at, char_before, look_back, mask_digits, trailing_run_start, Taken};
 use crate::validators as v;
 
 pub const DETECTOR: &str = "dlp.pii";
@@ -969,12 +969,13 @@ fn table_names(kinds: &HashSet<Kind>, text: &str) -> Vec<Cand> {
 
 /// Adds table-column names at or after `from` that no other name covers.
 fn add_names(out: &mut Vec<Cand>, names: Vec<Cand>, from: usize) {
+    if names.is_empty() {
+        return;
+    }
+    let known = out.iter().filter(|o| o.kind == Kind::Name);
+    let mut taken = Taken::new(known.map(|o| (o.start, o.end)));
     for c in names {
-        if c.start >= from
-            && !out
-                .iter()
-                .any(|o| o.kind == Kind::Name && o.start < c.end && c.start < o.end)
-        {
+        if c.start >= from && taken.claim(c.start, c.end) {
             out.push(c);
         }
     }
@@ -1000,13 +1001,11 @@ fn find_all_at(
         return (out, 0..n);
     }
     let mut out = find_strict(kinds, buf, from);
-    for c in find_tolerant(kinds, buf, from) {
-        if !out
-            .iter()
-            .any(|o| o.kind == c.kind && o.start == c.start && o.end == c.end)
-        {
-            out.push(c);
-        }
+    let tolerant = find_tolerant(kinds, buf, from);
+    if !tolerant.is_empty() {
+        let key = |c: &Cand| (c.kind, c.start, c.end);
+        let mut seen: HashSet<_> = out.iter().map(key).collect();
+        out.extend(tolerant.into_iter().filter(|c| seen.insert(key(c))));
     }
     let plain = out.len();
     find_decoded(kinds, buf, from, final_, depth, &mut out);
@@ -1059,8 +1058,9 @@ fn find_korean_numerals(kinds: &HashSet<Kind>, buf: &str, from: usize, out: &mut
         return;
     }
     let want: HashSet<Kind> = kinds_of.into_iter().filter(|k| kinds.contains(k)).collect();
+    let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
     for (rs, re) in regions {
-        numerals_in(&want, buf, rs, re, out);
+        numerals_in(&want, buf, rs, re, &mut taken, out);
     }
 }
 
@@ -1130,7 +1130,14 @@ fn numeral_regions(buf: &str, from: usize) -> Vec<(usize, usize)> {
 }
 
 /// The run analysis of [`find_korean_numerals`] over `buf[from..to]`.
-fn numerals_in(want: &HashSet<Kind>, buf: &str, from: usize, to: usize, out: &mut Vec<Cand>) {
+fn numerals_in(
+    want: &HashSet<Kind>,
+    buf: &str,
+    from: usize,
+    to: usize,
+    taken: &mut Taken,
+    out: &mut Vec<Cand>,
+) {
     // runs: (start, end, korean digits, all digits)
     let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut cur: Option<(usize, usize, usize, usize)> = None;
@@ -1223,7 +1230,7 @@ fn numerals_in(want: &HashSet<Kind>, buf: &str, from: usize, to: usize, out: &mu
                 continue;
             }
             let (cs, ce) = (map[c.start].0, map[c.end - 1].1);
-            if out.iter().any(|o| o.start < ce && cs < o.end) {
+            if !taken.claim(cs, ce) {
                 continue;
             }
             out.push(Cand {
@@ -1297,7 +1304,10 @@ fn find_decoded(
         },
         &crate::decoded::Marks::default(),
     );
-    let plain = out.len();
+    if found.list.is_empty() {
+        return;
+    }
+    let plain = Taken::new(out.iter().map(|o| (o.start, o.end)));
     for d in found.list {
         let (text, at) = d.with_context(buf);
         let (mut inner, nested) = find_all_at(kinds, &text, at, true, depth + 1);
@@ -1326,7 +1336,7 @@ fn find_decoded(
                 continue;
             }
             let (s, e) = d.source(c.start - at, c.end - at);
-            if s < from || out[..plain].iter().any(|o| o.start < e && s < o.end) {
+            if s < from || plain.overlaps(s, e) {
                 continue;
             }
             out.push(Cand {

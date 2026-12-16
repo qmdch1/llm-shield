@@ -20,7 +20,9 @@ use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::examples;
-use crate::util::{char_before, drive_regex, entropy, trailing_run_start, word_end, word_start};
+use crate::util::{
+    char_before, drive_regex, entropy, trailing_run_start, word_end, word_start, Taken,
+};
 
 pub const DETECTOR: &str = "dlp.secrets";
 
@@ -774,14 +776,23 @@ impl SecretScanner {
                 _ => ranges.push((s, e)),
             }
         }
+        if ranges.is_empty() {
+            return;
+        }
+        let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
         for (s, e) in ranges {
-            self.scan_views_in(buf, s, e, hits);
+            self.scan_views_in(buf, s, e, &mut taken, hits);
         }
     }
 
-    fn scan_views_in(&self, buf: &str, from: usize, to: usize, hits: &mut Vec<Hit>) {
-        let overlaps =
-            |hits: &Vec<Hit>, s: usize, e: usize| hits.iter().any(|h| h.start < e && s < h.end);
+    fn scan_views_in(
+        &self,
+        buf: &str,
+        from: usize,
+        to: usize,
+        taken: &mut Taken,
+        hits: &mut Vec<Hit>,
+    ) {
         // boundaries are checked on the original text (views merge words)
         let bounded = |s: usize, e: usize, strict_end: bool| {
             let alnum = |c: char| fold_width(c).is_ascii_alphanumeric();
@@ -801,7 +812,7 @@ impl SecretScanner {
                     {
                         continue;
                     }
-                    if !overlaps(hits, s, e) {
+                    if taken.claim(s, e) {
                         hits.push(self.hit(r.id, r.prio, s, e, e, m.as_str()));
                     }
                 }
@@ -833,7 +844,7 @@ impl SecretScanner {
                     {
                         continue;
                     }
-                    if !overlaps(hits, s, e) {
+                    if taken.claim(s, e) {
                         hits.push(self.hit(id, *prio, s, e, e, m.as_str()));
                     }
                 }
@@ -1066,11 +1077,13 @@ impl SecretScanner {
             },
             marks,
         );
-        let overlaps =
-            |hits: &Vec<Hit>, s: usize, e: usize| hits.iter().any(|h| h.start < e && s < h.end);
         let mut open_from = found.open_from;
+        if found.list.is_empty() {
+            return open_from;
+        }
+        let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
         for d in &found.list {
-            if d.on_run() && overlaps(hits, d.start, d.end) {
+            if d.on_run() && taken.overlaps(d.start, d.end) {
                 continue;
             }
             let mut inner = SecretScanner {
@@ -1098,6 +1111,7 @@ impl SecretScanner {
             inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
             if d.on_run() {
                 if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
+                    taken.add(d.start, d.end);
                     hits.push(self.decoded_hit(best, d.form, d.start, d.end));
                 }
                 continue;
@@ -1109,7 +1123,7 @@ impl SecretScanner {
                 {
                     continue;
                 }
-                if s < from || overlaps(hits, s, e) {
+                if s < from || !taken.claim(s, e) {
                     continue;
                 }
                 let reach = d.reach(e, ih.reach.saturating_sub(at), buf.len());

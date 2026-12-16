@@ -8,6 +8,7 @@ mod detectors;
 mod encoded;
 mod encoded_more;
 mod hardening;
+mod hit_cost;
 mod leak_more;
 mod leak_readings;
 mod numerals_tables;

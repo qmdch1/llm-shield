@@ -35,6 +35,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
+use crate::util::Taken;
 
 pub const DETECTOR: &str = "dlp.leak";
 pub const RULE_SYSTEM_PROMPT: &str = "dlp.leak.system_prompt";
@@ -405,7 +406,10 @@ impl LeakScanner {
             Compact::BothWays(v) => self.view_hits(v, &b, from),
             Compact::Readings(v) => self.view_hits(v, &b, from),
         };
-        extra.retain(|h| !hits.iter().any(|o| o.start < h.end && h.start < o.end));
+        if !extra.is_empty() {
+            let taken = Taken::new(hits.iter().map(|o| (o.start, o.end)));
+            extra.retain(|h| !taken.overlaps(h.start, h.end));
+        }
         hits.extend(extra);
         hits
     }
@@ -429,6 +433,10 @@ impl LeakScanner {
             },
             &crate::decoded::Marks::default(),
         );
+        if found.list.is_empty() {
+            return;
+        }
+        let mut taken = Taken::new(hits.iter().map(|o| (o.start, o.end)));
         for d in found.list {
             let mut inner = self.plain_hits(&d.text, 0);
             self.decoded_hits(&d.text, 0, true, depth + 1, &mut inner);
@@ -439,7 +447,7 @@ impl LeakScanner {
             }
             for mut h in inner {
                 let (s, e) = d.source(h.start, h.end);
-                if s < from || hits.iter().any(|o| o.start < e && s < o.end) {
+                if s < from || !taken.claim(s, e) {
                     continue;
                 }
                 h.reach = d.reach(e, h.reach, buf.len());

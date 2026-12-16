@@ -25,6 +25,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
+use crate::util::Taken;
 
 pub const DETECTOR: &str = "dlp.canary";
 pub const RULE_EXACT: &str = "dlp.canary.exact";
@@ -398,9 +399,10 @@ impl Scanner for CanaryScanner {
                 }
                 i = end;
             }
+            let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
             for m in ac.find_iter(&skel) {
                 let (s, e) = (smap[m.start()].0, smap[m.end() - 1].1);
-                if e - s > SKELETON_SPAN_CAP || hits.iter().any(|h| h.start < e && s < h.end) {
+                if e - s > SKELETON_SPAN_CAP || !taken.claim(s, e) {
                     continue;
                 }
                 let rule = match self.set.skel_forms[m.pattern().as_usize()] {

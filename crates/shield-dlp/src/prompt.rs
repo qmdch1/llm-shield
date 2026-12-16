@@ -33,6 +33,7 @@ use shield_core::{
 use unicode_normalization::{IsNormalized, UnicodeNormalization};
 
 use crate::pii::{self, Kind, PiiMask};
+use crate::util::Taken;
 
 /// Inspector id.
 pub const PROMPT_DLP_ID: &str = "dlp.prompt";
@@ -261,18 +262,13 @@ fn resolve(mut cands: Vec<Cand>) -> Vec<PromptMatch> {
             .then(sa.start.cmp(&sb.start))
             .then(b.prio.cmp(&a.prio))
     });
-    // Accepted spans, sorted by start (non-overlapping, so also by end).
-    let mut kept: Vec<PromptMatch> = Vec::new();
-    for c in cands {
-        let s = &c.m.span;
-        // First kept span ending after `s.start`: the only one that can
-        // overlap from the left; spans starting before `s.end` overlap.
-        let i = kept.partition_point(|k| k.span.end <= s.start);
-        if kept.get(i).is_some_and(|k| k.span.start < s.end) {
-            continue;
-        }
-        kept.insert(i, c.m);
-    }
+    let mut taken = Taken::default();
+    let mut kept: Vec<PromptMatch> = cands
+        .into_iter()
+        .map(|c| c.m)
+        .filter(|m| taken.claim(m.span.start, m.span.end))
+        .collect();
+    kept.sort_by_key(|m| m.span.start);
     kept
 }
 
