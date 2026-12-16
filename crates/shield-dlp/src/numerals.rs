@@ -380,6 +380,14 @@ fn read_run(
         }
         let mut found = find_strict(want, &text, 0);
         found.extend(find_tolerant(want, &text, 0));
+        // of readings that overlap, the one the engine keeps for ASCII
+        // digits: leftmost, highest priority, longest
+        found.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then(b.prio.cmp(&a.prio))
+                .then(b.end.cmp(&a.end))
+        });
         for c in found {
             let (a, b) = (map[c.start], map[c.end - 1]);
             let number = &tokens[a..=b];

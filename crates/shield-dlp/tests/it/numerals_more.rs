@@ -94,6 +94,23 @@ fn numbers_in_more_korean_forms_are_masked() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A run that reads as a number in more than one way (ten digits of it
+/// are an older mobile number, all eleven a current one) is the number the
+/// same digits are in ASCII: masked to its end.
+#[test]
+fn a_run_is_read_like_the_same_digits_in_ascii() {
+    let f = everything();
+    let ascii = run_all(&f, "번호: 0 1 0 2 3 4 5 6 7 8 9").text;
+    assert_eq!(ascii, "번호: * * * * * * * 6 7 8 9");
+    for text in [
+        "번호: 공 일 공 이 삼 사 오 육 칠 팔 구",
+        "번호: 공 하나 공 둘 셋 넷 다섯 여섯 일곱 여덟 아홉",
+        "번호: 공 한 공 두 세 네 다섯 여섯 일곱 여덟 아홉",
+    ] {
+        assert_eq!(run_all(&f, text).text, ascii, "{text}");
+    }
+}
+
 /// Counting, amounts, dates, particles after numbers, words of the same
 /// syllables.
 const BENIGN: &[&str] = &[
