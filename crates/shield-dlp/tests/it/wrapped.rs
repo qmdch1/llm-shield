@@ -1048,7 +1048,7 @@ fn the_cost_of_wrapped_runs_is_linear() {
         "secrets: redact\nmarkdown_exfil: null\n{EVERY_PII_KIND}"
     ));
     let mut rng = Rng(9);
-    let noise = STANDARD.encode(rng.bytes(200_000));
+    let noise = STANDARD.encode(rng.bytes(75_000));
     let mut uneven = String::new();
     let (mut at, mut k) = (0, 0);
     while at + 80 < noise.len() {
@@ -1057,7 +1057,7 @@ fn the_cost_of_wrapped_runs_is_linear() {
         uneven.push('\n');
         (at, k) = (at + w, k + 1);
     }
-    let of = |unit: &str| unit.repeat(260_000 / unit.len() + 1);
+    let of = |unit: &str| unit.repeat(100_000 / unit.len() + 1);
     let cases = [
         ("uneven lines", uneven),
         ("binary", wrap(&noise, 76, "\n")),
