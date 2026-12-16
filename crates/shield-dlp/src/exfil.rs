@@ -32,8 +32,9 @@
 //! The decision on a link depends only on the text up to its end or bound,
 //! so a stream finds what the whole text has: [`Index`] collects the
 //! characters links are made of in one pass, [`Index::parse`] decides, and
-//! an undecided link is held back. At most [`HOLD`] bytes are held for one
-//! (the engine lets 1/8 more arrive before it scans again).
+//! an undecided link is held back. At most [`HOLD`] bytes (4,611) are held
+//! for one (the engine lets 1/8 more arrive before it scans again). A tag
+//! longer than that is found in a whole text only.
 //!
 //! Reference definitions (`[ref]: url`) to a non-allow-listed host are
 //! treated as auto-loading, because any `![a][ref]` can pull them in.
@@ -2150,9 +2151,11 @@ impl ExfilScanner {
         if d > b.len() || cover.blocks {
             return None;
         }
+        // A tag may be longer than what is held for it (in a whole text).
+        let until = cover.end.min(d);
         let inside = |v: &[usize]| -> Vec<usize> {
             let a = v.partition_point(|&s| s <= cover.start);
-            let z = v.partition_point(|&s| s < cover.end);
+            let z = v.partition_point(|&s| s < until);
             v[a..z].to_vec()
         };
         let def = |r: RefDef| match r {
@@ -2161,7 +2164,7 @@ impl ExfilScanner {
             RefDef::No => false,
         };
         let eq = |s: usize| b[s..d].iter().position(|&c| c == b'=').map(|i| s + i);
-        let tag = (cover.start + 1..cover.end)
+        let tag = (cover.start + 1..until)
             .filter(|&s| b[s] == b'<' && d - s <= tag_cap(b, s, eq(s)))
             .filter(|&s| b.get(s + 1).is_some_and(u8::is_ascii_alphabetic))
             .find(|&s| others.tags.at(s).is_none_or(|t| t.end > d));
@@ -2172,7 +2175,7 @@ impl ExfilScanner {
             .into_iter()
             .find(|&p| def(refdef_dest(buf, p, false)));
         let urls = others.urls.iter();
-        let url = urls.filter(|(s, e)| cover.holds(*s) && *e > d);
+        let url = urls.filter(|(s, e)| cover.holds(*s) && *s < until && *e > d);
         let first = [tag, defs, long, url.map(|u| u.0).min()]
             .into_iter()
             .flatten()

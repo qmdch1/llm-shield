@@ -165,14 +165,14 @@ fn verdicts_do_not_depend_on_the_pieces() {
                 text.push_str(&parts[rng.pick(parts.len())]);
             }
         }
+        let f = &*factories[round % factories.len()];
+        let whole = feed(f, &text, 0);
         // A tag longer than what is held is found in the whole text only.
         let mut tags = TagFinder::new(&text);
         let mut lengths = (0..text.len()).filter_map(|i| tags.at(i).map(|t| t.end - t.start));
         if lengths.any(|n| n > HOLD) {
             continue;
         }
-        let f = &*factories[round % factories.len()];
-        let whole = feed(f, &text, 0);
         blocked += usize::from(whole.blocked);
         flagged += usize::from(!whole.findings.is_empty());
         for chunk in [1, 7, 64, 257] {
@@ -255,6 +255,23 @@ fn a_hit_after_an_overlap_is_found() {
             let streamed = feed(&f, text, chunk);
             assert_eq!(streamed.findings, whole.findings, "{chunk} {text}");
             assert_eq!(streamed.text, whole.text, "{chunk} {text}");
+        }
+    }
+}
+
+/// A tag longer than the bound is found in a whole text, whatever is in it.
+#[test]
+fn a_hit_longer_than_the_bound() {
+    let words = "word <b> url(b) ".repeat(700);
+    let tag = format!("<img src=\"{DATA}\" alt=\"{words}\"> ");
+    let text = format!("a {tag}b <{DATA}> {}", "word ".repeat(2000));
+    assert!(tag.len() > 2 * HOLD);
+    for act in [DlpAction::Block, DlpAction::Redact, DlpAction::Alert] {
+        let f = alone(act);
+        let whole = feed(&f, &text, 0);
+        assert_eq!(whole.rules()[0], super::RULE_HTML_AUTOLOAD);
+        for chunk in [7, 257, HOLD, 3 * HOLD] {
+            assert!(!feed(&f, &text, chunk).rules().is_empty());
         }
     }
 }
