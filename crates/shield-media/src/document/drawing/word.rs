@@ -1,10 +1,13 @@
 //! Theme colours of a WordprocessingML document: an element that names a
 //! theme colour (`w:themeColor`, `w:themeFill`) is drawn in it, whatever
-//! the plain value next to it says.
+//! the plain value next to it says. And cell shading from table styles
+//! (`w:style` of type `table` in `styles.xml`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use super::{Model, Rgb, Scheme, Theme};
+use super::table::{part_fill, Flags, Grid, Part, PartFills, Spot};
+use super::{Fill, Model, Rgb, Scheme, Theme};
 use crate::document::ooxml::hex_color;
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
@@ -114,6 +117,325 @@ impl Handler for MappingScan {
     }
     fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
     fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
+}
+
+/// Table styles kept. Word lists about a hundred in a full template.
+const MAX_TABLE_STYLES: usize = 4096;
+/// Styles followed along `w:basedOn`.
+const MAX_BASED_ON: usize = 16;
+
+/// The cell shading of a table style.
+#[derive(Debug, Default, Clone)]
+struct Shading {
+    parts: PartFills,
+    /// Rows and columns per band.
+    band: (Option<usize>, Option<usize>),
+}
+
+/// The table styles of `styles.xml` that shade cells, by style id.
+#[derive(Debug, Default)]
+pub(in crate::document) struct WordTableStyles {
+    styles: HashMap<String, (Shading, Option<String>)>,
+    /// There were more than are kept.
+    more: bool,
+    /// The style and part being read (`None`: a part Shield does not
+    /// know).
+    cur: Option<(String, Shading, Option<String>)>,
+    part: Option<usize>,
+    in_tcpr: bool,
+}
+
+impl WordTableStyles {
+    /// An element start in `styles.xml`.
+    pub(in crate::document) fn start(&mut self, e: &Start<'_>, colors: &WordColors) {
+        if e.local == "style" {
+            self.part = Some(Part::Whole as usize);
+            self.cur = e
+                .attr("styleId")
+                .filter(|_| e.attr("type") == Some("table"))
+                .map(|id| (id.to_string(), Shading::default(), None));
+            return;
+        }
+        let Some((_, shading, based_on)) = &mut self.cur else {
+            return;
+        };
+        match e.local {
+            "basedOn" => *based_on = e.attr("val").map(str::to_string),
+            "tblStylePr" => {
+                self.part = match e.attr("type") {
+                    Some("wholeTable") => Some(Part::Whole),
+                    Some("band1Horz") => Some(Part::Band1H),
+                    Some("band2Horz") => Some(Part::Band2H),
+                    Some("band1Vert") => Some(Part::Band1V),
+                    Some("band2Vert") => Some(Part::Band2V),
+                    Some("firstCol") => Some(Part::FirstCol),
+                    Some("lastCol") => Some(Part::LastCol),
+                    Some("firstRow") => Some(Part::FirstRow),
+                    Some("lastRow") => Some(Part::LastRow),
+                    Some("nwCell") => Some(Part::Nw),
+                    Some("neCell") => Some(Part::Ne),
+                    Some("swCell") => Some(Part::Sw),
+                    Some("seCell") => Some(Part::Se),
+                    _ => None,
+                }
+                .map(|p| p as usize);
+            }
+            "tcPr" => self.in_tcpr = true,
+            "shd" if self.in_tcpr => {
+                if let Some(part) = self.part {
+                    // A pattern mixes two colours: not resolved.
+                    let plain = matches!(e.attr("val"), None | Some("clear" | "nil"));
+                    shading.parts[part] = Some(match colors.shading(e) {
+                        _ if !plain => Fill::Unknown,
+                        Some(c) => Fill::Derived(c),
+                        None => Fill::Clear,
+                    });
+                }
+            }
+            "tblStyleRowBandSize" => shading.band.0 = number(e),
+            "tblStyleColBandSize" => shading.band.1 = number(e),
+            _ => {}
+        }
+    }
+
+    /// An element end in `styles.xml`.
+    pub(in crate::document) fn end(&mut self, local: &str) {
+        match local {
+            "style" => {
+                if let Some((id, shading, based_on)) = self.cur.take() {
+                    if self.styles.len() < MAX_TABLE_STYLES {
+                        self.styles.insert(id, (shading, based_on));
+                    } else {
+                        self.more = true;
+                    }
+                }
+            }
+            "tblStylePr" => self.part = Some(Part::Whole as usize),
+            "tcPr" => self.in_tcpr = false,
+            _ => {}
+        }
+    }
+
+    /// The shading of style `id` with what it inherits. `None`: it has
+    /// none.
+    fn get(&self, id: &str) -> Option<Shading> {
+        let mut out = Shading::default();
+        let mut next = Some(id);
+        for step in 0.. {
+            let Some(id) = next else { break };
+            let style = self.styles.get(id);
+            if step == MAX_BASED_ON || (style.is_none() && self.more) {
+                out.parts[Part::Whole as usize] = Some(Fill::Unknown);
+                break;
+            }
+            let Some((s, based_on)) = style else { break };
+            for (o, p) in out.parts.iter_mut().zip(s.parts) {
+                *o = o.or(p);
+            }
+            out.band = (out.band.0.or(s.band.0), out.band.1.or(s.band.1));
+            next = based_on.as_deref();
+        }
+        out.parts.iter().any(Option::is_some).then_some(out)
+    }
+}
+
+/// The number in `w:val`.
+fn number(e: &Start<'_>) -> Option<usize> {
+    e.attr("val")?.trim().parse().ok()
+}
+
+/// A table of a story while it is read.
+#[derive(Debug, Default)]
+struct WordTable {
+    style: Option<Rc<Shading>>,
+    grid: Grid,
+    /// The table says which parts of the style it uses.
+    look: bool,
+    rows: usize,
+    next_col: usize,
+    /// Characters of text in the current row that are hidden if another
+    /// row follows, and if it is the last one.
+    open: [usize; 2],
+}
+
+#[derive(Debug)]
+struct WordCell {
+    /// Own shading (`Some(None)`: explicitly none).
+    own: Option<Option<Rgb>>,
+    at: Spot,
+    /// Index of its table, if it is in one.
+    table: Option<usize>,
+}
+
+/// The open tables and cells of a story, innermost last.
+#[derive(Debug, Default)]
+pub(in crate::document) struct WordTables {
+    tables: Vec<WordTable>,
+    cells: Vec<WordCell>,
+    /// Table styles looked up so far.
+    styles: HashMap<String, Option<Rc<Shading>>>,
+}
+
+impl WordTables {
+    /// An element start; `parent` and `above` are the elements it is in.
+    /// Returns the characters of hidden text in a row that ended.
+    pub(in crate::document) fn start(
+        &mut self,
+        e: &Start<'_>,
+        parent: &str,
+        above: &str,
+        styles: &WordTableStyles,
+    ) -> usize {
+        match e.local {
+            "tbl" => self.tables.push(WordTable::default()),
+            "tc" => {
+                let table = self.tables.len().checked_sub(1);
+                let mut at = Spot::default();
+                if let Some(t) = self.tables.last_mut() {
+                    at.row = t.rows.saturating_sub(1);
+                    at.col = t.next_col;
+                    t.next_col = t.next_col.saturating_add(1);
+                }
+                self.cells.push(WordCell {
+                    own: None,
+                    at,
+                    table,
+                });
+            }
+            _ => {}
+        }
+        let Some(t) = self.tables.last_mut() else {
+            return 0;
+        };
+        match (parent, e.local) {
+            (_, "tr") => {
+                t.rows += 1;
+                t.next_col = 0;
+                return std::mem::take(&mut t.open)[0];
+            }
+            ("tblPr", "tblStyle") => {
+                let id = e.attr("val").unwrap_or("");
+                let s = match self.styles.get(id) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = styles.get(id).map(Rc::new);
+                        self.styles.insert(id.to_string(), s.clone());
+                        s
+                    }
+                };
+                if let Some(s) = &s {
+                    t.grid.band = (s.band.0.unwrap_or(1), s.band.1.unwrap_or(1));
+                }
+                t.style = s;
+            }
+            ("tblPr", "tblLook") => {
+                let bits = e
+                    .attr("val")
+                    .and_then(|v| u32::from_str_radix(v.trim(), 16).ok())
+                    .unwrap_or(0);
+                let on = |k: &str, bit: u32| match e.attr(k) {
+                    Some(v) => matches!(v.trim(), "1" | "true" | "on"),
+                    None => bits & bit != 0,
+                };
+                t.look = true;
+                t.grid.flags = Flags {
+                    first_row: on("firstRow", 0x20),
+                    last_row: on("lastRow", 0x40),
+                    first_col: on("firstColumn", 0x80),
+                    last_col: on("lastColumn", 0x100),
+                    band_row: !on("noHBand", 0x200),
+                    band_col: !on("noVBand", 0x400),
+                    rtl: t.grid.flags.rtl,
+                };
+            }
+            // Exceptions for single rows are not followed.
+            ("tblPrEx", "tblLook") => t.look = false,
+            ("tblPr", "bidiVisual") => t.grid.flags.rtl = true,
+            ("tblGrid", "gridCol") if above == "tbl" => t.grid.cols += 1,
+            ("trPr", "gridBefore") => {
+                t.next_col = t.next_col.saturating_add(number(e).unwrap_or(0));
+            }
+            ("tcPr", "gridSpan") => {
+                let n = number(e).unwrap_or(1).max(1);
+                t.next_col = t.next_col.saturating_add(n - 1);
+                if let Some(c) = self.cells.last_mut() {
+                    c.at.wide = n > 1;
+                }
+            }
+            _ => {}
+        }
+        0
+    }
+
+    pub(in crate::document) fn end_cell(&mut self) {
+        self.cells.pop();
+    }
+
+    /// End of a table: the characters of hidden text in its last row.
+    pub(in crate::document) fn end_table(&mut self) -> usize {
+        self.tables.pop().map_or(0, |t| t.open[1])
+    }
+
+    /// Shading of the current cell's own.
+    pub(in crate::document) fn shade(&mut self, fill: Option<Rgb>) {
+        if let Some(c) = self.cells.last_mut() {
+            c.own = Some(fill);
+        }
+    }
+
+    /// The fill under the text of the current cell (`None`: no cell is
+    /// shaded), if its row is followed by another one, and if it is the
+    /// last.
+    pub(in crate::document) fn fill(&self) -> [Option<Fill>; 2] {
+        let mut out = [None; 2];
+        for (i, c) in self.cells.iter().rev().enumerate() {
+            let [mut a, mut b] = [false, true].map(|last| self.cell_fill(c, last));
+            // A row of an outer table is judged without its place.
+            if i > 0 && a != b {
+                (a, b) = (Fill::Unknown, Fill::Unknown);
+            }
+            for (o, f) in out.iter_mut().zip([a, b]) {
+                if f != Fill::Clear {
+                    *o = o.or(Some(f));
+                }
+            }
+            if out.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        out
+    }
+
+    fn cell_fill(&self, c: &WordCell, last: bool) -> Fill {
+        if let Some(own) = c.own {
+            return own.map_or(Fill::Clear, Fill::Solid);
+        }
+        let table = c.table.and_then(|i| self.tables.get(i));
+        let Some((t, s)) = table.and_then(|t| Some((t, t.style.as_ref()?))) else {
+            return Fill::Clear;
+        };
+        if t.look {
+            return part_fill(&t.grid, c.at, last, &s.parts);
+        }
+        let whole = Part::Whole as usize;
+        let only_whole = s
+            .parts
+            .iter()
+            .enumerate()
+            .all(|(i, p)| i == whole || p.is_none());
+        match s.parts[whole] {
+            _ if !only_whole => Fill::Unknown,
+            f => f.unwrap_or(Fill::Clear),
+        }
+    }
+
+    /// `n` characters that are hidden only if the row is (`last`), or is
+    /// not, the last one.
+    pub(in crate::document) fn defer(&mut self, n: usize, last: bool) {
+        if let Some(t) = self.tables.last_mut() {
+            t.open[usize::from(last)] += n;
+        }
+    }
 }
 
 #[cfg(test)]

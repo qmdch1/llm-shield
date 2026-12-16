@@ -689,3 +689,119 @@ fn docx_readable_theme_colours_are_not_flagged() {
     let body = r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="FFFFFF" w:themeFill="accent1" w:themeFillShade="80"/></w:pPr><w:r><w:rPr><w:color w:val="FFFFFF" w:themeColor="background1"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
     quiet(&word(body, "", ""));
 }
+
+/// Table styles like Word's "Grid Table 4 - Accent 1": an accent header,
+/// total row and first column, light bands; `Child` inherits them.
+fn word_table_styles() -> String {
+    let part = |kind: &str, shd: &str| {
+        format!(
+            r#"<w:tblStylePr w:type="{kind}"><w:rPr><w:b/></w:rPr><w:tcPr><w:tcBorders/><w:shd w:val="clear" w:color="auto" {shd}/></w:tcPr></w:tblStylePr>"#
+        )
+    };
+    let accent = r#"w:fill="4472C4" w:themeFill="accent1""#;
+    let light = r#"w:fill="D9E2F3" w:themeFill="accent1" w:themeFillTint="33""#;
+    format!(
+        r#"<w:style w:type="table" w:styleId="Grid4"><w:name w:val="Grid Table 4 Accent 1"/><w:tblPr><w:tblStyleRowBandSize w:val="1"/></w:tblPr>{}{}{}</w:style><w:style w:type="table" w:styleId="Child"><w:basedOn w:val="Grid4"/></w:style><w:style w:type="table" w:styleId="Dark"><w:tcPr><w:shd w:val="clear" w:fill="203864"/></w:tcPr></w:style>"#,
+        part("firstRow", accent),
+        part("lastRow", accent),
+        part("band1Horz", light),
+    )
+}
+
+/// A Word table of one column; each row is a run colour and cell
+/// properties.
+fn word_table(style: &str, look: &str, rows: &[(&str, &str)]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|(color, tcpr)| {
+            format!(
+                "<w:tr><w:tc><w:tcPr><w:tcW w:w=\"100\"/>{tcpr}</w:tcPr>{}</w:tc></w:tr>",
+                word_run(color, "words")
+            )
+        })
+        .collect();
+    format!(
+        r#"<w:tbl><w:tblPr><w:tblStyle w:val="{style}"/>{look}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid>{rows}</w:tbl>"#
+    )
+}
+
+const LOOK_TOTAL: &str = r#"<w:tblLook w:val="0460" w:firstRow="1" w:lastRow="1" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>"#;
+/// Without the attributes newer versions of Word add.
+const LOOK: &str = r#"<w:tblLook w:val="0420"/>"#;
+
+#[test]
+fn docx_text_coloured_like_its_table_style_is_hidden() {
+    let blue = r#"w:val="4472C4""#;
+    let none = r#"w:val="000000""#;
+    let light = r#"w:val="D9E2F3""#;
+    for (style, look, rows) in [
+        ("Grid4", LOOK, vec![(blue, ""), (none, "")]),
+        ("Child", LOOK, vec![(blue, ""), (none, "")]),
+        ("Grid4", LOOK, vec![(none, ""), (light, ""), (none, "")]),
+        // The last row shows only when the table ends.
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(none, ""), (none, ""), (blue, "")],
+        ),
+        ("Dark", "", vec![(r#"w:val="203864""#, "")]),
+        // Own shading wins over the style.
+        (
+            "Dark",
+            LOOK,
+            vec![(
+                r#"w:val="FFFFFF""#,
+                r#"<w:shd w:val="clear" w:fill="FFFFFF"/>"#,
+            )],
+        ),
+    ] {
+        let r = word(&word_table(style, look, &rows), &word_table_styles(), "");
+        assert!(fwd(&r).contains("words"));
+        hidden(&r, &format!("{LIKE_BG}: 5 chars"));
+    }
+}
+
+#[test]
+fn docx_ordinary_styled_tables_are_not_flagged() {
+    let white = r#"w:val="FFFFFF" w:themeColor="background1""#;
+    let black = r#"w:val="000000""#;
+    let blue = r#"w:val="4472C4""#;
+    for (style, look, rows) in [
+        // White header and total, dark text in the bands.
+        ("Grid4", LOOK, vec![(white, ""), (black, ""), (black, "")]),
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(white, ""), (black, ""), (black, ""), (white, "")],
+        ),
+        // Accent text in a row that is not the last one.
+        (
+            "Grid4",
+            LOOK_TOTAL,
+            vec![(white, ""), (blue, ""), (blue, ""), (white, "")],
+        ),
+        ("Dark", "", vec![(white, "")]),
+        // Red on dark blue is readable.
+        ("Dark", "", vec![(r#"w:val="FF0000""#, "")]),
+        // Without the table's own word on the parts it uses.
+        ("Grid4", "", vec![(white, ""), (black, "")]),
+        ("None", LOOK, vec![(black, ""), (blue, "")]),
+    ] {
+        quiet(&word(
+            &word_table(style, look, &rows),
+            &word_table_styles(),
+            "",
+        ));
+    }
+    // White text in a plain table is white on the page, also inside a
+    // table cell without a fill.
+    let inner = word_table("None", LOOK, &[(white, "")]);
+    hidden(&word(&inner, &word_table_styles(), ""), LIKE_BG);
+    let outer = |style: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="{style}"/></w:tblPr><w:tr><w:tc>{inner}<w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+    hidden(&word(&outer("None"), &word_table_styles(), ""), LIKE_BG);
+    quiet(&word(&outer("Dark"), &word_table_styles(), ""));
+}

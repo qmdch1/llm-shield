@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
-use super::drawing::word::{MappingScan, WordColors};
+use super::drawing::word::{MappingScan, WordColors, WordTableStyles, WordTables};
 use super::drawing::{
     coloured_like, style_index, Fill, FillReader, FillSpec, Rgb, Scheme, Theme, ThemeScan,
 };
@@ -425,6 +425,7 @@ impl RunProps {
 struct Styles {
     /// The document's theme colours.
     colors: WordColors,
+    tables: WordTableStyles,
     defaults: RunProps,
     styles: HashMap<String, (RunProps, Option<String>)>,
 }
@@ -872,7 +873,7 @@ struct OfficeText<'s> {
     run_style: Option<String>,
     para_style: Option<String>,
     para_fill: Option<Rgb>,
-    cell_fill: Vec<Option<Rgb>>,
+    word_tables: WordTables,
     // DrawingML run size (hundredths of a point).
     a_sz: Option<u32>,
     // Hidden scopes (depth at which they started).
@@ -942,7 +943,7 @@ impl<'s> OfficeText<'s> {
             run_style: None,
             para_style: None,
             para_fill: None,
-            cell_fill: Vec::new(),
+            word_tables: WordTables::default(),
             a_sz: None,
             hidden_shape: None,
             field_instr: None,
@@ -1054,18 +1055,18 @@ impl<'s> OfficeText<'s> {
                     cx.hidden
                         .add("tiny text (< 2 pt)", n, self.location.clone());
                 } else if let Some(c) = p.color {
-                    let bg = p
-                        .fill
-                        .or(self.para_fill)
-                        .or(self.cell_fill.iter().rev().find_map(|f| *f))
-                        .or(self.page_bg)
-                        .unwrap_or((255, 255, 255));
-                    if (luminance(c) - luminance(bg)).abs() < 0.12 {
-                        cx.hidden.add(
-                            "text coloured like its background",
-                            n,
-                            self.location.clone(),
-                        );
+                    let page = self.page_bg.unwrap_or((255, 255, 255));
+                    let cell = match p.fill.or(self.para_fill) {
+                        Some(f) => [Some(Fill::Solid(f)); 2],
+                        None => self.word_tables.fill(),
+                    };
+                    // If another row follows in the table, if none does.
+                    let like =
+                        cell.map(|f| coloured_like(Fill::Solid(c), f.unwrap_or(Fill::Solid(page))));
+                    match like {
+                        [true, true] => self.like_word_bg(n, cx),
+                        [false, false] => {}
+                        [_, last] => self.word_tables.defer(n, last),
                     }
                 }
             }
@@ -1105,6 +1106,17 @@ impl<'s> OfficeText<'s> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `n` characters of a Word story coloured like what is under them.
+    fn like_word_bg(&mut self, n: usize, cx: &mut Ctx<'_>) {
+        if n > 0 {
+            cx.hidden.add(
+                "text coloured like its background",
+                n,
+                self.location.clone(),
+            );
         }
     }
 
@@ -1261,7 +1273,6 @@ impl Handler for OfficeText<'_> {
             }
             (Ns::W, "pPr") => self.in_ppr = true,
             (Ns::W, "tcPr") => self.in_tcpr = true,
-            (Ns::W, "tc") => self.cell_fill.push(None),
             (Ns::W, "vanish" | "specVanish") if self.in_rpr => self.run.vanish = Some(on_off(e)),
             (Ns::W, "sz") if self.in_rpr => {
                 self.run.sz = e.attr("val").and_then(|v| v.parse().ok());
@@ -1277,9 +1288,7 @@ impl Handler for OfficeText<'_> {
                 if self.in_rpr {
                     self.run.fill = self.run.fill.or(fill);
                 } else if self.in_tcpr {
-                    if let Some(top) = self.cell_fill.last_mut() {
-                        *top = fill;
-                    }
+                    self.word_tables.shade(fill);
                 } else if self.in_ppr {
                     self.para_fill = fill;
                 }
@@ -1364,6 +1373,15 @@ impl Handler for OfficeText<'_> {
                 }
             }
             _ => {}
+        }
+        // Table state for the same check in Word stories.
+        if e.ns == Ns::W {
+            let mut up = self.stack.iter().rev().map(|f| f.local.as_str());
+            let (parent, above) = (up.next().unwrap_or(""), up.next().unwrap_or(""));
+            let n = self
+                .word_tables
+                .start(e, parent, above, &self.styles.tables);
+            self.like_word_bg(n, cx);
         }
         // Slide drawing state for the text-colour check.
         match (e.ns, e.local) {
@@ -1487,7 +1505,7 @@ impl Handler for OfficeText<'_> {
             (Ns::W, "pPr") => self.in_ppr = false,
             (Ns::W, "tcPr") => self.in_tcpr = false,
             (Ns::W, "tc") => {
-                self.cell_fill.pop();
+                self.word_tables.end_cell();
                 self.cell_end();
             }
             (Ns::W, "tr") | (Ns::A, "tr") => {
@@ -1501,6 +1519,10 @@ impl Handler for OfficeText<'_> {
                     t.end_cell();
                 }
                 self.cell_end();
+            }
+            (Ns::W, "tbl") => {
+                let n = self.word_tables.end_table();
+                self.like_word_bg(n, cx);
             }
             (Ns::A, "tbl") => {
                 self.finish_table_row(true, cx);
@@ -1662,6 +1684,7 @@ fn read_styles(
             if e.ns != Ns::W {
                 return;
             }
+            self.s.tables.start(e, &self.s.colors);
             match e.local {
                 "style" => {
                     self.cur = e
@@ -1699,6 +1722,7 @@ fn read_styles(
             if ns != Ns::W {
                 return;
             }
+            self.s.tables.end(local);
             match local {
                 "style" => {
                     if let Some((id, p, b)) = self.cur.take() {

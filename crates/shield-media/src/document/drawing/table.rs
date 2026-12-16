@@ -19,7 +19,7 @@ const MAX_ID: usize = 64;
 
 /// Parts of a table style, as indices of [`PARTS`].
 #[derive(Debug, Clone, Copy)]
-enum Part {
+pub(super) enum Part {
     Whole,
     Band1H,
     Band2H,
@@ -39,6 +39,9 @@ const PARTS: [&str; 13] = [
     "wholeTbl", "band1H", "band2H", "band1V", "band2V", "firstCol", "lastCol", "firstRow",
     "lastRow", "nwCell", "neCell", "swCell", "seCell",
 ];
+
+/// Fills of the parts of a table style (`None`: the part has none).
+pub(super) type PartFills = [Option<Fill>; PARTS.len()];
 
 /// The fill of a part: the fill itself, or the colour given to a theme
 /// style.
@@ -189,7 +192,7 @@ fn style_id(v: &str) -> Option<String> {
 /// A table style with the colours of one slide.
 #[derive(Debug)]
 struct Resolved {
-    parts: [Option<Fill>; PARTS.len()],
+    parts: PartFills,
     background: bool,
 }
 
@@ -224,23 +227,48 @@ impl SlideStyles {
 
 /// The parts of the style a table uses (attributes of `a:tblPr`).
 #[derive(Debug, Default, Clone, Copy)]
-struct Flags {
-    first_row: bool,
-    last_row: bool,
-    first_col: bool,
-    last_col: bool,
-    band_row: bool,
-    band_col: bool,
-    rtl: bool,
+pub(super) struct Flags {
+    pub first_row: bool,
+    pub last_row: bool,
+    pub first_col: bool,
+    pub last_col: bool,
+    pub band_row: bool,
+    pub band_col: bool,
+    pub rtl: bool,
+}
+
+/// What the part of a style a cell belongs to depends on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Grid {
+    pub flags: Flags,
+    pub cols: usize,
+    /// Rows and columns per band.
+    pub band: (usize, usize),
+}
+
+impl Default for Grid {
+    fn default() -> Self {
+        Self {
+            flags: Flags::default(),
+            cols: 0,
+            band: (1, 1),
+        }
+    }
+}
+
+/// The place of a cell.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Spot {
+    pub row: usize,
+    pub col: usize,
+    /// The cell covers more than one column / row.
+    pub wide: bool,
+    pub tall: bool,
 }
 
 #[derive(Debug)]
 struct Cell {
-    row: usize,
-    col: usize,
-    /// The cell covers more than one column / row.
-    wide: bool,
-    tall: bool,
+    at: Spot,
     own: Option<Fill>,
     /// Characters of text by colour.
     text: HashMap<Fill, usize>,
@@ -258,12 +286,11 @@ pub(in crate::document) struct Found {
 /// A table of a slide while it is read.
 #[derive(Debug, Default)]
 pub(in crate::document) struct Table {
-    flags: Flags,
+    grid: Grid,
     /// Text of `a:tableStyleId`.
     style: String,
     /// The table has a fill or a style of its own (in `a:tblPr`).
     own: bool,
-    cols: usize,
     rows: usize,
     next_col: usize,
     cell: Option<Cell>,
@@ -277,7 +304,7 @@ impl Table {
         let on = |k: &str| matches!(e.attr(k).map(str::trim), Some("1" | "true" | "on"));
         match e.local {
             "tblPr" => {
-                self.flags = Flags {
+                self.grid.flags = Flags {
                     first_row: on("firstRow"),
                     last_row: on("lastRow"),
                     first_col: on("firstCol"),
@@ -288,7 +315,7 @@ impl Table {
                 };
             }
             "tableStyle" => self.own = true,
-            "gridCol" => self.cols += 1,
+            "gridCol" => self.grid.cols += 1,
             "tr" => {
                 self.rows += 1;
                 self.next_col = 0;
@@ -296,10 +323,12 @@ impl Table {
             "tc" => {
                 let spans = |k: &str| e.attr(k).is_some_and(|v| v.trim() != "1");
                 self.cell = Some(Cell {
-                    row: self.rows.saturating_sub(1),
-                    col: self.next_col,
-                    wide: spans("gridSpan"),
-                    tall: spans("rowSpan"),
+                    at: Spot {
+                        row: self.rows.saturating_sub(1),
+                        col: self.next_col,
+                        wide: spans("gridSpan"),
+                        tall: spans("rowSpan"),
+                    },
                     own: None,
                     text: HashMap::new(),
                 });
@@ -360,7 +389,7 @@ impl Table {
         for c in std::mem::take(&mut self.row) {
             let under = match (c.own, &style) {
                 (Some(f), _) => f,
-                (None, Some(s)) => self.part_fill(&c, last, s),
+                (None, Some(s)) => part_fill(&self.grid, c.at, last, &s.parts),
                 (None, None) => Fill::Unknown,
             };
             // Under a cell without a fill: the table's background, if its
@@ -381,73 +410,73 @@ impl Table {
         }
         found
     }
+}
 
-    /// The fill the style gives a cell. Corners come before the first /
-    /// last row and column, these before bands, and the whole table is
-    /// last. Where two parts of equal rank disagree, or a merged cell may
-    /// belong to more than one, it is unknown.
-    fn part_fill(&self, c: &Cell, last: bool, s: &Resolved) -> Fill {
-        let f = self.flags;
-        let part = |p: Part| s.parts[p as usize];
-        if (f.rtl && (f.first_col || f.last_col || f.band_col))
-            || (c.wide && (f.last_col || f.band_col))
-            || (c.tall && f.last_row)
-            || (f.last_col && self.cols == 0)
-        {
-            return Fill::Unknown;
-        }
-        let (top, bottom) = (f.first_row && c.row == 0, f.last_row && last);
-        let (left, right) = (
-            f.first_col && c.col == 0,
-            f.last_col && c.col + 1 == self.cols,
-        );
-        // `None`: no part has a fill.
-        let agreed = |parts: &[(bool, Part)]| -> Option<Fill> {
-            let mut fills = parts
-                .iter()
-                .filter(|(on, _)| *on)
-                .filter_map(|(_, p)| part(*p));
-            let first = fills.next()?;
-            Some(if fills.all(|f| f == first) {
-                first
-            } else {
-                Fill::Unknown
-            })
-        };
-        let corners = [
-            (top && left, Part::Nw),
-            (top && right, Part::Ne),
-            (bottom && left, Part::Sw),
-            (bottom && right, Part::Se),
-        ];
-        let edges = [
-            (top, Part::FirstRow),
-            (bottom, Part::LastRow),
-            (left, Part::FirstCol),
-            (right, Part::LastCol),
-        ];
-        if let Some(fill) = agreed(&corners).or_else(|| agreed(&edges)) {
-            return fill;
-        }
-        let whole = part(Part::Whole).unwrap_or(Fill::Clear);
-        // The first row and column are outside the bands, which start
-        // after them.
-        let row = c.row - usize::from(f.first_row && c.row > 0);
-        let col = c.col - usize::from(f.first_col && c.col > 0);
-        let band_h = f.band_row && !top;
-        let band_v = f.band_col && !left;
-        let bands = [
-            (band_h && row.is_multiple_of(2), Part::Band1H),
-            (band_h && !row.is_multiple_of(2), Part::Band2H),
-            (band_v && col.is_multiple_of(2), Part::Band1V),
-            (band_v && !col.is_multiple_of(2), Part::Band2V),
-        ];
-        match agreed(&bands) {
-            None => whole,
-            // Whether bands run through a last row or column without a
-            // fill of its own is not certain.
-            Some(b) if (bottom || right) && b != whole => Fill::Unknown,
-            Some(b) => b,
-        }
+/// The fill the style gives a cell. Corners come before the first /
+/// last row and column, these before bands, and the whole table is
+/// last. Where two parts of equal rank disagree, or a merged cell may
+/// belong to more than one, it is unknown.
+pub(super) fn part_fill(grid: &Grid, c: Spot, last: bool, parts: &PartFills) -> Fill {
+    let f = grid.flags;
+    let part = |p: Part| parts[p as usize];
+    if (f.rtl && (f.first_col || f.last_col || f.band_col))
+        || (c.wide && (f.last_col || f.band_col))
+        || (c.tall && f.last_row)
+        || (f.last_col && grid.cols == 0)
+    {
+        return Fill::Unknown;
+    }
+    let (top, bottom) = (f.first_row && c.row == 0, f.last_row && last);
+    let (left, right) = (
+        f.first_col && c.col == 0,
+        f.last_col && c.col + 1 == grid.cols,
+    );
+    // `None`: no part has a fill.
+    let agreed = |parts: &[(bool, Part)]| -> Option<Fill> {
+        let mut fills = parts
+            .iter()
+            .filter(|(on, _)| *on)
+            .filter_map(|(_, p)| part(*p));
+        let first = fills.next()?;
+        Some(if fills.all(|f| f == first) {
+            first
+        } else {
+            Fill::Unknown
+        })
+    };
+    let corners = [
+        (top && left, Part::Nw),
+        (top && right, Part::Ne),
+        (bottom && left, Part::Sw),
+        (bottom && right, Part::Se),
+    ];
+    let edges = [
+        (top, Part::FirstRow),
+        (bottom, Part::LastRow),
+        (left, Part::FirstCol),
+        (right, Part::LastCol),
+    ];
+    if let Some(fill) = agreed(&corners).or_else(|| agreed(&edges)) {
+        return fill;
+    }
+    let whole = part(Part::Whole).unwrap_or(Fill::Clear);
+    // The first row and column are outside the bands, which start
+    // after them.
+    let row = (c.row - usize::from(f.first_row && c.row > 0)) / grid.band.0.max(1);
+    let col = (c.col - usize::from(f.first_col && c.col > 0)) / grid.band.1.max(1);
+    let band_h = f.band_row && !top;
+    let band_v = f.band_col && !left;
+    let bands = [
+        (band_h && row.is_multiple_of(2), Part::Band1H),
+        (band_h && !row.is_multiple_of(2), Part::Band2H),
+        (band_v && col.is_multiple_of(2), Part::Band1V),
+        (band_v && !col.is_multiple_of(2), Part::Band2V),
+    ];
+    match agreed(&bands) {
+        None => whole,
+        // Whether bands run through a last row or column without a
+        // fill of its own is not certain.
+        Some(b) if (bottom || right) && b != whole => Fill::Unknown,
+        Some(b) => b,
     }
 }
