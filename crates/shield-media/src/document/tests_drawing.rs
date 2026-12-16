@@ -5,7 +5,9 @@
 
 use super::tests::docs::*;
 use super::tests::{fwd, run, signal};
-use super::tests_residual::{pptx, pptx_theme, text_shape, A_NS, LAYOUT_REL, WHITE};
+use super::tests_residual::{
+    pptx, pptx_theme, pptx_with_rels, text_shape, A_NS, LAYOUT_REL, WHITE,
+};
 
 type Parts = Vec<(&'static str, String)>;
 
@@ -418,8 +420,7 @@ fn table_deck(shapes: &str, extra: &str) -> crate::Inspected {
         ("rId1", "slide", "slides/slide1.xml", false),
         ("rId9", "tableStyles", "tableStyles.xml", false),
     ]);
-    let bytes =
-        super::tests_residual::pptx_with_rels(&tree(shapes), &[LAYOUT_REL], &parts, &pres_rels);
+    let bytes = pptx_with_rels(&tree(shapes), &[LAYOUT_REL], &parts, &pres_rels);
     run(bytes, None)
 }
 
@@ -611,6 +612,10 @@ fn pptx_other_gradients_and_pictures_are_not_flagged() {
 /// A DOCX with the Office theme, `styles` in `styles.xml` and colour
 /// mapping `map` in its settings.
 fn word(body: &str, styles: &str, map: &str) -> crate::Inspected {
+    run(word_bytes(body, styles, map), None)
+}
+
+fn word_bytes(body: &str, styles: &str, map: &str) -> Vec<u8> {
     let theme = theme(BG1)
         .into_iter()
         .find(|(n, _)| n.ends_with("theme1.xml"))
@@ -632,7 +637,7 @@ fn word(body: &str, styles: &str, map: &str) -> crate::Inspected {
         ("rId2", "styles", "styles.xml", false),
         ("rId3", "settings", "settings.xml", false),
     ];
-    run(docx(body, &parts, &doc_rels), None)
+    docx(body, &parts, &doc_rels)
 }
 
 fn word_run(color: &str, text: &str) -> String {
@@ -804,4 +809,66 @@ fn docx_ordinary_styled_tables_are_not_flagged() {
     };
     hidden(&word(&outer("None"), &word_table_styles(), ""), LIKE_BG);
     quiet(&word(&outer("Dark"), &word_table_styles(), ""));
+}
+
+/// The dearest theme and table styles that are still resolved, named by
+/// every shape and table of a large slide: each use costs a bounded
+/// number of steps, and a table style is resolved once per slide.
+#[test]
+fn pptx_costly_styles_are_bounded() {
+    let op = r#"<a:satMod val="99000"/><a:tint val="99000"/>"#.repeat(4);
+    let stop = format!(r#"<a:gs pos="0"><a:schemeClr val="phClr">{op}</a:schemeClr></a:gs>"#);
+    let grad = format!(
+        "<a:gradFill><a:gsLst>{}</a:gsLst></a:gradFill>",
+        stop.repeat(16)
+    );
+    let mut parts = theme(BG1);
+    for (name, d) in &mut parts {
+        if *name == "ppt/theme/theme1.xml" {
+            *d = d.replace("<a:fillStyleLst>", &format!("<a:fillStyleLst>{grad}"));
+        }
+    }
+    let shapes: String = noise(10_000)
+        .map(|v| {
+            let words = format!("{v:x} {:x}", v.rotate_left(17));
+            styled_shape("", &fill_ref("1", "accent1"), &srgb("000000"), &words)
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    quiet(&deck(&tree(&shapes), &parts));
+    let tables: String = noise(10_000)
+        .map(|v| {
+            let words = format!("{v:x} {:x}", v.rotate_left(17));
+            table(FLAGS, STYLE_ID, &[vec![cell(&srgb("FFFFFF"), &words, "")]])
+        })
+        .collect();
+    quiet(&table_deck(&tables, ""));
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
+}
+
+/// A presentation and a Word document that use every reader of this
+/// file: seeds for the mutation harness.
+pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let rows = [
+        vec![cell(WHITE, "a", ""), cell("", "b", &gradient(&[white; 2]))],
+        vec![cell(WHITE, "c", "<a:noFill/>"), cell(WHITE, "d", "")],
+    ];
+    let shapes = format!(
+        "{}{}{}",
+        styled_shape("", &fill_ref("2", "accent1"), WHITE, "styled"),
+        styled_shape("", &fill_ref("3", "accent1"), WHITE, "gradient"),
+        table(r#"firstRow="1" lastCol="1" bandRow="1""#, STYLE_ID, &rows),
+    );
+    let mut parts = theme(BG1);
+    parts.extend(table_styles(""));
+    let pres_rels = rels(&[
+        ("rId1", "slide", "slides/slide1.xml", false),
+        ("rId9", "tableStyles", "tableStyles.xml", false),
+    ]);
+    let deck = pptx_with_rels(&tree(&shapes), &[LAYOUT_REL], &parts, &pres_rels);
+    let white = r#"w:val="FFFFFF" w:themeColor="background1" w:themeShade="F2""#;
+    let body = word_table("Child", LOOK_TOTAL, &[(white, ""), (white, "")]);
+    let map = r#"<w:clrSchemeMapping w:bg1="light1" w:t1="dark1"/>"#;
+    [deck, word_bytes(&body, &word_table_styles(), map)]
 }
