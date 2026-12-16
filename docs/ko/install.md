@@ -567,6 +567,8 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
   - 업그레이드 전에 저장된 Responses API 응답은 도구 호출 가드가 켜져 있는 동안 `GET` 으로 조회되지 않습니다(404). `previous_response_id` 로 이어 쓰는 것은 그대로 됩니다.
   - 음성 입력은 전사된 구간만 모델에 전달하고 나머지(음악, 잡음, 긴 공백)는 무음으로 바꿉니다.
   - 에이전트의 도구 호출 중 `systemctl enable`, 편집기 확장 설치(`code --install-extension`), `launchctl load` 등은 기본 설정에서 차단됩니다. 허용하려면 `tool_guard.config_write_guard.allow_patterns` 에 경로를 등록하십시오(예: `etc/systemd/system/nginx*`).
+  - 에이전트가 인증정보 파일(`.env`, SSH 개인 키, `~/.aws/credentials`, kubeconfig, 패키지 저장소·코딩 에이전트 로그인 파일 등)을 가리키는 도구 호출을 하면, 도구 이름이 무엇이든 그 세션을 "기밀 데이터에 접근한 세션"으로 봅니다. 같은 세션에 외부에서 들어온 내용(웹 검색 결과, 문서 등)이 있으면 이후의 외부 전송 호출이 `lethal_trifecta` 로 차단됩니다(단순 조회는 알림). 예시 파일(`.env.example`), 공개 키, 인증서는 해당하지 않습니다. 이전 동작으로 되돌리려면 `tool_guard.credential_files_private: false` 로 설정하십시오.
+  - Responses API 에서 내장 도구(`inbound.responses_api.allow_builtin_tools`, Codex)를 쓰는 경우, 대화 전체를 매번 보내는 방식도 `previous_response_id` 로 이어 가는 방식과 같은 판정을 받습니다. 이전 내장 도구 호출이 쓴 파일, 접근한 기밀 데이터, 호출 횟수가 반영되므로 `toolguard.config_write.staged`, `lethal_trifecta`, `tool_max_rounds`(500회 초과 시 알림) 이벤트가 새로 나올 수 있습니다. 긴 에이전트 세션에서 알림이 불필요하면 `tool_guard.max_tool_rounds` 를 올리십시오.
 
 ### 9.2 롤백 [root · 변경]
 
