@@ -1178,3 +1178,96 @@ fn pptx_text_in_merged_away_cells_is_hidden() {
     }
     quiet(&deck(&with(r#"hMerge="0""#, cell("", "shown", ""))));
 }
+
+/// Paragraph and character styles that shade: `Dark` (and `Child`, based
+/// on it) the paragraph, `Mark` the run.
+const SHADED_STYLES: &str = r#"<w:style w:type="paragraph" w:styleId="Dark"><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="203864"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Dark"/></w:style><w:style w:type="character" w:styleId="Mark"><w:rPr><w:shd w:val="clear" w:color="auto" w:fill="203864"/></w:rPr></w:style><w:style w:type="character" w:styleId="MarkChild"><w:basedOn w:val="Mark"/></w:style>"#;
+
+/// A paragraph with paragraph properties `ppr` and a run with `rpr`.
+fn word_para(ppr: &str, rpr: &str) -> String {
+    format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>words</w:t></w:r></w:p>")
+}
+
+#[test]
+fn docx_shading_from_styles_and_solid_patterns_is_read() {
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    let dark = r#"<w:color w:val="203864"/>"#;
+    let style = |id: &str| format!(r#"<w:pStyle w:val="{id}"/>"#);
+    let mark = |id: &str| format!(r#"<w:rStyle w:val="{id}"/>"#);
+    let solid = |color: &str| format!(r#"<w:shd w:val="solid" {color} w:fill="FFFFFF"/>"#);
+    let blue = solid(r#"w:color="203864""#);
+    let theme = solid(r#"w:color="FFFFFF" w:themeColor="accent1" w:themeShade="80""#);
+    let black = solid(r#"w:color="auto""#);
+    let same = |ppr: &str, rpr: &str| {
+        // White is readable on it, its own colour is not.
+        quiet(&word(
+            &word_para(ppr, &format!("{rpr}{white}")),
+            SHADED_STYLES,
+            "",
+        ));
+        let r = word(&word_para(ppr, &format!("{rpr}{dark}")), SHADED_STYLES, "");
+        hidden(&r, LIKE_BG);
+    };
+    same(&style("Dark"), "");
+    same(&style("Child"), "");
+    same("", &mark("Mark"));
+    same("", &mark("MarkChild"));
+    same(&blue, "");
+    same(&theme, "");
+    same("", &blue);
+    quiet(&word(&word_para(&black, white), "", ""));
+    let cell = |shd: &str, rpr: &str| {
+        format!(
+            "<w:tbl><w:tr><w:tc><w:tcPr>{shd}</w:tcPr>{}</w:tc></w:tr></w:tbl>",
+            word_para("", rpr)
+        )
+    };
+    quiet(&word(&cell(&blue, white), "", ""));
+    hidden(&word(&cell(&blue, dark), "", ""), LIKE_BG);
+    // Other patterns mix two colours.
+    let pattern = r#"<w:shd w:val="pct50" w:color="203864" w:fill="FFFFFF"/>"#;
+    for rpr in [white, dark] {
+        quiet(&word(&word_para(pattern, rpr), "", ""));
+        quiet(&word(&cell(pattern, rpr), "", ""));
+    }
+    // Shading taken away again by the paragraph, and a highlight over it.
+    let none = r#"<w:shd w:val="clear" w:color="auto" w:fill="auto"/>"#;
+    hidden(
+        &word(
+            &word_para(&format!("{}{none}", style("Dark")), white),
+            SHADED_STYLES,
+            "",
+        ),
+        LIKE_BG,
+    );
+    let light = r#"<w:highlight w:val="white"/>"#;
+    hidden(
+        &word(
+            &word_para(&style("Dark"), &format!("{white}{light}")),
+            SHADED_STYLES,
+            "",
+        ),
+        LIKE_BG,
+    );
+}
+
+/// The default paragraph style applies to paragraphs that name none.
+#[test]
+fn docx_default_paragraph_style_applies() {
+    let normal = |props: &str| {
+        format!(r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal">{props}</w:style>"#)
+    };
+    let dark = normal(r#"<w:pPr><w:shd w:val="clear" w:fill="203864"/></w:pPr>"#);
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    quiet(&word(&word_para("", white), &dark, ""));
+    hidden(
+        &word(
+            &word_para("", ""),
+            &normal(&format!("<w:rPr>{white}</w:rPr>")),
+            "",
+        ),
+        LIKE_BG,
+    );
+    let black = normal(r#"<w:rPr><w:color w:val="333333"/><w:sz w:val="20"/></w:rPr>"#);
+    quiet(&word(&word_para("", ""), &black, ""));
+}

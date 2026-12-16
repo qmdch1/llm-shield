@@ -106,14 +106,23 @@ impl WordColors {
         self.color(e, "val", ["themeColor", "themeTint", "themeShade"])
     }
 
-    /// The colour of `w:background`.
+    /// The colour of `w:background`, or of the pattern of `w:shd`.
     pub(in crate::document) fn page(&self, e: &Start<'_>) -> Option<Rgb> {
         self.color(e, "color", ["themeColor", "themeTint", "themeShade"])
     }
 
-    /// The fill of `w:shd`.
-    pub(in crate::document) fn shading(&self, e: &Start<'_>) -> Option<Rgb> {
-        self.color(e, "fill", ["themeFill", "themeFillTint", "themeFillShade"])
+    /// The fill of `w:shd`: its fill colour, or the colour of its pattern
+    /// where that is solid. Other patterns mix the two and stay unknown.
+    pub(in crate::document) fn shading(&self, e: &Start<'_>) -> Fill {
+        match e.attr("val") {
+            None | Some("clear") => self
+                .color(e, "fill", ["themeFill", "themeFillTint", "themeFillShade"])
+                .map_or(Fill::Clear, Fill::Solid),
+            Some("nil") => Fill::Clear,
+            // The automatic pattern colour is black.
+            Some("solid") => Fill::Solid(self.page(e).unwrap_or((0, 0, 0))),
+            Some(_) => Fill::Unknown,
+        }
     }
 }
 
@@ -201,13 +210,7 @@ impl WordTableStyles {
             "tcPr" => self.in_tcpr = true,
             "shd" if self.in_tcpr => {
                 if let Some(part) = self.part {
-                    // A pattern mixes two colours: not resolved.
-                    let plain = matches!(e.attr("val"), None | Some("clear" | "nil"));
-                    shading.parts[part] = Some(match colors.shading(e) {
-                        _ if !plain => Fill::Unknown,
-                        Some(c) => Fill::Solid(c),
-                        None => Fill::Clear,
-                    });
+                    shading.parts[part] = Some(colors.shading(e));
                 }
             }
             "tblStyleRowBandSize" => shading.band.0 = number(e),
@@ -278,8 +281,8 @@ struct WordTable {
 
 #[derive(Debug)]
 struct WordCell {
-    /// Own shading (`Some(None)`: explicitly none).
-    own: Option<Option<Rgb>>,
+    /// Own shading (`Some(Fill::Clear)`: explicitly none).
+    own: Option<Fill>,
     at: Spot,
     /// Index of its table, if it is in one.
     table: Option<usize>,
@@ -395,7 +398,7 @@ impl WordTables {
     }
 
     /// Shading of the current cell's own.
-    pub(in crate::document) fn shade(&mut self, fill: Option<Rgb>) {
+    pub(in crate::document) fn shade(&mut self, fill: Fill) {
         if let Some(c) = self.cells.last_mut() {
             c.own = Some(fill);
         }
@@ -426,7 +429,7 @@ impl WordTables {
 
     fn cell_fill(&self, c: &WordCell, last: bool) -> Fill {
         if let Some(own) = c.own {
-            return own.map_or(Fill::Clear, Fill::Solid);
+            return own;
         }
         let table = c.table.and_then(|i| self.tables.get(i));
         let Some((t, s)) = table.and_then(|t| Some((t, t.style.as_ref()?))) else {

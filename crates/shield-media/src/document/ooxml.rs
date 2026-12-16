@@ -401,8 +401,11 @@ struct RunProps {
     /// `w14:textOutline`).
     letters: Option<Fill>,
     line: Option<Fill>,
-    /// Highlight / shading fill behind the run.
-    fill: Option<Rgb>,
+    /// Highlight (`Some(None)`: none) and shading behind the run.
+    highlight: Option<Option<Rgb>>,
+    shade: Option<Fill>,
+    /// Shading of the paragraph (from its style).
+    para: Option<Fill>,
 }
 
 impl RunProps {
@@ -420,8 +423,16 @@ impl RunProps {
             self.color = base.color;
         }
         self.line = self.line.or(base.line);
-        if self.fill.is_none() {
-            self.fill = base.fill;
+        self.highlight = self.highlight.or(base.highlight);
+        self.shade = self.shade.or(base.shade);
+        self.para = self.para.or(base.para);
+    }
+
+    /// What lies behind the run itself.
+    fn behind(&self) -> Fill {
+        match self.highlight.flatten() {
+            Some(c) => Fill::Solid(c),
+            None => self.shade.unwrap_or(Fill::Clear),
         }
     }
 }
@@ -434,6 +445,8 @@ struct Styles {
     tables: WordTableStyles,
     defaults: RunProps,
     styles: HashMap<String, (RunProps, Option<String>)>,
+    /// The style of paragraphs that name none.
+    default_para: Option<String>,
 }
 
 impl Styles {
@@ -893,7 +906,7 @@ struct OfficeText<'s> {
     run: RunProps,
     run_style: Option<String>,
     para_style: Option<String>,
-    para_fill: Option<Rgb>,
+    para_fill: Option<Fill>,
     word_tables: WordTables,
     // DrawingML run size (hundredths of a point).
     a_sz: Option<u32>,
@@ -1007,7 +1020,11 @@ impl<'s> OfficeText<'s> {
         if let Some(s) = &self.run_style {
             p.merge_from(&self.styles.get(s));
         }
-        if let Some(s) = &self.para_style {
+        if let Some(s) = self
+            .para_style
+            .as_ref()
+            .or(self.styles.default_para.as_ref())
+        {
             p.merge_from(&self.styles.get(s));
         }
         p.merge_from(&self.styles.defaults);
@@ -1091,12 +1108,12 @@ impl<'s> OfficeText<'s> {
                         return;
                     }
                     let page = self.page_bg.unwrap_or((255, 255, 255));
-                    let cell = match p.fill.or(self.para_fill) {
-                        Some(f) => [Some(Fill::Solid(f)); 2],
-                        None => self.word_tables.fill(),
-                    };
+                    let para = self.para_fill.or(p.para).unwrap_or(Fill::Clear);
+                    let behind = p.behind().over(para);
+                    let cell = self.word_tables.fill();
                     // If another row follows in the table, if none does.
-                    let like = cell.map(|f| ink.vanishes_on(f.unwrap_or(Fill::Solid(page))));
+                    let like =
+                        cell.map(|f| ink.vanishes_on(behind.over(f.unwrap_or(Fill::Solid(page)))));
                     match like {
                         [true, true] => self.like_word_bg(n, cx),
                         [false, false] => {}
@@ -1359,16 +1376,16 @@ impl Handler for OfficeText<'_> {
                 self.run.color = self.styles.colors.text(e);
             }
             (Ns::W, "highlight") if self.in_rpr => {
-                self.run.fill = e.attr("val").and_then(highlight_color);
+                self.run.highlight = e.attr("val").map(highlight_color);
             }
             (Ns::W, "shd") => {
                 let fill = self.styles.colors.shading(e);
                 if self.in_rpr {
-                    self.run.fill = self.run.fill.or(fill);
+                    self.run.shade = Some(fill);
                 } else if self.in_tcpr {
                     self.word_tables.shade(fill);
                 } else if self.in_ppr {
-                    self.para_fill = fill;
+                    self.para_fill = Some(fill);
                 }
             }
             (Ns::W, "rStyle") if self.in_rpr => {
@@ -1761,6 +1778,7 @@ fn read_styles(
         s: Styles,
         cur: Option<(String, RunProps, Option<String>)>,
         in_rpr: bool,
+        in_ppr: bool,
         in_default: bool,
         /// The text effect being read (`true`: the outline) and its fill.
         effect: Option<bool>,
@@ -1800,8 +1818,19 @@ fn read_styles(
                     self.cur = e
                         .attr("styleId")
                         .map(|id| (id.to_string(), RunProps::default(), None));
+                    let default = matches!(e.attr("default"), Some("1" | "true" | "on"));
+                    if default && e.attr("type") == Some("paragraph") {
+                        self.s.default_para = e.attr("styleId").map(str::to_string);
+                    }
                 }
-                "rPrDefault" => self.in_default = true,
+                "pPr" => self.in_ppr = true,
+                "shd" if self.in_ppr && !self.in_rpr => {
+                    let shading = self.s.colors.shading(e);
+                    if let Some(p) = self.run() {
+                        p.para = Some(shading);
+                    }
+                }
+                "rPrDefault" | "pPrDefault" => self.in_default = true,
                 "basedOn" => {
                     if let Some(c) = self.cur.as_mut() {
                         c.2 = e.attr("val").map(str::to_string);
@@ -1815,8 +1844,8 @@ fn read_styles(
                             "vanish" | "specVanish" => p.vanish = Some(on_off(e)),
                             "sz" => p.sz = e.attr("val").and_then(|v| v.parse().ok()),
                             "color" => p.color = color,
-                            "highlight" => p.fill = e.attr("val").and_then(highlight_color),
-                            _ => p.fill = p.fill.or(shading),
+                            "highlight" => p.highlight = e.attr("val").map(highlight_color),
+                            _ => p.shade = Some(shading),
                         }
                     }
                 }
@@ -1852,7 +1881,8 @@ fn read_styles(
                         self.s.styles.insert(id, (p, b));
                     }
                 }
-                "rPrDefault" => self.in_default = false,
+                "pPr" => self.in_ppr = false,
+                "rPrDefault" | "pPrDefault" => self.in_default = false,
                 "rPr" => self.in_rpr = false,
                 _ => {}
             }
@@ -1872,6 +1902,7 @@ fn read_styles(
         s,
         cur: None,
         in_rpr: false,
+        in_ppr: false,
         in_default: false,
         effect: None,
         fill: None,
