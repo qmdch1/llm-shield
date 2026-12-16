@@ -443,6 +443,11 @@ pub(crate) struct ToolContext {
     pub writes: Vec<(String, String)>,
     #[serde(default)]
     pub links: Vec<(String, String)>,
+    /// Assistant turns with tool calls so far (agent loop depth, D55):
+    /// those the requests carried and one for every response that made
+    /// calls. A context of an older state file counts from zero.
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 impl ToolContext {
@@ -2596,6 +2601,7 @@ mod tests {
             untrusted: vec!["documents".into()],
             writes: vec![("tools/setup".into(), "PLANTED-SCRIPT >> ~/.bashrc".into())],
             links: vec![("h".into(), ".git/hooks".into())],
+            rounds: 3,
         };
         let before = s.history_bytes();
         s.bind(

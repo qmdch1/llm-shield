@@ -1824,11 +1824,18 @@ async fn handle_inner(
         // First-seen definitions are pinned per principal: a client a
         // trusted proxy did not name has none of its own.
         let principal = crate::tenant::principal(&source);
+        // A conversation continued by id carries only its new turn: the
+        // rounds before it are in the stored context.
+        let earlier_rounds = resp_native
+            .as_ref()
+            .and_then(|n| n.prior_tools())
+            .map_or(0, |p| p.rounds as usize);
         crate::tool_hygiene::check_for(
             tool_guard,
             &prepared.body,
             (!anonymous_unresolved(&source)).then_some(principal.as_str()),
             &state.inner.tool_pins,
+            earlier_rounds,
         )
     } else {
         Default::default()
@@ -2211,11 +2218,18 @@ async fn handle_inner(
         Some(n) => {
             let (b, mut f) = n.finish(&prepared, request_tools.as_ref())?;
             if tool_guard.enabled {
-                f.tools = Some(std::sync::Arc::new(crate::toolguard::context_after(
+                let mut ctx = crate::toolguard::context_after(
                     request_tools.as_deref(),
                     &prepared.body,
                     prior_tools.as_deref(),
-                )));
+                );
+                // Tool rounds so far: a later continuation counts on.
+                let rounds = crate::tool_hygiene::tool_rounds(&prepared.body);
+                ctx.rounds = prior_tools
+                    .as_deref()
+                    .map_or(0, |p| p.rounds)
+                    .saturating_add(u32::try_from(rounds).unwrap_or(u32::MAX));
+                f.tools = Some(std::sync::Arc::new(ctx));
             }
             (b, Some(f))
         }

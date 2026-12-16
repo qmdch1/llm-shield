@@ -524,6 +524,61 @@ async fn turns_of_builtin_calls_are_tool_rounds() {
     assert_eq!(status, 200, "{v}");
 }
 
+/// A conversation continued by id counts the rounds of its stored turns,
+/// streamed or not, of function calls and built-in calls, and reaches
+/// `max_tool_rounds` at the turn where the same conversation sent in full
+/// does.
+#[tokio::test]
+async fn tool_rounds_are_counted_across_a_continuation_by_id() {
+    let h = shield("tool_guard:\n  max_tool_rounds: 2\n  max_tool_rounds_action: block\n").await;
+    let builtin = |i: usize| vec![(shell(&format!("c{i}"), "cargo build"), "Finished")];
+    let func = |i: usize| {
+        vec![(
+            function(&format!("c{i}"), "bash", json!({"command":"cargo build"})),
+            "Finished",
+        )]
+    };
+    for stream in [false, true] {
+        for kind in ["built-in", "function", "mixed"] {
+            let turn = |i: usize| match kind {
+                "built-in" => builtin(i),
+                "function" => func(i),
+                _ if i.is_multiple_of(2) => builtin(i),
+                _ => func(i),
+            };
+            // The request that continues the conversation after `n` turns.
+            let after = |n: usize| {
+                let h = &h;
+                async move {
+                    let mut body = request(json!("prepare the release"));
+                    for i in 1..=n {
+                        let t: Turn = turn(i);
+                        let calls: Vec<Value> = t.iter().map(|(c, _)| c.clone()).collect();
+                        let (verdict, v) = judge(h, &body, &calls, stream).await;
+                        assert!(!verdict.blocked, "turn {i} was blocked: {v}");
+                        let results: Vec<Value> = t.iter().map(|(c, r)| result(c, r)).collect();
+                        body = request(json!(results));
+                        body["previous_response_id"] = v["id"].clone();
+                    }
+                    body
+                }
+            };
+            let what = format!("{kind}, stream {stream}");
+            let (status, v) = h.create(after(2).await).await;
+            assert_eq!(status, 200, "{what}: {v}");
+            let (status, v) = h.create(after(3).await).await;
+            assert_eq!(status, 403, "{what}: {v}");
+            let turns: Vec<Turn> = (1..=3).map(turn).collect();
+            let (status, v) = h.create(in_full(&turns)).await;
+            assert_eq!(status, 403, "{what}, in full: {v}");
+        }
+    }
+    // Several calls of one turn are one round.
+    let many: Turn = (0..5).flat_map(builtin).collect();
+    let (status, v) = h.create(by_id(&h, &[many, builtin(9)]).await).await;
+    assert_eq!(status, 200, "{v}");
+}
+
 // ------------------------------------------------------------ one response
 
 /// A function call that follows a built-in call which is private-data

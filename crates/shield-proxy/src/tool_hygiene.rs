@@ -194,7 +194,7 @@ fn skeleton(name: &str) -> String {
 }
 
 /// Assistant turns that carry tool calls (agent loop depth, D55).
-fn tool_rounds(body: &Map<String, Value>) -> usize {
+pub(crate) fn tool_rounds(body: &Map<String, Value>) -> usize {
     let Some(Value::Array(messages)) = body.get("messages") else {
         return 0;
     };
@@ -375,7 +375,7 @@ pub(crate) fn check(
     principal: &str,
     pins: &DefinitionPins,
 ) -> ToolHygiene {
-    check_for(cfg, body, Some(principal), pins)
+    check_for(cfg, body, Some(principal), pins, 0)
 }
 
 /// [`check`] for a client that may have no identity of its own
@@ -383,12 +383,15 @@ pub(crate) fn check(
 /// a key or user). First-seen definitions are pinned per principal, and
 /// such clients share only the proxy's address: their definitions are
 /// neither pinned nor compared with what another client declared.
-/// Operator pins and every other check apply as usual.
+/// Operator pins and every other check apply as usual. `earlier_rounds`
+/// are the tool rounds of the turns the request does not carry (a
+/// conversation continued by id).
 pub(crate) fn check_for(
     cfg: &ToolGuardConfig,
     body: &Map<String, Value>,
     principal: Option<&str>,
     pins: &DefinitionPins,
+    earlier_rounds: usize,
 ) -> ToolHygiene {
     let mut out = ToolHygiene::default();
     if !cfg.enabled {
@@ -405,7 +408,7 @@ pub(crate) fn check_for(
     }
     // Agent loop depth (D55): alert by default (`max_tool_rounds_action`),
     // a long session is normal work and only grows.
-    let rounds = tool_rounds(body);
+    let rounds = earlier_rounds.saturating_add(tool_rounds(body));
     if rounds > cfg.max_tool_rounds as usize {
         out.push(
             cfg.max_tool_rounds_action,
@@ -698,6 +701,13 @@ mod tests {
             json!({"model":"m","messages":[call, result, {"role":"assistant","content":"no tools"}]}),
         );
         assert!(check(&cfg, &b, "p", &pins).block.is_empty());
+        // The rounds of turns the request does not carry count with its own.
+        let r = check_for(&cfg, &b, Some("p"), &pins, 1);
+        assert_eq!(rules(&r.block), ["tool_max_rounds"]);
+        let none = obj(json!({"model":"m","messages":[{"role":"user","content":"go on"}]}));
+        assert!(check_for(&cfg, &none, Some("p"), &pins, 1).block.is_empty());
+        let r = check_for(&cfg, &none, Some("p"), &pins, usize::MAX);
+        assert_eq!(rules(&r.block), ["tool_max_rounds"]);
         let b = obj(json!({"model":"m","messages":[call, result, legacy]}));
         assert_eq!(
             rules(&check(&cfg, &b, "p", &pins).block),
@@ -805,17 +815,18 @@ mod tests {
         let mut cfg = ToolGuardConfig::default();
         let pins = DefinitionPins::default();
         for definition in ["v1", "v2 of another client", "v1"] {
-            let r = check_for(&cfg, &body(vec![tool("f", definition)]), None, &pins);
+            let r = check_for(&cfg, &body(vec![tool("f", definition)]), None, &pins, 0);
             assert!(r.alert.is_empty() && r.block.is_empty(), "{r:?}");
         }
         assert_eq!(pins.total(), 0);
         // The same sequence under one principal is a changed definition.
-        check_for(&cfg, &body(vec![tool("f", "v1")]), Some("alice"), &pins);
+        check_for(&cfg, &body(vec![tool("f", "v1")]), Some("alice"), &pins, 0);
         let r = check_for(
             &cfg,
             &body(vec![tool("f", "v2 of another client")]),
             Some("alice"),
             &pins,
+            0,
         );
         assert_eq!(rules(&r.alert), ["tool_definition_changed"]);
         // Operator pins and the name checks do not depend on a principal.
@@ -823,13 +834,14 @@ mod tests {
             name: "f".into(),
             sha256: "00".repeat(32),
         }];
-        let r = check_for(&cfg, &body(vec![tool("f", "v1")]), None, &pins);
+        let r = check_for(&cfg, &body(vec![tool("f", "v1")]), None, &pins, 0);
         assert_eq!(rules(&r.block), ["tool_pin_mismatch"]);
         let r = check_for(
             &cfg,
             &body(vec![tool("g", "v1"), tool("g", "v1")]),
             None,
             &pins,
+            0,
         );
         assert!(
             r.alert

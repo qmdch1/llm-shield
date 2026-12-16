@@ -1341,7 +1341,12 @@ pub(crate) fn turn_tools(
     items: &[Value],
 ) -> Option<Arc<crate::responses_store::ToolContext>> {
     let mut ctx = fwd.tools.as_deref()?.clone();
-    toolguard::add_output_calls(&mut ctx, &output_calls(items));
+    let calls = output_calls(items);
+    toolguard::add_output_calls(&mut ctx, &calls);
+    // A response that made calls is one more tool round.
+    if !calls.is_empty() {
+        ctx.rounds = ctx.rounds.saturating_add(1);
+    }
     // Nor does the result of a built-in call resolve to a function call
     // with the same id.
     let builtin: HashSet<&str> = items
