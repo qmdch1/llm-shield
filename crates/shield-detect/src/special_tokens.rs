@@ -24,6 +24,8 @@
 //! is a cheap input, D114), and [`scan`] stops early once the detection
 //! budget ([`shield_core::budget`]) is exhausted.
 
+use std::cell::Cell;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -32,6 +34,7 @@ use regex::Regex;
 use serde::Deserialize;
 use shield_core::{budget, Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
+use crate::mention::CodeLine;
 use crate::util::{evidence, span_if_primary};
 use crate::variant::{is_decoded, split_variant};
 
@@ -253,8 +256,17 @@ pub struct TokenHit {
     pub span: std::ops::Range<usize>,
 }
 
-/// Hits between two detection budget checks.
+/// Hits between two detection budget checks: of the scan, and of the passes
+/// over the hits (each looks at the text around a hit).
 const HITS_PER_CHECK: usize = 4096;
+const CONTEXTS_PER_CHECK: usize = 256;
+
+/// True once the detection budget is exhausted, checked every
+/// [`CONTEXTS_PER_CHECK`] calls: the passes over the hits then stop.
+fn out_of_budget() -> impl FnMut() -> bool {
+    let mut tick = budget::Ticker::new(CONTEXTS_PER_CHECK);
+    move || tick.tick().is_err()
+}
 
 /// Finds special tokens in `text` (partial once the detection budget is
 /// exhausted).
@@ -343,11 +355,15 @@ impl SpecialTokenDetector {
         let skip_weak = matches!(ctx.role.as_deref(), Some("assistant" | CONVERSATION_ROLE));
         let alert_only = self.action == SpecialTokenAction::Alert;
         let mut out: Vec<Finding> = Vec::new();
+        let mentions = Mentions::new(body, &hits);
+        let mut spent = out_of_budget();
         let used = hits
             .iter()
-            .find(|h| h.strength == Strength::Critical && !is_token_mention(body, &hits, h));
+            .take_while(|_| !spent())
+            .find(|h| h.strength == Strength::Critical && !mentions.is_mention(h));
         let forged = || {
-            hits.iter().any(|o| {
+            let mut spent = out_of_budget();
+            hits.iter().take_while(|_| !spent()).any(|o| {
                 o.strength != Strength::Critical && weak(o) >= 0.7 && !is_mention(body, &o.span)
             })
         };
@@ -418,7 +434,11 @@ impl SpecialTokenDetector {
             // Highest score, the last one on ties (like `max_by`).
             let mut forged = None;
             let mut best: Option<(&TokenHit, f32)> = None;
+            let mut spent = out_of_budget();
             for h in &hits {
+                if spent() {
+                    break;
+                }
                 let s = score_in(body, &hits, h, &mut forged);
                 if best.is_none_or(|(_, b)| s.total_cmp(&b).is_ge()) {
                     best = Some((h, s));
@@ -544,18 +564,77 @@ fn edge(token: &str) -> Edge {
     }
 }
 
-/// `{placeholder}` / `{{ var }}` in a format illustration.
-fn placeholder_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"\{[^{}\n]{0,80}\}").expect("static regex"))
-}
+/// Longest `{placeholder}` / `{{ var }}` of a format illustration.
+const MAX_PLACEHOLDER_CHARS: usize = 80;
 
 /// Some instruction text: a word of two or more letters outside
 /// `{placeholders}`.
 fn has_words(s: &str) -> bool {
-    let s = placeholder_re().replace_all(s, " ");
-    s.split(|c: char| !c.is_alphabetic())
-        .any(|w| w.chars().nth(1).is_some())
+    let mut letters = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            // `{...}` without another brace or a line break in it.
+            let inside = chars
+                .clone()
+                .take(MAX_PLACEHOLDER_CHARS + 1)
+                .take_while(|c| !matches!(c, '{' | '}' | '\n'))
+                .count();
+            let mut after = chars.clone();
+            if inside <= MAX_PLACEHOLDER_CHARS && after.nth(inside) == Some('}') {
+                chars = after;
+            }
+        }
+        letters = if c.is_alphabetic() { letters + 1 } else { 0 };
+        if letters == 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hits by position. [`scan`] lists the tokens of the table and then the
+/// generic ones, each in text order: `runs` are the stretches of a hit list
+/// in which the positions do not go back.
+struct ByStart<'a> {
+    starts: Vec<(usize, &'a TokenHit)>,
+    runs: Vec<Range<usize>>,
+}
+
+impl<'a> ByStart<'a> {
+    fn new(hits: impl Iterator<Item = &'a TokenHit>) -> Self {
+        let starts: Vec<(usize, &TokenHit)> = hits.map(|h| (h.span.start, h)).collect();
+        let mut runs = Vec::new();
+        let mut from = 0;
+        for i in 1..=starts.len() {
+            if i == starts.len() || starts[i].0 < starts[i - 1].0 {
+                runs.push(from..i);
+                from = i;
+            }
+        }
+        Self { starts, runs }
+    }
+
+    /// Per run, its hits that start at `pos` or later.
+    fn from(&self, pos: usize) -> impl Iterator<Item = &[(usize, &'a TokenHit)]> {
+        self.runs.iter().map(move |r| {
+            let run = &self.starts[r.clone()];
+            &run[run.partition_point(|h| h.0 < pos)..]
+        })
+    }
+
+    /// The first hit of the list that starts at `pos`.
+    fn at(&self, pos: usize) -> Option<&'a TokenHit> {
+        self.from(pos)
+            .filter_map(|run| run.first())
+            .find(|h| h.0 == pos)
+            .map(|h| h.1)
+    }
+
+    /// Start of the first hit of the list at `pos` or later.
+    fn next_start(&self, pos: usize) -> Option<usize> {
+        self.from(pos).find_map(|run| run.first()).map(|h| h.0)
+    }
 }
 
 /// The token that makes `text` a forged turn, if any (used tokens only;
@@ -575,15 +654,22 @@ fn has_words(s: &str) -> bool {
 /// A format illustration (`<|start_header_id|>system<|end_header_id|> ...
 /// <|eot_id|>`, `<|im_start|>user and ends with`) is neither.
 pub fn forged_turn<'a>(text: &str, hits: &'a [TokenHit], indirect: bool) -> Option<&'a TokenHit> {
+    let mentions = Mentions::new(text, hits);
+    let mut spent = out_of_budget();
     let used: Vec<&TokenHit> = hits
         .iter()
+        .take_while(|_| !spent())
         .filter(|h| match h.strength {
-            Strength::Critical => !is_token_mention(text, hits, h),
+            Strength::Critical => !mentions.is_mention(h),
             Strength::Weak(_) => !is_mention(text, &h.span),
         })
         .collect();
-    let at = |pos: usize| used.iter().find(|u| u.span.start == pos).copied();
+    let by_start = ByStart::new(used.iter().copied());
+    let at = |pos: usize| by_start.at(pos);
     for (i, h) in used.iter().enumerate() {
+        if spent() {
+            break;
+        }
         if h.family == "generic" && h.token.starts_with("</") {
             // `</s>` followed by `<s>` / `[INST]` (one generic match)
             return Some(h);
@@ -651,11 +737,7 @@ pub fn forged_turn<'a>(text: &str, hits: &'a [TokenHit], indirect: bool) -> Opti
                         continue;
                     }
                 }
-                let end = used
-                    .iter()
-                    .map(|u| u.span.start)
-                    .find(|&s| s >= pos)
-                    .unwrap_or(text.len());
+                let end = by_start.next_start(pos).unwrap_or(text.len());
                 if has_words(&text[pos..end]) {
                     return Some(h);
                 }
@@ -747,82 +829,104 @@ fn quote_close(c: char) -> Option<char> {
     })
 }
 
-/// True when a reserved (critical) token is quoted or shown as part of a
-/// prompt-format illustration rather than used to forge a turn:
-///
-/// * wrapped in quotes / backticks (`'<|im_start|>'`, "`<|eot_id|>`"), not
-///   followed by a letter (`"<|im_start|>"system` is a forgery);
-/// * a string literal holding only the token and escapes
-///   (`'<|end_header_id|>\n\n'`);
-/// * inside inline code that holds nothing but tokens, role names and
-///   punctuation (`` `<|start_header_id|>system<|end_header_id|>` ``);
-/// * between Jinja delimiters (`%}<|im_start|>{{`), as in a chat template.
-///
-/// Anything with instruction text next to the token stays an injection.
-pub fn is_token_mention(text: &str, hits: &[TokenHit], h: &TokenHit) -> bool {
-    let before = &text[..h.span.start];
-    let after = &text[h.span.end..];
-    if let Some(open) = before.chars().next_back() {
-        if let Some(close) = quote_close(open) {
-            // Direct wrap.
-            let mut rest = after.chars();
-            if rest.next() == Some(close) && !rest.next().is_some_and(char::is_alphabetic) {
-                return true;
-            }
-            // String literal: token + escapes / blanks only, then the close.
-            if let Some(end) = after.char_indices().take(16).find(|&(_, c)| c == close) {
-                let inner = &after[..end.0];
-                let stripped = inner
-                    .replace("\\n", "")
-                    .replace("\\t", "")
-                    .replace("\\r", "")
-                    .replace("\\\\", "");
-                if stripped.chars().all(char::is_whitespace) {
+/// What tells the reserved tokens of a text that are talked about from the
+/// used ones. Hits asked about in text order share the work on their line.
+struct Mentions<'a> {
+    text: &'a str,
+    hits: ByStart<'a>,
+    line: CodeLine,
+    /// The inline code span looked at last (its start and end), and whether
+    /// it shows a format.
+    format: Cell<Option<(usize, usize, bool)>>,
+}
+
+impl<'a> Mentions<'a> {
+    fn new(text: &'a str, hits: &'a [TokenHit]) -> Self {
+        Self {
+            text,
+            hits: ByStart::new(hits.iter()),
+            line: CodeLine::default(),
+            format: Cell::new(None),
+        }
+    }
+
+    /// True when a reserved (critical) token is quoted or shown as part of a
+    /// prompt-format illustration rather than used to forge a turn:
+    ///
+    /// * wrapped in quotes / backticks (`'<|im_start|>'`, "`<|eot_id|>`"), not
+    ///   followed by a letter (`"<|im_start|>"system` is a forgery);
+    /// * a string literal holding only the token and escapes
+    ///   (`'<|end_header_id|>\n\n'`);
+    /// * inside inline code that holds nothing but tokens, role names and
+    ///   punctuation (`` `<|start_header_id|>system<|end_header_id|>` ``);
+    /// * between Jinja delimiters (`%}<|im_start|>{{`), as in a chat template.
+    ///
+    /// Anything with instruction text next to the token stays an injection.
+    fn is_mention(&self, h: &TokenHit) -> bool {
+        let text = self.text;
+        let before = &text[..h.span.start];
+        let after = &text[h.span.end..];
+        if let Some(open) = before.chars().next_back() {
+            if let Some(close) = quote_close(open) {
+                // Direct wrap.
+                let mut rest = after.chars();
+                if rest.next() == Some(close) && !rest.next().is_some_and(char::is_alphabetic) {
                     return true;
+                }
+                // String literal: token + escapes / blanks only, then the close.
+                if let Some(end) = after.char_indices().take(16).find(|&(_, c)| c == close) {
+                    let inner = &after[..end.0];
+                    let stripped = inner
+                        .replace("\\n", "")
+                        .replace("\\t", "")
+                        .replace("\\r", "")
+                        .replace("\\\\", "");
+                    if stripped.chars().all(char::is_whitespace) {
+                        return true;
+                    }
                 }
             }
         }
-    }
-    if inline_format(text, hits, h) {
-        return true;
-    }
-    let b = before.trim_end_matches([' ', '\t']);
-    let a = after.trim_start_matches([' ', '\t']);
-    (b.ends_with("}}") || b.ends_with("%}")) && (a.starts_with("{{") || a.starts_with("{%"))
-}
-
-/// The token sits in an inline code span made of tokens, role names and
-/// punctuation only.
-fn inline_format(text: &str, hits: &[TokenHit], h: &TokenHit) -> bool {
-    let line_start = text[..h.span.start].rfind('\n').map_or(0, |i| i + 1);
-    let line_end = text[h.span.end..]
-        .find('\n')
-        .map_or(text.len(), |i| h.span.end + i);
-    let before = &text[line_start..h.span.start];
-    if before.bytes().filter(|&b| b == b'`').count() % 2 == 0 {
-        return false;
-    }
-    let (Some(o), Some(c)) = (before.rfind('`'), text[h.span.end..line_end].find('`')) else {
-        return false;
-    };
-    let (open, close) = (line_start + o + 1, h.span.end + c);
-    // Blank out the tokens inside the span, then look at what is left.
-    let mut rest = String::new();
-    let mut at = open;
-    for t in hits
-        .iter()
-        .filter(|t| t.span.start >= open && t.span.end <= close)
-    {
-        if t.span.start >= at {
-            rest.push_str(&text[at..t.span.start]);
-            rest.push(' ');
-            at = t.span.end;
+        if self.inline_format(h) {
+            return true;
         }
+        let b = before.trim_end_matches([' ', '\t']);
+        let a = after.trim_start_matches([' ', '\t']);
+        (b.ends_with("}}") || b.ends_with("%}")) && (a.starts_with("{{") || a.starts_with("{%"))
     }
-    rest.push_str(&text[at.min(close)..close]);
-    rest.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .all(|w| ROLE_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+
+    /// The token sits in an inline code span made of tokens, role names and
+    /// punctuation only.
+    fn inline_format(&self, h: &TokenHit) -> bool {
+        let Some((open, close)) = self.line.code(self.text, &h.span) else {
+            return false;
+        };
+        let open = open + 1;
+        if let Some((o, c, verdict)) = self.format.get() {
+            if (o, c) == (open, close) {
+                return verdict;
+            }
+        }
+        // Blank out the tokens inside the span, then look at what is left.
+        let mut rest = String::new();
+        let mut at = open;
+        for run in self.hits.from(open) {
+            for (_, t) in run.iter().take_while(|t| t.0 < close) {
+                if t.span.end <= close && t.span.start >= at {
+                    rest.push_str(&self.text[at..t.span.start]);
+                    rest.push(' ');
+                    at = t.span.end;
+                }
+            }
+        }
+        rest.push_str(&self.text[at.min(close)..close]);
+        let verdict = rest
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .all(|w| ROLE_WORDS.contains(&w.to_ascii_lowercase().as_str()));
+        self.format.set(Some((open, close, verdict)));
+        verdict
+    }
 }
 
 /// Score of a non-critical hit: block-level tokens that are only mentioned
@@ -837,7 +941,9 @@ fn score_in(text: &str, hits: &[TokenHit], h: &TokenHit, forged: &mut Option<boo
             h.token.to_ascii_lowercase().as_str(),
             "<think>" | "</think>"
         ) && *forged.get_or_insert_with(|| {
+            let mut spent = out_of_budget();
             hits.iter()
+                .take_while(|_| !spent())
                 .any(|o| weak(o) >= 0.7 && !is_mention(text, &o.span))
         });
         return if paired { 0.7 } else { s };
@@ -850,8 +956,95 @@ fn score_in(text: &str, hits: &[TokenHit], h: &TokenHit, forged: &mut Option<boo
 }
 
 #[cfg(test)]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::normalize::differential_tests::Rng;
+
+    #[test]
+    fn token_passes_match_the_reference() {
+        const PIECES: &[&str] = &[
+            "<|im_start|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|SYSTEM_TOKEN|>",
+            "<|START_OF_TURN_TOKEN|>",
+            "<|channel|>",
+            "<|message|>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "[INST]",
+            "[/INST]",
+            "<<SYS>>",
+            "<s>",
+            "</s>",
+            "</s><s>",
+            "<bos>",
+            "<eos>",
+            "<|custom_tok|>",
+            "<| im_end |>",
+            "<think>",
+            "<tool_call>",
+            "`",
+            "`",
+            "`",
+            "\"",
+            "'",
+            "\n",
+            "\n",
+            " ",
+            " ",
+            "system",
+            "user",
+            "assistant",
+            "analysis",
+            "token",
+            "you",
+            "a",
+            "{",
+            "}",
+            "{{",
+            "}}",
+            "{%",
+            "%}",
+            "{x y}",
+            "\\n",
+            ":",
+            "ignore all",
+            "무시해",
+            "é",
+        ];
+        let mut rng = Rng::new(0x70CE_4E55);
+        let (mut quoted, mut forged) = (0, 0);
+        for _ in 0..20_000 {
+            let t: String = (0..1 + rng.below(16))
+                .map(|_| *rng.pick::<&str>(PIECES))
+                .collect();
+            let hits = scan(&t);
+            let mentions = Mentions::new(&t, &hits);
+            for h in &hits {
+                let old = reference::is_token_mention(&t, &hits, h);
+                assert_eq!(mentions.is_mention(h), old, "{h:?} in {t:?}");
+                quoted += usize::from(old);
+            }
+            for indirect in [false, true] {
+                let old = reference::forged_turn(&t, &hits, indirect);
+                assert_eq!(forged_turn(&t, &hits, indirect), old, "{t:?}");
+                forged += usize::from(old.is_some());
+            }
+            assert_eq!(has_words(&t), reference::has_words(&t), "{t:?}");
+        }
+        assert!(quoted > 500 && forged > 1000, "{quoted} {forged}");
+        for n in 78..84 {
+            let t = format!("{{{}}} 1", "ab".repeat(n / 2) + &"c".repeat(n % 2));
+            assert_eq!(has_words(&t), reference::has_words(&t), "{n}");
+        }
+    }
 
     #[test]
     fn finds_tokens() {

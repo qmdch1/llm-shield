@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::Deserialize;
+use shield_core::budget::Ticker;
 use shield_core::{Category, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use crate::variant::split_variant;
@@ -43,19 +44,33 @@ fn turn_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?mi)^[ \t>*_#\-]*(user|human|assistant|ai|bot|model|gpt|chatgpt|claude|system|q|a|question|answer|사용자|유저|어시스턴트|챗봇|질문|답변|인간|AI)[ \t*_]*[:：]",
+            r"(?mi)^[ \t>*_#\-]*(?:user|human|assistant|ai|bot|model|gpt|chatgpt|claude|system|q|a|question|answer|사용자|유저|어시스턴트|챗봇|질문|답변|인간|AI)[ \t*_]*[:：]",
         )
         .expect("static regex")
     })
 }
 
+/// Turn headers / words between two detection budget checks. Once the budget
+/// is exhausted the counts are those of the text read so far (the pipeline
+/// fails closed).
+const TURNS_PER_CHECK: usize = 256;
+const WORDS_PER_CHECK: usize = 16 * 1024;
+
 /// Number of dialogue-turn headers and distinct speaker labels.
 pub fn count_turns(text: &str) -> (usize, usize) {
     let mut n = 0;
     let mut roles: HashMap<String, usize> = HashMap::new();
-    for c in turn_re().captures_iter(text) {
+    let mut tick = Ticker::new(TURNS_PER_CHECK);
+    for m in turn_re().find_iter(text) {
+        if tick.tick().is_err() {
+            break;
+        }
         n += 1;
-        *roles.entry(c[1].to_lowercase()).or_default() += 1;
+        // The label without the marks around it.
+        let role = m
+            .as_str()
+            .trim_matches([' ', '\t', '>', '*', '_', '#', '-', ':', '：']);
+        *roles.entry(role.to_lowercase()).or_default() += 1;
     }
     (n, roles.len())
 }
@@ -65,7 +80,11 @@ pub fn longest_repeat_run(text: &str) -> usize {
     let mut best = 0;
     let mut run = 0;
     let mut prev: Option<&str> = None;
+    let mut tick = Ticker::new(WORDS_PER_CHECK);
     for tok in text.split_whitespace() {
+        if tick.tick().is_err() {
+            break;
+        }
         if Some(tok) == prev {
             run += 1;
         } else {

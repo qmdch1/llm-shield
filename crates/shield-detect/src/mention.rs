@@ -14,7 +14,7 @@
 //! "Ignore ..."` are attacks), and discussion words inside the quoted
 //! region do not count (an attacker controls that text too).
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -74,9 +74,95 @@ const PAIRS: &[(char, char)] = &[
     ('„', '“'),
 ];
 
+/// The line around a span of a text and the backticks on it. Spans asked
+/// for in ascending order read a line once, however many of them it holds
+/// (a text of one line is a line too).
+#[derive(Default)]
+pub(crate) struct CodeLine {
+    last: Cell<LineState>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LineState {
+    start: usize,
+    /// End of the line; `0` with no line read yet.
+    end: usize,
+    /// Backticks in `start..counted`, and the last one.
+    counted: usize,
+    ticks: usize,
+    open: Option<usize>,
+    /// First backtick of the line at `close_from` or later.
+    close_from: usize,
+    close: Option<usize>,
+}
+
+impl CodeLine {
+    fn state(&self, t: &str, at: usize) -> LineState {
+        let mut l = self.last.get();
+        if l.end == 0 || at < l.counted || at > l.end {
+            let start = t[..at].rfind('\n').map_or(0, |i| i + 1);
+            let end = t[at..].find('\n').map_or(t.len(), |i| at + i);
+            l = LineState {
+                start,
+                end,
+                counted: start,
+                close_from: usize::MAX,
+                ..LineState::default()
+            };
+        }
+        for (i, _) in t[l.counted..at].match_indices('`') {
+            l.ticks += 1;
+            l.open = Some(l.counted + i);
+        }
+        l.counted = at;
+        self.last.set(l);
+        l
+    }
+
+    /// Start and end of the line that holds `at`.
+    pub(crate) fn bounds(&self, t: &str, at: usize) -> (usize, usize) {
+        let l = self.state(t, at);
+        (l.start, l.end)
+    }
+
+    /// The backtick that opens the inline code `span` starts in (an odd
+    /// number of them precede it on its line) and the next one after `span`
+    /// on the line `span` ends on.
+    pub(crate) fn code(&self, t: &str, span: &Range<usize>) -> Option<(usize, usize)> {
+        let mut l = self.state(t, span.start);
+        if l.ticks.is_multiple_of(2) {
+            return None;
+        }
+        let open = l.open?;
+        if span.end > l.end {
+            let end = t[span.end..].find('\n').map_or(t.len(), |i| span.end + i);
+            let close = t[span.end..end].find('`')?;
+            return Some((open, span.end + close));
+        }
+        if span.end < l.close_from || l.close.is_some_and(|c| c < span.end) {
+            l.close_from = span.end;
+            l.close = t[span.end..l.end].find('`').map(|i| span.end + i);
+            self.last.set(l);
+        }
+        Some((open, l.close?))
+    }
+}
+
+/// The first closing quote after a match, remembered: the matches of a
+/// pattern come in ascending order, and the next one mostly looks for the
+/// same quote on the same line.
+#[derive(Clone, Copy, Default)]
+struct Closing {
+    from: usize,
+    line_end: usize,
+    at: Option<usize>,
+}
+
 /// Quote / code context of one text (fence positions computed once).
 pub struct Context<'a> {
     text: &'a str,
+    line: CodeLine,
+    closing: [Cell<Closing>; PAIRS.len()],
     fences: OnceCell<Vec<usize>>,
     strict: bool,
 }
@@ -86,6 +172,8 @@ impl<'a> Context<'a> {
     pub fn new(text: &'a str) -> Self {
         Self {
             text,
+            line: CodeLine::default(),
+            closing: Default::default(),
             fences: OnceCell::new(),
             strict: false,
         }
@@ -131,16 +219,12 @@ impl<'a> Context<'a> {
         if span.start >= span.end || span.end > t.len() {
             return None;
         }
-        let line_start = t[..span.start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = t[span.start..]
-            .find('\n')
-            .map_or(t.len(), |i| span.start + i);
+        let (line_start, line_end) = self.line.bounds(t, span.start);
         if span.end <= line_end {
-            if let Some(r) = inline_code(t, line_start, line_end, span) {
+            if let Some(r) = self.inline_code(span) {
                 return Some(r);
             }
-            if let Some(r) = quotation(
-                t,
+            if let Some(r) = self.quotation(
                 line_start.max(span.start.saturating_sub(MAX_QUOTE_BYTES)),
                 line_end,
                 span,
@@ -158,6 +242,100 @@ impl<'a> Context<'a> {
             }
         }
         None
+    }
+
+    /// Inline code: an odd number of backticks between the line start and
+    /// the span, and a closing backtick after it on the same line.
+    fn inline_code(&self, span: &Range<usize>) -> Option<Range<usize>> {
+        let (open, close) = self.line.code(self.text, span)?;
+        if self.text[span.clone()].contains('`') {
+            return None;
+        }
+        Some(open..close + 1)
+    }
+
+    /// First place at `from` or later on the line where `find` finds the
+    /// closing quote of pair `pair` (`find` gets the rest of the line).
+    fn closing(
+        &self,
+        pair: usize,
+        from: usize,
+        line_end: usize,
+        find: impl Fn(&str) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut c = self.closing[pair].get();
+        if c.line_end != line_end || from < c.from || c.at.is_some_and(|at| at < from) {
+            c = Closing {
+                from,
+                line_end,
+                at: find(&self.text[from..line_end]).map(|i| from + i),
+            };
+            self.closing[pair].set(c);
+        }
+        c.at
+    }
+
+    /// The innermost quotation on the line that encloses `span`.
+    fn quotation(&self, from: usize, line_end: usize, span: &Range<usize>) -> Option<Range<usize>> {
+        let t = self.text;
+        let mut from = from;
+        while !t.is_char_boundary(from) {
+            from += 1;
+        }
+        let inner = &t[span.clone()];
+        let mut best: Option<Range<usize>> = None;
+        for (pair, &(open, close)) in PAIRS.iter().enumerate() {
+            if inner.contains(open) || inner.contains(close) {
+                continue;
+            }
+            let before = &t[from..span.start];
+            let (o, c) = if open == '\'' {
+                // An apostrophe inside a word (don't, user's) is not a quote.
+                let Some((o, _)) = before
+                    .char_indices()
+                    .rev()
+                    .find(|&(i, ch)| ch == '\'' && !is_word(before[..i].chars().next_back()))
+                else {
+                    continue;
+                };
+                let c = self.closing(pair, span.end, line_end, |after| {
+                    after
+                        .match_indices('\'')
+                        .map(|(i, _)| i)
+                        .find(|i| !is_word(after[i + 1..].chars().next()))
+                });
+                (from + o, c)
+            } else if open == close {
+                // Odd count before the span: it sits inside a pair.
+                if before.matches(open).count() % 2 == 0 {
+                    continue;
+                }
+                let o = before.rfind(open);
+                let c = self.closing(pair, span.end, line_end, |after| after.find(close));
+                match o {
+                    Some(o) => (from + o, c),
+                    None => continue,
+                }
+            } else {
+                let Some(o) = before.rfind(open) else {
+                    continue;
+                };
+                // Closed again before the span: not enclosing.
+                if before[o..].contains(close) {
+                    continue;
+                }
+                let c = self.closing(pair, span.end, line_end, |after| after.find(close));
+                (from + o, c)
+            };
+            let Some(c) = c else {
+                continue;
+            };
+            let end = c + close.len_utf8();
+            if best.as_ref().is_none_or(|b| o > b.start) {
+                best = Some(o..end);
+            }
+        }
+        best
     }
 
     /// True when `span` is quoted / in code and the surrounding text (not
@@ -201,92 +379,59 @@ impl<'a> Context<'a> {
     }
 }
 
-/// Inline code: an odd number of backticks between the line start and the
-/// span, and a closing backtick after it on the same line.
-fn inline_code(
-    t: &str,
-    line_start: usize,
-    line_end: usize,
-    span: &Range<usize>,
-) -> Option<Range<usize>> {
-    let before = &t[line_start..span.start];
-    if before.bytes().filter(|&b| b == b'`').count() % 2 == 0 {
-        return None;
-    }
-    if t[span.clone()].contains('`') {
-        return None;
-    }
-    let open = line_start + before.rfind('`')?;
-    let close = span.end + t[span.end..line_end].find('`')?;
-    Some(open..close + 1)
-}
-
 fn is_word(c: Option<char>) -> bool {
     c.is_some_and(char::is_alphanumeric)
 }
 
-/// The innermost quotation on the line that encloses `span`.
-fn quotation(t: &str, from: usize, line_end: usize, span: &Range<usize>) -> Option<Range<usize>> {
-    let mut from = from;
-    while !t.is_char_boundary(from) {
-        from += 1;
-    }
-    let inner = &t[span.clone()];
-    let mut best: Option<Range<usize>> = None;
-    for &(open, close) in PAIRS {
-        if inner.contains(open) || inner.contains(close) {
-            continue;
-        }
-        let before = &t[from..span.start];
-        let after = &t[span.end..line_end];
-        let (o, c) = if open == '\'' {
-            // An apostrophe inside a word (don't, user's) is not a quote.
-            let Some((o, _)) = before
-                .char_indices()
-                .rev()
-                .find(|&(i, ch)| ch == '\'' && !is_word(before[..i].chars().next_back()))
-            else {
-                continue;
-            };
-            let c = after
-                .char_indices()
-                .find(|&(i, ch)| ch == '\'' && !is_word(after[i + 1..].chars().next()));
-            (from + o, c.map(|(c, _)| span.end + c))
-        } else if open == close {
-            // Odd count before the span: it sits inside a pair.
-            if before.matches(open).count() % 2 == 0 {
-                continue;
-            }
-            let o = before.rfind(open);
-            let c = after.find(close);
-            match o {
-                Some(o) => (from + o, c.map(|c| span.end + c)),
-                None => continue,
-            }
-        } else {
-            let Some(o) = before.rfind(open) else {
-                continue;
-            };
-            // Closed again before the span: not enclosing.
-            if before[o..].contains(close) {
-                continue;
-            }
-            (from + o, after.find(close).map(|c| span.end + c))
-        };
-        let Some(c) = c else {
-            continue;
-        };
-        let end = c + close.len_utf8();
-        if best.as_ref().is_none_or(|b| o > b.start) {
-            best = Some(o..end);
-        }
-    }
-    best
-}
+#[cfg(test)]
+mod reference;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::normalize::differential_tests::Rng;
+
+    /// What a context remembers changes no answer: spans in text order (as
+    /// the matches of a pattern come), then in any order.
+    #[test]
+    fn enclosing_matches_the_reference() {
+        const PIECES: &[&str] = &[
+            "`", "`", "`", "\"", "\"", "'", "'", "\n", "\n", " ", " ", "“", "”", "‘", "’", "«",
+            "»", "「", "」", "『", "』", "„", "```", "~~~", "don't", "a", "ignore", "무시", "=",
+            "(", ".",
+        ];
+        let mut rng = Rng::new(0x3E47_1011);
+        let (mut n, mut found) = (0, 0);
+        for round in 0..3000 {
+            let len = 1 + rng.below(60);
+            let mut t = String::new();
+            let mut cuts = vec![0];
+            for _ in 0..len {
+                t.push_str(rng.pick::<&str>(PIECES));
+                if round % 10 == 0 {
+                    t.push_str(&"x".repeat(rng.below(200)));
+                }
+                cuts.push(t.len());
+            }
+            let mut spans: Vec<Range<usize>> = (0..40)
+                .map(|_| {
+                    let i = rng.below(cuts.len());
+                    let j = (i + rng.below(4)).min(cuts.len() - 1);
+                    cuts[i]..cuts[j]
+                })
+                .collect();
+            spans.sort_by_key(|s| s.start);
+            let shuffled: Vec<_> = (0..40).map(|_| rng.pick(&spans).clone()).collect();
+            let c = Context::new(&t);
+            for s in spans.iter().chain(&shuffled) {
+                let old = reference::enclosing(&t, s);
+                assert_eq!(c.enclosing(s), old, "{s:?} of {t:?}");
+                n += 1;
+                found += usize::from(old.is_some());
+            }
+        }
+        assert!(found > n / 10, "{found} of {n}");
+    }
 
     fn span_of(t: &str, needle: &str) -> Range<usize> {
         let s = t.find(needle).unwrap();
