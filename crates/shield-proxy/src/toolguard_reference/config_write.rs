@@ -1465,7 +1465,7 @@ impl ConfigWritePolicy {
             let Some(c) = known_content(&p, current, prior) else {
                 continue;
             };
-            if on_chain.iter().any(|s| *s == p.raw()) {
+            if on_chain.iter().any(|s| *s == p.raw()) && *hint != ContentKind::GitConfig {
                 continue;
             }
             if on_chain.len() == 8 {
@@ -2319,7 +2319,12 @@ impl Effects {
             Some(c) if is_relative(&p) => format!("{c}/{p}"),
             _ => p,
         };
-        if !self.execs.iter().any(|(e, _)| *e == p) {
+        let is_git = |k: &ContentKind| matches!(k, ContentKind::GitConfig);
+        if !self
+            .execs
+            .iter()
+            .any(|(e, k)| *e == p && is_git(k) == is_git(&kind))
+        {
             if self.execs.len() < MAX_EXECS {
                 self.execs.push((p, kind));
             } else {
@@ -3333,7 +3338,7 @@ fn eval_words(
     let prog = prog.as_str();
     script_execs(first, prog, rest, depth, env, io, fx);
     commands_from_input(prog, rest, depth, env, io, fx);
-    tool_settings(prog, rest, assigns, env, fx);
+    tool_settings(prog, rest, assigns, env, io, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -3656,7 +3661,7 @@ fn eval_words(
             }
         }
         "git" => {
-            git_config(rest, env, fx);
+            git_config(rest, assigns, env, fx);
             git_patch(rest, env, io, fx);
         }
         // `find ... -exec CMD {} ;` (`-execdir`, `-ok`, `-okdir`, `+`).
@@ -3971,11 +3976,169 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     }
 }
 
+/// A variable of a command's environment, `None` when not known.
+fn environment(name: &str, assigns: &[String], env: &Env) -> Option<String> {
+    let prefix = format!("{name}=");
+    for a in assigns.iter().rev() {
+        if let Some(v) = a.strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+    }
+    let v = env.get(name);
+    if v.contains(UNKNOWN) {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// `git_file` as the targets of the same settings.
+fn git_file_targets(text: &str, fx: &mut Effects) {
+    let (hooks, exec, _) = git_file(text);
+    if hooks {
+        fx.targets.push(".git/hooks".to_string());
+    }
+    if exec {
+        fx.targets.push(".git/config".to_string());
+    }
+}
+
+/// What a git configuration file sets: `core.hooksPath`, a key that runs
+/// a command, and whether it has a section for either (see the live
+/// module's `git_config_file`). Every key is tried under every section it
+/// may belong to.
+fn git_file(text: &str) -> (bool, bool, bool) {
+    const SECTIONS: [&str; 18] = [
+        "core",
+        "alias",
+        "browser",
+        "credential",
+        "diff",
+        "difftool",
+        "filter",
+        "gpg",
+        "include",
+        "includeif",
+        "interactive",
+        "merge",
+        "mergetool",
+        "pager",
+        "remote",
+        "sendemail",
+        "sequence",
+        "uploadpack",
+    ];
+    // Keys judged under an earlier section of the text too.
+    const LATER: [&str; 20] = [
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.gitproxy",
+        "core.askpass",
+        "diff.external",
+        "diff.x.command",
+        "diff.x.textconv",
+        "filter.x.clean",
+        "filter.x.smudge",
+        "filter.x.process",
+        "merge.x.driver",
+        "remote.x.uploadpack",
+        "remote.x.receivepack",
+        "credential.helper",
+        "include.path",
+        "includeif.x.path",
+        "mergetool.x.cmd",
+        "difftool.x.cmd",
+        "browser.x.cmd",
+    ];
+    let key_char = |c: &char| c.is_ascii_alphanumeric() || *c == '-' || *c == '.';
+    let lines: Vec<&str> = text.trim_start_matches('\u{FEFF}').split('\n').collect();
+    let (mut hooks, mut exec) = (false, false);
+    // Prefixes `core.` / `diff.x.`; the last one is the current section.
+    let mut seen: Vec<String> = Vec::new();
+    let mut current = Some("core.".to_string());
+    let mut n = 0;
+    while n < lines.len() {
+        let mut c: Vec<char> = lines[n].trim().chars().collect();
+        n += 1;
+        while c.first() == Some(&'[') {
+            let mut i = 1;
+            while c.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            let name: String = c[i..].iter().take_while(|c| key_char(c)).collect();
+            i += name.len();
+            let name = name.to_ascii_lowercase();
+            while c.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            let quoted = c.get(i) == Some(&'"');
+            if quoted {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            while i < c.len() && c[i] != ']' {
+                i += 1;
+            }
+            if i >= c.len() {
+                c.clear();
+                break;
+            }
+            let base = name.split('.').next().unwrap_or("").to_string();
+            let sub = quoted || name.contains('.');
+            current = SECTIONS
+                .contains(&base.as_str())
+                .then(|| format!("{base}.{}", if sub { "x." } else { "" }));
+            seen.extend(current.clone());
+            c.drain(..=i);
+            while c.first().is_some_and(|c| c.is_whitespace()) {
+                c.remove(0);
+            }
+        }
+        if !c.first().is_some_and(char::is_ascii_alphabetic) {
+            continue;
+        }
+        let key: String = c.iter().take_while(|c| key_char(c)).collect();
+        let rest: String = c[key.len()..].iter().collect();
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
+        let mut names: Vec<String> = current.iter().map(|p| format!("{p}{key}")).collect();
+        for l in LATER {
+            if seen.iter().any(|p| format!("{p}{key}") == l) {
+                names.push(l.to_string());
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let mut value = value.to_string();
+        while value.ends_with('\\') && !value.ends_with("\\\\") {
+            value.pop();
+            if n == lines.len() {
+                break;
+            }
+            value += lines[n].trim_end_matches('\r');
+            n += 1;
+        }
+        let value = value.replace('"', "").trim().to_string();
+        for k in names.iter().filter(|_| !value.is_empty()) {
+            hooks |= k == "core.hookspath";
+            exec |= git_exec_key(k, &value);
+        }
+    }
+    (hooks, exec, !seen.is_empty())
+}
+
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
 /// 2.46+) and `git -c KEY=VALUE ...`: `core.hooksPath` redirects the
 /// hooks, [`git_exec_key`] keys run commands (a write of `.git/config`),
 /// and `-f FILE` writes FILE.
-fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
+fn git_config(rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
     let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
     let mut hook = |k: &str, v: &str| {
         if k == "core.hookspath" {
@@ -4008,6 +4171,7 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     };
     let mut pos: Vec<&str> = Vec::new();
     let mut file: Option<&str> = None;
+    let mut scope = "GIT_CONFIG";
     let mut reading = false;
     let mut i = ci + 1;
     while i < l.len() {
@@ -4022,6 +4186,9 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
             | "--unset-all" | "--list" | "-l" | "--remove-section" | "--rename-section" | "-e"
             | "--edit" => reading = true,
             _ if w.starts_with("--file=") => file = rest[i].get("--file=".len()..),
+            "--local" | "--worktree" => scope = "",
+            "--gl" | "--glo" | "--glob" | "--globa" | "--global" => scope = "GIT_CONFIG_GLOBAL",
+            "--sy" | "--sys" | "--syst" | "--syste" | "--system" => scope = "GIT_CONFIG_SYSTEM",
             _ if w.starts_with('-') => {}
             _ => pos.push(w),
         }
@@ -4041,8 +4208,13 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
         return;
     }
     hook(pos[0], pos[1]);
-    if let Some(f) = file {
-        push_target(fx, env, f);
+    let named = match file {
+        Some(f) => Some(f.to_string()),
+        None if scope.is_empty() => None,
+        None => environment(scope, assigns, env).filter(|f| !f.is_empty()),
+    };
+    if let Some(f) = named {
+        push_target(fx, env, &f);
     }
 }
 
@@ -4264,7 +4436,14 @@ fn commands_from_input(
 
 /// Settings changed through a tool's own command, as a write of the file
 /// that holds them (see the live module).
-fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+fn tool_settings(
+    prog: &str,
+    rest: &[String],
+    assigns: &[String],
+    env: &Env,
+    io: &Io,
+    fx: &mut Effects,
+) {
     let known = [
         "npm",
         "pnpm",
@@ -4337,20 +4516,23 @@ fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx:
             pip(&l[i + 2..], fx);
         }
     } else if prog == "git" {
-        let lookup = |name: &str| -> Option<String> {
-            let prefix = format!("{name}=");
-            for a in assigns.iter().rev() {
-                if let Some(v) = a.strip_prefix(&prefix) {
-                    return Some(v.to_string());
-                }
-            }
-            let v = env.get(name);
-            if v.contains(UNKNOWN) {
-                None
+        let lookup = |name: &str| environment(name, assigns, env);
+        let mut files = Vec::new();
+        files.extend(lookup("GIT_CONFIG_GLOBAL").filter(|f| !f.is_empty()));
+        files.extend(lookup("GIT_CONFIG_SYSTEM").filter(|f| !f.is_empty()));
+        files.extend(
+            lookup("XDG_CONFIG_HOME")
+                .filter(|d| !d.is_empty())
+                .map(|d| d + "/git/config"),
+        );
+        for f in files {
+            let stdin = ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"].contains(&f.as_str());
+            if stdin && io.stdin.is_some() {
+                git_file_targets(io.stdin.as_deref().unwrap_or(""), fx);
             } else {
-                Some(v)
+                fx.exec(env, &f, ContentKind::GitConfig);
             }
-        };
+        }
         let mut kvs: Vec<(String, String)> = Vec::new();
         if let Some(n) = lookup("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
             for i in 0..n.min(16) {
@@ -6277,6 +6459,8 @@ enum ContentKind {
     Awk,
     /// A sed script (`sed -f F`, `.sed`, `#!/bin/sed -f`).
     Sed,
+    /// A git configuration file named in a git command's environment.
+    GitConfig,
     /// Unknown (made executable, unknown shebang): both scanners.
     Any,
 }
@@ -6807,6 +6991,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
             }
             None => shell_writes(c, 0, fx),
         }
+        if kind == ContentKind::GitConfig {
+            git_file_targets(c, fx);
+        }
         return;
     }
     match kind {
@@ -6819,6 +7006,7 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
         }
         ContentKind::Awk => awk_program(content, &[], 0, &env, fx),
         ContentKind::Sed => sed_script(content, 0, &env, fx),
+        ContentKind::GitConfig => git_file_targets(content, fx),
         ContentKind::Any => {
             shell_writes(content, 0, fx);
             interpreter_file(content, &env, fx);
@@ -6855,6 +7043,7 @@ fn condense(content: &str, kind: ContentKind) -> String {
 fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
     let mut fx = Effects::default();
     scan_content(kind, content, &mut fx);
+    git_file_targets(content, &mut fx);
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -6871,6 +7060,7 @@ fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
             ContentKind::PackageJson => "npm run x".to_string(),
             ContentKind::Awk => format!("awk -f {}", q(e)),
             ContentKind::Sed => format!("sed -f {}", q(e)),
+            ContentKind::GitConfig => format!("GIT_CONFIG_GLOBAL={} git status", q(e)),
             _ => format!("sh {}", q(e)),
         }))
         .chain(fx.patches.iter().map(|r| {
@@ -7040,7 +7230,8 @@ fn record_write(
         FileKind::Exec(k) => k,
         FileKind::Plain | FileKind::Doc => ContentKind::Any,
     };
-    if !known && !has_effects(&new, kind) {
+    let (hooks, exec, section) = git_file(&new);
+    if !known && !has_effects(&new, kind) && !hooks && !exec && !section {
         return patch_only(&new, files);
     }
     let new = if new.len() > MAX_PRIOR_FILE_BYTES {
