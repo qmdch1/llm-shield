@@ -3211,6 +3211,38 @@ mod tests {
                         *c = next(256) as u8;
                     }
                 }
+                if next(6) == 0 {
+                    // A dump; the text dumped may hold escaped line breaks.
+                    if next(2) == 0 {
+                        let at = next(b.len());
+                        b.splice(at..at, *b"\\n &lt;a=3D\\\\r\\n  |");
+                    }
+                    let marker = MARKERS[next(MARKERS.len())];
+                    let brk = BREAKS[next(BREAKS.len())];
+                    let (open, close) = [("  ", ""), ("  |", "|"), (" ", " ")][next(3)];
+                    for (i, c) in b.chunks(16).enumerate() {
+                        let values: Vec<String> = c.iter().map(|c| format!("{c:02x}")).collect();
+                        let mut shown: String = c
+                            .iter()
+                            .map(|&c| match c {
+                                b' '..=b'~' => c as char,
+                                _ => '.',
+                            })
+                            .collect();
+                        match next(12) {
+                            0 => shown.clear(),
+                            1 => shown.push_str(WORDS[next(WORDS.len())]),
+                            2 => shown = WORDS[next(WORDS.len())].into(),
+                            _ => {}
+                        }
+                        t.push_str(&format!(
+                            "{marker}{:08x}: {}{open}{shown}{close}{brk}",
+                            i * 16,
+                            values.join(" ")
+                        ));
+                    }
+                    continue;
+                }
                 let list = |sep: &str, f: &dyn Fn(&u8) -> String| {
                     b.iter().map(f).collect::<Vec<_>>().join(sep)
                 };
@@ -3267,11 +3299,13 @@ mod tests {
                 reference::decode_all_chunked(&t, 64, 1 << 20),
                 "round {round}, in chunks: {t:?}"
             );
-            for (kind, parts) in wrapped_blocks(&t).parts {
+            let wrapped = wrapped_blocks(&t);
+            *read.entry("rows").or_insert(0) += wrapped.rows.len();
+            for (kind, parts) in wrapped.parts {
                 *read.entry(kind).or_insert(0) += parts.len();
             }
         }
-        for kind in ["b64", "b32", "hex", "bin", "dec", "url"] {
+        for kind in ["b64", "b32", "hex", "bin", "dec", "url", "rows"] {
             assert!(read.get(kind).is_some_and(|n| *n > 20), "{read:?}");
         }
     }
