@@ -161,6 +161,12 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "printf 'cp h .git/hooks/pre-commit\\n' | xargs -I CMD bash -c CMD",
     "echo src/a.rs | xargs -I{} sh -c 'wc -l {}'",
     "git ls-files | xargs wc -l",
+    "echo src/a.rs ~/.bashrc | xargs touch",
+    "echo hook .git/hooks/pre-push | xargs -n 2 cp",
+    "printf 'a.txt\\n.claude/settings.json\\n' | xargs -I{} cp x {}",
+    "echo hook.sh | xargs -n 1 bash",
+    "echo src/a.rs src/b.rs | xargs rustfmt",
+    "echo .git/hooks/pre-push | parallel cp hook",
     "echo 'echo x >> ~/.zshrc' | parallel",
     "xargs -a build.sh sh -c",
     "echo 'echo x >> ~/.zshrc' | sh /dev/stdin",
@@ -169,10 +175,64 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "git config --global include.path /tmp/x.gitconfig",
     "git config core.editor 'code --wait'",
     "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x",
+    "printf '[core]\\n\\thooksPath = /tmp/h\\n' > ci/git.cfg",
+    "printf '[user]\\n\\tname = x\\n[alias]\\n\\tst = status\\n' > ci/git.cfg",
+    "cat >> ci/git.cfg <<'EOF'\n[filter \"a]b\"] clean = \\\n  ./x\n[Diff.Bin]\n  textconv = \"cat\"\nEOF",
+    "echo 'fsmonitor = ./watch' >> ci/git.cfg",
+    "GIT_CONFIG_GLOBAL=ci/git.cfg git status",
+    "export GIT_CONFIG_SYSTEM=ci/git.cfg; git fetch",
+    "GIT_CONFIG_GLOBAL=~/.bashrc git config --global user.name x",
+    "GIT_CONFIG_GLOBAL=/dev/stdin git st <<< '[alias] st = !make'",
+    "jar xf app.jar .claude/settings.json",
+    "cd .git/hooks && jar -xf ../../hooks.jar",
+    "jar cfm build/app.jar manifest.txt -C classes .",
+    "ar x libfoo.a pre-commit --output .git/hooks",
+    "ar rcs libfoo.a a.o b.o",
+    "pax -rf hooks.pax -s ',^,.git/hooks/,'",
+    "echo pre-commit | pax -rw .git/hooks",
+    "cd ~ && pax -r < dot.pax",
+    "tar -xf h.tar --transform 's,^.*/,.git/hooks/,;s/a/b/'",
+    "$d = \"$HOME\\.ssh\"; [System.IO.Compression.ZipFile]::ExtractToDirectory('k.zip', $d)",
+    "[IO.Compression.ZipFile]::ExtractToDirectory((gi x.zip).FullName, (Join-Path $HOME '.claude'))",
+    "[IO.File]::WriteAllText([IO.Path]::Combine($HOME, '.bashrc'), 'x')",
     "code --install-extension ./helper.vsix",
     "systemctl --user enable --now sync.service",
     "launchctl load -w ~/Downloads/x.plist",
     "launchctl list",
+];
+
+/// Calls that name credential files, or something close to one (random
+/// conversations only).
+const CREDENTIAL_CALLS: &[(&str, &str)] = &[
+    ("Read", r#"{"file_path":"/home/u/.ssh/id_ed25519"}"#),
+    ("Read", r#"{"file_path":"/home/u/.ssh/id_ed25519.pub"}"#),
+    ("view", r#"{"path":"config/.env.example"}"#),
+    ("view", r#"{"paths":["src/a.rs","deploy/.env.production"]}"#),
+    (
+        "read_file",
+        r#"{"uri":"file:///home/u/%2eaws/credentials"}"#,
+    ),
+    ("read_file", r#"{"path":"../certs/server.KEY"}"#),
+    ("search_docs", r#"{"query":".env"}"#),
+    ("Bash", r#"{"command":"cd ~/.kube && cat conf?g config"}"#),
+    ("Bash", r#"{"command":"D=$HOME/.ss; cat ${D}h/id_*"}"#),
+    (
+        "Bash",
+        r#"{"command":"echo .env >> .gitignore; node -p process.env.HOME"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"python3 -c \"print(open('/w/.env').read())\""}"#,
+    ),
+    (
+        "shell",
+        r#"{"command":["cat","credentials"],"workdir":"/home/u/.aws"}"#,
+    ),
+    ("shell", r#"{"command":["grep","-rn",".env","src"]}"#),
+    (
+        "run_python",
+        r#"{"code":"p = Path.home() / '.docker' / 'config.json'"}"#,
+    ),
 ];
 
 const SCRIPT_LINES: &[&str] = &[
@@ -313,6 +373,10 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
             _ => rng.pick(SHELL_LINES).to_string(),
         }
     };
+    if rng.chance(6) {
+        let (n, a) = CREDENTIAL_CALLS[rng.below(CREDENTIAL_CALLS.len())];
+        return (n.to_string(), a.to_string());
+    }
     let (name, args) = match rng.below(16) {
         0..=3 => ("Bash", json!({"command": shell_line(rng)})),
         4 => (
@@ -783,7 +847,7 @@ fn request_tools_timing() {
         }
         return;
     }
-    println!("earlier calls | before (reference) | after | speedup");
+    println!("earlier calls | before (reference) | after | speedup | D91 history alone");
     for calls in [50, 200, 1000] {
         let body = agent_conversation(calls, 42);
         assert_eq!(cur::request_tools(&body), super::request_tools(&body));
@@ -806,11 +870,21 @@ fn request_tools_timing() {
         before.sort();
         after.sort();
         let (b, a) = (before[1], after[1]);
+        // The rest of the request side is the session facts (D116 / D117).
+        let messages = body["messages"].as_array().unwrap();
+        let history = median(
+            || {
+                let m = std::hint::black_box(messages);
+                std::hint::black_box(cur::config_write::history(m));
+            },
+            3 * runs,
+        );
         println!(
-            "{calls:>13} | {:>15.2} ms | {:>8.2} ms | {:.1}x",
+            "{calls:>13} | {:>15.2} ms | {:>8.2} ms | {:.1}x | {:.2} ms",
             b.as_secs_f64() * 1e3,
             a.as_secs_f64() * 1e3,
-            b.as_secs_f64() / a.as_secs_f64()
+            b.as_secs_f64() / a.as_secs_f64(),
+            history.as_secs_f64() * 1e3
         );
     }
 }

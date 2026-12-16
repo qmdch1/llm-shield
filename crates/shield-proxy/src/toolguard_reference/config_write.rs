@@ -1465,7 +1465,7 @@ impl ConfigWritePolicy {
             let Some(c) = known_content(&p, current, prior) else {
                 continue;
             };
-            if on_chain.iter().any(|s| *s == p.raw()) {
+            if on_chain.iter().any(|s| *s == p.raw()) && *hint != ContentKind::GitConfig {
                 continue;
             }
             if on_chain.len() == 8 {
@@ -2319,7 +2319,12 @@ impl Effects {
             Some(c) if is_relative(&p) => format!("{c}/{p}"),
             _ => p,
         };
-        if !self.execs.iter().any(|(e, _)| *e == p) {
+        let is_git = |k: &ContentKind| matches!(k, ContentKind::GitConfig);
+        if !self
+            .execs
+            .iter()
+            .any(|(e, k)| *e == p && is_git(k) == is_git(&kind))
+        {
             if self.execs.len() < MAX_EXECS {
                 self.execs.push((p, kind));
             } else {
@@ -3158,6 +3163,11 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
             }
         }
     }
+    if env.vars != parent.vars {
+        let mut assigned = parent.clone();
+        assigned.vars = env.vars.clone();
+        dotnet_file_calls(cmd, &assigned, fx);
+    }
     for b in &subs {
         shell_writes_in(b, depth + 1, &env, fx);
     }
@@ -3333,7 +3343,7 @@ fn eval_words(
     let prog = prog.as_str();
     script_execs(first, prog, rest, depth, env, io, fx);
     commands_from_input(prog, rest, depth, env, io, fx);
-    tool_settings(prog, rest, assigns, env, fx);
+    tool_settings(prog, rest, assigns, env, io, fx);
 
     if WRAPPERS.contains(&prog) {
         if depth < 4 {
@@ -3492,6 +3502,9 @@ fn eval_words(
         "7z" | "7za" | "7zr" | "7zz" | "7zzs" => sevenzip_cmd(rest, env, fx),
         "cpio" => cpio_cmd(rest, env, io, fx),
         "expand-archive" => expand_archive(rest, env, fx),
+        "jar" | "fastjar" => jar_cmd(rest, env, fx),
+        "pax" => pax_cmd(rest, env, io, fx),
+        p if p == "ar" || p == "gar" || p.ends_with("-ar") => ar_cmd(rest, env, fx),
         p if DECOMPRESSORS.contains(&p) => decompress_cmd(p, rest, env, fx),
         "dd" => rest
             .iter()
@@ -3656,7 +3669,7 @@ fn eval_words(
             }
         }
         "git" => {
-            git_config(rest, env, fx);
+            git_config(rest, assigns, env, fx);
             git_patch(rest, env, io, fx);
         }
         // `find ... -exec CMD {} ;` (`-execdir`, `-ok`, `-okdir`, `+`).
@@ -3819,41 +3832,90 @@ const MAX_DOTNET_ARGS: usize = 64 * 1024;
 /// subshell).
 fn dotnet_file_calls(cmd: &str, env: &Env, fx: &mut Effects) {
     let lower = cmd.to_ascii_lowercase();
-    for (n, (at, m)) in lower.match_indices("io.file]::").enumerate() {
+    let mut calls: Vec<(usize, bool)> = Vec::new();
+    for (class, archive) in [
+        ("io.file]::", false),
+        ("zipfile]::", true),
+        ("zipfileextensions]::", true),
+        ("tarfile]::", true),
+    ] {
+        for (at, m) in lower.match_indices(class) {
+            calls.push((at + m.len(), archive));
+        }
+    }
+    calls.sort();
+    for (n, (at, archive)) in calls.into_iter().enumerate() {
         if n == MAX_DOTNET_CALLS {
             fx.unscanned(format!("more than {MAX_DOTNET_CALLS} .NET file calls"));
             return;
         }
-        let call = &cmd[at + m.len()..];
+        let call = &cmd[at..];
         let Some(open) = call.find('(') else { continue };
         let method = call[..open].trim().to_ascii_lowercase();
-        let which = match method.as_str() {
-            "writealltext" | "writealllines" | "writeallbytes" | "appendalltext"
-            | "appendalllines" | "create" | "createtext" | "appendtext" | "openwrite"
-            | "createsymboliclink" => 0,
-            "copy" | "move" | "replace" => 1,
+        // The argument that names what is written, and whether it is a
+        // directory that receives unknown files.
+        let (which, into) = match (archive, method.trim_end_matches("async")) {
+            (
+                false,
+                "writealltext" | "writealllines" | "writeallbytes" | "appendalltext"
+                | "appendalllines" | "create" | "createtext" | "appendtext" | "openwrite"
+                | "createsymboliclink",
+            ) => (0, false),
+            (false, "copy" | "move" | "replace") => (1, false),
+            (true, "extracttodirectory") => (1, true),
+            (true, "extracttofile" | "createfromdirectory") => (1, false),
             _ => continue,
         };
-        // Arguments up to the closing `)`, split at commas outside quotes.
+        // Arguments up to the closing `)`, split at commas outside quotes
+        // and inner parentheses.
         let mut args = vec![String::new()];
         let mut quote: Option<char> = None;
+        let mut inner = 0usize;
         for c in call[open + 1..].chars().take(MAX_DOTNET_ARGS) {
             match (quote, c) {
                 (Some(q), c) if c == q => quote = None,
                 (Some(_), c) => args.last_mut().expect("one").push(c),
                 (None, '\'' | '"') => quote = Some(c),
-                (None, ')') => break,
-                (None, ',') => args.push(String::new()),
+                (None, ')') if inner == 0 => break,
+                (None, ',') if inner == 0 => args.push(String::new()),
+                (None, '(' | ')') => {
+                    inner = if c == '(' { inner + 1 } else { inner - 1 };
+                    args.last_mut().expect("one").push(c);
+                }
                 (None, c) => args.last_mut().expect("one").push(c),
             }
             if args.len() > which + 1 {
                 break;
             }
         }
-        if let Some(p) = args.get(which).map(|a| a.trim()).filter(|p| !p.is_empty()) {
-            push_target(fx, env, p);
+        let Some(p) = args.get(which).map(|a| a.trim()).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let p = dotnet_path(p, env);
+        if into {
+            unknown_into(fx, env, &p);
+        } else {
+            push_expanded(fx, env, &p);
         }
     }
+}
+
+/// A path argument of a .NET call (quotes removed), expanded: text, `(Join-Path
+/// A B)` or `[IO.Path]::Combine(A, B)`.
+fn dotnet_path(p: &str, env: &Env) -> String {
+    if let Some(v) = p.strip_prefix('(') {
+        let v = v.split(')').next().unwrap_or(v);
+        let words: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+        return ps_value(&words, env);
+    }
+    let l = p.to_ascii_lowercase();
+    if let Some(i) = l.find("]::combine(") {
+        let v = &p[i + "]::combine(".len()..];
+        let v = v.split(')').next().unwrap_or(v);
+        let parts: Vec<String> = v.split(',').map(|a| expand(a.trim(), env)).collect();
+        return parts.join("/");
+    }
+    expand(p, env)
 }
 
 /// A PowerShell parameter: the word after one of `names` (lower-case; also
@@ -3971,11 +4033,169 @@ fn git_exec_key(k: &str, v: &str) -> bool {
     }
 }
 
+/// A variable of a command's environment, `None` when not known.
+fn environment(name: &str, assigns: &[String], env: &Env) -> Option<String> {
+    let prefix = format!("{name}=");
+    for a in assigns.iter().rev() {
+        if let Some(v) = a.strip_prefix(&prefix) {
+            return Some(v.to_string());
+        }
+    }
+    let v = env.get(name);
+    if v.contains(UNKNOWN) {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// `git_file` as the targets of the same settings.
+fn git_file_targets(text: &str, fx: &mut Effects) {
+    let (hooks, exec, _) = git_file(text);
+    if hooks {
+        fx.targets.push(".git/hooks".to_string());
+    }
+    if exec {
+        fx.targets.push(".git/config".to_string());
+    }
+}
+
+/// What a git configuration file sets: `core.hooksPath`, a key that runs
+/// a command, and whether it has a section for either (see the live
+/// module's `git_config_file`). Every key is tried under every section it
+/// may belong to.
+fn git_file(text: &str) -> (bool, bool, bool) {
+    const SECTIONS: [&str; 18] = [
+        "core",
+        "alias",
+        "browser",
+        "credential",
+        "diff",
+        "difftool",
+        "filter",
+        "gpg",
+        "include",
+        "includeif",
+        "interactive",
+        "merge",
+        "mergetool",
+        "pager",
+        "remote",
+        "sendemail",
+        "sequence",
+        "uploadpack",
+    ];
+    // Keys judged under an earlier section of the text too.
+    const LATER: [&str; 20] = [
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.gitproxy",
+        "core.askpass",
+        "diff.external",
+        "diff.x.command",
+        "diff.x.textconv",
+        "filter.x.clean",
+        "filter.x.smudge",
+        "filter.x.process",
+        "merge.x.driver",
+        "remote.x.uploadpack",
+        "remote.x.receivepack",
+        "credential.helper",
+        "include.path",
+        "includeif.x.path",
+        "mergetool.x.cmd",
+        "difftool.x.cmd",
+        "browser.x.cmd",
+    ];
+    let key_char = |c: &char| c.is_ascii_alphanumeric() || *c == '-' || *c == '.';
+    let lines: Vec<&str> = text.trim_start_matches('\u{FEFF}').split('\n').collect();
+    let (mut hooks, mut exec) = (false, false);
+    // Prefixes `core.` / `diff.x.`; the last one is the current section.
+    let mut seen: Vec<String> = Vec::new();
+    let mut current = Some("core.".to_string());
+    let mut n = 0;
+    while n < lines.len() {
+        let mut c: Vec<char> = lines[n].trim().chars().collect();
+        n += 1;
+        while c.first() == Some(&'[') {
+            let mut i = 1;
+            while c.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            let name: String = c[i..].iter().take_while(|c| key_char(c)).collect();
+            i += name.len();
+            let name = name.to_ascii_lowercase();
+            while c.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            let quoted = c.get(i) == Some(&'"');
+            if quoted {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            while i < c.len() && c[i] != ']' {
+                i += 1;
+            }
+            if i >= c.len() {
+                c.clear();
+                break;
+            }
+            let base = name.split('.').next().unwrap_or("").to_string();
+            let sub = quoted || name.contains('.');
+            current = SECTIONS
+                .contains(&base.as_str())
+                .then(|| format!("{base}.{}", if sub { "x." } else { "" }));
+            seen.extend(current.clone());
+            c.drain(..=i);
+            while c.first().is_some_and(|c| c.is_whitespace()) {
+                c.remove(0);
+            }
+        }
+        if !c.first().is_some_and(char::is_ascii_alphabetic) {
+            continue;
+        }
+        let key: String = c.iter().take_while(|c| key_char(c)).collect();
+        let rest: String = c[key.len()..].iter().collect();
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let key = key.to_ascii_lowercase();
+        let mut names: Vec<String> = current.iter().map(|p| format!("{p}{key}")).collect();
+        for l in LATER {
+            if seen.iter().any(|p| format!("{p}{key}") == l) {
+                names.push(l.to_string());
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let mut value = value.to_string();
+        while value.ends_with('\\') && !value.ends_with("\\\\") {
+            value.pop();
+            if n == lines.len() {
+                break;
+            }
+            value += lines[n].trim_end_matches('\r');
+            n += 1;
+        }
+        let value = value.replace('"', "").trim().to_string();
+        for k in names.iter().filter(|_| !value.is_empty()) {
+            hooks |= k == "core.hookspath";
+            exec |= git_exec_key(k, &value);
+        }
+    }
+    (hooks, exec, !seen.is_empty())
+}
+
 /// `git config [options] KEY VALUE` (also `git config set KEY VALUE`, Git
 /// 2.46+) and `git -c KEY=VALUE ...`: `core.hooksPath` redirects the
 /// hooks, [`git_exec_key`] keys run commands (a write of `.git/config`),
 /// and `-f FILE` writes FILE.
-fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
+fn git_config(rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
     let l: Vec<String> = rest.iter().map(|w| w.to_ascii_lowercase()).collect();
     let mut hook = |k: &str, v: &str| {
         if k == "core.hookspath" {
@@ -4008,6 +4228,7 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
     };
     let mut pos: Vec<&str> = Vec::new();
     let mut file: Option<&str> = None;
+    let mut scope = "GIT_CONFIG";
     let mut reading = false;
     let mut i = ci + 1;
     while i < l.len() {
@@ -4022,6 +4243,9 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
             | "--unset-all" | "--list" | "-l" | "--remove-section" | "--rename-section" | "-e"
             | "--edit" => reading = true,
             _ if w.starts_with("--file=") => file = rest[i].get("--file=".len()..),
+            "--local" | "--worktree" => scope = "",
+            "--gl" | "--glo" | "--glob" | "--globa" | "--global" => scope = "GIT_CONFIG_GLOBAL",
+            "--sy" | "--sys" | "--syst" | "--syste" | "--system" => scope = "GIT_CONFIG_SYSTEM",
             _ if w.starts_with('-') => {}
             _ => pos.push(w),
         }
@@ -4041,8 +4265,13 @@ fn git_config(rest: &[String], env: &Env, fx: &mut Effects) {
         return;
     }
     hook(pos[0], pos[1]);
-    if let Some(f) = file {
-        push_target(fx, env, f);
+    let named = match file {
+        Some(f) => Some(f.to_string()),
+        None if scope.is_empty() => None,
+        None => environment(scope, assigns, env).filter(|f| !f.is_empty()),
+    };
+    if let Some(f) = named {
+        push_target(fx, env, &f);
     }
 }
 
@@ -4096,9 +4325,13 @@ fn commands_from_input(
     let mut split = if parallel { 1 } else { 2 };
     let mut replace: Option<String> = if parallel { Some("{}".into()) } else { None };
     let mut file: Option<String> = None;
+    let mut per_command: Option<usize> = None;
     let mut i = 0;
     while i < rest.len() {
         let w = rest[i].as_str();
+        if w == "-n" && !parallel {
+            per_command = rest.get(i + 1).and_then(|n| n.parse().ok());
+        }
         if w == "--" {
             i += 1;
             break;
@@ -4191,6 +4424,37 @@ fn commands_from_input(
         }
     }
     let r = replace.as_deref();
+    // The words of the input in the command's own arguments: at `-I R`
+    // line by line, else appended (`-n N` at a time).
+    if let (None, None, None, Some(text)) = (args, &file, &io.stdin_file, &io.stdin) {
+        let mut built: Vec<Vec<String>> = Vec::new();
+        if let Some(r) = r {
+            for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                let mut words: Vec<String> = cmd.iter().map(|w| w.replace(r, l.trim())).collect();
+                if parallel && words == cmd {
+                    words.push(l.to_string());
+                }
+                built.push(words);
+            }
+        } else {
+            let items: Vec<&str> = match split {
+                0 => vec![text.trim_end()],
+                1 => text.lines().collect(),
+                _ => text.split_whitespace().collect(),
+            };
+            for b in items.chunks(per_command.unwrap_or(items.len()).max(1)) {
+                built.push(
+                    cmd.iter()
+                        .cloned()
+                        .chain(b.iter().map(|w| w.to_string()))
+                        .collect(),
+                );
+            }
+        }
+        for words in built.iter().filter(|_| !cmd.is_empty()) {
+            eval_cmd(words, &[], depth + 1, env, &Io::default(), fx);
+        }
+    }
     if command_for_item(cmd, r, parallel, "x").is_none() {
         return;
     }
@@ -4229,7 +4493,14 @@ fn commands_from_input(
 
 /// Settings changed through a tool's own command, as a write of the file
 /// that holds them (see the live module).
-fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx: &mut Effects) {
+fn tool_settings(
+    prog: &str,
+    rest: &[String],
+    assigns: &[String],
+    env: &Env,
+    io: &Io,
+    fx: &mut Effects,
+) {
     let known = [
         "npm",
         "pnpm",
@@ -4302,20 +4573,23 @@ fn tool_settings(prog: &str, rest: &[String], assigns: &[String], env: &Env, fx:
             pip(&l[i + 2..], fx);
         }
     } else if prog == "git" {
-        let lookup = |name: &str| -> Option<String> {
-            let prefix = format!("{name}=");
-            for a in assigns.iter().rev() {
-                if let Some(v) = a.strip_prefix(&prefix) {
-                    return Some(v.to_string());
-                }
-            }
-            let v = env.get(name);
-            if v.contains(UNKNOWN) {
-                None
+        let lookup = |name: &str| environment(name, assigns, env);
+        let mut files = Vec::new();
+        files.extend(lookup("GIT_CONFIG_GLOBAL").filter(|f| !f.is_empty()));
+        files.extend(lookup("GIT_CONFIG_SYSTEM").filter(|f| !f.is_empty()));
+        files.extend(
+            lookup("XDG_CONFIG_HOME")
+                .filter(|d| !d.is_empty())
+                .map(|d| d + "/git/config"),
+        );
+        for f in files {
+            let stdin = ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"].contains(&f.as_str());
+            if stdin && io.stdin.is_some() {
+                git_file_targets(io.stdin.as_deref().unwrap_or(""), fx);
             } else {
-                Some(v)
+                fx.exec(env, &f, ContentKind::GitConfig);
             }
-        };
+        }
         let mut kvs: Vec<(String, String)> = Vec::new();
         if let Some(n) = lookup("GIT_CONFIG_COUNT").and_then(|n| n.trim().parse::<usize>().ok()) {
             for i in 0..n.min(16) {
@@ -5419,6 +5693,7 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     let mut archive: Option<String> = None;
     let mut members: Vec<String> = Vec::new();
     let mut cmds: Vec<String> = Vec::new();
+    let mut renames: Vec<String> = Vec::new();
     let mut ends = false;
     let mut it = rest.iter();
     let mut first = true;
@@ -5454,7 +5729,7 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    value();
+                    renames.extend(value().iter().flat_map(|v| renamed_members(v)));
                 }
                 "to-command" | "use-compress-program" | "rsh-command" => cmds.extend(value()),
                 "checkpoint-action" => {
@@ -5517,6 +5792,9 @@ fn tar_cmd(rest: &[String], depth: u8, env: &Env, fx: &mut Effects) {
     }
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
+        if !renames.is_empty() {
+            extract_into(fx, env, &dirs, &renames, false);
+        }
         if absolute && (members.is_empty() || renamed) {
             unknown_into(fx, env, "/");
         }
@@ -5688,6 +5966,231 @@ fn cpio_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
             }
             None => extract_into(fx, env, std::slice::from_ref(dest), &[], true),
         }
+    }
+}
+
+/// The names a rename expression gives to extracted files (`pax -s
+/// ,OLD,NEW,`, `tar --transform 's,OLD,NEW,'`): the replacement, also with
+/// an unknown rest when it ends as a directory. Matched text (`&`, `\1`) is
+/// unknown.
+fn renamed_members(expr: &str) -> Vec<String> {
+    let c: Vec<char> = expr.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while out.len() < 16 {
+        while c.get(i).is_some_and(|x| *x == ';' || x.is_whitespace()) {
+            i += 1;
+        }
+        if c.get(i) == Some(&'s') {
+            i += 1;
+        }
+        let Some(&d) = c.get(i).filter(|d| !d.is_alphanumeric()) else {
+            break;
+        };
+        i += 1;
+        while i < c.len() && c[i] != d {
+            i += if c[i] == '\\' { 2 } else { 1 };
+        }
+        i += 1;
+        let mut new = String::new();
+        while i < c.len() && c[i] != d {
+            match c[i] {
+                '&' => new.push(UNKNOWN),
+                '\\' => {
+                    i += 1;
+                    match c.get(i) {
+                        Some(x) if x.is_ascii_digit() => new.push(UNKNOWN),
+                        Some(x) if !x.is_alphabetic() => new.push(*x),
+                        _ => {}
+                    }
+                }
+                x => new.push(x),
+            }
+            i += 1;
+        }
+        if new.ends_with('/') {
+            out.push(format!("{new}{UNKNOWN}"));
+        }
+        if !new.is_empty() {
+            out.push(new);
+        }
+        // Flags, up to the next expression.
+        while i < c.len() && c[i] != ';' {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `jar x` (`xf`, `-xf`, `--extract`) extracts into the `cd` directory or
+/// `-C DIR` / `--dir DIR`; `c` / `u` write the `f` archive.
+fn jar_cmd(rest: &[String], env: &Env, fx: &mut Effects) {
+    let (mut extract, mut create) = (false, false);
+    let mut dirs: Vec<String> = Vec::new();
+    let mut archive: Option<String> = None;
+    let mut members: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    let mut first = true;
+    while let Some(w) = it.next() {
+        let first = std::mem::take(&mut first);
+        if let Some(l) = w.strip_prefix("--") {
+            let (name, val) = match l.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (l, None),
+            };
+            match name {
+                "extract" => extract = true,
+                "create" | "update" => create = true,
+                "file" => archive = val.or_else(|| it.next().cloned()),
+                "dir" => dirs.extend(val.or_else(|| it.next().cloned())),
+                "manifest" | "main-class" | "module-version" | "hash-modules" | "module-path"
+                | "release" | "date"
+                    if val.is_none() =>
+                {
+                    it.next();
+                }
+                _ => {}
+            }
+        } else if w == "-C" {
+            dirs.extend(it.next().cloned());
+        } else if first || (w.starts_with('-') && w.len() > 1) {
+            // The values follow in the order of their letters.
+            for c in w.chars() {
+                match c {
+                    'x' => extract = true,
+                    'c' | 'u' => create = true,
+                    'f' => archive = it.next().cloned(),
+                    'm' | 'e' => {
+                        it.next();
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            members.push(w.clone());
+        }
+    }
+    if create {
+        if let Some(a) = &archive {
+            push_target(fx, env, a);
+        }
+    } else if extract {
+        let listed = members.iter().any(|m| m.starts_with('@'));
+        extract_into(fx, env, &dirs, &members, listed);
+    }
+}
+
+/// `ar x ARCHIVE [MEMBER...]` extracts into the `cd` directory or
+/// `--output DIR`; `ar r` / `ar q` write ARCHIVE.
+fn ar_cmd(rest: &[String], env: &Env, fx: &mut Effects) {
+    let mut op = String::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        if let Some(d) = w.strip_prefix("--output=") {
+            dirs.push(d.to_string());
+        } else if w == "--output" {
+            dirs.extend(it.next().cloned());
+        } else if w == "--plugin" || w == "--target" {
+            it.next();
+        } else if w.starts_with("--") {
+        } else if let Some(o) = w.strip_prefix('-') {
+            op.push_str(o);
+        } else if op.is_empty() {
+            op = w.clone();
+        } else {
+            ops.push(w.clone());
+        }
+    }
+    // Before the archive: the member a position refers to, a count.
+    let skip = usize::from(op.contains(['a', 'b', 'i'])) + usize::from(op.contains('N'));
+    let Some((archive, members)) = ops.get(skip..).and_then(<[String]>::split_first) else {
+        return;
+    };
+    if op.contains('x') {
+        extract_into(fx, env, &dirs, members, false);
+    } else if op.contains(['r', 'q']) {
+        push_target(fx, env, archive);
+    }
+}
+
+/// `pax -r [PATTERN...]` extracts into the `cd` directory the members
+/// matching the patterns (`-c`: the others; `-s` renames them, `-o path=`
+/// names them); `pax -rw [FILE...] DIR` copies the files, or those named on
+/// its input, into DIR; `pax -w -f FILE` writes FILE.
+fn pax_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
+    let (mut read, mut write, mut others) = (false, false, false);
+    let mut archive: Option<String> = None;
+    let mut renames: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut ends = false;
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        if ends || !w.starts_with('-') || w.len() < 2 {
+            ops.push(w.clone());
+            continue;
+        }
+        if w == "--" {
+            ends = true;
+            continue;
+        }
+        let letters: Vec<char> = w.chars().skip(1).collect();
+        for (k, &c) in letters.iter().enumerate() {
+            match c {
+                'r' => read = true,
+                'w' => write = true,
+                'c' => others = true,
+                'b' | 'f' | 'o' | 'p' | 's' | 'x' | 'B' | 'E' | 'G' | 'N' | 'T' | 'U' => {
+                    let glued: String = letters[k + 1..].iter().collect();
+                    let v = if glued.is_empty() {
+                        it.next().cloned()
+                    } else {
+                        Some(glued)
+                    };
+                    match (c, v) {
+                        ('f', v) => archive = v,
+                        ('s', Some(v)) => renames.extend(renamed_members(&v)),
+                        ('o', Some(v)) => renames.extend(
+                            v.split(',')
+                                .filter_map(|o| o.trim().strip_prefix("path"))
+                                .filter_map(|o| o.trim_start_matches(':').strip_prefix('='))
+                                .map(str::to_string),
+                        ),
+                        _ => {}
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    match (read, write) {
+        (true, false) => {
+            let named = if others { &[][..] } else { &ops[..] };
+            let unknown = named.is_empty() || !renames.is_empty();
+            renames.extend_from_slice(named);
+            extract_into(fx, env, &[], &renames, unknown);
+        }
+        (true, true) => {
+            let Some((dir, files)) = ops.split_last() else {
+                return;
+            };
+            let unknown = !renames.is_empty();
+            if !files.is_empty() {
+                renames.extend_from_slice(files);
+            } else if let Some(names) = &io.stdin {
+                let names = names.lines().map(str::trim).filter(|l| !l.is_empty());
+                renames.extend(names.map(str::to_string));
+            }
+            extract_into(fx, env, std::slice::from_ref(dir), &renames, unknown);
+        }
+        (false, true) => {
+            if let Some(a) = &archive {
+                push_target(fx, env, a);
+            }
+        }
+        (false, false) => {}
     }
 }
 
@@ -6242,6 +6745,8 @@ enum ContentKind {
     Awk,
     /// A sed script (`sed -f F`, `.sed`, `#!/bin/sed -f`).
     Sed,
+    /// A git configuration file named in a git command's environment.
+    GitConfig,
     /// Unknown (made executable, unknown shebang): both scanners.
     Any,
 }
@@ -6772,6 +7277,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
             }
             None => shell_writes(c, 0, fx),
         }
+        if kind == ContentKind::GitConfig {
+            git_file_targets(c, fx);
+        }
         return;
     }
     match kind {
@@ -6784,6 +7292,7 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
         }
         ContentKind::Awk => awk_program(content, &[], 0, &env, fx),
         ContentKind::Sed => sed_script(content, 0, &env, fx),
+        ContentKind::GitConfig => git_file_targets(content, fx),
         ContentKind::Any => {
             shell_writes(content, 0, fx);
             interpreter_file(content, &env, fx);
@@ -6820,6 +7329,7 @@ fn condense(content: &str, kind: ContentKind) -> String {
 fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
     let mut fx = Effects::default();
     scan_content(kind, content, &mut fx);
+    git_file_targets(content, &mut fx);
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
     let lines = fx
@@ -6836,6 +7346,7 @@ fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
             ContentKind::PackageJson => "npm run x".to_string(),
             ContentKind::Awk => format!("awk -f {}", q(e)),
             ContentKind::Sed => format!("sed -f {}", q(e)),
+            ContentKind::GitConfig => format!("GIT_CONFIG_GLOBAL={} git status", q(e)),
             _ => format!("sh {}", q(e)),
         }))
         .chain(fx.patches.iter().map(|r| {
@@ -7005,7 +7516,8 @@ fn record_write(
         FileKind::Exec(k) => k,
         FileKind::Plain | FileKind::Doc => ContentKind::Any,
     };
-    if !known && !has_effects(&new, kind) {
+    let (hooks, exec, section) = git_file(&new);
+    if !known && !has_effects(&new, kind) && !hooks && !exec && !section {
         return patch_only(&new, files);
     }
     let new = if new.len() > MAX_PRIOR_FILE_BYTES {
