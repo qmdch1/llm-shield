@@ -383,9 +383,9 @@ fn odf_tracked_deletions_are_signalled() {
 }
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+pub(super) const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 pub(super) const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
-const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(super) const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 #[test]
 fn docx_document_variables_and_hyperlink_tooltips_are_extracted() {
@@ -451,6 +451,8 @@ pub(super) fn pptx_with_rels(
         ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
     ];
     for (n, d) in extra {
+        // A part given goes before the usual one.
+        files.retain(|(known, _)| known != n);
         files.push((n, d.as_bytes()));
     }
     zip(&files)

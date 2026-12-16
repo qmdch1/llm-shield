@@ -4,6 +4,8 @@
 //! apart. What is not resolved exactly is [`Fill::Unknown`], never a
 //! guess.
 
+pub(super) mod inherit;
+pub(super) mod names;
 pub(super) mod table;
 pub(super) mod textbox;
 pub(super) mod word;
@@ -37,6 +39,10 @@ const OPAQUE: u8 = 225;
 /// black on white then differs by less than [`CLOSE`].
 const FAINT: u8 = 30;
 
+/// Levels of a channel (of 255) two readings of a colour may differ by and
+/// still be the same colour, rounded differently.
+const NEAR: u8 = 4;
+
 /// A DrawingML fill as far as the text-colour check needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Fill {
@@ -45,13 +51,57 @@ pub(super) enum Fill {
     Solid(Rgb),
     /// A translucent colour and its opacity (of 255, below [`OPAQUE`]).
     Veil(Rgb, u8),
-    /// A gradient between similar colours: its darkest and lightest stop.
+    /// A gradient between similar colours: its darkest and lightest stop;
+    /// or one of two colours, where it is not certain which is shown.
     Range(Rgb, Rgb),
-    /// Any other gradient, a picture or pattern, or a colour Shield does not resolve.
+    /// A pattern of this colour without a colour between: the share (of
+    /// 255) it covers, or `None` for lines and other shapes.
+    Lattice(Rgb, Option<u8>),
+    /// Any other gradient, a picture, or a colour Shield does not resolve.
     Unknown,
 }
 
 impl Fill {
+    /// One of two fills, where applications differ or it is not certain
+    /// which applies: text is like it only if it is like both.
+    pub(super) fn either(self, other: Fill) -> Fill {
+        let near = |a: Rgb, b: Rgb| {
+            a.0.abs_diff(b.0)
+                .max(a.1.abs_diff(b.1))
+                .max(a.2.abs_diff(b.2))
+                <= NEAR
+        };
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Fill::Solid(a), Fill::Solid(b)) if near(a, b) => self,
+            (Fill::Veil(a, x), Fill::Veil(b, y)) if x == y && near(a, b) => self,
+            (Fill::Solid(a), Fill::Solid(b)) if luminance(a) <= luminance(b) => Fill::Range(a, b),
+            (Fill::Solid(a), Fill::Solid(b)) => Fill::Range(b, a),
+            _ => Fill::Unknown,
+        }
+    }
+
+    /// The darkest and lightest colour of both fills.
+    fn widest(self, other: Fill) -> Fill {
+        match (self.ends(), other.ends()) {
+            (Some((a, b)), Some((c, d))) => {
+                let low = if luminance(a) <= luminance(c) { a } else { c };
+                let high = if luminance(b) >= luminance(d) { b } else { d };
+                Fill::Solid(low).either(Fill::Solid(high))
+            }
+            _ => Fill::Unknown,
+        }
+    }
+
+    /// The darkest and lightest colour of an opaque fill.
+    fn ends(self) -> Option<(Rgb, Rgb)> {
+        match self {
+            Fill::Solid(c) => Some((c, c)),
+            Fill::Range(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
     /// `rgb` with opacity `alpha` (0 to 1).
     fn with_alpha(rgb: Rgb, alpha: f64) -> Self {
         // In 0..=255 by the clamp.
@@ -68,7 +118,12 @@ impl Fill {
             (Fill::Clear, _) => below,
             (Fill::Veil(c, a), Fill::Solid(b)) => Fill::Solid(blend(c, b, a)),
             (Fill::Veil(c, a), Fill::Range(x, y)) => Fill::Range(blend(c, x, a), blend(c, y, a)),
-            (Fill::Veil(..), _) => Fill::Unknown,
+            // Between a pattern an application paints white, or nothing.
+            (Fill::Lattice(c, share), Fill::Solid(b)) => {
+                pattern(c, (255, 255, 255), share).widest(pattern(c, b, share))
+            }
+            (Fill::Veil(..) | Fill::Lattice(..), Fill::Clear) => self,
+            (Fill::Veil(..) | Fill::Lattice(..), _) => Fill::Unknown,
             _ => self,
         }
     }
@@ -82,6 +137,8 @@ pub(super) struct Ink {
     pub line: Fill,
     /// Drawn behind the letters.
     pub highlight: Fill,
+    /// A shadow or glow around them.
+    pub halo: Fill,
 }
 
 impl Ink {
@@ -97,6 +154,16 @@ impl Ink {
         !matches!(self.highlight, Fill::Clear | Fill::Veil(..))
     }
 
+    /// Whether the shadow or glow may make the letters readable on `under`
+    /// (how much of it is seen depends on its size and blur, which are not
+    /// looked at).
+    pub(super) fn haloed(self, under: Fill) -> bool {
+        match self.halo {
+            Fill::Clear | Fill::Veil(_, 0..=FAINT) => false,
+            f => !coloured_like(f.over(under), under),
+        }
+    }
+
     /// Whether nothing of the run can be told from its highlight, or from
     /// `under` where it has none.
     pub(super) fn vanishes_on(self, under: Fill) -> bool {
@@ -106,6 +173,28 @@ impl Ink {
             f => coloured_like(f.over(under), under),
         })
     }
+}
+
+/// A pattern of `ink` on `paper`: a fine one that covers a known share (of
+/// 255) is seen as the mixture, of any other text is like it only if it is
+/// like both colours.
+fn pattern(ink: Rgb, paper: Rgb, share: Option<u8>) -> Fill {
+    match share {
+        Some(a) => Fill::Solid(blend(ink, paper, a)),
+        None => Fill::Solid(ink).either(Fill::Solid(paper)),
+    }
+}
+
+/// The share of 255 a pattern `pct5` to `pct95` covers.
+fn coverage(name: &str) -> Option<u8> {
+    let tenths = match name.strip_prefix("pct")? {
+        "12" => 125,
+        "37" => 375,
+        "62" => 625,
+        "87" => 875,
+        n => n.parse::<u32>().ok().filter(|n| (5..=95).contains(n))? * 10,
+    };
+    u8::try_from(tenths * 255 / 1000).ok()
 }
 
 /// `c` with opacity `a` over `below`, in sRGB values (as Office and
@@ -201,7 +290,8 @@ impl Model {
                     let k = (n + h / 30.0).rem_euclid(12.0);
                     l - chroma / 2.0 * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
                 };
-                [f(0.0), f(8.0), f(4.0)]
+                // Saturation beyond 1 ends at the limits of the channels.
+                [f(0.0), f(8.0), f(4.0)].map(|v| v.clamp(0.0, 1.0))
             }
         }
     }
@@ -243,8 +333,27 @@ impl Model {
     }
 }
 
-/// The transforms Shield resolves. The others (`red` / `green` / `blue`
-/// and their variants, `gamma`, `invGamma`) leave the colour unresolved.
+/// The applications whose arithmetic is followed where the standard leaves
+/// it open and they differ.
+///
+/// Word and PowerPoint as measured by the docx4j project (its published
+/// colour probes, read back from the PDF files of both), LibreOffice by its
+/// source. Both agree on `tint`, `shade`, `inv`, `gamma`, `invGamma` and the
+/// channel transforms (in linear light), on `gray` (weights applied to the
+/// sRGB values) and on `comp`. They differ on saturation only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// Saturation is not limited to 0..1, and a grey that gets one
+    /// becomes a shade of orange (measured for one light grey).
+    Office,
+    /// Saturation is limited; a grey that gets one becomes a shade of red.
+    LibreOffice,
+}
+
+/// The hue Office gives a grey.
+const OFFICE_GREY_HUE: f64 = 40.0;
+
+/// The transforms of a colour (20.1.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
     Tint,
@@ -261,6 +370,12 @@ enum OpKind {
     Comp,
     Inv,
     Gray,
+    Gamma,
+    InvGamma,
+    /// The value of a channel (0 red, 1 green, 2 blue), in linear light.
+    Channel(usize),
+    ChannelMod(usize),
+    ChannelOff(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -304,25 +419,41 @@ impl Op {
             "comp" => K::Comp,
             "inv" => K::Inv,
             "gray" => K::Gray,
+            "gamma" => K::Gamma,
+            "invGamma" => K::InvGamma,
+            "red" => K::Channel(0),
+            "redMod" => K::ChannelMod(0),
+            "redOff" => K::ChannelOff(0),
+            "green" => K::Channel(1),
+            "greenMod" => K::ChannelMod(1),
+            "greenOff" => K::ChannelOff(1),
+            "blue" => K::Channel(2),
+            "blueMod" => K::ChannelMod(2),
+            "blueOff" => K::ChannelOff(2),
             _ => return None,
         };
         let v = match kind {
-            K::Comp | K::Inv | K::Gray => 0.0,
+            K::Comp | K::Inv | K::Gray | K::Gamma | K::InvGamma => 0.0,
             K::Hue | K::HueOff => degrees(e.attr("val")?)?,
             _ => percent(e.attr("val")?)?,
         };
         let valid = match kind {
             K::Tint | K::Shade => (0.0..=1.0).contains(&v),
-            K::HueMod | K::SatMod | K::LumMod => v >= 0.0,
+            K::HueMod | K::SatMod | K::LumMod | K::ChannelMod(_) => v >= 0.0,
             _ => true,
         };
         valid.then_some(Self { kind, v })
     }
 
-    fn apply(self, c: Model) -> Option<Model> {
+    /// Whether applications apply it differently.
+    fn varies(self) -> bool {
+        matches!(self.kind, OpKind::Sat | OpKind::SatMod | OpKind::SatOff)
+    }
+
+    fn apply(self, c: Model, reader: Reader) -> Model {
         use OpKind as K;
         let v = self.v;
-        Some(match self.kind {
+        match self.kind {
             // `v` of the colour, the rest white / black, in linear light.
             K::Tint => Model::Linear(c.linear().map(|x| x * v + (1.0 - v))),
             K::Shade => Model::Linear(c.linear().map(|x| x * v)),
@@ -343,12 +474,12 @@ impl Op {
                     K::SatMod => s * v,
                     _ => s + v,
                 }
-                .clamp(0.0, 1.0);
-                // A grey has no hue to saturate.
-                if s < 1e-9 && to > 0.0 {
-                    return None;
+                .clamp(-1e3, 1e3);
+                match reader {
+                    Reader::Office if s < 1e-9 => Model::Hsl([OFFICE_GREY_HUE, to, l]),
+                    Reader::Office => Model::Hsl([h, to, l]),
+                    Reader::LibreOffice => Model::Hsl([h, to.clamp(0.0, 1.0), l]),
                 }
-                Model::Hsl([h, to, l])
             }
             K::Lum | K::LumMod | K::LumOff => {
                 let [h, s, l] = c.hsl();
@@ -362,25 +493,26 @@ impl Op {
                 let s = if l <= 0.0 || l >= 1.0 { 0.0 } else { s };
                 Model::Hsl([h, s, l])
             }
-            // The standard does not say in which model these two work:
-            // resolved where linear light and sRGB values agree.
-            K::Inv => agree(
-                Model::Linear(c.linear().map(|x| 1.0 - x)),
-                Model::Rgb(c.rgb().map(|x| 1.0 - x)),
-            )?,
+            K::Inv => Model::Linear(c.linear().map(|x| 1.0 - x)),
             K::Gray => {
-                let y = |[r, g, b]: [f64; 3]| [0.2126 * r + 0.7152 * g + 0.0722 * b; 3];
-                agree(Model::Linear(y(c.linear())), Model::Rgb(y(c.rgb())))?
+                let [r, g, b] = c.rgb();
+                Model::Rgb([0.2126 * r + 0.7152 * g + 0.0722 * b; 3])
             }
-        })
+            // The sRGB transfer function, or its inverse, once more.
+            K::Gamma => Model::Linear(c.linear().map(from_linear)),
+            K::InvGamma => Model::Linear(c.linear().map(to_linear)),
+            K::Channel(i) | K::ChannelMod(i) | K::ChannelOff(i) => {
+                let mut c = c.linear();
+                c[i] = match self.kind {
+                    K::Channel(_) => v,
+                    K::ChannelMod(_) => c[i] * v,
+                    _ => c[i] + v,
+                }
+                .clamp(0.0, 1.0);
+                Model::Linear(c)
+            }
+        }
     }
-}
-
-/// `a` if `b` is the same colour to within 4 of 255 levels.
-fn agree(a: Model, b: Model) -> Option<Model> {
-    let (p, q) = (a.to_rgb8(), b.to_rgb8());
-    let near = |x: u8, y: u8| x.abs_diff(y) <= 4;
-    (near(p.0, q.0) && near(p.1, q.1) && near(p.2, q.2)).then_some(a)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -409,6 +541,17 @@ fn is_color(e: &Start<'_>) -> bool {
         )
 }
 
+/// A system colour as Windows has it by default. Applications take the
+/// colour of the system they run on, not the one stored by the last
+/// (`lastClr`), which is used for names without an agreed colour.
+fn system_color(e: &Start<'_>) -> Option<Rgb> {
+    match e.attr("val").map(str::trim) {
+        Some("window" | "highlightText") => Some((255, 255, 255)),
+        Some("windowText" | "btnText" | "menuText" | "captionText" | "infoText") => Some((0, 0, 0)),
+        _ => e.attr("lastClr").and_then(hex_color),
+    }
+}
+
 impl ColorSpec {
     fn parse(e: &Start<'_>) -> Self {
         let pc = |k: &str| {
@@ -418,17 +561,13 @@ impl ColorSpec {
         };
         let base = match e.local {
             "srgbClr" => e.attr("val").and_then(hex_color).map(Base::Rgb),
-            "sysClr" => e.attr("lastClr").and_then(hex_color).map(Base::Rgb),
+            "sysClr" => system_color(e).map(Base::Rgb),
             // Scheme names are short; a longer one names nothing.
             "schemeClr" => e
                 .attr("val")
                 .filter(|v| v.len() <= 16)
                 .map(|v| Base::Scheme(v.to_string())),
-            "prstClr" => match e.attr("val") {
-                Some("white") => Some(Base::Rgb((255, 255, 255))),
-                Some("black") => Some(Base::Rgb((0, 0, 0))),
-                _ => None,
-            },
+            "prstClr" => e.attr("val").and_then(names::preset).map(Base::Rgb),
             "scrgbClr" => (|| Some([pc("r")?, pc("g")?, pc("b")?]))()
                 .map(|c| Base::Rgb(Model::Linear(c).to_rgb8())),
             "hslClr" => (|| Some([e.attr("hue").and_then(degrees)?, pc("sat")?, pc("lum")?]))()
@@ -476,6 +615,18 @@ impl ColorSpec {
     /// The colour with theme colours `scheme`; `ph` stands for the
     /// placeholder colour of a theme style ([`Fill::Unknown`] elsewhere).
     fn resolve(&self, scheme: &Scheme, ph: Fill) -> Fill {
+        if let Fill::Range(a, b) = ph {
+            let [a, b] = [a, b].map(|c| self.resolve(scheme, Fill::Solid(c)));
+            return a.either(b);
+        }
+        let office = self.resolve_as(Reader::Office, scheme, ph);
+        if !self.ops.iter().any(|op| op.varies()) {
+            return office;
+        }
+        office.either(self.resolve_as(Reader::LibreOffice, scheme, ph))
+    }
+
+    fn resolve_as(&self, reader: Reader, scheme: &Scheme, ph: Fill) -> Fill {
         let mut alpha = self.alpha;
         let rgb = match &self.base {
             Base::Rgb(c) => *c,
@@ -497,10 +648,11 @@ impl ColorSpec {
         if self.ops.is_empty() {
             return Fill::with_alpha(rgb, alpha);
         }
-        self.ops
+        let c = self
+            .ops
             .iter()
-            .try_fold(Model::new(rgb), |c, op| op.apply(c))
-            .map_or(Fill::Unknown, |c| Fill::with_alpha(c.to_rgb8(), alpha))
+            .fold(Model::new(rgb), |c, op| op.apply(c, reader));
+        Fill::with_alpha(c.to_rgb8(), alpha)
     }
 }
 
@@ -510,7 +662,11 @@ pub(super) enum FillSpec {
     Clear,
     Color(ColorSpec),
     Gradient(Vec<ColorSpec>),
-    /// A picture, pattern or group fill.
+    /// Foreground and background, and the share the foreground covers.
+    Pattern(Box<[ColorSpec; 2]>, Option<u8>),
+    /// The fill of the group the shape is in.
+    Group,
+    /// A picture.
     Other,
 }
 
@@ -521,7 +677,14 @@ impl FillSpec {
             FillSpec::Clear => Fill::Clear,
             FillSpec::Color(c) => c.resolve(scheme, ph),
             FillSpec::Gradient(stops) => gradient(stops, scheme, ph),
-            FillSpec::Other => Fill::Unknown,
+            FillSpec::Pattern(colors, share) => {
+                let [ink, paper] = colors.each_ref().map(|c| c.resolve(scheme, ph).ends());
+                let (Some(ink), Some(paper)) = (ink, paper) else {
+                    return Fill::Unknown;
+                };
+                pattern(ink.0, paper.0, *share).widest(pattern(ink.1, paper.1, *share))
+            }
+            FillSpec::Group | FillSpec::Other => Fill::Unknown,
         }
     }
 
@@ -532,6 +695,9 @@ impl FillSpec {
             FillSpec::Gradient(s) if s.iter().any(|c| c.ops.len() > MAX_STYLE_OPS) => {
                 FillSpec::Other
             }
+            FillSpec::Pattern(c, _) if c.iter().any(|c| c.ops.len() > MAX_STYLE_OPS) => {
+                FillSpec::Other
+            }
             other => other,
         }
     }
@@ -540,6 +706,7 @@ impl FillSpec {
     pub(super) fn held(&self) -> usize {
         match self {
             FillSpec::Color(c) => c.held(),
+            FillSpec::Pattern(c, _) => 64 + c.iter().map(ColorSpec::held).sum::<usize>(),
             FillSpec::Gradient(s) => 64 + s.iter().map(ColorSpec::held).sum::<usize>(),
             _ => 64,
         }
@@ -577,6 +744,8 @@ enum FillKind {
     /// `a:solidFill`, or a colour element where a reference takes one.
     Color,
     Gradient,
+    Pattern,
+    Group,
     Other,
 }
 
@@ -592,6 +761,11 @@ pub(super) struct FillReader {
     /// The colours read: the last one of a solid fill, the stops of a
     /// gradient (one more than the limit at most).
     colors: Vec<ColorSpec>,
+    /// Foreground and background of a pattern, the one being read, and the
+    /// share the foreground covers.
+    pair: [Option<ColorSpec>; 2],
+    paper: bool,
+    share: Option<u8>,
 }
 
 impl FillReader {
@@ -601,7 +775,9 @@ impl FillReader {
             (Ns::A | Ns::W14, "noFill") => FillKind::Clear,
             (Ns::A | Ns::W14, "solidFill") => FillKind::Color,
             (Ns::A | Ns::W14, "gradFill") => FillKind::Gradient,
-            (Ns::A, "blipFill" | "pattFill" | "grpFill") => FillKind::Other,
+            (Ns::A, "pattFill") => FillKind::Pattern,
+            (Ns::A, "grpFill") => FillKind::Group,
+            (Ns::A, "blipFill") => FillKind::Other,
             _ if is_color(e) => FillKind::Color,
             _ => return None,
         };
@@ -610,6 +786,9 @@ impl FillReader {
             depth: 0,
             open: None,
             colors: Vec::new(),
+            pair: [None, None],
+            paper: false,
+            share: e.attr("prst").and_then(coverage),
         };
         r.start(e);
         Some(r)
@@ -618,8 +797,14 @@ impl FillReader {
     /// An element start inside the fill.
     pub(super) fn start(&mut self, e: &Start<'_>) {
         self.depth += 1;
-        if !matches!(self.kind, FillKind::Color | FillKind::Gradient) {
+        if matches!(
+            self.kind,
+            FillKind::Clear | FillKind::Group | FillKind::Other
+        ) {
             return;
+        }
+        if self.depth == 2 {
+            self.paper = e.local == "bgClr";
         }
         match &mut self.open {
             Some((d, c)) => {
@@ -636,6 +821,11 @@ impl FillReader {
     pub(super) fn end(&mut self) -> bool {
         if self.open.as_ref().is_some_and(|(d, _)| *d == self.depth) {
             let read = self.open.take().map(|(_, c)| c);
+            if self.kind == FillKind::Pattern {
+                self.pair[usize::from(self.paper)] = read;
+                self.depth -= 1;
+                return false;
+            }
             if self.kind == FillKind::Color {
                 self.colors.clear();
             }
@@ -654,6 +844,11 @@ impl FillReader {
             FillKind::Color => self.colors.pop().map(FillSpec::Color),
             FillKind::Gradient if self.colors.len() > MAX_STOPS => Some(FillSpec::Other),
             FillKind::Gradient => Some(FillSpec::Gradient(self.colors)),
+            FillKind::Pattern => Some(match self.pair {
+                [Some(ink), Some(paper)] => FillSpec::Pattern(Box::new([ink, paper]), self.share),
+                _ => FillSpec::Other,
+            }),
+            FillKind::Group => Some(FillSpec::Group),
             FillKind::Other => Some(FillSpec::Other),
         }
     }
@@ -882,16 +1077,56 @@ mod tests {
         near("4472C4", &[(K::Hue, 0.0)], "C44444");
         near("4472C4", &[(K::Sat, 0.0)], "848484");
         near("4472C4", &[(K::SatMod, 0.0)], "848484");
-        near("4472C4", &[(K::SatOff, -1.0)], "848484");
+        near("4472C4", &[(K::SatOff, -0.2)], "5D79AB");
         near("4472C4", &[(K::Lum, 1.0)], "FFFFFF");
         near("808080", &[(K::Gray, 0.0)], "808080");
         // Order matters.
         near("FFFFFF", &[(K::LumMod, 0.5), (K::LumOff, 0.5)], "FFFFFF");
         near("FFFFFF", &[(K::LumOff, 0.5), (K::LumMod, 0.5)], "808080");
-        // Not decided by the standard, or no hue to work with.
-        assert_eq!(color("808080", &[(K::Inv, 0.0)]), Fill::Unknown);
-        assert_eq!(color("FF0000", &[(K::Gray, 0.0)]), Fill::Unknown);
-        assert_eq!(color("808080", &[(K::SatOff, 0.5)]), Fill::Unknown);
+    }
+
+    /// Colours as Word and PowerPoint draw them, both alike (measured by
+    /// the docx4j project in the PDF files of Office 365).
+    #[test]
+    fn transforms_match_office() {
+        use OpKind as K;
+        for (kind, v, want) in [
+            (K::Comp, 0.0, "823715"),
+            (K::Inv, 0.0, "FEF1E4"),
+            (K::Gray, 0.0, "535353"),
+            (K::Gamma, 0.0, "51A5BD"),
+            (K::InvGamma, 0.0, "021E39"),
+            (K::Channel(0), 0.0, "006082"),
+            (K::Channel(0), 0.5, "BC6082"),
+            (K::Channel(0), 1.0, "FF6082"),
+            (K::ChannelOff(0), -0.25, "006082"),
+            (K::ChannelOff(0), 0.25, "8B6082"),
+            (K::ChannelMod(0), 0.5, "0C6082"),
+            (K::ChannelMod(0), 1.5, "1B6082"),
+            (K::Tint, 0.25, "E1E4E8"),
+            (K::Tint, 0.5, "BCC5CD"),
+        ] {
+            near("156082", &[(kind, v)], want);
+        }
+    }
+
+    /// Where applications differ, both colours count.
+    #[test]
+    fn saturation_is_read_as_office_and_libreoffice_do() {
+        use OpKind as K;
+        let Fill::Range(a, b) = color("E8E8E8", &[(K::Sat, 1.0)]) else {
+            panic!("one colour");
+        };
+        assert_eq!((a, b), ((255, 209, 209), (255, 240, 209)));
+        // A saturation beyond 1.
+        assert!(matches!(
+            color("4472C4", &[(K::SatMod, 3.0)]),
+            Fill::Range(..)
+        ));
+        // Black and white have none.
+        for c in ["000000", "FFFFFF"] {
+            near(c, &[(K::Sat, 1.0)], c);
+        }
     }
 
     #[test]
