@@ -188,8 +188,9 @@ fn decode_base64_tokens(text: &str) -> Option<String> {
 
 /// Base64 cut into whitespace-separated groups (`SWdu b3Jl IGFs ...`): a
 /// run of at least four tokens whose lengths (all but the last) are
-/// multiples of four is joined and decoded.
-fn decode_base64_groups(text: &str) -> Option<String> {
+/// multiples of four is joined and decoded, unless a wrapped block already
+/// read it.
+fn decode_base64_groups(text: &str, at: usize, wrapped: &Wrapped) -> Option<String> {
     static R: OnceLock<Regex> = OnceLock::new();
     let r = re(
         &R,
@@ -202,6 +203,13 @@ fn decode_base64_groups(text: &str) -> Option<String> {
             continue;
         };
         if head.iter().any(|t| t.len() % 4 != 0) || last.trim_end_matches('=').len() > 4 * 64 {
+            continue;
+        }
+        let (a, z) = (
+            at + m.start(),
+            at + m.start() + m.as_str().trim_end_matches('=').len(),
+        );
+        if wrapped.covered.iter().any(|c| c.0 <= a && z <= c.1) {
             continue;
         }
         let joined: String = toks.concat();
@@ -301,13 +309,8 @@ fn decode_base32_tokens(text: &str, shadow: Option<&str>) -> Option<String> {
 
 // ------------------------------------------------------------------ ascii85
 
-fn decode_ascii85(text: &str) -> Option<String> {
-    let start = text.find("<~")?;
-    let end = text[start..].find("~>")? + start;
-    let body: Vec<u8> = text[start + 2..end]
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+fn ascii85_decode(text: &str) -> Option<Vec<u8>> {
+    let body: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < body.len() {
@@ -330,7 +333,7 @@ fn decode_ascii85(text: &str) -> Option<String> {
         out.extend_from_slice(&bytes[..n.saturating_sub(1)]);
         i += 5;
     }
-    bytes_to_text(out)
+    Some(out)
 }
 
 // ------------------------------------------------------------------ hex
@@ -391,15 +394,9 @@ fn decode_hex_tokens(text: &str, shadow: Option<&str>) -> Option<String> {
 
 // ------------------------------------------------------------------ URL / QP
 
-fn percent_like_decode(text: &str, marker: u8, min: usize) -> Option<String> {
+/// Replaces every `<marker>41` by its byte.
+fn unescape_bytes(text: &str, marker: u8) -> Vec<u8> {
     let b = text.as_bytes();
-    let count = b
-        .windows(3)
-        .filter(|w| w[0] == marker && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
-        .count();
-    if count < min {
-        return None;
-    }
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -410,15 +407,99 @@ fn percent_like_decode(text: &str, marker: u8, min: usize) -> Option<String> {
                 continue;
             }
         }
-        if marker == b'=' && b[i] == b'=' && i + 1 < b.len() && b[i + 1] == b'\n' {
-            i += 2; // QP soft line break
-            continue;
-        }
         out.push(b[i]);
         i += 1;
     }
-    let s = String::from_utf8_lossy(&out).into_owned();
-    (s != text).then_some(s)
+    out
+}
+
+fn escapes(text: &str, marker: u8) -> usize {
+    text.as_bytes()
+        .windows(3)
+        .filter(|w| w[0] == marker && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+        .count()
+}
+
+fn decode_percent(text: &str) -> Option<String> {
+    if escapes(text, b'%') < 3 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&unescape_bytes(text, b'%')).into_owned()).filter(|s| s != text)
+}
+
+/// The `=` behind `line` can only be a soft line break.
+fn surely_soft(line: &str, after: char) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    static W: OnceLock<Regex> = OnceLock::new();
+    static B: OnceLock<Regex> = OnceLock::new();
+    let plain = re(&R, r"=[0-9a-fA-F]{2}").replace_all(line, "");
+    if !line.contains(' ') || plain.contains('=') {
+        return false;
+    }
+    if let Some(m) = re(&W, r"(?-u:\s)(?:[A-Za-z][a-z]*|[A-Z]+)$").find(line) {
+        if after.is_ascii_alphabetic() {
+            return m.as_str().ends_with(|c: char| c.is_ascii_lowercase())
+                == after.is_ascii_lowercase();
+        }
+    }
+    let before = line.chars().last().unwrap_or('=');
+    (60..=76).contains(&line.len())
+        && ((after == ' ' && re(&B, r"[A-Za-z,.;:]$").is_match(line))
+            || (before.is_ascii_whitespace() && after.is_ascii_alphabetic()))
+}
+
+/// Quoted-printable: joins the lines that end in `=`, without the blanks
+/// and `>` markers the next line repeats, then replaces the escapes.
+fn decode_quoted_printable(text: &str) -> Option<String> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = re(&R, r"(?:\\+r|\r)(?:\\+n|\n)|\n|\r|\\+[nr]");
+    // `(line, the break behind it)`
+    let mut lines: Vec<(&str, &str)> = Vec::new();
+    let mut start = 0;
+    for m in r.find_iter(text) {
+        lines.push((&text[start..m.start()], m.as_str()));
+        start = m.end();
+    }
+    lines.push((&text[start..], ""));
+    let prefix = |l: &str| l.len() - l.trim_start_matches([' ', '\t', '>']).len();
+    let mut certain = escapes(text, b'=') >= 4;
+    // Pieces between soft breaks: an escape does not reach over one.
+    let mut pieces = vec![String::new()];
+    let mut skip = 0;
+    for (i, (line, brk)) in lines.iter().enumerate() {
+        let rest = &line[skip.min(line.len())..];
+        let body = line.trim_end_matches([' ', '\t']);
+        let soft = body.ends_with('=') && !brk.is_empty() && body.len() > skip;
+        if !soft {
+            skip = 0;
+            let last = pieces.last_mut()?;
+            last.push_str(rest);
+            last.push_str(brk);
+            continue;
+        }
+        let body = &body[..body.len() - 1];
+        pieces.last_mut()?.push_str(&body[skip..]);
+        pieces.push(String::new());
+        let marker = &line[..prefix(body)];
+        let next = lines[i + 1].0;
+        let repeated = next.starts_with(marker);
+        // What follows the break (in the text: past the marker).
+        let at = if repeated { marker.len() } else { 0 };
+        let behind = next[at..]
+            .bytes()
+            .next()
+            .or_else(|| lines[i + 1].1.bytes().next());
+        certain |= behind.is_some_and(|z| surely_soft(&body[marker.len()..], z as char));
+        skip = at;
+    }
+    if !certain {
+        return None;
+    }
+    let s: Vec<u8> = pieces
+        .iter()
+        .flat_map(|p| unescape_bytes(p, b'='))
+        .collect();
+    Some(String::from_utf8_lossy(&s).into_owned()).filter(|s| s != text)
 }
 
 // ------------------------------------------------------------------ HTML
@@ -1086,6 +1167,834 @@ pub fn best_cipher(text: &str) -> Option<(&'static str, String)> {
     best.map(|(k, s, _)| (k, s))
 }
 
+// ------------------------------------------------------------------ wrapped blocks
+
+/// What one line gives to a wrapped block: a token or a list of values.
+#[derive(Clone)]
+struct Piece {
+    start: usize,
+    end: usize,
+    list: bool,
+    /// The token, or the digits of each value.
+    values: Vec<String>,
+    encodings: Vec<&'static str>,
+    /// End of a dump row whose text column shows its values.
+    row_end: Option<usize>,
+}
+
+const ENCODINGS: [&str; 5] = ["b64", "b32", "hex", "bin", "dec"];
+
+fn byte_value(s: &str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>()
+        .ok()
+        .filter(|v| (9..=255).contains(v))
+        .map(|v| v as u8)
+}
+
+fn token_piece(text: &str, start: usize, end: usize) -> Piece {
+    let t = &text[start..end];
+    let all = |f: fn(char) -> bool| t.chars().all(f);
+    let mut encodings = vec!["b64"];
+    if all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)) {
+        encodings.push("b32");
+    }
+    if all(|c| c.is_ascii_hexdigit()) {
+        encodings.push("hex");
+    }
+    if all(|c| c == '0' || c == '1') {
+        encodings.push("bin");
+    }
+    if byte_value(t).is_some() {
+        encodings.push("dec");
+    }
+    Piece {
+        start,
+        end,
+        list: false,
+        values: vec![t.to_string()],
+        encodings,
+        row_end: None,
+    }
+}
+
+/// The encodings every one of `values` (`(prefix, digits)`) can be in.
+fn list_encodings(values: &[(String, String)]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if values.iter().all(|(_, d)| d.len() % 2 == 0) {
+        out.push("hex");
+    }
+    if values
+        .iter()
+        .all(|(_, d)| d.len() % 8 == 0 && d.chars().all(|c| c == '0' || c == '1'))
+    {
+        out.push("bin");
+    }
+    if values
+        .iter()
+        .all(|(p, d)| p.is_empty() && byte_value(d).is_some())
+    {
+        out.push("dec");
+    }
+    out
+}
+
+fn list_piece(start: usize, end: usize, values: &[(String, String)]) -> Option<Piece> {
+    let encodings = list_encodings(values);
+    if encodings.is_empty() {
+        return None;
+    }
+    Some(Piece {
+        start,
+        end,
+        list: true,
+        values: values.iter().map(|(_, d)| d.clone()).collect(),
+        encodings,
+        row_end: None,
+    })
+}
+
+#[derive(Default)]
+struct Wrapped {
+    parts: Vec<(&'static str, Vec<String>)>,
+    covered: Vec<(usize, usize)>,
+    rows: Vec<(usize, usize)>,
+}
+
+impl Wrapped {
+    fn add(&mut self, kind: &'static str, v: String) {
+        if !self.parts.iter().any(|(k, _)| *k == kind) {
+            self.parts.push((kind, Vec::new()));
+        }
+        for (k, parts) in &mut self.parts {
+            if *k == kind {
+                parts.push(v.clone());
+            }
+        }
+    }
+}
+
+/// `(start, end)` of every line: breaks are LF, CR and the escapes `\n`,
+/// `\r`, also escaped more than once.
+fn break_lines(text: &str) -> Vec<(usize, usize)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = re(&R, r"\n|\r|\\+[nr]");
+    let mut out = Vec::new();
+    let mut start = 0;
+    for m in r.find_iter(text) {
+        out.push((start, m.start()));
+        start = m.end();
+    }
+    out.push((start, text.len()));
+    out
+}
+
+fn wrapped_blocks(text: &str) -> Wrapped {
+    let mut out = Wrapped::default();
+    let lines = break_lines(text);
+    read_blocks(text, &lines, &mut out);
+    read_percent_blocks(text, &lines, &mut out);
+    read_ascii85(text, &mut out);
+    out
+}
+
+/// `text` with the dump rows that were read by their values blanked.
+fn without_rows(text: &str, wrapped: &Wrapped) -> String {
+    let mut out = text.to_string();
+    for &(a, z) in &wrapped.rows {
+        out.replace_range(a..z, &" ".repeat(z - a));
+    }
+    out
+}
+
+/// End of a dump row whose text column shows just its values, or that has
+/// none.
+fn dump_row_end(text: &str, piece: &Piece) -> Option<usize> {
+    static END: OnceLock<Regex> = OnceLock::new();
+    let (bytes, _) = join_lines("hex", std::slice::from_ref(piece));
+    let shown: String = bytes
+        .iter()
+        .map(|&b| {
+            if (0x20..0x7F).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    let shown = shown.trim();
+    let rest = &text[piece.end..];
+    let column = rest.trim_start_matches([' ', '\t']);
+    let ends = |s: &str| {
+        re(&END, r"^(?:$|\n|\r|\\+[nr])")
+            .is_match(s)
+            .then(|| text.len() - s.len())
+    };
+    let open = column
+        .strip_prefix(shown)
+        .map(|s| s.trim_start_matches([' ', '\t']));
+    let barred = column
+        .strip_prefix('|')
+        .and_then(|c| c.trim_start_matches([' ', '\t']).strip_prefix(shown))
+        .map(|s| s.trim_start_matches([' ', '\t', '|']));
+    open.and_then(ends)
+        .or_else(|| barred.and_then(ends))
+        .or_else(|| ends(column))
+}
+
+fn is_mark(c: char) -> bool {
+    matches!(c, '+' | '/' | '-' | '_')
+}
+
+fn in_token(c: char) -> bool {
+    c.is_ascii_alphanumeric() || is_mark(c)
+}
+
+fn value_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"^([0\\][xX])?([0-9a-fA-F]+)")
+}
+
+/// Where the first token or word of `line` starts, and the marker before
+/// it (without blanks).
+fn marker(line: &str) -> (usize, String) {
+    let mut mark = String::new();
+    let mut i = 0;
+    while let Some(c) = line[i..].chars().next() {
+        let rest = &line[i..];
+        if c.is_alphanumeric() || (c == '\\' && value_re().is_match(rest)) {
+            break;
+        }
+        if is_mark(c) {
+            let run: String = rest.chars().take_while(|c| is_mark(*c)).collect();
+            if rest[run.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                break;
+            }
+            mark.push_str(&run);
+            i += run.len();
+        } else if rest.starts_with("\\t") {
+            i += 2;
+        } else {
+            if !c.is_whitespace() {
+                mark.push(c);
+            }
+            i += c.len_utf8();
+        }
+    }
+    (i, mark)
+}
+
+struct Line {
+    marker: String,
+    piece: Option<Piece>,
+    whole: bool,
+    padded: bool,
+    offset: usize,
+}
+
+fn no_word(s: &str) -> bool {
+    !s.chars().any(char::is_alphanumeric)
+}
+
+/// The line `start..end` of `text`; `None` without letters and numbers.
+fn read_line(text: &str, start: usize, end: usize) -> Option<Line> {
+    let line = &text[start..end];
+    let (mut at, mut mark) = marker(line);
+    if at == line.len() {
+        return None;
+    }
+    let token_len = |at: usize| line[at..].chars().take_while(|c| in_token(*c)).count();
+    let mut list = read_list(text, start + at, end);
+    if list.is_none() {
+        // A line number.
+        let number = &line[at..at + token_len(at)];
+        let behind = &line[at + number.len()..];
+        if (1..=7).contains(&number.len())
+            && number.chars().all(|c| c.is_ascii_digit())
+            && !behind.is_empty()
+            && !behind.starts_with('=')
+        {
+            let (n, more) = marker(behind);
+            if behind[n..].starts_with(|c: char| c.is_ascii()) {
+                at += number.len() + n;
+                mark = format!("{mark}0{more}");
+                list = read_list(text, start + at, end);
+            }
+        }
+    }
+    if let Some((piece, offset)) = list {
+        return Some(Line {
+            marker: mark,
+            piece: Some(piece),
+            whole: true,
+            padded: false,
+            offset,
+        });
+    }
+    let n = token_len(at);
+    let behind = &line[at + n..];
+    Some(Line {
+        marker: mark,
+        piece: (n > 0).then(|| token_piece(text, start + at, start + at + n)),
+        whole: n > 0 && no_word(behind),
+        padded: n > 0 && behind.starts_with('='),
+        offset: 0,
+    })
+}
+
+/// Hex, binary or decimal values and nothing else from `at` to `end`; of a
+/// dump line only the values. Returns them and the digits of the offset.
+fn read_list(text: &str, at: usize, end: usize) -> Option<(Piece, usize)> {
+    static GAP: OnceLock<Regex> = OnceLock::new();
+    static OFFSET: OnceLock<Regex> = OnceLock::new();
+    static PAIRS: OnceLock<Regex> = OnceLock::new();
+    let line = &text[at..end];
+    let (mut i, mut offset) = (0, 0);
+    // `4d65:` and a blank, or six digits and values of two or four.
+    if let Some(m) = re(&OFFSET, r"^([0-9a-fA-F]{4,}):[ \t]+").captures(line) {
+        (i, offset) = (m[0].len(), m[1].len());
+    } else if let Some(m) = re(
+        &PAIRS,
+        r"^([0-9a-fA-F]{6,})[ \t]+(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{2})(?:[^0-9a-fA-F]|$)",
+    )
+    .captures(line)
+    {
+        offset = m[1].len();
+        i = offset + line[offset..].len() - line[offset..].trim_start_matches([' ', '\t']).len();
+    }
+    let first = i;
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut last = i;
+    let mut gaps: Vec<&str> = Vec::new();
+    // The values before a wide gap: the text column may begin there.
+    let mut columns: Option<(usize, Vec<(String, String)>)> = None;
+    loop {
+        let rest = &line[i..];
+        let value = value_re()
+            .captures(rest)
+            .filter(|m| !rest[m[0].len()..].starts_with(char::is_alphanumeric));
+        let Some(m) = value else {
+            let wide = gaps.last().is_some_and(|g| gap_width(g) >= 2);
+            if (!values.is_empty() && no_word(rest))
+                || (values.len() >= 4 && (wide || rest.starts_with('|')))
+            {
+                break;
+            }
+            (last, values) = columns?;
+            break;
+        };
+        let prefix = m.get(1).map_or("", |p| p.as_str()).to_string();
+        let digits = m[2].to_string();
+        let first_len = values.first().map_or(usize::MAX, |(_, d)| d.len().max(3));
+        if digits.len() > first_len {
+            return None;
+        }
+        let pairs = digits.len() == 2;
+        values.push((prefix, digits));
+        if list_encodings(&values).is_empty() {
+            (last, values) = columns?;
+            break;
+        }
+        i += m[0].len();
+        last = i;
+        let gap = re(&GAP, r"^[ \t]*(?:[,;:][ \t]*)?")
+            .find(&line[i..])?
+            .as_str();
+        gaps.push(gap);
+        if values.len() == 2
+            && offset == 0
+            && (gaps[0].contains('\t') || gaps[0].starts_with(": "))
+            && gaps[0] != gaps[1]
+        {
+            return None;
+        }
+        let rest = &line[i + gap.len()..];
+        if rest.is_empty() {
+            break;
+        }
+        if offset > 0 && gap_width(gap) >= 2 {
+            if values.len() != 8 || !pairs {
+                break;
+            }
+            columns = Some((last, values.clone()));
+        }
+        let escaped = rest.starts_with('\\') && value_re().is_match(rest);
+        let prefixed = escaped
+            || value_re()
+                .captures(rest)
+                .is_some_and(|m| m.get(1).is_some());
+        if gap.is_empty() && !prefixed {
+            if no_word(rest) {
+                break;
+            }
+            return None;
+        }
+        i += gap.len();
+    }
+    let prefixed = values.iter().any(|(p, _)| !p.is_empty());
+    if values.len() < 2 && !prefixed && offset == 0 {
+        return None;
+    }
+    Some((list_piece(at + first, at + last, &values)?, offset))
+}
+
+fn gap_width(gap: &str) -> usize {
+    gap.chars()
+        .map(|c| match c {
+            ' ' => 1,
+            '\t' => 2,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The token or the values at the end of the line `start..end`.
+fn head_piece(text: &str, start: usize, end: usize) -> Option<Piece> {
+    let mut line = &text[start..end];
+    loop {
+        let t = line.trim_end_matches([' ', '\t', '"', '\'', '`', '\\', ',']);
+        let u = t.trim_end_matches(is_mark);
+        // Marks directly behind a letter or number belong to the token.
+        let next = if u.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            t
+        } else {
+            u
+        };
+        if next.len() == line.len() {
+            break;
+        }
+        line = next;
+    }
+    let token = line.len() - line.chars().rev().take_while(|c| in_token(*c)).count();
+    if token == line.len() {
+        return None;
+    }
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut first = line.len();
+    let mut rest = line;
+    loop {
+        let digits = rest.len()
+            - rest
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+        if digits == rest.len() {
+            break;
+        }
+        let before = &rest[..digits];
+        let prefix = ["0x", "0X", "\\x", "\\X"]
+            .into_iter()
+            .find(|p| before.ends_with(p))
+            .unwrap_or("");
+        let at = digits - prefix.len();
+        let escape = prefix.starts_with('\\');
+        if rest[..at].ends_with(char::is_alphanumeric) && !escape {
+            break;
+        }
+        values.insert(0, (prefix.to_string(), rest[digits..].to_string()));
+        if list_encodings(&values).is_empty() {
+            values.remove(0);
+            break;
+        }
+        first = at;
+        let next = rest[..at].trim_end_matches([' ', '\t', ',', ';', ':']);
+        if next.len() == at && !escape {
+            break;
+        }
+        rest = next;
+    }
+    if values.len() >= 2 || values.iter().any(|(p, _)| !p.is_empty()) {
+        return list_piece(start + first, start + line.len(), &values);
+    }
+    Some(token_piece(text, start + token, start + line.len()))
+}
+
+#[derive(Default)]
+struct Block {
+    pieces: Vec<Piece>,
+    marker: Option<String>,
+    head: bool,
+    padded: bool,
+    offset: usize,
+}
+
+fn read_blocks(text: &str, lines: &[(usize, usize)], out: &mut Wrapped) {
+    let mut block = Block::default();
+    let mut empty = 0;
+    let mut prose: Option<(usize, usize)> = None;
+    let mut resume = 0;
+    for &(start, end) in lines {
+        // Inside the text column of a dump row.
+        if start < resume {
+            continue;
+        }
+        let Some(mut line) = read_line(text, start, end) else {
+            empty += 1;
+            if empty > 4 {
+                close_block(text, &mut block, out);
+                prose = None;
+            }
+            continue;
+        };
+        empty = 0;
+        let head = prose.and_then(|(s, e)| head_piece(text, s, e));
+        let fits =
+            block.marker.as_ref() == Some(&line.marker) || (block.pieces.len() == 1 && !block.head);
+        if let (true, Some(piece)) = (line.whole, &mut line.piece) {
+            if block.offset > 0 && !piece.list && piece.end - piece.start == block.offset {
+                continue;
+            }
+            if line.offset > 0 && piece.encodings.contains(&"hex") {
+                piece.row_end = dump_row_end(text, piece);
+                resume = piece.row_end.unwrap_or(0);
+            }
+            if !fits {
+                close_block(text, &mut block, out);
+            }
+            if block.pieces.is_empty() {
+                block.head = head.is_some();
+                block.pieces.extend(head);
+            }
+            block.pieces.push(piece.clone());
+            block.marker = Some(line.marker);
+            block.offset = line.offset;
+            if line.padded {
+                block.padded = true;
+                close_block(text, &mut block, out);
+            }
+            prose = None;
+            continue;
+        }
+        if let Some(piece) = line.piece {
+            if block.pieces.is_empty() {
+                let long = |p: &Piece| p.end - p.start >= 16;
+                if let Some(h) = head.filter(|h| long(h) || long(&piece)) {
+                    block.head = true;
+                    block.pieces.push(h);
+                }
+                block.pieces.push(piece);
+                block.padded = line.padded;
+            } else if fits {
+                block.pieces.push(piece);
+                block.padded = line.padded;
+            }
+        }
+        close_block(text, &mut block, out);
+        prose = Some((start, end));
+    }
+    close_block(text, &mut block, out);
+}
+
+fn close_block(text: &str, block: &mut Block, out: &mut Wrapped) {
+    let block = std::mem::take(block);
+    let Some(first) = block.pieces.first() else {
+        return;
+    };
+    let escaped = ["\\n", "\\r"]
+        .iter()
+        .any(|e| text[..first.start].ends_with(e));
+    let min_lines = if escaped && first.end - first.start >= 16 {
+        1
+    } else {
+        2
+    };
+    read_block(&block.pieces, block.padded, min_lines, out);
+    // The lines of a diff.
+    let lines = &block.pieces[usize::from(block.head)..];
+    for sign in ["+", "-"] {
+        let signed = |p: &Piece| !p.list && p.end - p.start >= 2 && p.values[0].starts_with(sign);
+        if lines.len() >= 2 && lines.iter().all(signed) {
+            let mut pieces = block.pieces[..usize::from(block.head)].to_vec();
+            pieces.extend(lines.iter().map(|p| token_piece(text, p.start + 1, p.end)));
+            read_block(&pieces, block.padded, 2, out);
+        }
+    }
+}
+
+fn read_block(pieces: &[Piece], padded: bool, min_lines: usize, out: &mut Wrapped) {
+    for enc in ENCODINGS {
+        let mut from = 0;
+        while from < pieces.len() {
+            let n = pieces[from..]
+                .iter()
+                .take_while(|p| p.encodings.contains(&enc))
+                .count();
+            if n >= min_lines {
+                let last = from + n == pieces.len();
+                read_run(enc, &pieces[from..from + n], padded && last, out);
+            }
+            from += n + 1;
+        }
+    }
+}
+
+/// The bytes of the joined lines, and how many there are after each line.
+fn join_lines(enc: &str, pieces: &[Piece]) -> (Vec<u8>, Vec<usize>) {
+    let mut joined = String::new();
+    let mut bytes = Vec::new();
+    let mut ends = Vec::new();
+    let bits = match enc {
+        "b64" => 6,
+        "b32" => 5,
+        "hex" => 4,
+        _ => 1,
+    };
+    for p in pieces {
+        if enc == "dec" {
+            bytes.extend(p.values.iter().filter_map(|v| byte_value(v)));
+            ends.push(bytes.len());
+        } else {
+            joined.push_str(&p.values.concat());
+            ends.push(joined.len() * bits / 8);
+        }
+    }
+    let digits = |n: usize, radix: u32| -> Vec<u8> {
+        joined
+            .as_bytes()
+            .chunks_exact(n)
+            .map(|c| {
+                c.iter().fold(0u32, |v, d| {
+                    v * radix + (*d as char).to_digit(radix).unwrap_or(0)
+                }) as u8
+            })
+            .collect()
+    };
+    let bytes = match enc {
+        "b64" => base64_decode(&joined).unwrap_or_default(),
+        "b32" => base32_decode(&joined).unwrap_or_default(),
+        "hex" => digits(2, 16),
+        "bin" => digits(8, 2),
+        _ => bytes,
+    };
+    (bytes, ends)
+}
+
+fn eligible(enc: &str, pieces: &[Piece], bytes: &[u8]) -> bool {
+    let has = |f: fn(&char) -> bool| {
+        pieces
+            .iter()
+            .any(|p| p.values.iter().any(|v| v.chars().any(|c| f(&c))))
+    };
+    match enc {
+        "b64" => {
+            bytes.len() >= 12 && has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase)
+        }
+        "b32" => bytes.len() >= 10 && has(char::is_ascii_digit),
+        "dec" => bytes.len() >= 8 && bytes.contains(&b' '),
+        _ => bytes.len() >= 8,
+    }
+}
+
+/// [`bytes_to_text`] of a stretch that may end inside a character.
+fn stretch_to_text(b: &[u8]) -> Option<String> {
+    match std::str::from_utf8(b) {
+        Err(e) if e.error_len().is_none() => bytes_to_text(b[..e.valid_up_to()].to_vec()),
+        _ => bytes_to_text(b.to_vec()),
+    }
+}
+
+/// The joined lines as a whole, or else its stretches of two or more lines
+/// that are text.
+fn read_run(enc: &'static str, pieces: &[Piece], padded: bool, out: &mut Wrapped) {
+    let (bytes, ends) = join_lines(enc, pieces);
+    if !eligible(enc, pieces, &bytes) || add_text(enc, pieces, &bytes, &ends, padded, out) {
+        return;
+    }
+    let mut from = 0;
+    while from < pieces.len() {
+        let mut to = from;
+        while to < pieces.len() {
+            let (bytes, ends) = join_lines(enc, &pieces[from..=to]);
+            let before = if to > from { ends[to - from - 1] } else { 0 };
+            if !is_text_line(&bytes, before) {
+                break;
+            }
+            to += 1;
+        }
+        let stretch = &pieces[from..to];
+        let (bytes, ends) = join_lines(enc, stretch);
+        if stretch.len() >= 2 && eligible(enc, stretch, &bytes) {
+            let padded = padded && to == pieces.len();
+            add_text(enc, stretch, &bytes, &ends, padded, out);
+        }
+        from = to.max(from + 1);
+    }
+}
+
+/// The bytes from `from` on can be part of text: UTF-8 with at most one
+/// control character in ten, or UTF-16 by its zero bytes.
+fn is_text_line(bytes: &[u8], from: usize) -> bool {
+    let line = &bytes[from..];
+    let control = line
+        .iter()
+        .filter(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+        .count();
+    if control * 10 > line.len() {
+        let zeros = |odd: usize| {
+            line.iter()
+                .enumerate()
+                .filter(|(i, b)| i % 2 == odd && **b == 0)
+                .count()
+        };
+        let (even, odd) = (zeros(0), zeros(1));
+        return even != odd && even.max(odd) * 10 >= (line.len() / 2) * 3;
+    }
+    // With the character that began in the line before.
+    let mut a = from;
+    for back in 1..=3.min(from) {
+        match bytes[from - back] {
+            0xC0.. => {
+                a = from - back;
+                break;
+            }
+            0x80.. => a = from - back,
+            _ => break,
+        }
+    }
+    match std::str::from_utf8(&bytes[a..]) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+fn add_text(
+    enc: &'static str,
+    pieces: &[Piece],
+    bytes: &[u8],
+    ends: &[usize],
+    padded: bool,
+    out: &mut Wrapped,
+) -> bool {
+    let Some(whole) = stretch_to_text(bytes) else {
+        return false;
+    };
+    let n = pieces.len();
+    if enc == "b64" {
+        out.covered.push((pieces[0].start, pieces[n - 1].end));
+    }
+    if enc == "hex" {
+        for p in pieces {
+            out.rows.extend(p.row_end.map(|end| (p.start, end)));
+        }
+    }
+    let len = |p: &Piece| p.end - p.start;
+    if n >= 2 && pieces.iter().any(|p| len(p) > 8192) && bytes.starts_with(whole.as_bytes()) {
+        // Only what is near a break.
+        let mut near: Vec<(usize, usize)> = Vec::new();
+        for end in &ends[..n - 1] {
+            let a = floor_char(&whole, end.saturating_sub(2048));
+            let b = floor_char(&whole, end + 2048);
+            match near.last_mut() {
+                Some(last) if a <= last.1 => last.1 = b,
+                _ => near.push((a, b)),
+            }
+        }
+        for (a, b) in near {
+            out.add(enc, whole[a..b].to_string());
+        }
+    } else {
+        out.add(enc, whole);
+    }
+    if n >= 3 && len(&pieces[0]) != len(&pieces[1]) {
+        let (mut rest, _) = join_lines(enc, &pieces[1..]);
+        rest.truncate(512);
+        if let Some(t) = stretch_to_text(&rest) {
+            out.add(enc, t);
+        }
+    }
+    if n >= 3 && !padded && len(&pieces[n - 1]) != len(&pieces[n - 2]) {
+        let end = ends[n - 2];
+        let mut from = end.saturating_sub(512) / 2 * 2;
+        while from > 0 && from < end && (0x80..0xC0).contains(&bytes[from]) {
+            from += 1;
+        }
+        if let Some(t) = stretch_to_text(&bytes[from..end]) {
+            out.add(enc, t);
+        }
+    }
+    true
+}
+
+/// Lines of URL characters with an escape in each, of one length.
+fn read_percent_blocks(text: &str, lines: &[(usize, usize)], out: &mut Wrapped) {
+    let escaped = |w: &str| {
+        w.contains('%')
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "%-._~+&=:/?,;!*'()@$".contains(c))
+    };
+    // `(words of the line)` without the marker and the blanks at its end.
+    let lines: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|&(s, e)| {
+            text[s..e]
+                .trim_matches(|c| " \t\"'`>|#*\\,".contains(c))
+                .split([' ', '\t'])
+                .collect()
+        })
+        .filter(|l: &Vec<&str>| l != &[""])
+        .collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let head = lines[i][lines[i].len() - 1];
+        if !escaped(head) {
+            i += 1;
+            continue;
+        }
+        let mut block = vec![head];
+        let mut width = (lines[i].len() == 1).then_some(head.len());
+        let mut next = i + 1;
+        while next < lines.len() {
+            let first = lines[next][0];
+            if !escaped(first) || width.is_some_and(|w| first.len() > w) {
+                break;
+            }
+            block.push(first);
+            let w = *width.get_or_insert(first.len());
+            if lines[next].len() > 1 {
+                // Its last word may begin another block.
+                break;
+            }
+            next += 1;
+            if first.len() < w {
+                break;
+            }
+        }
+        if block.len() >= 2 {
+            if let Some(t) = decode_percent(&block.concat()).filter(|t| looks_textual(t)) {
+                out.add("url", t);
+            }
+        }
+        i = next;
+    }
+}
+
+fn read_ascii85(text: &str, out: &mut Wrapped) {
+    let mut parts: Vec<&str> = text.split("~>").collect();
+    parts.pop();
+    for part in parts {
+        let Some((_, body)) = part.rsplit_once("<~") else {
+            continue;
+        };
+        let decode = |s: &str| ascii85_decode(s).and_then(bytes_to_text);
+        let unwrapped = || {
+            let lines = break_lines(body);
+            let last_word = |&(s, e): &(usize, usize)| {
+                body[s..e]
+                    .trim_end_matches([' ', '\t'])
+                    .rsplit([' ', '\t'])
+                    .next()
+            };
+            (lines.len() > 1).then(|| lines.iter().filter_map(last_word).collect::<String>())
+        };
+        if let Some(t) = decode(body).or_else(|| decode(&unwrapped()?)) {
+            out.add("a85", t);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ driver
 
 fn join(parts: Vec<String>) -> Option<String> {
@@ -1098,7 +2007,16 @@ fn join(parts: Vec<String>) -> Option<String> {
 
 /// Runs every decoder once over `text`. Returns `(kind, decoded)` pairs.
 pub fn decode_all(text: &str) -> Vec<(&'static str, String)> {
-    let mut out = decode_tokens(text);
+    let wrapped = wrapped_blocks(text);
+    let text = &without_rows(text, &wrapped);
+    let mut out = decode_tokens(text, 0, &wrapped);
+    for (kind, parts) in wrapped.parts {
+        let v = parts.join("\n");
+        match out.iter().rposition(|(k, _)| *k == kind) {
+            Some(i) => out[i].1 = format!("{}\n{v}", out[i].1),
+            None => push_decoded(&mut out, text, kind, Some(v)),
+        }
+    }
     if budget::check().is_ok() {
         if let Some((kind, v)) = best_cipher_long(text) {
             push_decoded(&mut out, text, kind, Some(v));
@@ -1120,31 +2038,28 @@ fn push_decoded(
     }
 }
 
-/// Every decoder except the whole-text ciphers.
-fn decode_tokens(text: &str) -> Vec<(&'static str, String)> {
+/// Every decoder except the whole-text ciphers and [`wrapped_blocks`].
+fn decode_tokens(text: &str, at: usize, wrapped: &Wrapped) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut push = |kind: &'static str, v: Option<String>| push_decoded(&mut out, text, kind, v);
     let shadow = ascii_shadow(text);
     let shadow = shadow.as_deref();
     push("b64", decode_base64_tokens(text));
-    push("b64", decode_base64_groups(text));
+    push("b64", decode_base64_groups(text, at, wrapped));
     if text.bytes().any(|b| b.is_ascii_digit()) {
         push("dec", decode_decimal_bytes(text));
     }
     push("flip", decode_upside_down(text));
     push("revwords", decode_reversed_words(text));
     push("b32", decode_base32_tokens(text, shadow));
-    if text.contains("<~") {
-        push("a85", decode_ascii85(text));
-    }
     push("hex", decode_hex_tokens(text, shadow));
     if text.contains('%') {
-        push("url", percent_like_decode(text, b'%', 3));
+        push("url", decode_percent(text));
     }
     if text.contains('=') {
         push(
             "qp",
-            percent_like_decode(text, b'=', 4).filter(|s| looks_textual(s)),
+            decode_quoted_printable(text).filter(|s| looks_textual(s)),
         );
     }
     if text.contains('&') {
@@ -1190,6 +2105,8 @@ pub fn decode_all_chunked(
     if text.len() <= chunk_bytes {
         return decode_all(text);
     }
+    let wrapped = wrapped_blocks(&text[..floor_char(text, max_total_bytes)]);
+    let text = &without_rows(text, &wrapped);
     let mut kinds: Vec<(&'static str, Vec<String>)> = Vec::new();
     let mut add = |kind: &'static str, v: String| {
         let i = match kinds.iter().position(|(k, _)| *k == kind) {
@@ -1217,7 +2134,7 @@ pub fn decode_all_chunked(
             end = text.len();
         }
         let chunk = &text[start..end];
-        for (k, v) in decode_tokens(chunk) {
+        for (k, v) in decode_tokens(chunk, start, &wrapped) {
             add(k, v);
         }
         read += end - start;
@@ -1231,6 +2148,13 @@ pub fn decode_all_chunked(
     let mut out = Vec::new();
     for (k, parts) in kinds {
         push_decoded(&mut out, text, k, join(parts));
+    }
+    for (kind, parts) in wrapped.parts {
+        let v = parts.join("\n");
+        match out.iter().rposition(|(k, _)| *k == kind && kind != "b64") {
+            Some(i) => out[i].1 = format!("{}\n{v}", out[i].1),
+            None => push_decoded(&mut out, text, kind, Some(v)),
+        }
     }
     out
 }
