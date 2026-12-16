@@ -1656,6 +1656,15 @@ fn strongest_per_run(mut hits: Vec<Hit>) -> Vec<Hit> {
     };
     hits.sort_by_key(|h| (h.start, h.end, std::cmp::Reverse((strength(h), h.prio))));
     hits.dedup_by(|b, a| a.start == b.start && a.end == b.end);
+    // two runs may share a line or a pair of digits: the second keeps its
+    // own part, when that is long enough to hold a value
+    let mut end = 0;
+    for h in &mut hits {
+        if h.start < end && h.end >= end + crate::decoded::MIN_B64 {
+            h.start = end;
+        }
+        end = end.max(h.end);
+    }
     hits
 }
 

@@ -1129,10 +1129,10 @@ impl SecretScanner {
             inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
             if d.on_run() {
                 if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
-                    let (mut s, e) = (d.start, d.end);
+                    let (mut s, mut e) = (d.start, d.end);
                     if d.spread {
-                        match spread.claim(s, e) {
-                            Some(after) => s = after,
+                        match spread.claim(s, e, true) {
+                            Some(part) => (s, e) = part,
                             None => continue,
                         }
                     }
@@ -1143,7 +1143,7 @@ impl SecretScanner {
                 continue;
             }
             for ih in &inner_hits {
-                let (mut s, e) = d.source(ih.start - at, ih.end - at);
+                let (mut s, mut e) = d.source(ih.start - at, ih.end - at);
                 if d.form == crate::decoded::Form::Percent
                     && plain_url_credential(&ih.finding.rule_id, buf, s)
                 {
@@ -1153,8 +1153,8 @@ impl SecretScanner {
                     continue;
                 }
                 if d.spread {
-                    match spread.claim(s, e) {
-                        Some(after) => s = after,
+                    match spread.claim(s, e, false) {
+                        Some(part) => (s, e) = part,
                         None => continue,
                     }
                     taken.add(s, e);

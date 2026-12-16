@@ -34,6 +34,7 @@
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
+use crate::decoded::Spread;
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
 use crate::util::Taken;
 
@@ -437,17 +438,29 @@ impl LeakScanner {
             return;
         }
         let mut taken = Taken::new(hits.iter().map(|o| (o.start, o.end)));
+        let mut spread = Spread::new(hits.iter().map(|o| (o.start, o.end)));
+        let plain = hits.len();
         for d in found.list {
             let mut inner = self.plain_hits(&d.text, 0);
             self.decoded_hits(&d.text, 0, true, depth + 1, &mut inner);
-            if d.on_run() {
+            let run = d.on_run();
+            if run {
                 // one hit on the run: the longest overlap
                 inner.sort_by_key(|h| std::cmp::Reverse(h.end - h.start));
                 inner.truncate(1);
             }
             for mut h in inner {
-                let (s, e) = d.source(h.start, h.end);
-                if s < from || !taken.claim(s, e) {
+                let (mut s, mut e) = d.source(h.start, h.end);
+                if s < from {
+                    continue;
+                }
+                if d.spread {
+                    match spread.claim(s, e, run) {
+                        Some(part) => (s, e) = part,
+                        None => continue,
+                    }
+                    taken.add(s, e);
+                } else if !taken.claim(s, e) {
                     continue;
                 }
                 h.reach = d.reach(e, h.reach, buf.len());
@@ -460,6 +473,7 @@ impl LeakScanner {
                 hits.push(h);
             }
         }
+        spread.drop_covered(hits, plain, |h| (h.start, h.end));
     }
 }
 
