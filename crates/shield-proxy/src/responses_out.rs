@@ -398,6 +398,11 @@ pub(crate) struct View {
     model: Option<String>,
     encrypted: BTreeMap<u64, String>,
     others: Vec<Option<Value>>,
+    /// Content the model server fetched ([`toolguard::server_fetch`]): the
+    /// number of slots in front of which it was there, and the tool. Read
+    /// from every item it sent, also one the client does not get: the model
+    /// has read the content either way.
+    fetched: Vec<(usize, &'static str)>,
 }
 
 impl View {
@@ -414,6 +419,7 @@ impl View {
         let mut slots = Vec::new();
         let mut encrypted = BTreeMap::new();
         let mut others = Vec::new();
+        let mut fetched = Vec::new();
         for (i, item) in output.iter().enumerate() {
             let i = i as u64;
             let Some(it) = item.as_object() else { continue };
@@ -473,6 +479,9 @@ impl View {
                 }
                 _ => {}
             }
+            if let Some(tool) = toolguard::server_fetch(it) {
+                fetched.push((slots.len(), tool));
+            }
         }
         if let Some(ci) = calls_choice {
             choices[calls_pos] = Some(json!({"index": ci,
@@ -504,6 +513,7 @@ impl View {
             model: token(o.get("model")).map(str::to_string),
             encrypted,
             others,
+            fetched,
         })
     }
 
@@ -531,7 +541,10 @@ impl View {
     /// output order with the function calls (an earlier private-data call
     /// counts for the session-flow check, by the tool's class or by a
     /// credentials file its arguments name; for a function call after a
-    /// built-in one: [`ToolPolicy::check_flow_after_builtin`]). A block
+    /// built-in one: [`ToolPolicy::check_flow_after_builtin`]). The calls
+    /// after an item with which the model server fetched untrusted content
+    /// are judged in a tainted session ([`ToolPolicy::tainted_by`]): the
+    /// function calls too, which the chat view judged without it. A block
     /// replaces the whole output with the blocked notice, like a blocked
     /// function call.
     async fn gate_builtin_calls(&mut self, state: &AppState, ctx: &InspectCtx, notice: &str) {
@@ -540,15 +553,20 @@ impl View {
             .iter()
             .flatten()
             .any(|o| o.as_object().and_then(toolguard::builtin_call).is_some());
-        if !any {
+        if !any && self.fetched.is_empty() {
             return;
         }
         let ctx = ctx.with_stage(Stage::ResponseFinal);
-        let Some(policy) =
-            ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy)
-        else {
+        let cfg = &state.config().tool_guard;
+        let Some(policy) = ToolPolicy::with_cache(cfg, &ctx, &state.inner.tool_policy) else {
             return;
         };
+        let policy = policy.tracking_fetches(cfg);
+        // From which slot on the session is tainted by this response.
+        let tainted = self
+            .fetched
+            .iter()
+            .find_map(|(at, tool)| Some((*at, policy.tainted_by(tool)?)));
         // The function calls: (name, arguments).
         let calls: Vec<(String, String)> = self
             .calls_choice
@@ -583,14 +601,17 @@ impl View {
         // Private-data access so far: by a function call, by a built-in one.
         let (mut by_call, mut by_builtin) = (false, false);
         let mut blocked = false;
-        for slot in &self.slots {
+        for (n, slot) in self.slots.iter().enumerate() {
             let mut v = Vec::new();
+            let tainted = tainted.as_ref().filter(|(at, _)| *at <= n).map(|(_, p)| p);
             match *slot {
                 Slot::Call(k) => {
                     let Some((name, args)) = calls.get(k) else {
                         continue;
                     };
-                    if by_builtin {
+                    if let Some(p) = tainted {
+                        p.check_flow(name, Some(args), by_call || by_builtin, &mut v);
+                    } else if by_builtin {
                         policy.check_flow_after_builtin(name, args, by_call, &mut v);
                     }
                     by_call |= policy.flow_private_call(name, args);
@@ -604,8 +625,12 @@ impl View {
                         continue;
                     };
                     policy.check_builtin(&name, &args, &mut v);
-                    by_builtin |=
-                        policy.check_flow(&name, Some(&args), by_call || by_builtin, &mut v);
+                    by_builtin |= tainted.unwrap_or(&policy).check_flow(
+                        &name,
+                        Some(&args),
+                        by_call || by_builtin,
+                        &mut v,
+                    );
                 }
                 Slot::Choice(..) => {}
             }
@@ -1335,14 +1360,19 @@ pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
 }
 
 /// The tool context to store after a turn: the request's
-/// ([`Fwd::tools`]) with the calls of the output the client got.
+/// ([`Fwd::tools`]) with the calls of the output the client got and the
+/// tools with which the model server fetched content in it (`fetched`; also
+/// in items the client did not get, because the conversation the model
+/// server keeps holds them).
 pub(crate) fn turn_tools(
     fwd: &Fwd,
     items: &[Value],
+    fetched: &[&str],
 ) -> Option<Arc<crate::responses_store::ToolContext>> {
     let mut ctx = fwd.tools.as_deref()?.clone();
     let calls = output_calls(items);
     toolguard::add_output_calls(&mut ctx, &calls);
+    toolguard::add_server_results(&mut ctx, fetched);
     // A response that made calls is one more tool round.
     if !calls.is_empty() {
         ctx.rounds = ctx.rounds.saturating_add(1);
@@ -1394,9 +1424,10 @@ pub(crate) async fn finish_created(
     if let Some(up) = &bound {
         store.bind(&fwd.shield_id, fwd.binding(up));
     }
+    let fetched: Vec<&str> = view.fetched.iter().map(|(_, tool)| *tool).collect();
     let record = |text: &str, items: &[Value]| {
         if let Some(up) = &bound {
-            store.set_turn(&fwd.shield_id, up, text, turn_tools(fwd, items));
+            store.set_turn(&fwd.shield_id, up, text, turn_tools(fwd, items, &fetched));
         }
     };
     if inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut view.chat)

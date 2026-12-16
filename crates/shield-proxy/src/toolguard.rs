@@ -495,6 +495,13 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                         }
                     }
                 }
+                if let Some(Value::Array(fetched)) = m.get(SERVER_RESULTS) {
+                    for tool in [WEB_SEARCH, FILE_SEARCH] {
+                        if fetched.iter().any(|f| f == tool) {
+                            push_unique(&mut t.tool_results, &format!("{tool}{SERVER_RESULT}"));
+                        }
+                    }
+                }
             }
             "tool" => {
                 let id = m.get("tool_call_id").and_then(Value::as_str);
@@ -592,6 +599,10 @@ pub(crate) struct ToolPolicy {
     decoy: Option<String>,
     /// D116/D117; `None` when the session is untainted or both actions are off.
     flow: Option<Arc<FlowPolicy>>,
+    /// The same of an untainted session whose output items are followed
+    /// ([`ToolPolicy::tracking_fetches`]): it classes the calls and decides
+    /// nothing.
+    open: Option<Arc<FlowPolicy>>,
     /// D91; `None` when off.
     config_write: Option<Arc<config_write::ConfigWritePolicy>>,
     /// D55 for built-in tool calls of the Responses API: the calls of this
@@ -617,6 +628,20 @@ struct CallCount {
     scripts: config_write::ScanBudget,
 }
 
+/// The taint of a session (D116), its tools classed by the configuration.
+fn session_taint(cfg: &ToolGuardConfig, tools: &RequestTools) -> SessionTaint {
+    tools.session_taint(|n| {
+        if n.ends_with(CREDENTIAL_CALL) {
+            return (cfg.credential_files_private, false);
+        }
+        if let Some(tool) = n.strip_suffix(SERVER_RESULT) {
+            return (false, fetches_untrusted(cfg, tool));
+        }
+        let c = cfg.tool_capabilities(n);
+        (c.private_data, c.untrusted_input)
+    })
+}
+
 /// Session-flow policy of a tainted session (D116/D117).
 #[derive(Debug)]
 struct FlowPolicy {
@@ -635,17 +660,26 @@ impl FlowPolicy {
         {
             return None;
         }
-        let session = tools?.session_taint(|n| match n.strip_suffix(CREDENTIAL_CALL) {
-            Some(_) => (cfg.credential_files_private, false),
-            None => {
-                let c = cfg.tool_capabilities(n);
-                (c.private_data, c.untrusted_input)
-            }
-        });
-        if !session.tainted {
+        let session = session_taint(cfg, tools?);
+        session.tainted.then(|| Self::of(cfg, session))
+    }
+
+    /// The policy of a session that is not tainted (`None`: it is, or both
+    /// actions are off), for what a response item may still change
+    /// ([`ToolPolicy::tracking_fetches`]).
+    fn untainted(cfg: &ToolGuardConfig, tools: Option<&RequestTools>) -> Option<Self> {
+        if !cfg.enabled
+            || (cfg.lethal_trifecta == GuardAction::Off
+                && cfg.tainted_external_calls == GuardAction::Off)
+        {
             return None;
         }
-        Some(Self {
+        let session = tools.map_or_else(SessionTaint::default, |t| session_taint(cfg, t));
+        (!session.tainted).then(|| Self::of(cfg, session))
+    }
+
+    fn of(cfg: &ToolGuardConfig, session: SessionTaint) -> Self {
+        Self {
             trifecta: cfg.lethal_trifecta,
             tainted_external: cfg.tainted_external_calls,
             session,
@@ -657,7 +691,7 @@ impl FlowPolicy {
                 credential_files_private: cfg.credential_files_private,
                 ..Default::default()
             },
-        })
+        }
     }
 
     /// What tainted the session, for a finding on a call of `name`.
@@ -755,9 +789,63 @@ impl ToolPolicy {
             allowed,
             decoy,
             flow: FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new),
+            open: None,
             config_write: cache.config_write.clone(),
             calls: Arc::default(),
         })
+    }
+
+    /// This policy for a response whose output items are judged one by one
+    /// (`cfg`: the configuration it was built from): in a session that is
+    /// not tainted it also tells private-data access
+    /// ([`ToolPolicy::flow_private_call`]), because an item of the response
+    /// can taint the session ([`ToolPolicy::tainted_by`]) and what was
+    /// accessed before it counts.
+    pub(crate) fn tracking_fetches(mut self, cfg: &ToolGuardConfig) -> Self {
+        if self.flow.is_none() {
+            self.open = FlowPolicy::untainted(cfg, self.tools.as_deref()).map(Arc::new);
+        }
+        self
+    }
+
+    /// Whether content the model server fetched with `tool`
+    /// ([`server_fetch`]) taints this session: it is not tainted yet and
+    /// the configuration classes the tool as untrusted input.
+    pub(crate) fn taints(&self, tool: &str) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|f| fetches_untrusted(&f.classes, tool))
+    }
+
+    /// The policy for the calls that follow an item with which the model
+    /// server fetched content ([`server_fetch`]: `tool`) in the output:
+    /// this one in a session tainted by it. `None`: nothing changes
+    /// ([`ToolPolicy::taints`]).
+    pub(crate) fn tainted_by(&self, tool: &str) -> Option<Self> {
+        let open = self.open.as_ref().filter(|_| self.taints(tool))?;
+        let mut session = open.session.clone();
+        session.tainted = true;
+        session.taint_sources = vec![format!("{tool}{SERVER_RESULT}")];
+        Some(Self {
+            flow: Some(Arc::new(FlowPolicy {
+                trifecta: open.trifecta,
+                tainted_external: open.tainted_external,
+                session,
+                classes: open.classes.clone(),
+            })),
+            open: None,
+            ..self.clone()
+        })
+    }
+
+    /// Whether the session is tainted.
+    pub(crate) fn tainted(&self) -> bool {
+        self.flow.is_some()
+    }
+
+    /// The flow policy that classes calls, whether or not it decides.
+    fn classing(&self) -> Option<&FlowPolicy> {
+        self.flow.as_deref().or(self.open.as_deref())
     }
 
     /// The session taint the flow checks use (`None`: untainted or off).
@@ -779,10 +867,10 @@ impl ToolPolicy {
     }
 
     /// Whether `name` is classed private-data for the flow check (false
-    /// when the check is off or the session untainted).
+    /// when the check is off or the session untainted, unless its output
+    /// items are followed: [`ToolPolicy::tracking_fetches`]).
     pub(crate) fn flow_private(&self, name: &str) -> bool {
-        self.flow
-            .as_ref()
+        self.classing()
             .is_some_and(|f| f.classes.tool_capabilities(name).private_data)
     }
 
@@ -799,11 +887,10 @@ impl ToolPolicy {
 
     /// Whether a call of `name` with `args` is private-data access for the
     /// flow check because the arguments name a credentials file (false when
-    /// the check is off, the session untainted, or
-    /// `credential_files_private` off).
+    /// the check is off, the session untainted as for
+    /// [`ToolPolicy::flow_private`], or `credential_files_private` off).
     fn flow_credentials(&self, name: &str, args: &str) -> bool {
-        self.flow
-            .as_ref()
+        self.classing()
             .is_some_and(|f| f.classes.credential_files_private)
             && names_credentials(name, args)
     }
@@ -1253,6 +1340,66 @@ pub(crate) fn builtin_call(item: &Map<String, Value>) -> Option<(String, String)
         _ => return None,
     };
     Some((name, Value::Object(args).to_string()))
+}
+
+/// What follows a tool's name in the tool results of a session
+/// ([`RequestTools::tool_results`], [`ToolContext::results`]) when the model
+/// server ran the tool and read its result itself ([`server_fetch`]): no
+/// result item of the conversation shows it.
+const SERVER_RESULT: &str = " (model server)";
+
+/// Tools a model server runs itself and whose result brings content from
+/// outside the conversation to the model: web pages, retrieved documents.
+const WEB_SEARCH: &str = "web_search";
+const FILE_SEARCH: &str = "file_search";
+
+/// The tool with which the model server fetched content from outside the
+/// conversation in this Responses API item, when the item is such a one:
+/// `web_search_call` (a search, an opened page) and `file_search_call`
+/// (retrieved documents). Only the item type and `status` are read.
+///
+/// An item counts unless it says `failed` and holds no results: a failed
+/// one brought nothing to the model. Every other status counts, also none
+/// (items of a conversation sent in full may come without) and
+/// `incomplete` / `searching`: part of the content may have reached the
+/// model, and the item does not say how much.
+pub(crate) fn server_fetch(item: &Map<String, Value>) -> Option<&'static str> {
+    let tool = match item.get("type").and_then(Value::as_str)? {
+        "web_search_call" => WEB_SEARCH,
+        "file_search_call" => FILE_SEARCH,
+        _ => return None,
+    };
+    let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+    let results = item
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|r| !r.is_empty());
+    (!failed || results).then_some(tool)
+}
+
+/// Whether the configuration classes what the model server fetched with
+/// `tool` as untrusted input: like the result of a function tool of that
+/// name (the operator lists that name it, else the heuristics). The
+/// heuristics know `web_search` by name. `file_search` is no name they
+/// class, because a client's function of that name searches its own files;
+/// run by the model server it returns retrieved documents, which taint a
+/// session as document fields do.
+fn fetches_untrusted(cfg: &ToolGuardConfig, tool: &str) -> bool {
+    let c = cfg.tool_capabilities(tool);
+    c.untrusted_input || (tool == FILE_SEARCH && cfg.capability_heuristics && !c.any())
+}
+
+/// Key of an assistant message in a Responses API request's chat view: the
+/// tools with which the model server fetched content at this place of the
+/// conversation ([`server_fetch`]).
+pub(crate) const SERVER_RESULTS: &str = "shield_server_results";
+
+/// Adds what the model server fetched in a response ([`server_fetch`]) to
+/// its stored tool context.
+pub(crate) fn add_server_results(ctx: &mut ToolContext, tools: &[&str]) {
+    for t in tools {
+        push_capped(&mut ctx.results, &format!("{t}{SERVER_RESULT}"));
+    }
 }
 
 /// `type` of a built-in tool call among the `tool_calls` of a Responses
@@ -4600,6 +4747,49 @@ mod tests {
 
     /// A built-in call in the chat view counts like the function call
     /// doing the same, except that its result stays an unknown one.
+    /// What the model server fetched enters the session facts and the
+    /// stored context by the tool's name, and the configuration classes it.
+    #[test]
+    fn server_fetches_are_tool_results_of_their_own() {
+        let fetch = |v: Value| server_fetch(v.as_object().unwrap());
+        for (ty, tool) in [
+            ("web_search_call", "web_search"),
+            ("file_search_call", "file_search"),
+        ] {
+            for status in [json!("completed"), json!("incomplete"), Value::Null] {
+                assert_eq!(fetch(json!({"type": ty, "status": status})), Some(tool));
+            }
+            let failed = json!({"type": ty, "status": "failed", "results": []});
+            assert_eq!(fetch(failed), None);
+            let partly = json!({"type": ty, "status": "failed", "results": [{"text": "x"}]});
+            assert_eq!(fetch(partly), Some(tool));
+        }
+        assert_eq!(fetch(json!({"type": "code_interpreter_call"})), None);
+
+        let body = json!({"messages": [{"role": "assistant", "content": null,
+            SERVER_RESULTS: ["file_search", "web_search", "other"]}]});
+        let body = body.as_object().unwrap();
+        let t = request_tools(body).unwrap();
+        let names = ["web_search (model server)", "file_search (model server)"];
+        assert_eq!(t.tool_results, names);
+        assert!(t.called_tools.is_empty());
+        let mut ctx = context_after(Some(&t), body, None);
+        assert_eq!(ctx.results, names);
+        add_server_results(&mut ctx, &["web_search"]);
+        assert_eq!(ctx.results, names);
+
+        // A client's own `file_search` is no untrusted input by default,
+        // the model server's is; an operator list decides for both.
+        let cfg = |lists: &[&str]| ToolGuardConfig {
+            private_data_tools: lists.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(!cfg(&[]).tool_capabilities("file_search").untrusted_input);
+        assert_eq!(session_taint(&cfg(&[]), &t).taint_sources, names);
+        let s = session_taint(&cfg(&["web_search", "file_*"]), &t);
+        assert!(!s.tainted && !s.private_data_accessed);
+    }
+
     #[test]
     fn builtin_calls_of_the_view_enter_the_history() {
         let item = |v: Value| builtin_view_call(v.as_object().unwrap()).unwrap();
