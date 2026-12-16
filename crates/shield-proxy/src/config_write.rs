@@ -9956,6 +9956,90 @@ mod tests {
             );
         }
         eprintln!("64 calls of one response: {:?}", start.elapsed());
+        // Large scripts made of one costly line each, run by every call of
+        // a response after a history that fills its content caps; and the
+        // same text as one command.
+        let items = "a/b.rs ".repeat(400);
+        let nested = "echo 'a b c' | xargs -I{} sh -c 'echo {} {} | xargs -n1 sh -c \"cp x {}\"'";
+        for (what, runner, line) in [
+            (
+                "xargs batches",
+                "sh",
+                format!("echo {items}| xargs -n 1 cp x"),
+            ),
+            (
+                "xargs lines",
+                "sh",
+                format!(
+                    "printf '{}' | xargs -I{{}} sh -c 'cp {{}} {{}}'",
+                    "a\\n".repeat(400)
+                ),
+            ),
+            ("xargs nested", "sh", nested.to_string()),
+            (
+                "git configuration",
+                "git",
+                "[credential \"x\"]\nhelper = store\n[a] helper = a\ncmd = a\n".repeat(8),
+            ),
+            (
+                "git environment",
+                "sh",
+                "GIT_CONFIG_GLOBAL=c/$X git config --global a.b c".to_string(),
+            ),
+            (
+                "renames",
+                "sh",
+                format!("pax -rf x -s '{}'", ",a,b/,;".repeat(64)),
+            ),
+            ("members", "sh", format!("jar xf x.jar {items}")),
+            (
+                ".NET",
+                "sh",
+                "$d = 'a'; [IO.Compression.ZipFile]::ExtractToDirectory('x', $d)".to_string(),
+            ),
+        ] {
+            let body = (line.clone() + "\n").repeat(250 * 1024 / (line.len() + 1));
+            let calls: Vec<(String, Value)> = (0..80)
+                .map(|i| {
+                    let text = format!("{body}\ncp {i} {i}.o\n");
+                    (
+                        "write_file".to_string(),
+                        json!({"path": format!("s/{i}.sh"), "content": text}),
+                    )
+                })
+                .collect();
+            let calls: Vec<(&str, Value)> =
+                calls.iter().map(|(n, a)| (n.as_str(), a.clone())).collect();
+            let start = std::time::Instant::now();
+            let t = hist(&calls);
+            let built = start.elapsed();
+            // The newest files keep their content: run those first.
+            let all: String = (16..80)
+                .rev()
+                .map(|i| match runner {
+                    "git" => format!("GIT_CONFIG_GLOBAL=s/{i}.sh git status\n"),
+                    _ => format!("sh s/{i}.sh\n"),
+                })
+                .collect();
+            let response = ScanBudget::default();
+            let mut took = Vec::new();
+            let start = std::time::Instant::now();
+            for _ in 0..64 {
+                let one = std::time::Instant::now();
+                let mut v = Vec::new();
+                let args = json!({ "command": all });
+                policy().check_within("bash", Some(&args), "", Some(&t), &response, &mut v);
+                took.push(one.elapsed());
+            }
+            let total = start.elapsed();
+            let start = std::time::Instant::now();
+            sh(&body);
+            eprintln!(
+                "{what}: history of 80 files {built:?}, one call {:?}, 64 calls {total:?}, as one command {:?}",
+                took.iter().max().expect("64"),
+                start.elapsed()
+            );
+        }
     }
 
     /// The index answers like the rule it replaces: the most recent file
