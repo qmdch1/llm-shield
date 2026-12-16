@@ -849,12 +849,16 @@ fn pptx_costly_styles_are_bounded() {
 /// file: seeds for the mutation harness.
 pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
     let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let marked = format!("{WHITE}<a:highlight>{white}</a:highlight>");
+    let faint = translucent("000000", "9000");
     let rows = [
         vec![cell(WHITE, "a", ""), cell("", "b", &gradient(&[white; 2]))],
         vec![cell(WHITE, "c", "<a:noFill/>"), cell(WHITE, "d", "")],
     ];
     let shapes = format!(
-        "{}{}{}",
+        "{}{}{}{}{}",
+        text_shape(&translucent("4472C4", "40000"), &marked, "marked"),
+        text_shape("", &faint, "faint"),
         styled_shape("", &fill_ref("2", "accent1"), WHITE, "styled"),
         styled_shape("", &fill_ref("3", "accent1"), WHITE, "gradient"),
         table(r#"firstRow="1" lastCol="1" bandRow="1""#, STYLE_ID, &rows),
@@ -867,9 +871,20 @@ pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
     ]);
     let deck = pptx_with_rels(&tree(&shapes), &[LAYOUT_REL], &parts, &pres_rels);
     let white = r#"w:val="FFFFFF" w:themeColor="background1" w:themeShade="F2""#;
-    let body = word_table("Child", LOOK_TOTAL, &[(white, ""), (white, "")]);
+    let text = word_run(white, "boxed");
+    let effects = w14_fill(r#"srgbClr w14:val="FFFFFF""#, "90000");
+    let body = [
+        word_table("Child", LOOK_TOTAL, &[(white, ""), (white, "")]),
+        text_box("<a:noFill/>", "", &text),
+        text_box("", &wps_style("1", "bg1"), &text),
+        vml_box(r#"filled="t""#, r#"<v:fill opacity=".5"/>"#, &text, ""),
+        word_para(r#"<w:pStyle w:val="Child"/>"#, ""),
+        w14_run("", &effects),
+    ]
+    .concat();
+    let styles = format!("{}{SHADED_STYLES}", word_table_styles());
     let map = r#"<w:clrSchemeMapping w:bg1="light1" w:t1="dark1"/>"#;
-    [deck, word_bytes(&body, &word_table_styles(), map)]
+    [deck, word_bytes(&body, &styles, map)]
 }
 
 /// Two plain colours that are alike in brightness only: the reader tells
@@ -1596,4 +1611,24 @@ fn docx_text_boxes_do_not_change_the_text_around_them() {
     let faint = translucent("000000", "5000");
     let vml = r#"fillcolor="black" opacity=".05""#;
     hidden(&word(&both(&faint, vml, "FFFFFF"), "", ""), LIKE_BOX);
+}
+
+/// Many text boxes, each with a styled table, and boxes within boxes.
+#[test]
+fn docx_many_text_boxes_are_bounded() {
+    let table = word_table("Grid4", LOOK_TOTAL, &[(r#"w:val="000000""#, "")]);
+    let boxed = text_box("", &wps_style("3", "bg1"), &table);
+    let mut nested = word_run(r#"w:val="000000""#, "words");
+    for _ in 0..8 {
+        nested = text_box("", "", &nested);
+    }
+    for (content, n) in [(boxed, 8_000), (nested, 2_000)] {
+        let body: String = noise(n)
+            .map(|v| content.replacen("<w:p>", &format!(r#"<w:p n="{v:x}{v:x}">"#), 1))
+            .collect();
+        let t = std::time::Instant::now();
+        let r = word(&body, &word_table_styles(), "");
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+        quiet(&r);
+    }
 }
