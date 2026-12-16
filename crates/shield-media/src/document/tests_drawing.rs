@@ -2207,6 +2207,25 @@ fn text_seen_by_its_shadow_only_may_be_hidden() {
         let nothing = effects("outerShdw", black).replace("50800", size);
         hidden(&t("", &format!("{WHITE}{nothing}")), LIKE_SLIDE);
     }
+    // Nor does one that is blurred by more than the widest glow Office
+    // offers (18 pt): it leaves a haze, not the shapes of the letters.
+    for kind in ["outerShdw", "innerShdw", "glow"] {
+        let widest = effects(kind, black).replace("50800", "228600");
+        may_be_hidden(&t("", &format!("{WHITE}{widest}")), what);
+        let haze = effects(kind, black).replace("50800", "300000");
+        hidden(&t("", &format!("{WHITE}{haze}")), LIKE_SLIDE);
+    }
+    // A shadow that is not blurred shows the letters beside them, up to a
+    // hundred points away.
+    let beside = |dist: &str| {
+        let shadow = format!(
+            "<a:effectLst><a:outerShdw dist=\"{dist}\">{black}</a:outerShdw></a:effectLst>"
+        );
+        t("", &format!("{WHITE}{shadow}"))
+    };
+    may_be_hidden(&beside("38100"), what);
+    may_be_hidden(&beside("1270000"), what);
+    hidden(&beside("1300000"), LIKE_SLIDE);
     // That of a shape without a fill, and one that is inherited.
     let shadow = effects("outerShdw", black);
     may_be_hidden(&t(&format!("<a:noFill/>{shadow}"), WHITE), what);
@@ -2224,12 +2243,14 @@ fn text_seen_by_its_shadow_only_may_be_hidden() {
         may_be_hidden(&w14(kind, "000000", "60000"), what);
         hidden(&w14(kind, "000000", "100000"), LIKE_BG);
         hidden(&w14(kind, "FFFFFF", "0"), LIKE_BG);
-        // Behind the letters.
-        let shadow = format!(
-            r#"<w14:{kind} w14:blurRad="0" w14:rad="0"><w14:srgbClr w14:val="000000"/></w14:{kind}>"#
-        );
-        let behind = w14_run(r#"<w:color w:val="FFFFFF"/>"#, &shadow);
-        hidden(&word(&behind, "", ""), LIKE_BG);
+        // Behind the letters, or a haze.
+        for size in ["0", "300000"] {
+            let shadow = format!(
+                r#"<w14:{kind} w14:blurRad="{size}" w14:rad="{size}"><w14:srgbClr w14:val="000000"/></w14:{kind}>"#
+            );
+            let unseen = w14_run(r#"<w:color w:val="FFFFFF"/>"#, &shadow);
+            hidden(&word(&unseen, "", ""), LIKE_BG);
+        }
     }
 }
 

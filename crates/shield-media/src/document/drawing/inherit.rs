@@ -63,22 +63,29 @@ impl ListStyle {
 }
 
 /// An effect of DrawingML or of a Word run that draws something around the
-/// letters: one that is neither behind them nor far from them.
+/// letters which they can be made out by: one that is neither behind them
+/// nor far from them, and not blurred into a haze.
 pub(in crate::document) fn is_halo(e: &Start<'_>) -> bool {
-    // In EMU: half a point to a hundred points.
-    const NEAR_LETTERS: std::ops::RangeInclusive<i64> = 6_350..=1_270_000;
-    let sizes: &[&str] = match e.local {
-        "outerShdw" | "innerShdw" | "prstShdw" | "shadow" => &["blurRad", "dist"],
-        "glow" => &["rad"],
-        _ => return false,
-    };
-    let size = |name: &&str| e.attr(name).and_then(|v| v.parse::<i64>().ok());
-    matches!(e.ns, Ns::A | Ns::W14)
-        && sizes
-            .iter()
-            .filter_map(size)
-            .max()
-            .is_some_and(|s| NEAR_LETTERS.contains(&s))
+    // In EMU. Half a point: the least that shows beside the letters.
+    const SEEN: i64 = 6_350;
+    // A hundred points: a shadow further away is not beside them.
+    const FAR: i64 = 1_270_000;
+    // Twenty points: the widest glow Office offers has 18, and the shadows
+    // of its styles are blurred by 1 to 8. A wider blur leaves a haze
+    // without the shapes of the letters.
+    const HAZE: i64 = 254_000;
+    if !matches!(e.ns, Ns::A | Ns::W14) {
+        return false;
+    }
+    let size = |name: &str| e.attr(name).and_then(|v| v.parse::<i64>().ok());
+    match e.local {
+        "outerShdw" | "innerShdw" | "prstShdw" | "shadow" => {
+            let (blur, dist) = (size("blurRad").unwrap_or(0), size("dist").unwrap_or(0));
+            (0..=HAZE).contains(&blur) && (0..=FAR).contains(&dist) && blur.max(dist) >= SEEN
+        }
+        "glow" => size("rad").is_some_and(|r| (SEEN..=HAZE).contains(&r)),
+        _ => false,
+    }
 }
 
 enum Given<'a> {
