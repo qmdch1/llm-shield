@@ -319,6 +319,28 @@ fn utf16_text_that_is_mostly_hangul_is_read() {
     }
 }
 
+/// UTF-16 texts of both byte orders in one block, with other data between
+/// them: each is read in its own.
+#[test]
+fn utf16_texts_of_both_byte_orders_in_one_block_are_masked() {
+    let f = factory("secrets: redact\npii: {}\nsystem_prompt_leak: null");
+    let mut rng = Rng(5);
+    let mut missed = Vec::new();
+    for (be, shift, gap) in (0..48).map(|i| (i % 2 == 0, i % 3, 30 * (i % 8))) {
+        let mut data = vec![b' '; shift];
+        data.extend(utf16(&format!("설정 파일\nAWS_ID={AWS}\nREGION=a\n"), be));
+        data.extend(rng.bytes(gap));
+        data.extend(utf16(&format!("운영 서버 {}", "설정 값 ".repeat(40)), !be));
+        data.extend(utf16(&format!("\nOPENAI={ANTHROPIC}\n"), !be));
+        let s = wrap(&STANDARD.encode(&data), 24, "\r\n");
+        let r = run_all(&f, &s);
+        if readable(&r.text, AWS) || readable(&r.text, ANTHROPIC) {
+            missed.push(format!("{be} {shift} {gap}: {:?}", r.kinds()));
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
 /// (name, mark, separator)
 const PAIRS: [(&str, &str, &str); 9] = [
     ("blanks", "", " "),

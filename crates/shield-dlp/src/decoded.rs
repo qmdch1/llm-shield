@@ -148,6 +148,8 @@ const HOLD_NUMBERS: usize = 24;
 const FEW_LINES: usize = 8;
 /// Chars compared to choose between two readings of UTF-16 text.
 const UTF16_PROBE: usize = 1024;
+/// Units that are no text after which such a reading ends.
+const UTF16_END: usize = 8;
 
 /// How a candidate was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,7 +508,7 @@ fn class(b: u8) -> u8 {
 }
 
 #[inline]
-fn b64_val(b: u8) -> Option<u8> {
+const fn b64_val(b: u8) -> Option<u8> {
     Some(match b {
         b'A'..=b'Z' => b - b'A',
         b'a'..=b'z' => b - b'a' + 26,
@@ -531,11 +533,40 @@ fn is_run_char(c: char) -> bool {
 
 /// Lenient base64: both alphabets, padding and a trailing partial group
 /// ignored. `s` holds base64 characters only.
+/// [`b64_val`] of every byte, 0xFF for the others.
+static B64_VALS: [u8; 256] = {
+    let mut t = [0xFF; 256];
+    let mut b = 0;
+    while b < 256 {
+        if let Some(v) = b64_val(b as u8) {
+            t[b] = v;
+        }
+        b += 1;
+    }
+    t
+};
+
 fn b64_decode(s: &[u8], out: &mut Vec<u8>) {
     out.clear();
+    out.reserve(s.len() / 4 * 3 + 3);
+    let (groups, _) = s.as_chunks::<4>();
+    let mut done = 0;
+    for g in groups {
+        let v = g.map(|b| B64_VALS[b as usize]);
+        if v[0] | v[1] | v[2] | v[3] == 0xFF {
+            break;
+        }
+        out.extend_from_slice(&[
+            v[0] << 2 | v[1] >> 4,
+            v[1] << 4 | v[2] >> 2,
+            v[2] << 6 | v[3],
+        ]);
+        done += 4;
+    }
+    // fewer than four chars, or those before one that is none
     let mut acc: u32 = 0;
     let mut bits = 0u32;
-    for &b in s {
+    for &b in s[done..].iter().take(4) {
         let Some(v) = b64_val(b) else { break };
         acc = (acc << 6) | u32::from(v);
         bits += 6;
@@ -547,15 +578,27 @@ fn b64_decode(s: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// The value of every hex digit, 0xFF for the other bytes.
+static HEX_VALS: [u8; 256] = {
+    let mut t = [0xFF; 256];
+    let mut b = 0;
+    while b < 256 {
+        if let Some(v) = (b as u8 as char).to_digit(16) {
+            t[b] = v as u8;
+        }
+        b += 1;
+    }
+    t
+};
+
 fn hex_decode(s: &[u8], out: &mut Vec<u8>) {
     out.clear();
     for p in s.as_chunks::<2>().0 {
-        let hi = (p[0] as char).to_digit(16);
-        let lo = (p[1] as char).to_digit(16);
-        match (hi, lo) {
-            (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
-            _ => break,
+        let [hi, lo] = p.map(|b| HEX_VALS[b as usize]);
+        if hi | lo == 0xFF {
+            break;
         }
+        out.push(hi << 4 | lo);
     }
 }
 
@@ -787,7 +830,8 @@ fn coding_of(bytes: &[u8]) -> Option<Coding> {
 
 /// UTF-16 text whose letters are all Latin reads the same one byte further
 /// on in the other byte order; Hangul tells the two apart. Of the readings
-/// of `bytes` the one with the most units of text.
+/// of `bytes` the one with the most units of text before [`UTF16_END`] that
+/// are none: what follows the text (another one, perhaps) has no say.
 fn settle_utf16(bytes: &[u8], c: Coding) -> Coding {
     if !matches!(c, Coding::Utf16 { marked: false, .. }) {
         return c;
@@ -795,7 +839,15 @@ fn settle_utf16(bytes: &[u8], c: Coding) -> Coding {
     let mut best = (0, c);
     for (odd, be) in UTF16_ORDERS {
         let part = bytes.get(odd..).unwrap_or_default();
-        let n = units(part, be).filter(|&u| plain_unit(u)).count();
+        let mut other = 0;
+        let n = units(part, be)
+            .map(plain_unit)
+            .take_while(|&plain| {
+                other += usize::from(!plain);
+                other < UTF16_END
+            })
+            .filter(|&plain| plain)
+            .count();
         if n > best.0 + usize::from(odd > 0) {
             let marked = false;
             best = (n, Coding::Utf16 { odd, be, marked });
@@ -2708,10 +2760,10 @@ struct LineText {
     goes_on: bool,
 }
 
-/// See [`LineText`]. `marked`: UTF-16 text with a byte order mark started
-/// before, or does now; it goes on in any language.
-fn line_text(line: &[u8], marked: &mut bool, scratch: &mut Vec<u8>) -> LineText {
-    // (hex and base32 may follow other text: `sha-4a6f...`, `0x4a6f...`)
+/// The decoders of a line, with their alignments and the part of the line
+/// that each reads: hex and base32 may follow other text (`sha-4a6f...`,
+/// `0x4a6f...`).
+fn line_codecs(line: &[u8]) -> [(Decoder, usize, &[u8]); 4] {
     let end = |of: fn(&u8) -> bool| {
         let s = line.iter().rposition(|c| !of(c)).map_or(0, |k| k + 1);
         let s = if line.len() - s < MIN_B64 {
@@ -2721,19 +2773,31 @@ fn line_text(line: &[u8], marked: &mut bool, scratch: &mut Vec<u8>) -> LineText 
         };
         &line[s..]
     };
-    let all: [(Decoder, usize, &[u8]); 4] = [
+    [
         (b64_decode, 4, line),
         (hex_decode, 2, end(u8::is_ascii_hexdigit)),
         (b32_decode, 8, end(b32_upper)),
         (b32_decode, 8, end(b32_lower)),
-    ];
-    let mut goes_on = *marked;
+    ]
+}
+
+/// Whether UTF-16 text with a byte-order mark starts with the line: it goes
+/// on in any language.
+fn marked_line(line: &[u8], scratch: &mut Vec<u8>) -> bool {
+    line_codecs(line).into_iter().any(|(decode, _, line)| {
+        decode(&line[..line.len().min(8)], scratch);
+        matches!(scratch[..], [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])
+    })
+}
+
+/// See [`LineText`].
+fn line_text(line: &[u8], scratch: &mut Vec<u8>) -> LineText {
+    let mut goes_on = false;
     let mut bad = Vec::new();
-    for (decode, group, line) in all {
+    for (decode, group, line) in line_codecs(line) {
         for k in 0..group.min(line.len()) {
             decode(&line[k..line.len().min(k + SAMPLE)], scratch);
-            if let Some(coding) = coding_of(scratch) {
-                *marked |= matches!(coding, Coding::Utf16 { marked: true, .. });
+            if coding_of(scratch).is_some() {
                 return LineText {
                     starts: true,
                     goes_on: true,
@@ -2784,18 +2848,28 @@ fn wrapped_tail(b: &[u8]) -> Option<usize> {
     }
     let first = window_start(b, lines.last()?.0, lo);
     // a text may have started before the window
-    let mut open = (first == lo && lo > 0).then_some(first);
-    let (mut marked, mut scratch) = (false, Vec::new());
-    for (n, &(s, e)) in lines.iter().rev().enumerate() {
+    let cut = first == lo && lo > 0;
+    let mut scratch = Vec::new();
+    let (mut open, mut n) = (None, 0);
+    while let Some(&(s, e)) = lines.get(n) {
+        let oldest = n + 1 == lines.len();
         // (a few chars of a line that began before do not tell)
-        if open.is_some() && n == 0 && e - s < SAMPLE {
-            continue;
+        if !(oldest && cut && e - s < SAMPLE) {
+            let line = line_text(&b[s..e], &mut scratch);
+            if !line.goes_on {
+                break;
+            }
+            if !line.starts && !(oldest && cut) {
+                n += 1;
+                continue;
+            }
         }
-        let line = line_text(&b[s..e], &mut marked, &mut scratch);
-        if !line.goes_on {
-            open = None;
-        } else if line.starts && open.is_none() {
-            open = Some(if n == 0 { first } else { s });
+        open = Some(if oldest { first } else { s });
+        n += 1;
+    }
+    for (k, &(s, e)) in lines.iter().enumerate().skip(n).rev() {
+        if marked_line(&b[s..e], &mut scratch) {
+            return Some(if k + 1 == lines.len() { first } else { s });
         }
     }
     open
