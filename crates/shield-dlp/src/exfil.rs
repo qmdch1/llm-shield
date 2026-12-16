@@ -6,12 +6,40 @@
 //! (`img iframe a script link embed object video audio source svg image use
 //! form meta base`), CSS `url()` / `@import`, and mermaid `click` statements.
 //!
-//! Markdown inline links / images are found from their `](dest)` part and the
-//! matching `[` is located with CommonMark bracket matching (nesting, escapes,
-//! line breaks but no blank line). Reference definitions (`[ref]: url`) to a
-//! non-allow-listed host are treated as auto-loading, because any `![a][ref]`
-//! can pull them in. Non-allow-listed links whose path segments or subdomain
-//! labels look like encoded data are flagged as carrying data.
+//! Markdown inline links / images are found from their `](dest)` part. What
+//! counts as one is what some renderer makes a link of (CommonMark ones,
+//! `marked`, Python-Markdown, the Markdown.pl family); where they read it
+//! differently, the reading that finds more counts:
+//!
+//! * whitespace of any kind and length around the destination, the block
+//!   quote markers of continued lines, blanks between `]` and `(`,
+//! * titles of any length in `"…"`, `'…'` and `(…)`; a title in parentheses
+//!   is also judged as part of the URL,
+//! * backslash escapes in both destination forms: the URL is judged with
+//!   them resolved and as written; control characters are part of it,
+//! * words after the destination: everything up to the `)` that balances the
+//!   `(` is judged as the URL.
+//!
+//! A blank line ends a link. A destination longer than [`URL_CAP`] or a
+//! part in parentheses longer than [`PART_CAP`] is refused
+//! ([`RULE_OVERSIZED`]), except where the destination is relative however it
+//! goes on (`f[0](a, b …`), which is never waited for.
+//!
+//! The `[` is located with CommonMark bracket matching (nesting, escapes,
+//! line breaks but no blank line). Without one in [`TEXT_BYTES`] the link is
+//! judged as an image, which loads by itself.
+//!
+//! The decision on a link depends only on the text up to its end or bound,
+//! so a stream finds what the whole text has: [`Index`] collects the
+//! characters links are made of in one pass, [`Index::parse`] decides, and
+//! an undecided link is held back. At most [`HOLD`] bytes (4,611) are held
+//! for one (the engine lets 1/8 more arrive before it scans again). A tag
+//! longer than that is found in a whole text only.
+//!
+//! Reference definitions (`[ref]: url`) to a non-allow-listed host are
+//! treated as auto-loading, because any `![a][ref]` can pull them in.
+//! Non-allow-listed links whose path segments or subdomain labels look like
+//! encoded data are flagged as carrying data.
 //!
 //! Actions ([`ExfilActions`]): auto-loads that carry data (the zero-click
 //! channel) use `data` (`markdown_exfil.action`, default block); auto-loads
@@ -28,14 +56,16 @@
 //! their query carries, unless the URL asks the service to fetch another
 //! URL (an open proxy).
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
-use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
-use crate::util::{drive_regex, entropy, TagFinder};
+use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner, TextKind};
+use crate::util::{entropy, Tag, TagFinder};
 
 pub const DETECTOR: &str = "dlp.exfil";
 pub const RULE_MD_IMAGE: &str = "dlp.exfil.md_image";
@@ -48,11 +78,23 @@ pub const RULE_MERMAID: &str = "dlp.exfil.mermaid_url";
 pub const RULE_OVERSIZED: &str = "dlp.exfil.oversized_url";
 
 const URL_CAP: usize = 2048;
+/// Maximum bytes of an unclosed `<tag` that are held; [`HOLD`] where it has
+/// attributes ([`has_attributes`]), whose values may be long.
 const TAG_CAP: usize = 2048;
 /// Maximum bytes of link / image text between `[` and `]`.
 const TEXT_BYTES: usize = 1536;
-const TITLE_CAP: usize = 512;
-const MD_WINDOW: usize = TEXT_BYTES + URL_CAP + 64;
+/// Most blanks between the `]` and the `(` of a link that are looked
+/// through (some renderers allow them). Where more of them precede a `(`,
+/// it is judged as if a `]` did.
+const GAP_CAP: usize = 256;
+/// Maximum bytes after the `(` of an inline link up to its `)`:
+/// destination, title and the whitespace around them. Longer is refused
+/// ([`RULE_OVERSIZED`]) unless the destination is relative.
+const PART_CAP: usize = URL_CAP + 768;
+/// The longest inline link that is inspected: `!`, its text in brackets,
+/// the gap, and the part in parentheses. No text is held back longer than
+/// this for a Markdown construct, or for what starts inside a hit.
+const HOLD: usize = 1 + TEXT_BYTES + 1 + GAP_CAP + 1 + PART_CAP;
 
 /// Host allow-list. `*.corp.local` matches subdomains (any depth) but not
 /// `corp.local` itself; `*` matches everything.
@@ -530,6 +572,24 @@ fn severity(a: DlpAction) -> u8 {
 pub struct ExfilScanner {
     allow: Arc<Allowlist>,
     actions: ExfilActions,
+    /// The text may be rendered, so a block does stop the response.
+    rendered: bool,
+    /// State of the text released so far.
+    carry: Carry,
+    /// The `[` of the last scan that may open a reference definition, from
+    /// the first byte not released.
+    defs: Vec<usize>,
+    /// Links of the last scan that are decided.
+    decided: Vec<Decided>,
+}
+
+/// A link that is decided: where it starts (`None`: in released text) and
+/// its `(`, from the first byte that was not released. The text released
+/// may end inside it when it is no hit; it is not judged again then.
+#[derive(Debug, Clone, Copy)]
+struct Decided {
+    start: Option<usize>,
+    paren: usize,
 }
 
 impl ExfilScanner {
@@ -597,17 +657,9 @@ impl ExfilScanner {
         Hit::new(s, e, 70, act, f).with_code(CodeRule::Rendered)
     }
 
-    fn scan_tag(
-        &self,
-        tag_start: usize,
-        tag_end: usize,
-        name: &str,
-        attrs: &str,
-        out: &mut Vec<Hit>,
-    ) {
-        if let Some((rule, j)) = self.judge_tag(name, attrs, 0) {
-            out.push(self.hit(rule, tag_start, tag_end, &j, ""));
-        }
+    fn tag_hit(&self, buf: &str, t: &Tag) -> Option<Hit> {
+        let (rule, j) = self.judge_tag(&buf[t.name.clone()], &buf[t.attrs.clone()], 0)?;
+        Some(self.hit(rule, t.start, t.end, &j, ""))
     }
 
     /// The rule and verdict of one HTML tag (the most severe URL decides).
@@ -741,173 +793,761 @@ impl ExfilScanner {
     }
 }
 
-fn is_escaped(b: &[u8], i: usize) -> bool {
-    b[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
+/// Byte length of the whitespace character at `i`, 0 when there is none.
+/// Wider than CommonMark (space, tab, line ending): some renderers use the
+/// `\s` of their regular expression engine, so form feed, vertical tab, the
+/// separators U+001C..U+001F and the Unicode spaces count too.
+fn ws_len(b: &[u8], i: usize) -> usize {
+    match b[i] {
+        b'\t'..=b'\r' | 0x1c..=b' ' => 1,
+        0xC2 if matches!(b.get(i + 1), Some(0x85 | 0xA0)) => 2,
+        0xE1 if b[i..].starts_with(&[0xE1, 0x9A, 0x80]) => 3,
+        0xE2 => match (b.get(i + 1), b.get(i + 2)) {
+            (Some(0x80), Some(0x80..=0x8A | 0xA8 | 0xA9 | 0xAF)) | (Some(0x81), Some(0x9F)) => 3,
+            _ => 0,
+        },
+        0xE3 if b[i..].starts_with(&[0xE3, 0x80, 0x80]) => 3,
+        0xEF if b[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => 3,
+        _ => 0,
+    }
 }
 
-fn is_md_ws(c: u8) -> bool {
+/// Whitespace that every renderer takes for whitespace.
+fn is_plain_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-/// True when the line that ends just before the `\n` at `nl` is blank.
-fn blank_line_before(b: &[u8], nl: usize) -> bool {
-    let mut j = nl;
-    while j > 0 && matches!(b[j - 1], b' ' | b'\t' | b'\r') {
-        j -= 1;
-    }
-    j > 0 && b[j - 1] == b'\n'
+/// `s` without the [`ws_len`] whitespace around it.
+fn trim_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || c == '\u{FEFF}' || ('\u{1c}'..='\u{1f}').contains(&c)
+    })
 }
 
-/// `[` matching the `]` at `close` (CommonMark bracket matching: nesting,
-/// backslash escapes, line breaks but no blank line), within `TEXT_BYTES`.
-fn open_bracket_for(buf: &str, close: usize) -> Option<usize> {
-    let b = buf.as_bytes();
-    let lo = close.saturating_sub(TEXT_BYTES);
-    let mut depth = 1usize;
-    let mut i = close;
-    while i > lo {
-        i -= 1;
-        match b[i] {
-            b']' if !is_escaped(b, i) => depth += 1,
-            b'[' if !is_escaped(b, i) => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+/// `s` with the block quote markers of its continued lines removed, as the
+/// renderer strips them before it reads the inline content.
+fn strip_quote_markers(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('>') || !s.contains(['\n', '\r']) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len());
+    for (i, line) in s.split_inclusive(['\n', '\r']).enumerate() {
+        let mut l = line;
+        while let Some(rest) = l.trim_start_matches([' ', '\t']).strip_prefix('>') {
+            if i == 0 {
+                break;
             }
-            b'\n' if blank_line_before(b, i) => return None,
-            _ => {}
+            l = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        out.push_str(l);
+    }
+    out.into()
+}
+
+/// `s` with its Markdown backslash escapes resolved (`\:` -> `:`); `None`
+/// when it has none.
+fn unescape_md(s: &str) -> Option<String> {
+    if !s.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match it.peek() {
+            Some(n) if c == '\\' && n.is_ascii_punctuation() => out.extend(it.next()),
+            _ => out.push(c),
         }
     }
-    None
+    Some(out)
+}
+
+/// True when the destination starting like `s` is relative ([`classify`])
+/// whatever text follows `s`, and in every reading the check uses (with and
+/// without backslash escapes, `<`, quote markers).
+fn relative_for_sure(s: &str) -> bool {
+    starts_relative(s, false) && (!s.contains('\\') || starts_relative(s, true))
+}
+
+/// Longest scheme that is waited for.
+const SCHEME_CHARS: usize = 64;
+
+fn starts_relative(s: &str, unescape: bool) -> bool {
+    let b = s.as_bytes();
+    let mut i = usize::from(b.first() == Some(&b'<'));
+    // What was read: nothing, a slash, or this many scheme characters.
+    let mut slash = false;
+    let mut scheme = 0usize;
+    while i < b.len() {
+        let mut c = b[i] as char;
+        match b[i] {
+            b'\\' => match b.get(i + 1) {
+                None => return false,
+                Some(n) if unescape && n.is_ascii_punctuation() => {
+                    c = *n as char;
+                    i += 2;
+                }
+                Some(_) => {
+                    c = '/';
+                    i += 1;
+                }
+            },
+            b'&' => match crate::util::entity_at(s, i) {
+                // It may go on: `&#10` is the start of `&#104;`.
+                Some((_, end)) if end >= b.len() && b[end - 1] != b';' => return false,
+                Some((ch, end)) => {
+                    c = if ch == '\\' { '/' } else { ch };
+                    i = end;
+                }
+                None if b.len() - i <= 12 => return false,
+                None => i += 1,
+            },
+            b'\n' | b'\r' => {
+                i += 1;
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | b'>') {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {
+                let w = ws_len(b, i);
+                if w > 0 && scheme == 0 && !slash {
+                    i += w;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        if (c as u32) < 0x20 || c == '\u{7f}' {
+            continue;
+        }
+        if slash {
+            return c != '/';
+        }
+        match c {
+            ' ' | '\u{A0}' if scheme == 0 => {}
+            '/' if scheme == 0 => slash = true,
+            ':' => return scheme == 0,
+            c if c.is_ascii_alphabetic()
+                || scheme > 0 && (c.is_ascii_digit() || "+.-".contains(c)) =>
+            {
+                scheme += 1;
+                if scheme > SCHEME_CHARS {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// What the text before a position means for the text after it. Kept over
+/// the released part of a stream, so that a stream reads the rest of the
+/// text as the whole text does.
+#[derive(Debug, Clone, Copy)]
+struct Carry {
+    /// An odd number of backslashes is directly before.
+    esc: bool,
+    /// The line so far holds only blanks.
+    blank: bool,
+    /// The line so far holds only blanks and block quote markers.
+    quote_blank: bool,
+    /// Characters since a `[` that may open the label of a reference
+    /// definition, when no bracket and no blank line followed it.
+    label: Option<usize>,
+}
+
+impl Default for Carry {
+    fn default() -> Self {
+        Self {
+            esc: false,
+            blank: true,
+            quote_blank: true,
+            label: None,
+        }
+    }
+}
+
+impl Carry {
+    /// Reads one byte; `def` when it is a `[` that opens a label.
+    fn step(&mut self, c: u8, def: bool) {
+        if c & 0xC0 != 0x80 {
+            self.label = self.label.map(|n| n + 1);
+        }
+        match c {
+            b'[' if !self.esc => self.label = def.then_some(0),
+            b']' if !self.esc => self.label = None,
+            b'\n' if self.blank => self.label = None,
+            _ => {}
+        }
+        self.esc = c == b'\\' && !self.esc;
+        let blank = c == b'\n' || matches!(c, b' ' | b'\t' | b'\r');
+        self.blank = c == b'\n' || self.blank && blank;
+        self.quote_blank = c == b'\n' || self.quote_blank && (blank || c == b'>');
+    }
+}
+
+/// A run of whitespace, with the block quote markers of the lines that
+/// start inside it.
+#[derive(Debug)]
+struct Run {
+    start: usize,
+    end: usize,
+    /// Parentheses open at its start.
+    depth: usize,
+    /// Holds whitespace that is not whitespace for every renderer.
+    wide: bool,
+}
+
+#[derive(Debug)]
+struct Paren {
+    at: usize,
+    /// Parentheses open after it, itself included.
+    depth: usize,
+    /// The `)` that balances it, with no blank line between.
+    close: Option<usize>,
+}
+
+/// A `[` that is not closed yet.
+#[derive(Debug, Clone, Copy)]
+struct Open {
+    at: usize,
+    image: bool,
+    /// The nearest image bracket (`![`) open below this one.
+    image_below: Option<usize>,
+    /// The last code or tag delimiter before it.
+    tick: Option<usize>,
+}
+
+/// A `]`.
+#[derive(Debug, Clone, Copy)]
+struct Close {
+    at: usize,
+    esc: bool,
+    open: Option<Open>,
+}
+
+/// The `(` of a possible inline link.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Link {
+    /// Start of the construct: its `[`, or `!` for an image; the `]` (or
+    /// the `(`) when no bracket is found.
+    start: usize,
+    /// The `]`; the `(` itself when the gap before it is not looked through.
+    close: usize,
+    /// Index into [`Index::parens`].
+    paren: usize,
+    /// The `[`.
+    open: Option<usize>,
+    /// Read as an image: it is one, or no bracket says that it is not.
+    image: bool,
+}
+
+/// A `"` (kind 0) or `'` (kind 1), also one after a backslash: not every
+/// renderer has an escape for it.
+#[derive(Debug, Clone, Copy)]
+struct Quote {
+    at: usize,
+    kind: usize,
+    /// Parentheses open there.
+    depth: usize,
+}
+
+/// A quote character that can end a title, and the `)` right after it.
+#[derive(Debug, Clone, Copy)]
+struct TitleEnd {
+    quote: usize,
+    paren: usize,
+}
+
+/// The characters of a text that inline links are made of, collected in one
+/// pass. Every link is then parsed with lookups here: text shared by many
+/// `](` is not read again for each of them.
+#[derive(Default)]
+struct Index {
+    runs: Vec<Run>,
+    parens: Vec<Paren>,
+    /// Unescaped `)`.
+    closers: Vec<usize>,
+    /// Unescaped `(` and `)`.
+    any_parens: Vec<usize>,
+    /// Unescaped `"` and `'`.
+    quotes: [Vec<usize>; 2],
+    any_quotes: Vec<Quote>,
+    title_ends: [Vec<TitleEnd>; 2],
+    /// Line endings that end a blank line, also one that holds only block
+    /// quote markers: the end of a paragraph.
+    blanks: Vec<usize>,
+    links: Vec<Link>,
+    /// `[` left open at the end.
+    pending: Vec<Open>,
+    /// The last `]`.
+    last_close: Option<Close>,
+    /// `[` where a reference definition can start.
+    defs: Vec<usize>,
+    /// `]` before a `:` that end a label longer than [`LABEL_CHARS`].
+    long_labels: Vec<usize>,
+}
+
+/// The first element of the sorted `v` at or after `at`.
+fn first_from(v: &[usize], at: usize) -> Option<usize> {
+    v.get(v.partition_point(|&x| x < at)).copied()
+}
+
+/// What the gap before a possible `(` belongs to.
+enum Gap {
+    /// Follows the `]` at this offset.
+    After(usize),
+    /// At least [`GAP_CAP`] blanks: what is before them is not looked at.
+    Long,
+    None,
+}
+
+/// The `]` before the blanks (at most [`GAP_CAP`] bytes, with at most one
+/// line ending) that end at `q`.
+fn gap_before(b: &[u8], q: usize) -> Gap {
+    let lo = q.saturating_sub(GAP_CAP);
+    let mut j = q;
+    while j > lo && matches!(b[j - 1], b' ' | b'\t') {
+        j -= 1;
+    }
+    if j > 0 && b[j - 1] == b']' {
+        return Gap::After(j - 1);
+    }
+    if q - j == GAP_CAP {
+        return Gap::Long;
+    }
+    while j > lo && (is_plain_ws(b[j - 1]) || b[j - 1] == b'>') {
+        j -= 1;
+    }
+    if j == q || j == 0 || b[j - 1] != b']' {
+        return Gap::None;
+    }
+    let gap = &b[j..q];
+    let nl = gap.iter().position(|&c| matches!(c, b'\n' | b'\r'));
+    let Some(nl) = nl else {
+        return Gap::None;
+    };
+    let rest = gap[nl..].strip_prefix(b"\r\n").unwrap_or(&gap[nl + 1..]);
+    if gap[..nl].contains(&b'>') || rest.iter().any(|&c| matches!(c, b'\n' | b'\r')) {
+        return Gap::None;
+    }
+    Gap::After(j - 1)
+}
+
+/// How the text ends that a link is looked for in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    /// The paragraph (or the text) ends: what is open stays text.
+    Paragraph,
+    /// The bound of the inspection.
+    Bound,
+    /// More text can follow.
+    Buffer,
+}
+
+impl End {
+    /// The verdict on a construct that is still open there.
+    fn unclosed(self) -> Dest {
+        match self {
+            End::Paragraph => Dest::No,
+            End::Bound => Dest::TooLong,
+            End::Buffer => Dest::Open,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
 enum Dest {
+    /// A link in some renderer, with the destinations the renderers read
+    /// (the most severe one counts).
     Found {
-        us: usize,
-        ue: usize,
+        urls: Vec<(usize, usize)>,
         end: usize,
     },
     /// More text could still complete the construct.
     Open,
-    /// Destination longer than the inspection window.
+    /// Longer than the bounds of the inspection.
     TooLong,
+    /// No renderer makes a link of it, or its destination is relative in
+    /// every reading.
     No,
 }
 
-/// Parses `dest [title] )` starting right after `](`.
-fn parse_dest(buf: &str, i: usize) -> Dest {
-    let b = buf.as_bytes();
-    let n = b.len();
-    let skip_ws = |mut k: usize| -> Option<usize> {
-        let st = k;
-        while k < n && is_md_ws(b[k]) {
-            k += 1;
-            if k - st > 16 {
-                return None;
-            }
+impl Index {
+    /// Reads `buf` from `from` on; `carry` is the state there.
+    fn new(buf: &str, from: usize, carry: Carry) -> Self {
+        let b = buf.as_bytes();
+        let mut ix = Self::default();
+        if !b[from..].iter().any(|c| matches!(c, b'[' | b']' | b'(')) {
+            return ix;
         }
-        Some(k)
-    };
-    let Some(mut k) = skip_ws(i) else {
-        return Dest::No;
-    };
-    if k >= n {
-        return Dest::Open;
-    }
-    let (us, ue);
-    if b[k] == b'<' {
-        let st = k + 1;
-        let mut m = st;
-        loop {
-            if m >= n {
-                return Dest::Open;
-            }
-            match b[m] {
-                b'>' => break,
-                b'\n' | b'<' => return Dest::No,
-                _ => {}
-            }
-            m += 1;
-            if m - st > URL_CAP {
-                return Dest::TooLong;
-            }
-        }
-        (us, ue, k) = (st, m, m + 1);
-    } else {
-        let st = k;
-        let mut depth = 0usize;
-        let mut m = k;
-        loop {
-            if m >= n {
-                return Dest::Open;
-            }
-            match b[m] {
-                c if is_md_ws(c) => break,
-                b'(' => depth += 1,
-                b')' => {
-                    if depth == 0 {
-                        break;
+        let mut st = carry;
+        let mut open_parens: Vec<usize> = Vec::new();
+        // The run being read, and whether it holds a line ending.
+        let mut run: Option<(Run, bool)> = None;
+        // The last character outside runs, when it is a quote.
+        let mut quote: Option<(usize, usize)> = None;
+        let mut tick: Option<usize> = None;
+        let mut i = from;
+        while i < b.len() {
+            let c = b[i];
+            let w = ws_len(b, i);
+            if w > 0 || c == b'>' && run.as_ref().is_some_and(|r| r.1) {
+                let (r, nl) = run.get_or_insert_with(|| {
+                    let r = Run {
+                        start: i,
+                        end: i,
+                        depth: open_parens.len(),
+                        wide: false,
+                    };
+                    (r, false)
+                });
+                r.wide |= w > 0 && !is_plain_ws(c);
+                *nl |= matches!(c, b'\n' | b'\r');
+                if c == b'\n' {
+                    if st.blank {
+                        ix.pending.clear();
                     }
-                    depth -= 1;
+                    if st.quote_blank {
+                        ix.blanks.push(i);
+                        open_parens.clear();
+                    }
+                } else if c == b'>' {
+                    tick = Some(i);
                 }
-                0..=0x1f => return Dest::No,
+                for k in 0..w.max(1) {
+                    st.step(b[i + k], false);
+                }
+                i += w.max(1);
+                continue;
+            }
+            if let Some((mut r, _)) = run.take() {
+                r.end = i;
+                ix.runs.push(r);
+            }
+            let prev_quote = quote.take();
+            let mut def = false;
+            match c {
+                b'`' | b'<' | b'>' => tick = Some(i),
+                b'"' | b'\'' => {
+                    let t = usize::from(c == b'\'');
+                    if !st.esc {
+                        ix.quotes[t].push(i);
+                    }
+                    ix.any_quotes.push(Quote {
+                        at: i,
+                        kind: t,
+                        depth: open_parens.len(),
+                    });
+                    quote = Some((t, i));
+                }
+                b'[' if !st.esc => {
+                    def = refdef_line_start(b, i);
+                    if def {
+                        ix.defs.push(i);
+                    }
+                    let below = ix.pending.last();
+                    ix.pending.push(Open {
+                        at: i,
+                        image: i > 0 && b[i - 1] == b'!',
+                        image_below: below.and_then(|o| {
+                            if o.image {
+                                Some(o.at)
+                            } else {
+                                o.image_below
+                            }
+                        }),
+                        tick,
+                    });
+                }
+                b']' => {
+                    if !st.esc
+                        && st.label.is_some_and(|n| n > LABEL_CHARS)
+                        && matches!(b.get(i + 1), None | Some(b':'))
+                    {
+                        ix.long_labels.push(i);
+                    }
+                    let open = if st.esc {
+                        ix.pending.last().copied()
+                    } else {
+                        ix.pending.pop()
+                    };
+                    ix.last_close = Some(Close {
+                        at: i,
+                        esc: st.esc,
+                        open: open.and_then(|o| Self::bracket(o, i, tick)),
+                    });
+                }
+                b'(' if !st.esc => {
+                    ix.any_parens.push(i);
+                    open_parens.push(ix.parens.len());
+                    ix.link_at(b, i, from);
+                    ix.parens.push(Paren {
+                        at: i,
+                        depth: open_parens.len(),
+                        close: None,
+                    });
+                }
+                b')' if !st.esc => {
+                    ix.any_parens.push(i);
+                    ix.closers.push(i);
+                    if let Some(p) = open_parens.pop() {
+                        ix.parens[p].close = Some(i);
+                    }
+                    if let Some((t, q)) = prev_quote {
+                        ix.title_ends[t].push(TitleEnd { quote: q, paren: i });
+                    }
+                }
                 _ => {}
             }
-            m += 1;
-            if m - st > URL_CAP {
-                return Dest::TooLong;
+            st.step(c, def);
+            i += 1;
+        }
+        if let Some((mut r, _)) = run {
+            r.end = b.len();
+            ix.runs.push(r);
+        }
+        ix
+    }
+
+    /// The bracket that the `]` at `close` ends, given the innermost open
+    /// one: within [`TEXT_BYTES`], and the image bracket around it when the
+    /// innermost one may be literal text (inside inline code or a tag).
+    fn bracket(o: Open, close: usize, tick: Option<usize>) -> Option<Open> {
+        let near = |at: usize| close - at <= TEXT_BYTES;
+        if let Some(outer) = o.image_below.filter(|&at| !o.image && near(at)) {
+            if o.tick > Some(outer) && tick > Some(o.at) {
+                return Some(Open {
+                    at: outer,
+                    image: true,
+                    ..o
+                });
             }
         }
-        if m == st {
+        near(o.at).then_some(o)
+    }
+
+    /// Records the `(` at `q` when it can be the one of an inline link.
+    fn link_at(&mut self, b: &[u8], q: usize, from: usize) {
+        let paren = self.parens.len();
+        let unknown = |at: usize| Link {
+            start: at,
+            close: at,
+            paren,
+            open: None,
+            image: true,
+        };
+        let link = match gap_before(b, q) {
+            Gap::None => return,
+            Gap::Long => unknown(q),
+            Gap::After(p) if p < from => unknown(q),
+            Gap::After(p) => match self.last_close.filter(|c| c.at == p) {
+                Some(c) => Link {
+                    image: c.open.map_or(!c.esc, |o| o.image),
+                    start: c.start().max(from),
+                    open: c.open.map(|o| o.at),
+                    ..unknown(p)
+                },
+                None => unknown(p),
+            },
+        };
+        self.links.push(link);
+    }
+
+    /// The whitespace run that starts at `at`.
+    fn run_at(&self, at: usize) -> Option<&Run> {
+        let r = self.runs.get(self.runs.partition_point(|r| r.start < at))?;
+        (r.start == at).then_some(r)
+    }
+
+    /// Parses `( destination [title] )` of `link`. `limit` bounds the text
+    /// looked at; `last` when no text follows `buf`.
+    ///
+    /// The result depends only on the text up to the point where it is
+    /// decided, so a stream decides as the whole text does: the paragraph
+    /// ends, the bound is reached, or the construct closes.
+    fn parse(&self, buf: &str, link: &Link, limit: usize, last: bool) -> Dest {
+        let b = buf.as_bytes();
+        let paren = &self.parens[link.paren];
+        let i = paren.at + 1;
+        let bound = limit.min(i + PART_CAP).max(i);
+        let (e, end) = match first_from(&self.blanks, i) {
+            Some(p) if p < bound => (p, End::Paragraph),
+            _ if b.len() >= bound => (bound, End::Bound),
+            _ if last => (b.len(), End::Paragraph),
+            _ => (b.len(), End::Buffer),
+        };
+        let skip = |at: usize| self.run_at(at).map_or(at, |r| r.end);
+        let k = skip(i);
+        if k >= e {
+            return end.unclosed();
+        }
+        if b[k] == b')' || relative_for_sure(&buf[k..floor_boundary(buf, e)]) {
             return Dest::No;
         }
-        (us, ue, k) = (st, m, m);
-    }
-    let after_dest = k;
-    let Some(k) = skip_ws(k) else {
-        return Dest::No;
-    };
-    if k >= n {
-        return Dest::Open;
-    }
-    if b[k] == b')' {
-        return Dest::Found { us, ue, end: k + 1 };
-    }
-    if k == after_dest {
-        return Dest::No;
-    }
-    let close = match b[k] {
-        b'"' => b'"',
-        b'\'' => b'\'',
-        b'(' => b')',
-        _ => return Dest::No,
-    };
-    let mut m = k + 1;
-    loop {
-        if m >= n {
+        let balanced = paren.close.filter(|&m| m < e);
+        let angle = b[k] == b'<';
+        // Text that decides between the readings is still to come.
+        let mut waiting = false;
+        let mut overlong = false;
+        // The destination, and whether CommonMark takes it.
+        let mut dest: Option<(usize, usize, bool)> = None;
+        let after;
+        if angle {
+            let mut m = k + 1;
+            let mut esc = false;
+            let close = loop {
+                if m - k > URL_CAP + 1 {
+                    break None;
+                }
+                if m >= e {
+                    waiting = true;
+                    break None;
+                }
+                match b[m] {
+                    b'>' if !esc => break Some(m),
+                    b'\n' => break None,
+                    b'<' if !esc => break None,
+                    c => esc = c == b'\\' && !esc,
+                }
+                m += 1;
+            };
+            overlong = close.is_none() && m - k > URL_CAP + 1;
+            if let Some(m) = close {
+                dest = Some((k + 1, m, true));
+            }
+            after = close.map(|m| m + 1);
+        } else {
+            let run = self.runs.get(self.runs.partition_point(|r| r.start < k));
+            let run = run.filter(|r| r.start < e);
+            let stop = match (run, balanced) {
+                (Some(r), Some(m)) => Some(r.start.min(m)),
+                (Some(r), None) => Some(r.start),
+                (None, m) => m,
+            };
+            if stop.unwrap_or(e) - k > URL_CAP {
+                return Dest::TooLong;
+            }
+            if let Some(m) = stop.filter(|_| stop == balanced) {
+                return Dest::Found {
+                    urls: vec![(k, m)],
+                    end: m + 1,
+                };
+            }
+            let strict = run.is_some_and(|r| r.depth == paren.depth);
+            dest = stop.map(|m| (k, m, strict));
+            after = stop;
+        }
+        // Strict reading: the destination, whitespace and a title, `)`.
+        let mut strict: Option<usize> = None;
+        if let Some(after) = after {
+            let sep = self.run_at(after);
+            let k2 = sep.map_or(after, |r| r.end);
+            let plain = sep.is_none_or(|r| !r.wide);
+            let next = if k2 < e { b[k2] } else { 0 };
+            let title = match next {
+                _ if sep.is_none() && !angle => None,
+                b'"' => Some(&self.quotes[0]),
+                b'\'' => Some(&self.quotes[1]),
+                b'(' => Some(&self.closers),
+                _ => None,
+            };
+            if k2 >= e {
+                waiting = true;
+            } else if next == b')' {
+                strict = Some(k2);
+            } else if let Some(ends) = title {
+                let close = first_from(ends, k2 + 1).filter(|&c| c < e);
+                let k3 = close.map(|c| skip(c + 1));
+                match k3 {
+                    Some(k3) if k3 < e && b[k3] == b')' => strict = Some(k3),
+                    Some(k3) if k3 < e => {}
+                    _ => waiting = true,
+                }
+            }
+            if let (Some(p), Some((us, ue, true))) = (strict, dest) {
+                let mut urls = vec![(us, ue)];
+                if k2 != p && (!plain || next == b'(') {
+                    // Other renderers take the title, or what follows a
+                    // space that is not one for them, as part of the URL.
+                    urls.push((k, p));
+                }
+                return Dest::Found { urls, end: p + 1 };
+            }
+        }
+        if end == End::Buffer && (waiting || balanced.is_none()) {
             return Dest::Open;
         }
-        if b[m] == close && !is_escaped(b, m) {
-            break;
+        // Lenient readings: everything up to the `)` that balances the `(`;
+        // a destination with an unbalanced `(`; a destination before a
+        // quote. A destination alone is not enough.
+        let unclosed = if overlong {
+            Dest::TooLong
+        } else {
+            end.unclosed()
+        };
+        let mut urls = Vec::new();
+        let mut until = 0;
+        if let Some(p) = strict {
+            until = p + 1;
         }
-        m += 1;
-        if m - k > TITLE_CAP {
-            return Dest::No;
+        if let Some(m) = balanced {
+            urls.push((k, m));
+            until = until.max(m + 1);
+        } else if strict.is_none() {
+            // Showdown: the first `)`, when no whitespace is before it.
+            let run = self.runs.get(self.runs.partition_point(|r| r.start < k));
+            let word = run.map_or(e, |r| r.start.min(e));
+            if let Some(m) = first_from(&self.closers, k).filter(|&m| m < word) {
+                urls.push((k, m));
+                until = m + 1;
+            }
+            let quote = self.any_quotes.partition_point(|q| q.at < k);
+            if let Some(quote) = self.any_quotes.get(quote).filter(|q| q.at < e) {
+                let ends = &self.title_ends[quote.kind];
+                let title = ends.get(ends.partition_point(|c| c.quote <= quote.at));
+                if let Some(title) = title.filter(|c| c.paren < e) {
+                    urls.push((k, quote.at));
+                    until = until.max(title.paren + 1);
+                }
+                // Python-Markdown: without such a title, the link ends at
+                // the next parentheses, of either kind, after the quote;
+                // the URL goes on to the end of the paragraph after a `(`.
+                let next = self.any_parens.partition_point(|&p| p < quote.at);
+                let next = (next + quote.depth).saturating_sub(paren.depth);
+                if let Some(&p) = self.any_parens.get(next).filter(|&&p| p < e) {
+                    let stop = match b[p] {
+                        b')' => p,
+                        _ => k + buf[k..floor_boundary(buf, e)].trim_end().len(),
+                    };
+                    urls.push((k, stop));
+                    until = until.max(stop).max(p + 1);
+                }
+            }
+            if urls.is_empty() {
+                return unclosed;
+            }
         }
+        urls.extend(dest.map(|(us, ue, _)| (us, ue)));
+        Dest::Found { urls, end: until }
     }
-    let Some(k) = skip_ws(m + 1) else {
-        return Dest::No;
-    };
-    if k >= n {
-        return Dest::Open;
+}
+
+impl Close {
+    /// Where a link with this `]` starts.
+    fn start(&self) -> usize {
+        self.open
+            .map_or(self.at, |o| if o.image { o.at - 1 } else { o.at })
     }
-    if b[k] == b')' {
-        Dest::Found { us, ue, end: k + 1 }
-    } else {
-        Dest::No
+}
+
+/// `at`, or the char boundary before it.
+fn floor_boundary(buf: &str, mut at: usize) -> usize {
+    while !buf.is_char_boundary(at) {
+        at -= 1;
     }
+    at
 }
 
 /// Most chars of a link label (CommonMark).
@@ -919,6 +1559,9 @@ const REF_GAP: usize = 256;
 /// Bytes of a reference definition held while it may still grow: a label
 /// of [`LABEL_CHARS`] 4-byte chars, `]:`, the gap and the destination.
 const REF_WINDOW: usize = LABEL_CHARS * 4 + 2 + REF_GAP + URL_CAP + 8;
+/// Most bytes looked at before a `[` for what a reference definition can
+/// follow on its line; a longer prefix of such characters counts as one.
+const REF_PREFIX: usize = 128;
 
 /// Only what may precede a reference definition is in front of byte `o` on
 /// its line: up to 3 blanks of indent, or blanks with block quote markers
@@ -930,13 +1573,15 @@ fn refdef_line_start(b: &[u8], o: usize) -> bool {
     while st > 0
         && matches!(
             b[st - 1],
-            b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b'.' | b')'
+            b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b'.' | b')' | b'0'..=b'9'
         )
-        || st > 0 && b[st - 1].is_ascii_digit()
     {
         st -= 1;
+        if o - st > REF_PREFIX {
+            return true;
+        }
     }
-    if st > 0 && b[st - 1] != b'\n' {
+    if st > 0 && !matches!(b[st - 1], b'\n' | b'\r') {
         return false;
     }
     let seg = &b[st..o];
@@ -992,35 +1637,45 @@ enum RefDef {
 /// Parses a reference definition at the `[` at `s` (CommonMark: a label of
 /// at most [`LABEL_CHARS`] chars with backslash escapes and line breaks but
 /// no blank line and no unescaped bracket, `:`, blanks with up to one line
-/// break, then `<dest>` (blanks allowed) or a destination up to the next
-/// blank).
-fn refdef_at(buf: &str, s: usize) -> RefDef {
+/// break, then the destination). A longer label is found from its `]`
+/// ([`Index::long_labels`]).
+fn refdef_at(buf: &str, s: usize, last: bool) -> RefDef {
     let b = buf.as_bytes();
-    let n = b.len();
-    let mut i = s + 1;
+    let mut st = Carry {
+        blank: false,
+        ..Carry::default()
+    };
     let mut chars = 0usize;
-    let close = loop {
-        if i >= n {
-            return RefDef::Open;
-        }
-        match b[i] {
-            b']' if !is_escaped(b, i) => break i,
-            b'[' if !is_escaped(b, i) => return RefDef::No,
-            b'\n' if blank_line_before(b, i) => return RefDef::No,
+    for (i, &c) in b.iter().enumerate().skip(s + 1) {
+        match c {
+            b']' if !st.esc && i == s + 1 => return RefDef::No,
+            b']' if !st.esc => return refdef_dest(buf, i, last),
+            b'[' if !st.esc => return RefDef::No,
+            b'\n' if st.blank => return RefDef::No,
             _ => {}
         }
-        if b[i] & 0xC0 != 0x80 {
+        if c & 0xC0 != 0x80 {
             chars += 1;
             if chars > LABEL_CHARS {
                 return RefDef::No;
             }
         }
-        i += 1;
-    };
+        st.step(c, false);
+    }
+    RefDef::Open
+}
+
+/// Parses `: destination` of a reference definition whose label ends with
+/// the `]` at `close`: `<dest>` (blanks allowed), or a destination up to
+/// the next blank, which is also how some renderers read a `<` that is
+/// never closed on its line. `last` when no text follows `buf`.
+fn refdef_dest(buf: &str, close: usize, last: bool) -> RefDef {
+    let b = buf.as_bytes();
+    let n = b.len();
     if close + 1 >= n {
         return RefDef::Open;
     }
-    if b[close + 1] != b':' || close == s + 1 {
+    if b[close + 1] != b':' {
         return RefDef::No;
     }
     // A gap longer than the streaming window is flagged as soon as it is
@@ -1030,14 +1685,15 @@ fn refdef_at(buf: &str, s: usize) -> RefDef {
     let mut k = gap;
     let mut newline = false;
     while k < n {
+        let w = ws_len(b, k);
         match b[k] {
-            b' ' | b'\t' | b'\r' => {}
+            b'\n' if newline => return RefDef::No,
+            b'\n' => newline = true,
             b'>' if newline => {}
-            b'\n' if !newline => newline = true,
-            b'\n' => return RefDef::No,
+            _ if w > 0 => {}
             _ => break,
         }
-        k += 1;
+        k += w.max(1);
         if k - gap > REF_GAP {
             return RefDef::GapTooLong(k);
         }
@@ -1045,31 +1701,36 @@ fn refdef_at(buf: &str, s: usize) -> RefDef {
     if k >= n {
         return RefDef::Open;
     }
+    let mut us = k;
     if b[k] == b'<' {
-        let us = k + 1;
+        us = k + 1;
+        let mut esc = false;
         let mut m = us;
-        loop {
+        while m - us <= URL_CAP {
+            if m >= n && last {
+                break;
+            }
             if m >= n {
                 return RefDef::Open;
             }
             match b[m] {
-                b'>' if !is_escaped(b, m) => break,
-                b'<' if !is_escaped(b, m) => return RefDef::No,
-                b'\n' => return RefDef::No,
-                _ => {}
+                b'>' if !esc => {
+                    return RefDef::Found {
+                        us,
+                        ue: m,
+                        end: m + 1,
+                    }
+                }
+                b'<' if !esc => break,
+                b'\n' => break,
+                c => esc = c == b'\\' && !esc,
             }
             m += 1;
         }
-        let ue = cap_end(buf, us, m);
-        return RefDef::Found { us, ue, end: m + 1 };
     }
-    let us = k;
-    let mut m = k;
-    while m < n && b[m] > b' ' && b[m] != 0x7f {
+    let mut m = us;
+    while m < n && !is_plain_ws(b[m]) && m - us <= URL_CAP {
         m += 1;
-        if m - us > URL_CAP {
-            break;
-        }
     }
     let ue = cap_end(buf, us, m);
     RefDef::Found { us, ue, end: ue }
@@ -1087,82 +1748,452 @@ fn cap_end(buf: &str, start: usize, end: usize) -> usize {
     e
 }
 
-/// Start of an unterminated construct near the end of `buf`, if any.
-pub(crate) fn open_construct(buf: &str) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut consider = |p: usize| best = Some(best.map_or(p, |b| b.min(p)));
-    let len = buf.len();
-    let floor = |n: usize| -> usize {
-        let mut i = len.saturating_sub(n);
-        while !buf.is_char_boundary(i) {
-            i += 1;
-        }
-        i
-    };
+/// The `<` at `s` starts an autolink, or a tag with an attribute in the next
+/// [`TAG_CAP`] bytes: not the `<` of a comparison (`i<n;`). `eq` is the next
+/// `=`.
+fn has_attributes(b: &[u8], s: usize, eq: Option<usize>) -> bool {
+    let name = b[s + 1..].iter().take(33);
+    let name = name.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-'));
+    let after = s + 1 + name.count();
+    let blank = |c: &u8| is_plain_ws(*c) || matches!(c, b'/' | 0x0c);
+    let name = &b[s + 1..after];
+    name.eq_ignore_ascii_case(b"https:")
+        || name.eq_ignore_ascii_case(b"http:")
+        || b.get(after).is_some_and(blank) && eq.is_some_and(|eq| eq < s + TAG_CAP)
+}
 
-    // `<tag` without `>`
-    let w = floor(TAG_CAP);
-    if let Some(p) = buf[w..].rfind('<') {
-        let p = w + p;
-        let next = buf[p + 1..].chars().next();
-        if next.is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!' || c == '?')
-            && !buf[p..].contains('>')
-        {
-            consider(p);
-        }
+/// How long the unclosed tag at `s` is waited for.
+fn tag_cap(b: &[u8], s: usize, eq: Option<usize>) -> usize {
+    if has_attributes(b, s, eq) {
+        HOLD
+    } else {
+        TAG_CAP
     }
+}
 
-    // markdown: unclosed `[text`, `[text]` at the end, `[text](dest` still
-    // open
-    let w = floor(MD_WINDOW);
+/// `<tag`s near the end of `buf` that no `>` outside quotes closes yet.
+fn open_tags(buf: &str) -> Vec<usize> {
     let b = buf.as_bytes();
-    let start_of = |o: usize| if o > 0 && b[o - 1] == b'!' { o - 1 } else { o };
-    let mut stack: Vec<usize> = Vec::new();
-    for abs in w..len {
-        match b[abs] {
-            b'[' if !is_escaped(b, abs) => stack.push(abs),
-            b'\n' if blank_line_before(b, abs) => stack.clear(),
-            b']' if !is_escaped(b, abs) => {
-                let open = stack.pop().filter(|o| abs - o <= TEXT_BYTES);
-                let st = open.map_or(abs, start_of);
-                let after = &buf[abs + 1..];
-                if after.is_empty() {
-                    if open.is_some() {
-                        consider(st);
-                    }
-                } else if after.starts_with('(') {
-                    match parse_dest(buf, abs + 2) {
-                        Dest::Open => consider(st),
-                        Dest::TooLong if len - (abs + 2) <= URL_CAP + 4 => consider(st),
-                        _ => {}
-                    }
+    let w = b.len().saturating_sub(HOLD);
+    if !b[w..].contains(&b'<') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // Whether text read from the position after this one, outside quotes,
+    // reaches a `>`; the same from after the next `"` and the next `'`.
+    let mut closes = false;
+    let mut after_quote = [false; 2];
+    let mut any_gt = false;
+    let mut eq = None;
+    for i in (w..b.len()).rev() {
+        let held = b.len() - i;
+        match b[i] {
+            b'<' => match b.get(i + 1) {
+                Some(c) if c.is_ascii_alphabetic() && !closes && held <= tag_cap(b, i, eq) => {
+                    out.push(i)
                 }
+                Some(b'/' | b'!' | b'?') if !any_gt && held <= TAG_CAP => out.push(i),
+                _ => {}
+            },
+            b'>' => (closes, any_gt) = (true, true),
+            b'=' => eq = Some(i),
+            q @ (b'"' | b'\'') => {
+                let t = usize::from(q == b'\'');
+                std::mem::swap(&mut closes, &mut after_quote[t]);
             }
             _ => {}
         }
     }
-    for o in stack {
-        if len - o <= TEXT_BYTES + 1 {
-            consider(start_of(o));
+    out
+}
+
+/// Starts of the Markdown constructs that text after `buf` may still
+/// complete, other than inline links whose `(` was seen.
+fn open_brackets(buf: &str, ix: &Index) -> Vec<usize> {
+    let n = buf.len();
+    // `[text`, and `[text]` with the gap before a possible `(`
+    let mut out: Vec<usize> = ix
+        .pending
+        .iter()
+        .filter(|o| n - o.at <= TEXT_BYTES + 1)
+        .map(|o| if o.image { o.at - 1 } else { o.at })
+        .collect();
+    if let (Some(c), Gap::After(p)) = (&ix.last_close, gap_before(buf.as_bytes(), n)) {
+        if c.at == p {
+            out.push(c.start());
         }
     }
-
     // `[label]: destination` that may still grow (a destination touching
     // the end of the buffer can get longer)
-    let mut pos = floor(REF_WINDOW);
-    while let Some(i) = buf[pos..].find('[') {
-        let s = pos + i;
-        pos = s + 1;
-        if is_escaped(b, s) || !refdef_line_start(b, s) {
-            continue;
-        }
-        match refdef_at(buf, s) {
-            RefDef::Open => consider(s),
-            RefDef::Found { ue, end, .. } if ue >= len || end >= len => consider(s),
+    let defs = ix.defs.iter().filter(|&&s| n - s <= REF_WINDOW);
+    let defs = defs.map(|&s| (s, refdef_at(buf, s, false)));
+    let long = ix.long_labels.iter().filter(|&&p| n - p <= REF_WINDOW);
+    let long = long.map(|&p| (p, refdef_dest(buf, p, false)));
+    for (s, d) in defs.chain(long) {
+        match d {
+            RefDef::Open => out.push(s),
+            RefDef::Found { ue, end, .. } if ue >= n || end >= n => out.push(s),
             _ => {}
         }
     }
-    best
+    out
+}
+
+/// Start of an unterminated construct near the end of `buf`, if any.
+pub(crate) fn open_construct(buf: &str) -> Option<usize> {
+    let w = floor_boundary(buf, buf.len().saturating_sub(REF_WINDOW));
+    let near = &buf[w..];
+    let ix = Index::new(near, 0, Carry::default());
+    let links = ix
+        .links
+        .iter()
+        .filter(|l| near.len() - l.start <= HOLD)
+        .filter(|l| ix.parse(near, l, usize::MAX, false) == Dest::Open)
+        .map(|l| l.start);
+    open_tags(near)
+        .into_iter()
+        .chain(open_brackets(near, &ix))
+        .chain(links)
+        .min()
+        .map(|p| w + p)
+}
+
+/// The text of a hit that is certain to be held, so also the text of the
+/// constructs that start in it. They must be decided [`HOLD`] bytes after
+/// its start: holding on would add up.
+#[derive(Debug, Clone, Copy)]
+struct Cover {
+    start: usize,
+    end: usize,
+    blocks: bool,
+}
+
+impl Cover {
+    fn holds(&self, at: usize) -> bool {
+        self.start < at && at < self.end
+    }
+
+    fn deadline(&self) -> usize {
+        self.start + HOLD
+    }
+}
+
+/// The hits of HTML tags, CSS `url()` / `@import` and mermaid `click`, in
+/// order for each of the three, found when they are asked for.
+struct Others<'a> {
+    buf: &'a str,
+    tags: TagFinder<'a>,
+    /// Start and end of the CSS and mermaid matches seen, hits or not.
+    urls: Vec<(usize, usize)>,
+    /// The next hit of each kind.
+    next: [Option<Hit>; 3],
+}
+
+impl<'a> Others<'a> {
+    fn new(scanner: &ExfilScanner, buf: &'a str, from: usize) -> Self {
+        let mut o = Self {
+            buf,
+            tags: TagFinder::new(buf),
+            urls: Vec::new(),
+            next: [None, None, None],
+        };
+        for kind in 0..3 {
+            o.next[kind] = o.find(scanner, kind, from);
+        }
+        o
+    }
+
+    /// The kind whose next hit starts first.
+    fn first(&self) -> Option<(usize, usize)> {
+        let starts = self.next.iter().enumerate();
+        let starts = starts.filter_map(|(kind, h)| h.as_ref().map(|h| (h.start, kind)));
+        starts.min()
+    }
+
+    /// Takes the next hit of `kind`. What is inside a hit is not looked for;
+    /// a hit that starts inside another one, up to `covered`, does not count
+    /// after that.
+    fn take(&mut self, scanner: &ExfilScanner, kind: usize, covered: usize) -> Option<Hit> {
+        let h = self.next[kind].take()?;
+        let pos = if h.start < covered {
+            h.end.min(covered)
+        } else {
+            h.end
+        };
+        self.next[kind] = self.find(scanner, kind, pos);
+        Some(h)
+    }
+
+    fn find(&mut self, scanner: &ExfilScanner, kind: usize, pos: usize) -> Option<Hit> {
+        match kind {
+            0 => self.find_tag(scanner, pos),
+            1 => self.find_url(scanner, &res().css, RULE_CSS_URL, pos),
+            _ => self.find_url(scanner, &res().mermaid, RULE_MERMAID, pos),
+        }
+    }
+
+    fn find_tag(&mut self, scanner: &ExfilScanner, mut pos: usize) -> Option<Hit> {
+        let buf = self.buf;
+        if !buf[pos..].contains('>') {
+            return None;
+        }
+        while let Some(t) = self.tags.next_from(pos) {
+            if let Some(h) = scanner.tag_hit(buf, &t) {
+                return Some(h);
+            }
+            pos = t.start + 1;
+        }
+        None
+    }
+
+    fn find_url(
+        &mut self,
+        scanner: &ExfilScanner,
+        re: &Regex,
+        rule: &'static str,
+        mut pos: usize,
+    ) -> Option<Hit> {
+        while let Some(c) = re.captures_at(self.buf, pos) {
+            let m = c.get(0)?;
+            self.urls.push((m.start(), m.end()));
+            let raw = c.get(1)?.as_str();
+            let judged = if rule == RULE_CSS_URL {
+                // CSS escapes are decoded before the fetch.
+                let url = decode_css_escapes(raw);
+                scanner.judge(url.as_deref().unwrap_or(raw), Mode::AutoLoad)
+            } else {
+                scanner.judge(raw, Mode::Link)
+            };
+            if let Some(j) = judged {
+                return Some(scanner.hit(rule, m.start(), m.end(), &j, ""));
+            }
+            let first = self.buf[m.start()..].chars().next();
+            pos = m.start() + first.map_or(1, char::len_utf8);
+        }
+        None
+    }
+}
+
+impl ExfilScanner {
+    /// The verdict on the destination of a Markdown link or definition
+    /// (`raw` as written), read with and without its backslash escapes.
+    fn judge_dest(&self, raw: &str, mode: Mode) -> Option<(String, DlpAction)> {
+        let raw = trim_ws(raw);
+        let inner = raw
+            .strip_prefix('<')
+            .map_or(raw, |r| r.strip_suffix('>').unwrap_or(r));
+        let text = strip_quote_markers(inner);
+        let plain = self.judge(&text, mode);
+        let unescaped = unescape_md(&text).and_then(|t| self.judge(&t, mode));
+        worst(plain, unescaped)
+    }
+
+    fn oversized(&self, s: usize, e: usize, repl: &str) -> Hit {
+        let why = (
+            "markdown URL longer than the inspection window".to_string(),
+            self.actions.data,
+        );
+        self.hit(RULE_OVERSIZED, s, e, &why, repl)
+    }
+
+    /// The hit of the inline link `l` read as `urls`, up to `end`.
+    fn link_hit(&self, buf: &str, l: &Link, urls: &[(usize, usize)], end: usize) -> Option<Hit> {
+        let mode = if l.image { Mode::AutoLoad } else { Mode::Link };
+        let judged = urls
+            .iter()
+            .map(|&(us, ue)| self.judge_dest(&buf[us..ue], mode))
+            .fold(None, worst)?;
+        let (rule, repl) = if l.image {
+            (RULE_MD_IMAGE, "[image removed]")
+        } else {
+            // links keep their text; nested constructs are dropped with it
+            let text = l.open.map_or("", |o| &buf[o + 1..l.close]);
+            let nested = text.contains("](") || text.contains("][");
+            (RULE_MD_LINK, if nested { "" } else { text })
+        };
+        Some(self.hit(rule, l.start, end, &judged, repl))
+    }
+
+    /// Reads the hits of all checks in the order of the text: `defs` (those
+    /// of the reference definitions), `others` and the inline links and
+    /// images. The result is the hits, the covers they make, and the starts
+    /// of the links still open.
+    fn sweep(
+        &mut self,
+        buf: &str,
+        from: usize,
+        ix: &Index,
+        defs: Vec<Hit>,
+        others: &mut Others,
+        last: bool,
+    ) -> (Vec<Hit>, Vec<Cover>, Vec<usize>) {
+        enum Item {
+            Hit(Hit),
+            Link(Link),
+        }
+        let mut decided = std::mem::take(&mut self.decided);
+        let links = ix.links.iter().filter(|l| {
+            let q = ix.parens[l.paren].at - from;
+            decided.binary_search_by_key(&q, |d| d.paren).is_err()
+        });
+        let links = links.map(|&l| (l.start, Item::Link(l)));
+        let mut items: Vec<(usize, Item)> = defs
+            .into_iter()
+            .map(|h| (h.start, Item::Hit(h)))
+            .chain(links)
+            .collect();
+        items.sort_by_key(|(s, _)| *s);
+        let mut items = items.into_iter().peekable();
+        // Links that lost their bracket start later than they did.
+        let mut moved: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        let mut hits: Vec<Hit> = Vec::new();
+        let mut covers: Vec<Cover> = Vec::new();
+        let mut open = Vec::new();
+        loop {
+            let cover = covers.last().copied();
+            let next = items.peek().map_or(usize::MAX, |(s, _)| *s);
+            let other = others.first().unwrap_or((usize::MAX, 0));
+            let item = match moved.peek() {
+                Some(Reverse((s, paren))) if *s < next.min(other.0) => {
+                    let (start, paren) = (*s, *paren);
+                    moved.pop();
+                    Item::Link(Link {
+                        start,
+                        close: start,
+                        paren,
+                        open: None,
+                        image: true,
+                    })
+                }
+                _ if other.0 < next => {
+                    let covered = cover.map_or(0, |c| c.end);
+                    match others.take(self, other.1, covered) {
+                        Some(h) => Item::Hit(h),
+                        None => break,
+                    }
+                }
+                _ => match items.next() {
+                    Some((_, item)) => item,
+                    None => break,
+                },
+            };
+            let hit = match item {
+                Item::Hit(h) => Some(h),
+                Item::Link(l) => {
+                    let cover = cover.filter(|c| c.holds(l.start));
+                    if cover.is_some_and(|c| c.blocks) {
+                        continue;
+                    }
+                    let limit = cover.map_or(usize::MAX, |c| c.deadline());
+                    if l.start < l.close && ix.parens[l.paren].at >= limit {
+                        moved.push(Reverse((l.close, l.paren)));
+                        continue;
+                    }
+                    let dest = ix.parse(buf, &l, limit, last);
+                    let q = ix.parens[l.paren].at;
+                    // The hit of a link that is too long starts at its `]`.
+                    let start = if dest == Dest::TooLong {
+                        l.close
+                    } else {
+                        l.start
+                    };
+                    if dest != Dest::Open {
+                        decided.push(Decided {
+                            start: start.checked_sub(from),
+                            paren: q - from,
+                        });
+                    }
+                    match dest {
+                        Dest::Found { urls, end } => self.link_hit(buf, &l, &urls, end),
+                        Dest::TooLong => {
+                            let repl = if buf[l.close..].starts_with(']') {
+                                "]\\("
+                            } else {
+                                "\\("
+                            };
+                            Some(self.oversized(l.close, q + 1, repl))
+                        }
+                        Dest::Open => {
+                            open.push(l.start);
+                            None
+                        }
+                        Dest::No => None,
+                    }
+                }
+            };
+            if let Some(h) = hit {
+                let blocks = self.rendered && h.act == Act::Block;
+                if cover.is_none_or(|c| h.start >= c.end) {
+                    covers.push(Cover {
+                        start: h.start,
+                        end: h.end,
+                        blocks,
+                    });
+                }
+                hits.push(h);
+                if blocks {
+                    // The response stops here.
+                    break;
+                }
+            }
+        }
+        decided.sort_unstable_by_key(|d| d.paren);
+        self.decided = decided;
+        (hits, covers, open)
+    }
+
+    /// Tags, definitions and CSS values that start inside the hit of
+    /// `cover` and are not decided at its deadline.
+    fn undecided(&self, cover: &Cover, ix: &Index, others: &mut Others) -> Option<Hit> {
+        let buf = others.buf;
+        let b = buf.as_bytes();
+        let d = cover.deadline();
+        if d > b.len() || cover.blocks {
+            return None;
+        }
+        // A tag may be longer than what is held for it (in a whole text).
+        let until = cover.end.min(d);
+        let inside = |v: &[usize]| -> Vec<usize> {
+            let a = v.partition_point(|&s| s <= cover.start);
+            let z = v.partition_point(|&s| s < until);
+            v[a..z].to_vec()
+        };
+        let def = |r: RefDef| match r {
+            RefDef::Found { end, .. } | RefDef::GapTooLong(end) => end > d,
+            RefDef::Open => true,
+            RefDef::No => false,
+        };
+        let eq = |s: usize| b[s..d].iter().position(|&c| c == b'=').map(|i| s + i);
+        let tag = (cover.start + 1..until)
+            .filter(|&s| b[s] == b'<' && d - s <= tag_cap(b, s, eq(s)))
+            .filter(|&s| b.get(s + 1).is_some_and(u8::is_ascii_alphabetic))
+            .find(|&s| others.tags.at(s).is_none_or(|t| t.end > d));
+        let defs = inside(&ix.defs)
+            .into_iter()
+            .find(|&s| def(refdef_at(buf, s, false)));
+        let long = inside(&ix.long_labels)
+            .into_iter()
+            .find(|&p| def(refdef_dest(buf, p, false)));
+        let urls = others.urls.iter();
+        let url = urls.filter(|(s, e)| cover.holds(*s) && *s < until && *e > d);
+        let first = [tag, defs, long, url.map(|u| u.0).min()]
+            .into_iter()
+            .flatten()
+            .min()?;
+        Some(self.oversized(first, first + 1, ""))
+    }
+}
+
+/// The more severe of two verdicts, the first one when they are equal.
+fn worst(
+    a: Option<(String, DlpAction)>,
+    b: Option<(String, DlpAction)>,
+) -> Option<(String, DlpAction)> {
+    match (&a, &b) {
+        (Some((_, x)), Some((_, y))) if severity(*y) > severity(*x) => b,
+        (None, _) => b,
+        _ => a,
+    }
 }
 
 impl Scanner for ExfilScanner {
@@ -1170,62 +2201,49 @@ impl Scanner for ExfilScanner {
         96
     }
 
+    /// As far back as a decision looks: the gap before a `(`, the prefix of
+    /// a reference definition.
     fn context(&self) -> usize {
-        8
+        GAP_CAP + 4
+    }
+
+    fn released(&mut self, text: &str) {
+        for (i, &c) in text.as_bytes().iter().enumerate() {
+            let def = c == b'[' && self.defs.binary_search(&i).is_ok();
+            self.carry.step(c, def);
+        }
+        self.decided.retain_mut(|d| {
+            d.start = d.start.and_then(|s| s.checked_sub(text.len()));
+            let ahead = d.paren.checked_sub(text.len());
+            d.paren = ahead.unwrap_or(0);
+            d.start.is_none() && ahead.is_some()
+        });
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
-        let r = res();
         let mut hits: Vec<Hit> = Vec::new();
-
-        // markdown inline images / links, found from `](dest)`
-        let mut pos = from;
-        while let Some(i) = buf[pos..].find("](") {
-            let p = pos + i;
-            pos = p + 2;
-            let Dest::Found { us, ue, end } = parse_dest(buf, p + 2) else {
-                continue;
-            };
-            let open = open_bracket_for(buf, p);
-            let image = open.is_some_and(|o| buf[..o].ends_with('!'));
-            let mode = if image { Mode::AutoLoad } else { Mode::Link };
-            let Some(judged) = self.judge(&buf[us..ue], mode) else {
-                continue;
-            };
-            let start = match open {
-                Some(o) if image => o - 1,
-                Some(o) => o,
-                None => p,
-            };
-            let (rule, repl) = if image {
-                (RULE_MD_IMAGE, "[image removed]".to_string())
-            } else {
-                // links keep their text; nested constructs are dropped with it
-                let text = open.map_or("", |o| &buf[o + 1..p]);
-                let keep = if text.contains("](") || text.contains("][") {
-                    ""
-                } else {
-                    text
-                };
-                (RULE_MD_LINK, keep.to_string())
-            };
-            hits.push(self.hit(rule, start, end, &judged, &repl));
-        }
+        let ix = Index::new(buf, from, self.carry);
+        self.defs = ix.defs.iter().map(|s| s - from).collect();
 
         // reference definitions (where a block starts, also inside block
         // quotes and list items): every definition for a non-allow-listed
         // host may be pulled in by `![x][ref]` -> auto-load
-        let bytes = buf.as_bytes();
-        let mut pos = from;
-        while let Some(i) = buf[pos..].find('[') {
-            let s = pos + i;
-            pos = s + 1;
-            if is_escaped(bytes, s) || !refdef_line_start(bytes, s) {
-                continue;
-            }
-            match refdef_at(buf, s) {
+        let defs = ix.defs.iter().map(|&s| (s, refdef_at(buf, s, final_)));
+        let long = ix
+            .long_labels
+            .iter()
+            .map(|&p| (p, refdef_dest(buf, p, final_)));
+        for (s, def) in defs.chain(long) {
+            match def {
                 RefDef::Found { us, ue, end } => {
-                    if let Some(j) = self.judge(&buf[us..ue], Mode::RefDef) {
+                    // Renderers differ on whether a space other than the
+                    // ASCII ones ends the destination.
+                    let url = &buf[us..ue];
+                    let short = (0..url.len()).find(|&i| ws_len(url.as_bytes(), i) > 0);
+                    let j = self.judge_dest(url, Mode::RefDef);
+                    let short = short.filter(|_| end == ue);
+                    let short = short.and_then(|i| self.judge_dest(&url[..i], Mode::RefDef));
+                    if let Some(j) = worst(j, short) {
                         hits.push(self.hit(RULE_REF_LINK, s, end, &j, ""));
                     }
                 }
@@ -1241,73 +2259,35 @@ impl Scanner for ExfilScanner {
             }
         }
 
-        // HTML tags
-        let mut tags = TagFinder::new(buf);
-        let mut pos = from;
-        while let Some(t) = tags.next_from(pos) {
-            let mut tmp = Vec::new();
-            self.scan_tag(
-                t.start,
-                t.end,
-                &buf[t.name.clone()],
-                &buf[t.attrs.clone()],
-                &mut tmp,
-            );
-            match tmp.pop() {
-                Some(h) => {
-                    hits.push(h);
-                    pos = t.end;
-                }
-                None => pos = t.start + 1,
+        let mut others = Others::new(self, buf, from);
+        let (mut hits, covers, mut open) = self.sweep(buf, from, &ix, hits, &mut others, final_);
+        let undecided = covers.iter();
+        let undecided = undecided.filter_map(|c| self.undecided(c, &ix, &mut others));
+        hits.extend(undecided);
+        if final_ {
+            return Scan {
+                hits,
+                open_from: None,
+            };
+        }
+        open.extend(open_tags(buf));
+        open.extend(open_brackets(buf, &ix));
+        let urls = others.urls.iter();
+        open.extend(urls.filter(|m| m.1 >= buf.len()).map(|m| m.0));
+        // What starts inside a hit is not waited for past its deadline, nor
+        // when the hit stops the response anyway.
+        open.retain(|&s| {
+            if s < from {
+                return false;
             }
+            let c = covers.partition_point(|c| c.start < s);
+            let c = covers[..c].last().filter(|c| c.holds(s));
+            c.is_none_or(|c| !c.blocks && buf.len() < c.deadline())
+        });
+        Scan {
+            hits,
+            open_from: open.into_iter().min(),
         }
-
-        // CSS url()/@import, mermaid click
-        for (re, rule) in [(&r.css, RULE_CSS_URL), (&r.mermaid, RULE_MERMAID)] {
-            let mut found = Vec::new();
-            drive_regex(
-                re,
-                buf,
-                from,
-                |c| {
-                    let m = c.get(0)?;
-                    let raw = c.get(1)?.as_str();
-                    let (mode, url) = if rule == RULE_CSS_URL {
-                        // CSS escapes are decoded before the fetch.
-                        let url = decode_css_escapes(raw);
-                        (Mode::AutoLoad, url.unwrap_or_else(|| raw.to_string()))
-                    } else {
-                        (Mode::Link, raw.to_string())
-                    };
-                    let judged = self.judge(&url, mode)?;
-                    Some((m.end(), self.hit(rule, m.start(), m.end(), &judged, "")))
-                },
-                &mut found,
-            );
-            hits.extend(found);
-        }
-
-        // oversized `](` URLs
-        let mut pos = from;
-        while let Some(i) = buf[pos..].find("](") {
-            let p = pos + i;
-            let rest = &buf[p + 2..];
-            let window = (0..=rest.len().min(URL_CAP + 1))
-                .rev()
-                .find(|&k| rest.is_char_boundary(k))
-                .unwrap_or(0);
-            if rest.len() > URL_CAP + 4 && !rest[..window].contains(')') {
-                let why = (
-                    "markdown URL longer than the inspection window".to_string(),
-                    self.actions.data,
-                );
-                hits.push(self.hit(RULE_OVERSIZED, p, p + 2, &why, "] ("));
-            }
-            pos = p + 2;
-        }
-
-        let open_from = if final_ { None } else { open_construct(buf) };
-        Scan { hits, open_from }
     }
 }
 
@@ -1325,13 +2305,24 @@ pub fn factory_with(
     actions: ExfilActions,
     holdback: usize,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
-    ScanFactory::new("dlp.exfil", holdback, move |_| {
+    ScanFactory::new("dlp.exfil", holdback, move |ctx| {
         Some(Box::new(ExfilScanner {
             allow: allow.clone(),
             actions,
+            rendered: TextKind::of(ctx) == TextKind::Markdown,
+            carry: Carry::default(),
+            defs: Vec::new(),
+            decided: Vec::new(),
         }))
     })
 }
+
+#[cfg(test)]
+mod cost;
+#[cfg(test)]
+mod forms;
+#[cfg(test)]
+mod streams;
 
 #[cfg(test)]
 mod tests {
@@ -1405,23 +2396,42 @@ mod tests {
 
     #[test]
     fn dest_parsing() {
-        let d = |s: &str| parse_dest(s, 0);
+        let d = |s: &str| {
+            let t = format!("[x]({s}");
+            let ix = Index::new(&t, 0, Carry::default());
+            ix.parse(&t, &ix.links[0], usize::MAX, false)
+        };
         assert!(matches!(d("https://a.b/c)"), Dest::Found { .. }));
         assert!(matches!(d("https://a.b/c(d))"), Dest::Found { .. }));
         assert!(matches!(d("<https://a.b/c d> \"t\" )"), Dest::Found { .. }));
         assert_eq!(d("https://a.b/c"), Dest::Open);
         assert_eq!(d("https://a.b/c \"ti"), Dest::Open);
-        assert_eq!(d("https://a.b/c junk)"), Dest::No);
+        assert_eq!(
+            d("https://a.b/c junk)"),
+            Dest::Found {
+                urls: vec![(4, 22), (4, 17)],
+                end: 23
+            }
+        );
+        assert_eq!(d("https://a.b/c junk\n\n)"), Dest::No);
+        assert_eq!(d("a/c junk"), Dest::No);
         assert_eq!(d(")"), Dest::No);
     }
 
     #[test]
     fn bracket_matching() {
-        let s = "![a[b]c\nd](x)";
-        assert_eq!(open_bracket_for(s, s.rfind("](").unwrap()), Some(1));
-        let s = "[a\n\nb](x)";
-        assert_eq!(open_bracket_for(s, s.rfind("](").unwrap()), None);
-        let s = "[a\\]b](x)";
-        assert_eq!(open_bracket_for(s, s.rfind("](").unwrap()), Some(0));
+        let open = |s: &str| {
+            let ix = Index::new(s, 0, Carry::default());
+            let l = ix.links.last().unwrap();
+            (l.open, l.image)
+        };
+        assert_eq!(open("![a[b]c\nd](x)"), (Some(1), true));
+        assert_eq!(open("[a\n\nb](x)"), (None, true));
+        assert_eq!(open("[a\\]b](x)"), (Some(0), false));
+        assert_eq!(open("![a `[` b](x)"), (Some(1), true));
+        assert_eq!(open("![a [b](x)"), (Some(4), false));
+        assert_eq!(open("[a\\](x)"), (Some(0), false));
+        assert_eq!(open("a\\](x)"), (None, false));
+        assert_eq!(open("[a] \t(x)"), (Some(0), false));
     }
 }

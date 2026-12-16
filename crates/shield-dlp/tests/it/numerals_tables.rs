@@ -931,9 +931,10 @@ fn what_is_found_in_a_bloated_or_broken_table_stays_found() {
 
 #[test]
 fn streamed_output_equals_the_output_of_the_whole_text() {
-    // the personal-data checks alone: what this file's table reader is part of
+    // the personal-data checks, what this file's table reader is part of,
+    // and the link check before them
     let f = factory(&format!(
-        "secrets: null\nmarkdown_exfil: null\nsanitize: null\nsystem_prompt_leak: null\n\
+        "secrets: null\nsanitize: null\nsystem_prompt_leak: null\n\
          pii: {{ {OTHER_KINDS}, name: redact }}"
     ));
     let style = "a: b; ".repeat(200);
