@@ -48,12 +48,23 @@ fn shield(args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// A free port, never the same one twice in this test binary: once a
+/// listener is closed the kernel can give its port to the next caller,
+/// in this test or in one running beside it.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// `shield init` into `t`, then `edit` the YAML. Returns (config, API key).
