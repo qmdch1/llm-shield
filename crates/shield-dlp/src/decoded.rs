@@ -52,6 +52,8 @@ use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
+use crate::util::Taken;
+
 /// Shortest base64 or base32 run decoded (16 chars = 12 / 10 bytes).
 pub(crate) const MIN_B64: usize = 16;
 /// Shortest hexadecimal run decoded (24 digits = 12 bytes). Shorter runs
@@ -186,6 +188,11 @@ pub(crate) enum Map {
         first: usize,
         bits: usize,
         offs: Option<Vec<u32>>,
+        /// Decoded bytes before and after a match that belong to it: the
+        /// zero byte next to its Latin letters, so that UTF-16 text cut
+        /// inside a unit, which reads the same in the other byte order one
+        /// byte further on, gives the same range.
+        grow: (usize, usize),
         lead: usize,
     },
     /// The source byte range of every byte of the text.
@@ -213,6 +220,9 @@ pub(crate) struct Decoded {
     pub map: Map,
     /// The stream may still be writing the run.
     pub open: bool,
+    /// The run has line breaks or separators: a plain match inside it saw
+    /// a part of it only.
+    pub spread: bool,
     /// The run starts before the scanned part (no label before it).
     cut: bool,
 }
@@ -231,12 +241,14 @@ impl Decoded {
                 first,
                 bits,
                 offs,
+                grow,
                 lead,
             } => {
                 let (s, e) = match offs {
                     Some(o) => (o[s] as usize, o[e] as usize),
                     None => (s, e),
                 };
+                let (s, e) = (s.saturating_sub(grow.0), e + grow.1);
                 let at = |c: usize| {
                     let i = pieces.partition_point(|p| p.at <= c);
                     pieces[i.saturating_sub(1)].source(c)
@@ -316,6 +328,80 @@ impl Decoded {
         let at = s.len();
         s.push_str(&self.text);
         (s, at)
+    }
+}
+
+/// The matches of the plain rules and those in runs with breaks or
+/// separators ([`Decoded::spread`]). A plain match inside such a run saw a
+/// part of it (the line after `password:`, a digit sequence in separated
+/// hex): the match in the decoded text takes its place, so that the other
+/// lines do not stay.
+pub(crate) struct Spread {
+    /// (start, greatest end so far), ascending.
+    plain: Vec<(usize, usize)>,
+    runs: Vec<(usize, usize)>,
+    taken: Taken,
+}
+
+impl Spread {
+    pub(crate) fn new(plain: impl Iterator<Item = (usize, usize)>) -> Self {
+        let mut plain: Vec<(usize, usize)> = plain.collect();
+        plain.sort_unstable();
+        let mut most = 0;
+        for p in &mut plain {
+            most = most.max(p.1);
+            p.1 = most;
+        }
+        Self {
+            plain,
+            runs: Vec::new(),
+            taken: Taken::default(),
+        }
+    }
+
+    /// Takes `s..e` for a match in a run; where it starts after a plain
+    /// match that began before it, `None` when nothing is left.
+    pub(crate) fn replace(&mut self, s: usize, e: usize) -> Option<usize> {
+        let k = self.plain.partition_point(|p| p.0 < s);
+        let s = k.checked_sub(1).map_or(s, |k| s.max(self.plain[k].1));
+        (s < e).then(|| {
+            self.runs.push((s, e));
+            s
+        })
+    }
+
+    /// [`Spread::replace`], unless the range holds another match taken so.
+    pub(crate) fn claim(&mut self, s: usize, e: usize) -> Option<usize> {
+        if !self.taken.claim(s, e) {
+            return None;
+        }
+        self.replace(s, e)
+    }
+
+    /// Removes the plain matches (the first `n` of `list`) inside the
+    /// ranges taken.
+    pub(crate) fn drop_covered<T>(
+        mut self,
+        list: &mut Vec<T>,
+        n: usize,
+        span: impl Fn(&T) -> (usize, usize),
+    ) {
+        if self.runs.is_empty() || n == 0 {
+            return;
+        }
+        self.runs.sort_unstable();
+        let mut most = 0;
+        for r in &mut self.runs {
+            most = most.max(r.1);
+            r.1 = most;
+        }
+        let mut i = 0;
+        list.retain(|x| {
+            i += 1;
+            let (s, e) = span(x);
+            let k = self.runs.partition_point(|r| r.0 <= s);
+            i > n || k == 0 || self.runs[k - 1].1 < e
+        });
     }
 }
 
@@ -716,9 +802,8 @@ struct Run<'a> {
     lead: usize,
     /// The chars come in pairs: the first one starts a byte.
     paired: bool,
-    /// Longer than a stream holds: matches cover the value only.
-    long: bool,
-    cut: bool,
+    /// Start of the part that is scanned (text before it was released).
+    from: usize,
     open: bool,
 }
 
@@ -729,6 +814,8 @@ struct Part {
     rows: (usize, usize),
     text: String,
     offs: Option<Vec<u32>>,
+    /// See [`Map::Pieces`].
+    grow: (usize, usize),
     /// Decoded bytes that are not text.
     bad: Vec<usize>,
 }
@@ -831,11 +918,11 @@ impl Run<'_> {
                 let stop = self.row_end(last - 1);
                 decode(&chars[at..stop], scratch);
                 let mut bad = Vec::new();
-                let (text, offs) = match coding {
-                    Coding::Utf8 => (text_of(scratch, &mut bad), None),
+                let (text, offs, grow) = match coding {
+                    Coding::Utf8 => (text_of(scratch, &mut bad), None, (0, 0)),
                     Coding::Utf16 { odd, be, .. } => {
                         let (t, o) = utf16_text(scratch, odd, be, &mut bad);
-                        (t, Some(o))
+                        (t, Some(o), if be { (0, 1) } else { (1, 0) })
                     }
                 };
                 let all = bad.is_empty() && row == 0 && last == n;
@@ -844,6 +931,7 @@ impl Run<'_> {
                     rows: (row, last),
                     text,
                     offs,
+                    grow,
                     bad,
                 });
                 if depth > 0 && all {
@@ -884,74 +972,102 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Decodes the run and lists its texts.
+    /// Decodes the run and lists its texts. Every match in rows that are
+    /// text and follow each other is reported on all of these rows, when
+    /// they are no longer than a stream holds.
     fn read(self, depth: u8, scratch: &mut Vec<u8>, out: &mut Found) {
-        let parts = self.parts(depth, scratch);
+        let mut parts = self.parts(depth, scratch);
         if parts.is_empty() {
             return;
         }
-        let one_row = self.rows.len() == 1;
-        let last = self.rows[self.rows.len() - 1].end;
-        // every match in the rows that are text counts for all of them
-        let all = (
-            parts.iter().map(|p| self.rows[p.rows.0].src).min(),
-            parts.iter().map(|p| self.rows[p.rows.1 - 1].end).max(),
-        );
+        parts.sort_by_key(|p| p.rows.0);
+        let n = self.rows.len();
         let pieces: Rc<[Piece]> = Rc::from(&self.pieces[..]);
+        let mut parts = parts.into_iter().peekable();
+        while let Some(first) = parts.next() {
+            let (a, mut b) = first.rows;
+            let mut group = vec![first];
+            while let Some(p) = parts.next_if(|p| p.rows.0 <= b) {
+                b = b.max(p.rows.1);
+                group.push(p);
+            }
+            let (start, end) = (self.rows[a].src, self.rows[b - 1].end);
+            let chars = if n == 1 {
+                self.chars.len()
+            } else {
+                end - start
+            };
+            let cut = start < self.from;
+            let long = cut || chars > HOLD_CHARS;
+            for part in group {
+                self.list(part, (start, end), long, &pieces, out);
+            }
+        }
+    }
+
+    fn list(
+        &self,
+        part: Part,
+        rows_at: (usize, usize),
+        long: bool,
+        pieces: &Rc<[Piece]>,
+        out: &mut Found,
+    ) {
+        let number = |b: u8| b.is_ascii_digit() || b == b'-';
+        if self.form == Form::Base64 && self.chars.len() < MIN_B64 && !part.text.bytes().all(number)
+        {
+            return;
+        }
+        let n = self.rows.len();
+        let (start, end) = if long {
+            let (a, b) = part.rows;
+            (self.rows[a].src, self.rows[b - 1].end)
+        } else {
+            rows_at
+        };
         let (_, bits, _) = self.codec();
-        for part in parts {
-            let number = |b: u8| b.is_ascii_digit() || b == b'-';
-            if self.form == Form::Base64
-                && self.chars.len() < MIN_B64
-                && !part.text.bytes().all(number)
-            {
-                continue;
-            }
-            let (start, end) = match all {
-                (Some(s), Some(e)) if !self.long => (s, e),
-                _ => (self.rows[part.rows.0].src, self.rows[part.rows.1 - 1].end),
-            };
-            let map = |offs: Option<Vec<u32>>| {
-                if !self.long {
-                    Map::Run
-                } else if one_row && !self.paired && offs.is_none() {
-                    Map::Scaled {
-                        first: self.pieces[0].src + part.first,
-                        bits,
-                    }
-                } else {
-                    Map::Pieces {
-                        pieces: pieces.clone(),
-                        first: part.first,
-                        bits,
-                        offs,
-                        lead: self.lead,
-                    }
+        let map = |offs: Option<Vec<u32>>| {
+            if !long {
+                Map::Run
+            } else if n == 1 && !self.paired && offs.is_none() {
+                Map::Scaled {
+                    first: self.pieces[0].src + part.first,
+                    bits,
                 }
-            };
-            let of = |text: String, whole: Whole, map: Map| Decoded {
-                start,
-                end,
-                form: self.form,
-                text,
-                whole,
-                map,
-                open: self.open && end == last,
-                cut: self.cut,
-            };
-            if part.rows.1 - part.rows.0 == 1 {
-                let whole = Whole::All(part.bad.is_empty());
-                out.list.push(of(part.text, whole, map(part.offs)));
-                continue;
+            } else {
+                Map::Pieces {
+                    pieces: pieces.clone(),
+                    first: part.first,
+                    bits,
+                    offs,
+                    grow: part.grow,
+                    lead: self.lead,
+                }
             }
-            let rows = self.row_texts(&part);
-            let few = !self.long && rows.len() <= FEW_LINES;
-            let alone = apart(&part.text, &rows, part.offs.as_deref(), few);
-            out.list
-                .push(of(part.text, Whole::Lines(rows), map(part.offs)));
-            if let Some((text, rows, offs)) = alone {
-                out.list.push(of(text, Whole::Lines(rows), map(Some(offs))));
-            }
+        };
+        let of = |text: String, whole: Whole, map: Map| Decoded {
+            start,
+            end,
+            form: self.form,
+            text,
+            whole,
+            map,
+            open: self.open && end == self.rows[n - 1].end,
+            cut: start < self.from,
+            spread: n > 1 || self.paired,
+        };
+        if part.rows.1 - part.rows.0 == 1 {
+            let whole = Whole::All(part.bad.is_empty());
+            out.list.push(of(part.text, whole, map(part.offs)));
+            return;
+        }
+        let rows = self.row_texts(&part);
+        let few = !long && rows.len() <= FEW_LINES;
+        let alone = apart(&part.text, &rows, part.offs.as_deref(), few);
+        out.list
+            .push(of(part.text, Whole::Lines(rows), map(part.offs)));
+        if let Some((text, rows, offs)) = alone {
+            out.list.push(of(text, Whole::Lines(rows), map(Some(offs))));
         }
     }
 }
@@ -963,7 +1079,7 @@ const ROWS_PER_CHECK: usize = 1024;
 /// (a list of encoded keys or numbers): joined without their breaks, a value
 /// would run into the next one. They are read a second time with a break
 /// after each. Only a row that meets its neighbour in the middle of a word
-/// is, when the word there has a digit or an `@`; of a run of a [`few`
+/// is, when the word there has a digit or an `@` or 16 chars; of a run of a [`few`
 /// lines](FEW_LINES) every such row (a list of names).
 #[allow(clippy::type_complexity)]
 fn apart(
@@ -973,7 +1089,10 @@ fn apart(
     few: bool,
 ) -> Option<(String, Vec<(usize, bool)>, Vec<u32>)> {
     let value = |w: Option<&str>| {
-        w.is_some_and(|w| w.len() >= 8 && w.bytes().any(|b| b.is_ascii_digit() || b == b'@'))
+        w.is_some_and(|w| {
+            w.len() >= 8 && w.bytes().any(|b| b.is_ascii_digit() || b == b'@')
+                || w.chars().nth(15).is_some()
+        })
     };
     let off = |i: usize| offs.map_or(i as u32, |o| o[i]);
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
@@ -1205,6 +1324,7 @@ fn reversed(buf: &str, s: usize, e: usize) -> Decoded {
         text,
         whole: Whole::All(true),
         open: false,
+        spread: false,
         map: Map::Bytes(map),
         cut: false,
     }
@@ -1299,6 +1419,7 @@ fn find_rot13(buf: &str, from: usize, final_: bool, marks: &[(usize, usize)], ou
             text: rot13(&buf[s..e]),
             whole: Whole::All(true),
             open: e == buf.len(),
+            spread: false,
             map: Map::Scaled { first: s, bits: 8 },
             cut: false,
         });
@@ -1501,6 +1622,7 @@ fn find_spaced(buf: &str, from: usize, singles: &[usize], out: &mut Found) {
                 text,
                 whole: Whole::All(true),
                 open: false,
+                spread: false,
                 map: Map::Bytes(map),
                 cut: false,
             });
@@ -1796,13 +1918,7 @@ fn lines_of(b: &[u8], lines: &[(usize, usize)], i: usize, form: Form) -> Option<
 }
 
 /// One run of `form` over `lines`.
-fn run_of<'a>(
-    b: &'a [u8],
-    lines: &[(usize, usize)],
-    form: Form,
-    long: bool,
-    from: usize,
-) -> Run<'a> {
+fn run_of<'a>(b: &'a [u8], lines: &[(usize, usize)], form: Form, from: usize) -> Run<'a> {
     let most = match form {
         Form::Base64 => 2,
         Form::Base32 => 6,
@@ -1835,14 +1951,12 @@ fn run_of<'a>(
     }
     let last = rows.len() - 1;
     rows[last].end += padding(b, rows[last].end, most);
-    let cut = rows[0].src < from;
     Run {
-        long: long || cut || lines.len() == 1 && chars.len() > HOLD_CHARS,
         chars,
         form,
         lead: 0,
         paired: false,
-        cut,
+        from,
         open: false,
         rows,
         pieces,
@@ -1863,17 +1977,15 @@ fn find_encoded(buf: &str, from: usize, depth: u8, spans: &[(usize, usize)], out
             return;
         }
         let lines = &l.at[..];
-        let (start, end) = (lines[0].0, lines[lines.len() - 1].1);
+        let end = lines[lines.len() - 1].1;
         if end <= from {
             continue;
         }
         // (a line of hex digits, or of the base32 alphabet, is one of
         // base64 chars as well)
-        let mut long = false;
         let mut taken = [0usize; 2];
         for i in 0..lines.len() {
             if lines.len() > 1 {
-                long = start < from || end + padding(b, end, 2) - start > HOLD_CHARS;
                 for (taken, form) in taken.iter_mut().zip([Form::Hex, Form::Base32]) {
                     if i < *taken {
                         continue;
@@ -1884,7 +1996,7 @@ fn find_encoded(buf: &str, from: usize, depth: u8, spans: &[(usize, usize)], out
                     *taken = j;
                     let mut part = lines[i..j].to_vec();
                     part[0].0 = s;
-                    let run = run_of(b, &part, form, long, from);
+                    let run = run_of(b, &part, form, from);
                     if form != Form::Hex || enough_hex(&run.chars) {
                         read(run, l.open && j == lines.len(), out);
                     }
@@ -1894,12 +2006,12 @@ fn find_encoded(buf: &str, from: usize, depth: u8, spans: &[(usize, usize)], out
                 if i < taken[usize::from(form == Form::Base32)] {
                     continue;
                 }
-                let run = run_of(b, &[(s, e)], form, long, from);
+                let run = run_of(b, &[(s, e)], form, from);
                 let ends = run.rows[0].end == b.len();
                 read(run, ends || l.open && e == end, out);
             }
         }
-        read(run_of(b, lines, Form::Base64, long, from), l.open, out);
+        read(run_of(b, lines, Form::Base64, from), l.open, out);
     }
 }
 
@@ -2121,7 +2233,6 @@ fn find_pairs(buf: &str, lb: usize, from: usize, depth: u8, out: &mut Found) {
                 continue;
             }
             if end > from {
-                let cut = i < from;
                 let run = Run {
                     chars: Cow::Borrowed(&pairs.digits),
                     rows: pairs.rows.clone(),
@@ -2129,8 +2240,7 @@ fn find_pairs(buf: &str, lb: usize, from: usize, depth: u8, out: &mut Found) {
                     form: Form::Hex,
                     lead: pairs.lead,
                     paired: true,
-                    long: cut || end - i > HOLD_CHARS,
-                    cut,
+                    from,
                     open: pairs.open,
                 };
                 run.read(depth, &mut scratch, out);
@@ -2176,6 +2286,7 @@ fn find_ascii85(buf: &str, from: usize, out: &mut Found) {
             text,
             whole: Whole::All(bad.is_empty()),
             open: e + 2 == buf.len(),
+            spread: false,
             map: Map::Run,
             cut: false,
         });
@@ -2261,6 +2372,7 @@ fn find_percent(buf: &str, from: usize, out: &mut Found) {
             text,
             whole: Whole::All(bad.is_empty()),
             open: end == buf.len(),
+            spread: false,
             map: Map::Bytes(map),
             cut: s < from,
         });
@@ -2465,16 +2577,21 @@ fn pairs_tail(b: &[u8]) -> Option<usize> {
         )
     };
     // a pair of which only the mark or the first digit is written
-    let mut i = b.len();
-    let part = b[lo..]
+    let n = b[lo..]
         .iter()
         .rev()
-        .take(3)
+        .take(4)
         .take_while(|c| c.is_ascii_hexdigit() || matches!(c, b'x' | b'X'))
         .count();
-    if part != 2 || b[b.len() - 1] == b'x' || b[b.len() - 1] == b'X' {
-        i -= part;
-    }
+    let part = &b[b.len() - n..];
+    let digits = part.iter().rev().take(2).all(u8::is_ascii_hexdigit);
+    let whole = match part {
+        [_, _] => digits,
+        [b'x' | b'X', ..] if n == 3 => digits,
+        [b'0', b'x' | b'X', ..] if n == 4 => digits,
+        _ => false,
+    };
+    let mut i = if whole { b.len() } else { b.len() - n };
     let (mut n, mut start, mut mark) = (0, None, None);
     let mut glued = true;
     loop {

@@ -20,3 +20,4 @@ mod snapshot;
 mod stream_cost;
 mod support;
 mod w4_exfil;
+mod wrapped;

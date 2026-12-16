@@ -18,6 +18,7 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
+use crate::decoded::Spread;
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::examples;
 use crate::util::{
@@ -1086,8 +1087,10 @@ impl SecretScanner {
             return open_from;
         }
         let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
+        let mut spread = Spread::new(hits.iter().map(|h| (h.start, h.end)));
+        let plain = hits.len();
         for d in &found.list {
-            if d.on_run() && taken.overlaps(d.start, d.end) {
+            if d.on_run() && !d.spread && taken.overlaps(d.start, d.end) {
                 continue;
             }
             let mut inner = SecretScanner {
@@ -1126,25 +1129,43 @@ impl SecretScanner {
             inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
             if d.on_run() {
                 if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
-                    taken.add(d.start, d.end);
-                    hits.push(self.decoded_hit(best, d.form, d.start, d.end));
+                    let (mut s, e) = (d.start, d.end);
+                    if d.spread {
+                        match spread.claim(s, e) {
+                            Some(after) => s = after,
+                            None => continue,
+                        }
+                    }
+                    taken.add(s, e);
+                    let reach = d.reach(e, e, buf.len());
+                    hits.push(self.decoded_hit(best, d.form, s, e).with_reach(reach));
                 }
                 continue;
             }
             for ih in &inner_hits {
-                let (s, e) = d.source(ih.start - at, ih.end - at);
+                let (mut s, e) = d.source(ih.start - at, ih.end - at);
                 if d.form == crate::decoded::Form::Percent
                     && plain_url_credential(&ih.finding.rule_id, buf, s)
                 {
                     continue;
                 }
-                if s < from || !taken.claim(s, e) {
+                if s < from {
+                    continue;
+                }
+                if d.spread {
+                    match spread.claim(s, e) {
+                        Some(after) => s = after,
+                        None => continue,
+                    }
+                    taken.add(s, e);
+                } else if !taken.claim(s, e) {
                     continue;
                 }
                 let reach = d.reach(e, ih.reach.saturating_sub(at), buf.len());
                 hits.push(self.decoded_hit(ih, d.form, s, e).with_reach(reach));
             }
         }
+        spread.drop_covered(hits, plain, |h| (h.start, h.end));
         open_from
     }
 
