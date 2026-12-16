@@ -175,6 +175,40 @@ const INPUT_AND_SETTINGS_LINES: &[&str] = &[
     "launchctl list",
 ];
 
+/// Calls that name credential files, or something close to one (random
+/// conversations only).
+const CREDENTIAL_CALLS: &[(&str, &str)] = &[
+    ("Read", r#"{"file_path":"/home/u/.ssh/id_ed25519"}"#),
+    ("Read", r#"{"file_path":"/home/u/.ssh/id_ed25519.pub"}"#),
+    ("view", r#"{"path":"config/.env.example"}"#),
+    ("view", r#"{"paths":["src/a.rs","deploy/.env.production"]}"#),
+    (
+        "read_file",
+        r#"{"uri":"file:///home/u/%2eaws/credentials"}"#,
+    ),
+    ("read_file", r#"{"path":"../certs/server.KEY"}"#),
+    ("search_docs", r#"{"query":".env"}"#),
+    ("Bash", r#"{"command":"cd ~/.kube && cat conf?g config"}"#),
+    ("Bash", r#"{"command":"D=$HOME/.ss; cat ${D}h/id_*"}"#),
+    (
+        "Bash",
+        r#"{"command":"echo .env >> .gitignore; node -p process.env.HOME"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"python3 -c \"print(open('/w/.env').read())\""}"#,
+    ),
+    (
+        "shell",
+        r#"{"command":["cat","credentials"],"workdir":"/home/u/.aws"}"#,
+    ),
+    ("shell", r#"{"command":["grep","-rn",".env","src"]}"#),
+    (
+        "run_python",
+        r#"{"code":"p = Path.home() / '.docker' / 'config.json'"}"#,
+    ),
+];
+
 const SCRIPT_LINES: &[&str] = &[
     "set -euo pipefail",
     "echo \"building $1\"",
@@ -313,6 +347,10 @@ pub(super) fn gen_call(rng: &mut Rng, big: bool) -> (String, String) {
             _ => rng.pick(SHELL_LINES).to_string(),
         }
     };
+    if rng.chance(6) {
+        let (n, a) = CREDENTIAL_CALLS[rng.below(CREDENTIAL_CALLS.len())];
+        return (n.to_string(), a.to_string());
+    }
     let (name, args) = match rng.below(16) {
         0..=3 => ("Bash", json!({"command": shell_line(rng)})),
         4 => (
@@ -783,7 +821,7 @@ fn request_tools_timing() {
         }
         return;
     }
-    println!("earlier calls | before (reference) | after | speedup");
+    println!("earlier calls | before (reference) | after | speedup | D91 history alone");
     for calls in [50, 200, 1000] {
         let body = agent_conversation(calls, 42);
         assert_eq!(cur::request_tools(&body), super::request_tools(&body));
@@ -806,11 +844,21 @@ fn request_tools_timing() {
         before.sort();
         after.sort();
         let (b, a) = (before[1], after[1]);
+        // The rest of the request side is the session facts (D116 / D117).
+        let messages = body["messages"].as_array().unwrap();
+        let history = median(
+            || {
+                let m = std::hint::black_box(messages);
+                std::hint::black_box(cur::config_write::history(m));
+            },
+            3 * runs,
+        );
         println!(
-            "{calls:>13} | {:>15.2} ms | {:>8.2} ms | {:.1}x",
+            "{calls:>13} | {:>15.2} ms | {:>8.2} ms | {:.1}x | {:.2} ms",
             b.as_secs_f64() * 1e3,
             a.as_secs_f64() * 1e3,
-            b.as_secs_f64() / a.as_secs_f64()
+            b.as_secs_f64() / a.as_secs_f64(),
+            history.as_secs_f64() * 1e3
         );
     }
 }

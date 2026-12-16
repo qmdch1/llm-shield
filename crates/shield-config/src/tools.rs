@@ -170,7 +170,8 @@ pub struct ToolGuardConfig {
     pub untrusted_input_tools: Vec<String>,
     /// Classify tools that no operator list names by a small built-in list
     /// of common names (`web_search`, `fetch`, `send_email`, `db_query`,
-    /// ...). A tool named in any operator list gets exactly the classes of
+    /// ...), and count a call that names a credentials file as access to
+    /// private data ([`HEURISTIC_CREDENTIAL_FILES`]). A tool named in any operator list gets exactly the classes of
     /// the lists naming it (D116/D117).
     #[serde(default = "d_true")]
     pub capability_heuristics: bool,
@@ -214,7 +215,8 @@ impl ToolCapabilities {
 /// `view`, `cat`) is not in the list: an agent reads the repository on
 /// every turn, and classing it would turn every documentation lookup after
 /// a web search into a lethal-trifecta finding. `read_file` and
-/// `get_file*` stay classed as they were.
+/// `get_file*` stay classed as they were. What such a tool reads is judged
+/// by the file instead: see [`HEURISTIC_CREDENTIAL_FILES`].
 pub const HEURISTIC_PRIVATE_DATA_TOOLS: &[&str] = &[
     "db_*",
     "*_db",
@@ -277,6 +279,182 @@ pub const HEURISTIC_UNTRUSTED_INPUT_TOOLS: &[&str] = &[
     "*_inbox",
     "retrieve*",
     "rag_*",
+];
+
+/// Files that hold credentials: a call whose arguments name one of them
+/// counts as access to private data in the session-flow checks (D116/D117),
+/// whatever the tool is called ([`ToolGuardConfig::credential_files_private`]).
+/// Path globs matched like `config_write_guard` patterns: on whole trailing
+/// segments, case-insensitively, `*` inside a segment, a trailing `**`
+/// everything below a directory.
+///
+/// Kept out, because they are read all the time without holding a secret or
+/// because the name says nothing: public keys, certificates and templates
+/// ([`HEURISTIC_CREDENTIAL_FILE_EXCEPTIONS`]), `~/.aws/config`,
+/// `~/.ssh/config`, `known_hosts`, `azureProfile.json`, `.yarnrc.yml`,
+/// `pip.conf`, `.envrc`, `*.env` (`process.env` in code), `*.tfvars`,
+/// application settings (`settings.py`, `application.yml`), shell
+/// histories.
+pub const HEURISTIC_CREDENTIAL_FILES: &[&str] = &[
+    // Environment files: where projects keep API keys and passwords.
+    ".env",
+    ".env.*",
+    // SSH private keys: the default names anywhere, every `id_*` in `.ssh`,
+    // host keys.
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ecdsa_sk",
+    "id_ed25519",
+    "id_ed25519_sk",
+    ".ssh/id_*",
+    "ssh_host_*_key",
+    // Private keys and key stores by their format.
+    "*.pem",
+    "*.key",
+    "*.ppk",
+    "*.p8",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.keytab",
+    // GnuPG secret keys.
+    ".gnupg/private-keys-v1.d/**",
+    "secring.gpg",
+    // AWS: access keys, and the session tokens of `aws sso login`.
+    ".aws/credentials",
+    ".aws/sso/cache/**",
+    ".aws/cli/cache/**",
+    // Google Cloud: user tokens (`~/.config/gcloud`, `%APPDATA%/gcloud`)
+    // and service-account keys by their usual names.
+    "application_default_credentials.json",
+    "gcloud/credentials.db",
+    "gcloud/access_tokens.db",
+    "gcloud/legacy_credentials/**",
+    "service-account*.json",
+    "service_account*.json",
+    "client_secret*.json",
+    "credentials.json",
+    // Azure CLI token caches.
+    ".azure/accesstokens.json",
+    ".azure/msal_token_cache.*",
+    ".azure/service_principal_entries.*",
+    // Kubernetes: client keys and tokens.
+    ".kube/config",
+    "kubeconfig",
+    "*.kubeconfig",
+    "etc/kubernetes/*.conf",
+    "etc/rancher/k3s/k3s.yaml",
+    "serviceaccount/token",
+    // Container registries, and the secrets mounted into a container.
+    ".docker/config.json",
+    ".dockercfg",
+    "containers/auth.json",
+    "run/secrets/**",
+    // Package registries: publish tokens.
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".gem/credentials",
+    ".composer/auth.json",
+    ".config/composer/auth.json",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
+    ".gradle/gradle.properties",
+    // Repository hosts and generic logins.
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".config/git/credentials",
+    "gh/hosts.yml",
+    "github cli/hosts.yml",
+    "glab-cli/config.yml",
+    // Other services' command-line tools.
+    ".terraform.d/credentials.tfrc.json",
+    ".terraformrc",
+    ".vault-token",
+    ".vault_pass*",
+    "rclone.conf",
+    ".s3cfg",
+    ".boto",
+    "wireguard/*.conf",
+    "*.ovpn",
+    // Database logins.
+    ".pgpass",
+    "pgpass.conf",
+    ".my.cnf",
+    ".mylogin.cnf",
+    // Logins of coding agents.
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".gemini/oauth_creds.json",
+    ".local/share/opencode/auth.json",
+    "github-copilot/hosts.json",
+    "github-copilot/apps.json",
+    // Password stores and system key rings.
+    ".password-store/**",
+    "*.kdbx",
+    "*.keychain",
+    "*.keychain-db",
+    "library/keychains/**",
+    ".local/share/keyrings/**",
+    ".local/share/kwalletd/**",
+    "microsoft/credentials/**",
+    "microsoft/protect/**",
+    // Browser login and session stores (Chromium family, Firefox, Safari).
+    "login data",
+    "login data for account",
+    "google/chrome/**/cookies",
+    "google-chrome/**/cookies",
+    "chromium/**/cookies",
+    "microsoft/edge/**/cookies",
+    "logins.json",
+    "key3.db",
+    "key4.db",
+    "cookies.sqlite",
+    "library/cookies/**",
+    // Password hashes, and the environment of a running process.
+    "etc/shadow",
+    "etc/shadow-",
+    "etc/gshadow",
+    "etc/master.passwd",
+    ".htpasswd",
+    "system32/config/sam",
+    "system32/config/security",
+    "proc/*/environ",
+];
+
+/// Names [`HEURISTIC_CREDENTIAL_FILES`] covers that hold no secret:
+/// templates of environment files (committed, with placeholders), source
+/// files and encrypted vaults named like one, public keys and certificates.
+pub const HEURISTIC_CREDENTIAL_FILE_EXCEPTIONS: &[&str] = &[
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.*.example",
+    ".env.*.sample",
+    ".env.*.template",
+    ".env.*.dist",
+    ".env.defaults",
+    ".env.schema",
+    ".env.vault",
+    ".env.d.ts",
+    "*.pub",
+    "public*.pem",
+    "*public.pem",
+    "*.pub.pem",
+    "public*.key",
+    "*public.key",
+    "*.pub.key",
+    "ca.pem",
+    "cacert.pem",
+    "ca-*.pem",
+    "cert.pem",
+    "chain.pem",
+    "fullchain.pem",
 ];
 
 /// ASCII-case-insensitive glob match: `*` any run, `?` one character.
@@ -473,6 +651,23 @@ impl ToolGuardConfig {
             external_comm: any_builtin(HEURISTIC_EXTERNAL_COMM_TOOLS, &name),
             untrusted_input: any_builtin(HEURISTIC_UNTRUSTED_INPUT_TOOLS, &name),
         }
+    }
+
+    /// Whether a call of `name` that names a credentials file
+    /// ([`HEURISTIC_CREDENTIAL_FILES`]) counts as access to private data.
+    /// A built-in class like the others: on with `capability_heuristics`,
+    /// and not for a tool that an operator list names (it gets exactly the
+    /// classes of the lists naming it).
+    pub fn credential_files_private(&self, name: &str) -> bool {
+        let name = NameForms::new(name);
+        self.capability_heuristics
+            && ![
+                &self.private_data_tools,
+                &self.external_comm_tools,
+                &self.untrusted_input_tools,
+            ]
+            .iter()
+            .any(|l| any_match(l, &name))
     }
 
     /// Fatal configuration errors for this section.
@@ -791,6 +986,26 @@ mod tests {
         // Heuristics off: only operator lists.
         c.capability_heuristics = false;
         assert!(!c.tool_capabilities("web_fetch").any());
+    }
+
+    #[test]
+    fn credential_files_follow_the_heuristics_and_the_operator_lists() {
+        let mut c = ToolGuardConfig::default();
+        assert!(c.credential_files_private("Read") && c.credential_files_private("Bash"));
+        // A tool the operator classed gets exactly those classes.
+        c.untrusted_input_tools = vec!["bash".into()];
+        assert!(!c.credential_files_private("Bash"));
+        assert!(c.credential_files_private("Read"));
+        c.capability_heuristics = false;
+        assert!(!c.credential_files_private("Read"));
+        // Patterns are written the way they are compared.
+        for p in HEURISTIC_CREDENTIAL_FILES
+            .iter()
+            .chain(HEURISTIC_CREDENTIAL_FILE_EXCEPTIONS)
+        {
+            assert_eq!(p.to_lowercase(), *p);
+            assert!(bad_path_pattern(p).is_none(), "{p}");
+        }
     }
 
     #[test]

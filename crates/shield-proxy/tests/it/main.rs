@@ -5,6 +5,7 @@ mod cache_isolation;
 mod client_identity;
 mod common;
 mod config_write_guard;
+mod credential_files;
 mod cross_item_dlp;
 mod detect_budget;
 mod followup_audit;

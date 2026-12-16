@@ -3,7 +3,9 @@
 //! `add_output_calls` and the D91 `config_write` module) as of the commit
 //! before the tool-guard performance work. The differential test compares
 //! the optimised code with it on generated agent conversations. Never edit
-//! the reference code: it is the specification of the results.
+//! the reference code: it is the specification of the results. Later
+//! changes of the results themselves are added to it in their plainest
+//! form.
 
 use std::sync::Arc;
 
@@ -239,8 +241,11 @@ pub(crate) fn add_output_calls(ctx: &mut ToolContext, calls: &[(String, String, 
     if calls.is_empty() {
         return;
     }
-    for (id, name, _) in calls {
+    for (id, name, args) in calls {
         push_capped(&mut ctx.called, name);
+        if credential_call(name, args) {
+            push_capped(&mut ctx.called, &format!("{name} (credentials file)"));
+        }
         if !id.is_empty() {
             ctx.calls.push((id.clone(), name.clone()));
         }
@@ -279,6 +284,21 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
     }
 }
 
+/// Whether a call names a credentials file: every reading of its
+/// arguments, every path compared with every pattern (the live code
+/// dismisses most words first and stops reading a tool's calls at the
+/// first hit).
+fn credential_call(name: &str, args: &str) -> bool {
+    let named = |v: &Value| super::config_write::names_credentials_with(name, v, false);
+    let strict = super::parse_args(args);
+    let mut readings = super::other_readings(args, strict.as_ref());
+    if strict.is_none() && config_write::is_shell_tool(&name.to_ascii_lowercase()) {
+        readings.push(Value::from(args));
+    }
+    readings.extend(strict);
+    name != PRIOR_WRITE_TOOL && readings.iter().any(named)
+}
+
 /// D116: records which tools the conversation already called, whose
 /// results it holds (by `tool_call_id` -> earlier assistant call name) and
 /// which RAG/document fields it carries. Names only, never content.
@@ -291,6 +311,7 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
     let Some(Value::Array(messages)) = body.get("messages") else {
         return;
     };
+    let mut credentials = Vec::new();
     let mut ids: Vec<(&str, &str)> = Vec::new();
     for m in messages {
         let Some(m) = m.as_object() else { continue };
@@ -317,6 +338,10 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                     .and_then(Value::as_str)
                 {
                     push_unique(&mut t.called_tools, n);
+                    let args = m["function_call"].get("arguments");
+                    if credential_call(n, args.and_then(Value::as_str).unwrap_or("")) {
+                        push_unique(&mut credentials, &format!("{n} (credentials file)"));
+                    }
                 }
                 if let Some(Value::Array(calls)) = m.get("tool_calls") {
                     for tc in calls {
@@ -328,6 +353,10 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                             continue;
                         };
                         push_unique(&mut t.called_tools, n);
+                        let args = tc.pointer("/function/arguments");
+                        if credential_call(n, args.and_then(Value::as_str).unwrap_or("")) {
+                            push_unique(&mut credentials, &format!("{n} (credentials file)"));
+                        }
                         if let Some(id) = tc.get("id").and_then(Value::as_str) {
                             ids.push((id, n));
                         }
@@ -353,6 +382,7 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
             _ => {}
         }
     }
+    t.called_tools.extend(credentials);
 }
 
 fn push_decl(out: &mut Vec<DeclaredTool>, f: &Value) {
