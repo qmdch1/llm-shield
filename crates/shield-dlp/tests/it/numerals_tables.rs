@@ -249,3 +249,498 @@ fn request_dlp_reads_the_same_forms() {
         assert!(ms.is_empty(), "{s:?}: {ms:?}");
     }
 }
+
+/// Each case: the text, the names to be masked, and text that must survive
+/// (markup and neighbouring cells).
+fn assert_names(f: &DlpFactory, cases: &[(&str, &[&str], &[&str])]) {
+    let mut wrong = Vec::new();
+    for (text, names, kept) in cases {
+        let r = run_all(f, text);
+        let found = kinds(&r).iter().filter(|k| *k == "name").count();
+        if names.iter().any(|n| r.text.contains(n))
+            || kept.iter().any(|k| !r.text.contains(k))
+            || found != names.len()
+        {
+            wrong.push(format!("{text:?} -> {:?} ({found} names)", r.text));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// No name in any of the texts, and the text is unchanged.
+fn assert_untouched(f: &DlpFactory, texts: &[&str]) {
+    let mut wrong = Vec::new();
+    for text in texts {
+        let r = run_all(f, text);
+        if r.text != *text || kinds(&r).iter().any(|k| k == "name") {
+            wrong.push(format!("{text:?} -> {:?}", r.text));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn markdown_tables_without_outer_pipes_are_read() {
+    let f = all_pii();
+    assert_names(
+        &f,
+        &[
+            (
+                "이름 | 연락처\n--- | ---\n홍길동 | -\n김영희 | -\n\n끝",
+                &["홍길동", "김영희"],
+                &["이름 | 연락처\n--- | ---\n", "| -", "끝"],
+            ),
+            (
+                "번호|성명|부서\n:--|:-:|--:\n1|박철수|영업\n2|이민정|재무",
+                &["박철수", "이민정"],
+                &["|영업", "|재무"],
+            ),
+            // one of the outer pipes only, at the end of the text too
+            (
+                "| 부서 | 성명\n|---|---\n| 영업 | 홍길동",
+                &["홍길동"],
+                &["| 영업 | "],
+            ),
+            (
+                "부서 | 성명 |\n---|---|\n영업 | 최지우 |\n",
+                &["최지우"],
+                &["영업 | "],
+            ),
+            // an escaped pipe does not split a cell
+            (
+                "값 \\| 비고 | 성명\n---|---\na \\| b | 정다은\n",
+                &["정다은"],
+                &["a \\| b | "],
+            ),
+            // quoted tables
+            (
+                "> | 성명 |\n> |---|\n> | 홍길동 |\n",
+                &["홍길동"],
+                &["> |---|"],
+            ),
+            (
+                "> 성명 | 부서\n> ---|---\n> 김영희 | 재무\n",
+                &["김영희"],
+                &["> ---|---", "재무"],
+            ),
+            // a row without a pipe is still a row (GFM)
+            (
+                "성명 | 부서\n---|---\n홍길동 | 영업\n김영희\n박철수 과장\n",
+                &["홍길동", "김영희", "박철수"],
+                &["과장"],
+            ),
+        ],
+    );
+    // a long table: the header is long released when the last row comes
+    let mut long = String::from("성명 | 메모\n---|---\n");
+    for i in 0..40 {
+        long.push_str(&format!("홍길동 | 메모 {i} 번째 줄입니다\n"));
+    }
+    long.push_str("김민수 | 끝");
+    let r = run_all(&f, &long);
+    assert!(!r.text.contains("홍길동") && !r.text.contains("김민수"));
+}
+
+#[test]
+fn pipes_outside_tables_and_ended_tables_are_left_alone() {
+    let f = all_pii();
+    assert_untouched(
+        &f,
+        &[
+            "cat 명단.txt | grep 홍길동 | sort | uniq -c\n",
+            "이름 | 홍길동\n",
+            "성명 | 부서\n홍길동 | 영업\n",
+            "if a || b {\n    run(홍길동)\n}\n",
+            "선택지는 A | B 입니다.\n홍길동\n",
+            "awk -F'|' '{print $1}' 명단.txt | grep 홍길동\n",
+            "```rust\nlet mask = READ | WRITE;\nlet 성명 = a | b;\n```\n",
+            // a rule or heading underline, not a delimiter row
+            "성명 | 부서\n---\n홍길동 | 영업\n",
+            // cell counts differ
+            "성명 | 부서\n---|\n홍길동 | 영업\n",
+            // blank line, heading, list and another quote level end the table
+            "성명 | 부서\n---|---\n\n홍길동 | 영업\n",
+            "성명 | 부서\n---|---\n# 홍길동\n홍길동 | 영업\n",
+            "성명 | 부서\n---|---\n- 홍길동\n",
+            "성명 | 부서\n---|---\n1. 홍길동\n",
+            "> 성명 | 부서\n> ---|---\n홍길동 | 영업\n",
+            // prose right behind a table is no name
+            "| 성명 |\n|---|\n박수 부탁드립니다\n",
+            "| 성명 |\n|---|\n이상입니다.\n",
+            // a table that follows such prose has its own header
+            "| 성명 |\n|---|\n다음은 지역 현황입니다.\n| 지역 | 인원 |\n|---|---|\n| 마포 | 3 |\n",
+        ],
+    );
+}
+
+#[test]
+fn names_in_cells_with_markup_are_masked() {
+    let f = all_pii();
+    let md = "| 성명 | 비고 |\n|---|---|\n";
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("**홍길동**", &["홍길동"], &["**"]),
+        ("__홍길동__", &["홍길동"], &["__"]),
+        ("_홍길동_", &["홍길동"], &["_"]),
+        ("~~홍길동~~", &["홍길동"], &["~~"]),
+        (
+            "[홍길동](https://intra.example.com/people/1234567890)",
+            &["홍길동"],
+            &["](https://intra.example.com/people/1234567890)"],
+        ),
+        (
+            "**[홍길동](#a)** 과장",
+            &["홍길동"],
+            &["**[", "](#a)** 과장"],
+        ),
+        ("<b>홍길동</b>", &["홍길동"], &["<b>", "</b>"]),
+        (
+            "<span style=\"color: #333333; font-weight: bold\">홍길동</span>",
+            &["홍길동"],
+            &[
+                "<span style=\"color: #333333; font-weight: bold\">",
+                "</span>",
+            ],
+        ),
+        ("홍길동<br>과장", &["홍길동"], &["<br>과장"]),
+        ("홍길동<br/>김영희", &["홍길동", "김영희"], &["<br/>"]),
+        ("영업1팀<br />홍길동", &["홍길동"], &["영업1팀<br />"]),
+        ("<b>홍길동</b>님", &["홍길동"], &["<b>", "</b>님"]),
+    ];
+    let mut texts = Vec::new();
+    for (cell, _, _) in cases {
+        texts.push(format!("{md}| {cell} | - |\n"));
+    }
+    let full: Vec<(&str, &[&str], &[&str])> = texts
+        .iter()
+        .zip(cases)
+        .map(|(t, (_, n, k))| (t.as_str(), *n, *k))
+        .collect();
+    assert_names(&f, &full);
+    let html = "<table><tr><th><b>성명</b></th><th>비고</th></tr>";
+    // in HTML a link is an element; a long Markdown link there is literal text
+    let anchor: (&str, &[&str], &[&str]) = (
+        "<a href=\"https://intra.example.com/people/1234567890\">홍길동</a>",
+        &["홍길동"],
+        &[
+            "<a href=\"https://intra.example.com/people/1234567890\">",
+            "</a>",
+        ],
+    );
+    let html_cases: Vec<(&str, &[&str], &[&str])> = cases
+        .iter()
+        .copied()
+        .filter(|(cell, _, _)| !cell.contains("](https"))
+        .chain([anchor])
+        .collect();
+    let texts: Vec<String> = html_cases
+        .iter()
+        .map(|(cell, _, _)| format!("{html}<tr><td>{cell}</td><td>-</td></tr></table>"))
+        .collect();
+    let full: Vec<(&str, &[&str], &[&str])> = texts
+        .iter()
+        .zip(&html_cases)
+        .map(|(t, (_, n, k))| (t.as_str(), *n, *k))
+        .collect();
+    assert_names(&f, &full);
+    assert_names(
+        &f,
+        &[(
+            "<table><tr><th>이름</th></tr><tr><td>\n  <p><strong>홍길동</strong></p>\n  <span>과장</span>\n</td></tr></table>",
+            &["홍길동"],
+            &["<p><strong>", "<span>과장</span>"],
+        )],
+    );
+}
+
+#[test]
+fn a_name_in_a_code_span_of_a_cell_follows_the_code_policy() {
+    let text = "| 성명 |\n|---|\n| `홍길동` |\n";
+    // found; by default what lies in code is reported, not rewritten
+    let r = run_all(&all_pii(), text);
+    assert_eq!(kinds(&r), ["name"]);
+    assert_eq!(r.text, text);
+    let r = run_all(
+        &factory("redact_in_code: redact\npii: { name: redact }"),
+        text,
+    );
+    assert!(r.text.contains("| `홍*동` |"), "{:?}", r.text);
+}
+
+#[test]
+fn length_limits_count_the_line_not_its_padding() {
+    let f = all_pii();
+    // cells padded to align the columns
+    let pad = " ".repeat(60);
+    assert_names(
+        &f,
+        &[(
+            &format!("| 성명{pad}| 비고 |\n|---|---|\n| 홍길동{pad}| - |\n"),
+            &["홍길동"],
+            &["| - |"],
+        )],
+    );
+    // a Korean name is read in a line of at most 32 chars, as before
+    assert_untouched(
+        &f,
+        &["| 성명 |\n|---|\n| 홍길동 (영업본부 해외영업 일팀 서울 지점 상담 창구 책임) |\n"],
+    );
+}
+
+#[test]
+fn markup_in_cells_that_hold_no_name_is_left_alone() {
+    let f = all_pii();
+    assert_untouched(
+        &f,
+        &[
+            "| 성명 |\n|---|\n| **미정** |\n| `-` |\n| [홍보팀](#t) |\n| <b>공석</b> |\n| 영업팀<br>재무팀 |\n",
+            // a replacement never runs across markup
+            "| 성명 |\n|---|\n| <b>신</b>제품 |\n",
+            // a link target is no cell text
+            "| 성명 |\n|---|\n| [-](https://example.com/홍길동) |\n",
+            "<table><tr><th>성명</th></tr><tr><td><a href=\"/u/홍길동\">-</a></td></tr></table>",
+        ],
+    );
+}
+
+#[test]
+fn latin_full_names_under_person_name_headers_are_masked() {
+    let f = all_pii();
+    assert_names(
+        &f,
+        &[
+            (
+                "| Full Name | City |\n|---|---|\n| Maria del Carmen Fernández-Rodríguez | Seoul |\n",
+                &["Maria del Carmen Fernández-Rodríguez"],
+                &["| M**** d** C***** F********-R******** | Seoul |"],
+            ),
+            (
+                "Customer Name | Plan\n--- | ---\nJohn F. Kennedy | basic\nDr. Jane O'Brien | pro\nSmith, Anna Marie | pro\nHong Gil-dong | basic\n",
+                &["John F. Kennedy", "Jane O'Brien", "Smith, Anna Marie", "Hong Gil-dong"],
+                &["J*** F. K******", "Dr. J*** O'****", "S****, A*** M****", "H*** G**-d*** | basic"],
+            ),
+            (
+                "| 성명 |\n|---|\n| **Alexander Christopher Montgomery** |\n",
+                &["Alexander Christopher Montgomery"],
+                &["| **A******** C********** M*********** |"],
+            ),
+            (
+                "<table><tr><th>Contact name</th></tr><tr><td>Sophie van der Berg</td></tr></table>",
+                &["Sophie van der Berg"],
+                &["<td>S***** v** d** B***</td>"],
+            ),
+            (
+                "| account_holder |\n|---|\n| Min Su Park |\n",
+                &["Min Su Park"],
+                &["| account_holder |\n|---|\n| M** S* P*** |"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn latin_cells_that_are_no_names_are_left_alone() {
+    let f = all_pii();
+    let cells = [
+        "Customer Service Team",
+        "Sales Department",
+        "Acme Corporation",
+        "Hyundai Motor Company",
+        "Samsung Electronics Co., Ltd.",
+        "Seoul National University",
+        "New York",
+        "Not Assigned",
+        "On Hold",
+        "Pending",
+        "Cher",
+        "iPhone 15 Pro",
+        "report_final.pdf",
+        "john.smith@example.com",
+        "NOT AVAILABLE",
+        "Ready for review by the whole group",
+        "Same As Above",
+        "Not Provided",
+        "Adelaide Bartholomew Christabel Desdemona Evangeline Frederica Guinevere",
+        // over the length limit for a Latin name
+        "Bartholomew-Maximilian Christabella-Evangeline Montgomery Fitzwilliam",
+    ];
+    let mut texts: Vec<String> = cells
+        .iter()
+        .map(|c| format!("| Full Name | 담당자 |\n|---|---|\n| {c} | - |\n"))
+        .collect();
+    // headers that also head things other than persons read no Latin names
+    for header in [
+        "Name",
+        "이름",
+        "담당자",
+        "Sender",
+        "Product",
+        "File name",
+        "Username",
+    ] {
+        texts.push(format!(
+            "| {header} |\n|---|\n| Galaxy Ultra |\n| Visual Studio |\n"
+        ));
+    }
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert_untouched(&f, &texts);
+}
+
+#[test]
+fn business_header_labels_for_person_names_are_read() {
+    let f = all_pii();
+    let headers = [
+        "고객명",
+        "담당자",
+        "담당자명",
+        "신청인",
+        "신청자",
+        "대표자",
+        "대표자명",
+        "예금주",
+        "예금주명",
+        "수취인",
+        "수취인명",
+        "수령인",
+        "받는 분",
+        "받는 사람",
+        "보내는 분",
+        "보내는 사람",
+        "계약자",
+        "계약자명",
+        "피보험자",
+        "가입자",
+        "회원명",
+        "직원명",
+        "사원명",
+        "환자명",
+        "보호자",
+        "학생명",
+        "성 명",
+        "성명(한글)",
+        "**담당자** (정)",
+        "Customer Name",
+        "customer_name",
+        "Full name",
+        "Contact Name",
+        "Account Holder",
+        "Beneficiary",
+        "Recipient",
+        "Sender",
+        "Applicant",
+        "Representative",
+        "Employee",
+        "Patient",
+        "Patient Name",
+        "Employee name",
+    ];
+    let mut wrong = Vec::new();
+    for h in headers {
+        for text in [
+            format!("| 번호 | {h} |\n|---|---|\n| 1 | 홍길동 |\n"),
+            format!("<table><tr><th>{h}</th></tr><tr><td>홍길동</td></tr></table>"),
+        ] {
+            let r = run_all(&f, &text);
+            if r.text.contains("홍길동") {
+                wrong.push(text);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn columns_without_person_names_are_left_alone() {
+    let f = all_pii();
+    // headers that usually head something else
+    let mut texts: Vec<String> = [
+        "사용자명",
+        "Username",
+        "상호",
+        "업체명",
+        "회사명",
+        "제품명",
+        "품명",
+        "파일명",
+        "부서",
+        "담당부서",
+        "지역",
+        "상태",
+        "Name",
+        "Company",
+        "상품명",
+        "품목",
+        "Product name",
+        "File name",
+        "User name",
+        "Company name",
+    ]
+    .iter()
+    .map(|h| format!("| {h} |\n|---|\n| 홍길동 |\n"))
+    .collect();
+    // departments, companies, places, states, roles and numbers in a
+    // column that does take names
+    let cells = [
+        "영업팀",
+        "인사팀",
+        "총무부",
+        "지원부",
+        "심사부",
+        "관리실",
+        "법무실",
+        "고객센터",
+        "한빛상사",
+        "신한은행",
+        "삼성전자",
+        "현대건설",
+        "서울",
+        "성남",
+        "안양",
+        "강릉",
+        "원주",
+        "천안",
+        "마포",
+        "송파",
+        "노원",
+        "완료",
+        "진행중",
+        "대기",
+        "승인",
+        "반려",
+        "연기",
+        "미정",
+        "공석",
+        "해당없음",
+        "본인",
+        "법인",
+        "주주",
+        "유족",
+        "장남",
+        "차녀",
+        "원고",
+        "임차인",
+        "임대인",
+        "신청인",
+        "소계",
+        "합계",
+        "1,200",
+        "010",
+        "-",
+        "N/A",
+        "성남시",
+        "마포구",
+        "노트북",
+        "아메리카노",
+        "report.pdf",
+        "main.rs",
+        "v1.2.3",
+        "2026-12-16",
+        "₩12,000",
+        "50%",
+    ];
+    for h in ["담당자", "대표자", "신청인", "수취인", "계약자", "고객명"] {
+        let rows: String = cells.iter().map(|c| format!("| {c} |\n")).collect();
+        texts.push(format!("| {h} |\n|---|\n{rows}"));
+    }
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert_untouched(&f, &texts);
+}
