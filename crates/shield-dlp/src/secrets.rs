@@ -18,6 +18,7 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
+use crate::decoded::Spread;
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::examples;
 use crate::util::{
@@ -873,6 +874,10 @@ fn pem_footer() -> &'static Regex {
 }
 
 const PEM_CAP: usize = 16 * 1024;
+/// Longest private key block in an encoded run that is held until its
+/// footer, in chars of the run (three chars per char of the key, as in
+/// percent-escapes; line breaks and separators count).
+const ENCODED_PEM_CAP: usize = 3 * PEM_CAP;
 
 /// `비번` is short for 비밀번호 (password) and also means "off duty": after
 /// it only a value with letters and digits that is not a date, a time or a
@@ -1082,13 +1087,15 @@ impl SecretScanner {
             return open_from;
         }
         let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
+        let mut spread = Spread::new(hits.iter().map(|h| (h.start, h.end)));
+        let plain = hits.len();
         for d in &found.list {
-            if d.on_run() && taken.overlaps(d.start, d.end) {
+            if d.on_run() && !d.spread && taken.overlaps(d.start, d.end) {
                 continue;
             }
             let mut inner = SecretScanner {
                 depth: self.depth + 1,
-                reading: match (d.encoded(), d.whole) {
+                reading: match (d.encoded(), d.any_whole()) {
                     (true, true) => Reading::Text,
                     (true, false) => Reading::Part,
                     (false, _) => Reading::Derived,
@@ -1102,34 +1109,63 @@ impl SecretScanner {
             };
             // a run the stream is still writing: a private key in it is
             // held until its footer
-            let writing = !final_ && d.encoded() && d.end == buf.len();
+            let writing = !final_ && d.encoded() && d.open;
             let mut inner_hits = inner.scan_impl(&text, at, !writing, true).hits;
             if let Some(p) = inner.pem_open.filter(|_| writing) {
                 let s = d.source(p - at, p - at + 1).0.max(from);
-                open_from = Some(open_from.map_or(s, |o| o.min(s)));
+                if buf.len() - s < ENCODED_PEM_CAP {
+                    open_from = Some(open_from.map_or(s, |o| o.min(s)));
+                } else {
+                    // as for a plain key without a footer
+                    inner_hits = inner.scan_impl(&text, at, true, true).hits;
+                }
             }
+            // the rules that judge a value by its keyword read whole text
+            inner_hits.retain(|h| {
+                inner.reading != Reading::Text
+                    || definite_rule(&h.finding.rule_id)
+                    || d.whole_at(h.start - at, h.end - at)
+            });
             inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
             if d.on_run() {
                 if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
-                    taken.add(d.start, d.end);
-                    hits.push(self.decoded_hit(best, d.form, d.start, d.end));
+                    let (mut s, mut e) = (d.start, d.end);
+                    if d.spread {
+                        match spread.claim(s, e, true) {
+                            Some(part) => (s, e) = part,
+                            None => continue,
+                        }
+                    }
+                    taken.add(s, e);
+                    let reach = d.reach(e, e, buf.len());
+                    hits.push(self.decoded_hit(best, d.form, s, e).with_reach(reach));
                 }
                 continue;
             }
             for ih in &inner_hits {
-                let (s, e) = d.source(ih.start - at, ih.end - at);
+                let (mut s, mut e) = d.source(ih.start - at, ih.end - at);
                 if d.form == crate::decoded::Form::Percent
                     && plain_url_credential(&ih.finding.rule_id, buf, s)
                 {
                     continue;
                 }
-                if s < from || !taken.claim(s, e) {
+                if s < from {
+                    continue;
+                }
+                if d.spread {
+                    match spread.claim(s, e, false) {
+                        Some(part) => (s, e) = part,
+                        None => continue,
+                    }
+                    taken.add(s, e);
+                } else if !taken.claim(s, e) {
                     continue;
                 }
                 let reach = d.reach(e, ih.reach.saturating_sub(at), buf.len());
                 hits.push(self.decoded_hit(ih, d.form, s, e).with_reach(reach));
             }
         }
+        spread.drop_covered(hits, plain, |h| (h.start, h.end));
         open_from
     }
 

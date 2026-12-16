@@ -34,6 +34,7 @@ use regex::Regex;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
+use crate::decoded::Spread;
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
 use crate::util::{char_at, char_before, look_back, mask_digits, trailing_run_start, Taken};
 use crate::validators as v;
@@ -1087,8 +1088,7 @@ fn find_all_at(
     let may_hold = |b: u8| b.is_ascii_digit() || b == b'@' || b >= 0x80;
     if depth > 0 && !buf.as_bytes()[from..].iter().any(|&b| may_hold(b)) {
         let mut out = Vec::new();
-        find_decoded(kinds, buf, from, final_, depth, &mut out);
-        let n = out.len();
+        let n = find_decoded(kinds, buf, from, final_, depth, &mut out);
         return (out, 0..n);
     }
     let mut out = find_strict(kinds, buf, from);
@@ -1104,9 +1104,8 @@ fn find_all_at(
         let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
         out.extend(reversed.into_iter().filter(|c| taken.claim(c.start, c.end)));
     }
-    let plain = out.len();
-    find_decoded(kinds, buf, from, final_, depth, &mut out);
-    let decoded = plain..out.len();
+    let n = find_decoded(kinds, buf, from, final_, depth, &mut out);
+    let decoded = out.len() - n..out.len();
     crate::numerals::find(kinds, buf, from, &mut out);
     (out, decoded)
 }
@@ -1151,9 +1150,9 @@ fn find_decoded(
     final_: bool,
     depth: u8,
     out: &mut Vec<Cand>,
-) {
+) -> usize {
     if depth >= crate::decoded::MAX_DEPTH {
-        return;
+        return 0;
     }
     let found = crate::decoded::find(
         buf,
@@ -1168,9 +1167,11 @@ fn find_decoded(
         &crate::decoded::Marks::default(),
     );
     if found.list.is_empty() {
-        return;
+        return 0;
     }
+    let first = out.len();
     let plain = Taken::new(out.iter().map(|o| (o.start, o.end)));
+    let mut spread = Spread::new(out.iter().map(|o| (o.start, o.end)));
     for d in found.list {
         let (text, at) = d.with_context(buf);
         let (mut inner, nested) = find_all_at(kinds, &text, at, true, depth + 1);
@@ -1195,12 +1196,20 @@ fn find_decoded(
                     || nested.contains(&i)
                     || grouped(&text[c.start..c.end])
             };
-            if !(c.high_confidence() || d.whole && labelled() && laid_out()) {
+            let whole = || d.whole_at(c.start - at, c.end - at);
+            if !(c.high_confidence() || whole() && labelled() && laid_out()) {
                 continue;
             }
-            let (s, e) = d.source(c.start - at, c.end - at);
-            if s < from || plain.overlaps(s, e) {
+            let (mut s, e) = d.source(c.start - at, c.end - at);
+            if s < from || !d.spread && plain.overlaps(s, e) {
                 continue;
+            }
+            if d.spread {
+                // (several values of one run: the strongest is chosen later)
+                match spread.replace(s, e) {
+                    Some(after) => s = after,
+                    None => continue,
+                }
             }
             out.push(Cand {
                 start: s,
@@ -1210,6 +1219,9 @@ fn find_decoded(
             });
         }
     }
+    let added = out.len() - first;
+    spread.drop_covered(out, first, |c| (c.start, c.end));
+    added
 }
 
 pub(crate) fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
@@ -1644,6 +1656,15 @@ fn strongest_per_run(mut hits: Vec<Hit>) -> Vec<Hit> {
     };
     hits.sort_by_key(|h| (h.start, h.end, std::cmp::Reverse((strength(h), h.prio))));
     hits.dedup_by(|b, a| a.start == b.start && a.end == b.end);
+    // two runs may share a line or a pair of digits: the second keeps its
+    // own part, when that is long enough to hold a value
+    let mut end = 0;
+    for h in &mut hits {
+        if h.start < end && h.end >= end + crate::decoded::MIN_B64 {
+            h.start = end;
+        }
+        end = end.max(h.end);
+    }
     hits
 }
 
