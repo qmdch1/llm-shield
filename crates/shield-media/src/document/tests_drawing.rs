@@ -4,7 +4,7 @@
 //! documents next to it that must stay quiet.
 
 use super::tests::docs::*;
-use super::tests::{fwd, run, signal};
+use super::tests::{fwd, run, run_cfg, signal};
 use super::tests_residual::{
     pptx, pptx_theme, pptx_with_rels, text_shape, A_NS, LAYOUT_REL, P_NS, R_NS, WHITE,
 };
@@ -868,6 +868,21 @@ pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
         styled_shape("", &fill_ref("3", "accent1"), WHITE, "gradient"),
         table(r#"firstRow="1" lastCol="1" bandRow="1""#, STYLE_ID, &rows),
     );
+    // Groups, patterns, names and transforms, inherited colours, effects
+    // and a style in the table.
+    let pattern = patterned("pct20", "FFFFFF", "F2F2F2");
+    let named = r#"<a:solidFill><a:prstClr val="ltGray"><a:inv/><a:gamma/><a:redMod val="90000"/><a:gray/></a:prstClr></a:solidFill>"#;
+    let halo = format!(r#"{WHITE}<a:effectLst><a:glow rad="50800">{white}</a:glow></a:effectLst>"#);
+    let own = format!(
+        "<a:tableStyle><a:tblBg><a:fill>{WHITE}</a:fill></a:tblBg><a:wholeTbl><a:tcTxStyle>{white}</a:tcTxStyle><a:tcStyle><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tableStyle></a:tblPr>"
+    );
+    let shapes = format!(
+        "{shapes}<p:grpSp><p:grpSpPr>{pattern}</p:grpSpPr>{}{}</p:grpSp>{}{}",
+        text_shape("<a:grpFill/>", named, "grouped"),
+        text_shape("", &halo, "glow"),
+        plain_shape(Some(r#"type="title""#), "", "", &level(1, WHITE), ""),
+        table("", "", &[vec![cell("", "own", "")]]).replace("</a:tblPr>", &own),
+    );
     let mut parts = theme(BG1);
     parts.extend(table_styles(""));
     let pres_rels = rels(&[
@@ -885,9 +900,16 @@ pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
         vml_box(r#"filled="t""#, r#"<v:fill opacity=".5"/>"#, &text, ""),
         word_para(r#"<w:pStyle w:val="Child"/>"#, ""),
         w14_run("", &effects),
+        word_para(r#"<w:shd w:val="pct12" w:color="auto" w:fill="F2F2F2"/>"#, ""),
+        word_para(r#"<w:shd w:val="diagStripe" w:color="white"/>"#, ""),
+        word_table("Text", LOOK, &[("", "")]),
+        format!(
+            r#"<w:p><w:r><w:drawing><wpg:wgp xmlns:wpg="urn:g" {WPS}><wpg:grpSpPr>{pattern}</wpg:grpSpPr><wps:wsp><wps:spPr><a:grpFill/></wps:spPr><wps:txbx><w:txbxContent>{text}</w:txbxContent></wps:txbx></wps:wsp></wpg:wgp></w:drawing></w:r></w:p>"#
+        ),
     ]
     .concat();
-    let styles = format!("{}{SHADED_STYLES}", word_table_styles());
+    let coloured = r#"<w:style w:type="table" w:styleId="Text"><w:rPr><w:color w:val="FFFFFF"/></w:rPr></w:style>"#;
+    let styles = format!("{}{SHADED_STYLES}{coloured}", word_table_styles());
     let map = r#"<w:clrSchemeMapping w:bg1="light1" w:t1="dark1"/>"#;
     [deck, word_bytes(&body, &styles, map)]
 }
@@ -2605,4 +2627,97 @@ fn pptx_table_styles_in_the_table_are_read() {
     quiet(&at(&style(dark, WHITE), "", ""));
     // With the id of another one it is not certain which is meant.
     quiet(&at(&style(white, WHITE), STYLE_ID, ""));
+}
+
+/// A large slide whose every colour goes the longest way.
+#[test]
+fn pptx_costly_inheritance_is_bounded() {
+    // The most transforms a single colour may have, no two values alike.
+    let long = |v: u64| {
+        let ops: String = (0..32)
+            .map(|i| {
+                format!(
+                    r#"<a:satMod val="{}"/><a:gamma/>"#,
+                    99_000 + (v >> i) % 1_000
+                )
+            })
+            .collect();
+        scheme("accent1", &ops)
+    };
+    let t = std::time::Instant::now();
+    let own: String = noise(5_000)
+        .map(|v| text_shape("", &long(v), &format!("{v:x}")))
+        .collect();
+    deck(&tree(&own), &theme(BG1));
+    // Nine levels in each of the parts text inherits from, many
+    // placeholders to choose from, and only the last part has a colour.
+    let levels = |rpr: &str| (1..=9).map(|n| level(n, rpr)).collect::<String>();
+    let places = |name: &str| -> String {
+        (0..1_000)
+            .map(|i| {
+                let ph = format!(r#"type="body" idx="{i}" n="{name}""#);
+                plain_shape(Some(&ph), "", "", &levels(""), "")
+            })
+            .collect()
+    };
+    let deep = Inherits {
+        layout: places("l"),
+        master: places("m"),
+        styles: format!("<p:bodyStyle>{}</p:bodyStyle>", levels("")),
+        default: levels(&long(7)),
+    };
+    let shapes: String = noise(10_000)
+        .map(|v| {
+            let ph = format!(r#"type="body" idx="{}""#, v % 1_000);
+            let shape = plain_shape(Some(&ph), "", "", &levels(""), r#"<a:pPr lvl="8"/>"#);
+            shape.replace(">words<", &format!(">{v:x}<"))
+        })
+        .collect();
+    deep.deck(&shapes);
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
+}
+
+/// Groups nested as deep as a part may be, and many shapes in the
+/// innermost.
+#[test]
+fn pptx_nested_groups_are_bounded() {
+    let shapes: String = noise(10_000)
+        .map(|v| text_shape("<a:grpFill/>", WHITE, &format!("{v:x}")))
+        .collect();
+    let open = "<p:grpSp><p:grpSpPr><a:grpFill/></p:grpSpPr>";
+    let groups = |n: usize, fill: &str| {
+        format!(
+            "<p:grpSp><p:grpSpPr>{fill}</p:grpSpPr>{}{shapes}{}</p:grpSp>",
+            open.repeat(n),
+            "</p:grpSp>".repeat(n)
+        )
+    };
+    let t = std::time::Instant::now();
+    let parts = theme(BG1);
+    quiet(&deck(&tree(&groups(200, &srgb("203864"))), &parts));
+    hidden(&deck(&tree(&groups(200, WHITE)), &parts), LIKE_FILL);
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
+    // Deeper than that the part is refused, as before.
+    let deep = pptx(&tree(&groups(300, WHITE)), &[LAYOUT_REL], &parts);
+    let cfg = crate::document::DocumentConfig::default();
+    assert!(run_cfg(deep, None, None, &cfg).is_err());
+}
+
+/// Tables within tables, all with a style that colours their text.
+#[test]
+fn docx_nested_tables_are_bounded() {
+    let styles = r#"<w:style w:type="table" w:styleId="T"><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="pct95" w:color="203864" w:fill="203864"/></w:tcPr></w:style>"#;
+    let open =
+        r#"<w:tbl><w:tblPr><w:tblStyle w:val="T"/><w:tblLook w:val="0420"/></w:tblPr><w:tr><w:tc>"#;
+    let words: String = noise(20_000)
+        .map(|v| format!("<w:p><w:r><w:t>{v:x}</w:t></w:r></w:p>"))
+        .collect();
+    let body = format!(
+        "{}{words}{}",
+        open.repeat(60),
+        "</w:tc></w:tr></w:tbl>".repeat(60)
+    );
+    let t = std::time::Instant::now();
+    quiet(&word(&body, styles, ""));
+    assert!(t.elapsed() < std::time::Duration::from_secs(60));
 }
