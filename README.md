@@ -159,20 +159,20 @@ End-to-end results from the bundled `shield-bench` harness: full inspection pipe
 
 | Scenario | Throughput | p50 | p99 |
 |---|---:|---:|---:|
-| Chat, short prompt (2 KB response) | 38,900 req/s | 0.40 ms | 0.69 ms |
-| Streaming (4-char deltas, 2 KB = 512 deltas) | 3,590 req/s | 4.4 ms | 5.6 ms |
-| Attack (blocked with 403) | 84,300 req/s | 0.18 ms | 0.33 ms |
-| Conversation of 8 KB in 8 messages | 6,670 req/s | 2.1 ms | 5.4 ms |
-| Conversation of 32 KB in 16 messages | 2,200 req/s | 6.8 ms | 13.3 ms |
-| Conversation of 128 KB in 40 messages | 614 req/s | 24.9 ms | 41.5 ms |
-| Growing conversations (2 KB per turn, 20 turns), inspection cache off | 1,620 req/s | 9.3 ms | 29.4 ms |
-| Growing conversations, inspection cache on (64 MiB, the default) | 2,470 req/s | 6.3 ms | 13.6 ms |
+| Chat, short prompt (2 KB response) | 39,000 req/s | 0.40 ms | 0.64 ms |
+| Streaming (4-char deltas, 2 KB = 512 deltas) | 3,580 req/s | 4.4 ms | 5.2 ms |
+| Attack (blocked with 403) | 81,500 req/s | 0.19 ms | 0.36 ms |
+| Conversation of 8 KB in 8 messages | 6,510 req/s | 2.3 ms | 4.5 ms |
+| Conversation of 32 KB in 16 messages | 2,140 req/s | 7.3 ms | 11.8 ms |
+| Conversation of 128 KB in 40 messages | 577 req/s | 26.8 ms | 42.5 ms |
+| Growing conversations (2 KB per turn, 20 turns), inspection cache off | 1,610 req/s | 9.7 ms | 23.5 ms |
+| Growing conversations, inspection cache on (64 MiB, the default) | 2,340 req/s | 6.6 ms | 14.8 ms |
 
 Every row but the last was measured with the inspection result cache off (`--inspect-cache-mb 0`), so every byte of every request is inspected: the harness re-sends identical prompts, which the cache would answer from memory. No scenario produced an error response (other than the intended 403s).
 
-Compared with the previous release on the same machine in the same session: long conversations are inspected 1.56x (8 KB), 1.77x (32 KB) and 1.83x (128 KB) faster with identical detection results; the cache adds 1.48x on growing conversations; short chat requests are about 5% slower (0.02 ms each) because every request now gets an access record; streaming is unchanged within noise.
+Compared with the previous release on the same machine in the same session (measured before the security audit and its second pass described next, which took 3 to 4% off the long conversations): long conversations are inspected 1.56x (8 KB), 1.77x (32 KB) and 1.83x (128 KB) faster with identical detection results; the cache adds 1.48x on growing conversations; short chat requests are about 5% slower (0.02 ms each) because every request now gets an access record; streaming is unchanged within noise.
 
-The security audit that followed added inspection work (more normaliser readings, a second view for system-prompt leaks, more DLP forms, a metered JSON parser, tool-call checks for more shapes). Measured against the build before the audit, seven runs each with the two builds alternating, every scenario is within 4% of it, which is less than the spread between runs; the one cost the audit had introduced (up to 12% on requests with a system prompt) was removed without changing a result. Input made of nested encodings is inspected about 40% more slowly than before: decoded text now gets the same readings as written text, and nesting beyond `max_depth` is refused instead of passed unscanned. Not in the table: the tool guard rebuilds a coding-agent conversation's tool history on every request, with or without the inspection cache. That takes about 0.35 ms with 50 earlier tool calls, 1.5 ms with 200 and 7.5 ms with 1000, seven to eight times less than before, with results checked identical against the previous implementation on generated agent conversations.
+The security audit that followed, and the second pass over the residual risks it had documented, added inspection work (more normaliser readings, a second view for system-prompt leaks, more DLP forms including encoded secrets in responses, the Korean rules read in romanised and initial-consonant form, a metered JSON parser, tool-call checks for more shapes). Measured against the build before the audit, seven runs each with the two builds alternating: long conversations sent whole are 3 to 4% slower (medians: 8 KB 3.2%, 32 KB 4.1%, 128 KB 3.5%) and the other scenarios 0 to 3% slower, all of it less than the spread between runs (7 to 28% in that session). A single-thread profile of the inspection alone (`cargo run --release -p shield-detect --example inspect_profile`), which is far less noisy, puts the second pass at about 5% of inspection time on long text. About half of that is the romanised and initial-consonant reading of the Korean rules, which `inbound.detectors.rules.disabled_rules: ["ko.transcribed"]` switches off. The one larger cost the audit had introduced (up to 12% on requests with a system prompt) was removed without changing a result. Input made of nested encodings is inspected about 40% more slowly than before: decoded text now gets the same readings as written text, and nesting beyond `max_depth` is refused instead of passed unscanned. Not in the table: the tool guard rebuilds a coding-agent conversation's tool history on every request, with or without the inspection cache. That takes about 0.35 ms with 50 earlier tool calls, 1.5 ms with 200 and 7.5 ms with 1000, seven to eight times less than before, with results checked identical against the previous implementation on generated agent conversations.
 
 Streaming latency is the total for 512 deltas sent back to back by a zero-latency mock; against a real model generating tokens it adds only the per-delta inspection cost. These are numbers from a development laptop, not a server sizing: measure on the target hardware. Sizing notes (CPU, memory, disk per access record): [docs/ko/deployment-ha.md](docs/ko/deployment-ha.md).
 
