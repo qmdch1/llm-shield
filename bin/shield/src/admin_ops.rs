@@ -15,12 +15,13 @@
 //!   would show in `ps` and shell history) and never printed.
 //! - `SHIELD_ADMIN_TOKEN` and the last-resort `./shield.yaml` (no
 //!   `--config`, no `SHIELD_CONFIG`, no `/etc/shield/shield.yaml`): the
-//!   token is only sent to that file's `listen.admin` when (Unix) the file
-//!   is a regular file owned by this user or root that group and others
-//!   cannot write, in a directory owned by this user or root that others
-//!   cannot write (a sticky `/tmp` counts as writable). Otherwise the
-//!   command refuses before connecting: whoever can change that file could
-//!   point `listen.admin` at their own server. An explicit `--config` /
+//!   token is only sent to that file's `listen.admin` when the file is a
+//!   regular file owned by this user or root that group and others cannot
+//!   write, in a directory owned by this user or root that others cannot
+//!   write (a sticky `/tmp` counts as writable). Otherwise, and always on
+//!   a system that has no such owner and mode to check, the command
+//!   refuses before connecting: whoever can change that file could point
+//!   `listen.admin` at their own server. An explicit `--config` /
 //!   `SHIELD_CONFIG`, `/etc/shield/shield.yaml`, `--url`, and a token from
 //!   `secrets/admin-token` (it sits next to that config) are not affected.
 //! - `--url` and that last-resort `./shield.yaml`: when the file fails the
@@ -1916,13 +1917,14 @@ fn cwd_config_refusal(path: &Path, why: &str) -> anyhow::Error {
 
 /// Reads a config that was picked up from the current directory without
 /// being named (`./shield.yaml`) and says why a secret from the
-/// environment must not be sent on its strength: `Some(why)` when (Unix)
-/// the file is owned by someone other than this user or root, or group or
+/// environment must not be sent on its strength: `Some(why)` when the
+/// file is owned by someone other than this user or root, or group or
 /// others can write it, or its directory is owned by someone other than
 /// this user or root, or others can write it (sticky or not). The checks
 /// use the opened file (`fstat`), and the text is read from that same
 /// file, so a swap after the check is not read. A path that is not a
-/// regular file is an error. Not checked on other systems (`None`).
+/// regular file is an error. A system without these checks gives
+/// `Some(why)` for every such file: what cannot be checked is not trusted.
 pub(crate) fn read_cwd_config(path: &Path) -> std::io::Result<(String, Option<String>)> {
     use std::io::Read;
     let mut opts = std::fs::OpenOptions::new();
@@ -1980,9 +1982,18 @@ fn untrusted_cwd_config(path: &Path, f: &std::fs::File) -> std::io::Result<Optio
     })
 }
 
+/// No owner or mode to check here: the file is never trusted (the caller
+/// names it with `--config`, or gives `--url`).
 #[cfg(not(unix))]
 fn untrusted_cwd_config(_: &Path, _: &std::fs::File) -> std::io::Result<Option<String>> {
-    Ok(None)
+    Ok(Some(unchecked_cwd_config()))
+}
+
+/// Why an implicit `./shield.yaml` is not trusted on a system where its
+/// owner and mode cannot be checked.
+#[cfg(any(not(unix), test))]
+fn unchecked_cwd_config() -> String {
+    "this system has no check of who owns the file and who can write it".into()
 }
 
 /// Why a config file owned by `uid` with `mode` cannot be trusted by the
@@ -2683,6 +2694,20 @@ mod tests {
             "{a:?}"
         );
         assert!(a.starts_with('\''), "{a}");
+    }
+
+    /// Where owner and mode cannot be checked, an implicit `./shield.yaml`
+    /// is refused with a reason that fits the refusal's sentence.
+    #[test]
+    fn cwd_config_is_not_trusted_without_an_ownership_check() {
+        let why = unchecked_cwd_config();
+        let msg = cwd_config_refusal(Path::new("shield.yaml"), &why).to_string();
+        assert!(
+            msg.contains("and this system has no check of who owns the file"),
+            "{msg}"
+        );
+        assert!(msg.contains("--config ./shield.yaml"), "{msg}");
+        assert!(msg.contains("--url"), "{msg}");
     }
 
     /// The trust rule for an implicit `./shield.yaml` (owner checks with
