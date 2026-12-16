@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
-use super::drawing::word::{MappingScan, WordColors, WordTableStyles, WordTables};
+use super::drawing::word::{
+    contradicts, Both, Hidden, MappingScan, WordColors, WordTableStyles, WordTables, DRAWN, STORED,
+};
 use super::drawing::{style_index, Fill, FillReader, FillSpec, Ink, Rgb, Scheme, Theme, ThemeScan};
 use super::sniff::OoxmlKind;
 use super::xml::{self, Handler, Ns, Start};
@@ -396,16 +398,16 @@ struct RunProps {
     vanish: Option<bool>,
     /// Half-points.
     sz: Option<u32>,
-    color: Option<Rgb>,
+    color: Option<Both<Rgb>>,
     /// Fill and outline of the letters by a text effect (`w14:textFill`,
     /// `w14:textOutline`).
     letters: Option<Fill>,
     line: Option<Fill>,
     /// Highlight (`Some(None)`: none) and shading behind the run.
     highlight: Option<Option<Rgb>>,
-    shade: Option<Fill>,
+    shade: Option<Both<Fill>>,
     /// Shading of the paragraph (from its style).
-    para: Option<Fill>,
+    para: Option<Both<Fill>>,
 }
 
 impl RunProps {
@@ -428,11 +430,37 @@ impl RunProps {
         self.para = self.para.or(base.para);
     }
 
+    /// The letters of the run, if it says how they are drawn.
+    fn ink(&self) -> Option<Both<Ink>> {
+        let line = self.line.unwrap_or(Fill::Clear);
+        let ink = |fill| Ink {
+            fill,
+            line,
+            // Part of the shading below.
+            highlight: Fill::Clear,
+        };
+        let Some(letters) = self.letters else {
+            return self.color.map(|c| c.map(Fill::Solid).map(ink));
+        };
+        let drawn = ink(letters);
+        // Without the text effects the plain colour is shown.
+        let stored = self.color.map(|c| c[STORED]).filter(|c| match letters {
+            Fill::Solid(l) | Fill::Veil(l, _) => contradicts(*c, l),
+            _ => true,
+        });
+        let plain = stored.map(|c| Ink {
+            fill: Fill::Solid(c),
+            line: Fill::Clear,
+            highlight: Fill::Clear,
+        });
+        Some([drawn, plain.unwrap_or(drawn)])
+    }
+
     /// What lies behind the run itself.
-    fn behind(&self) -> Fill {
+    fn behind(&self) -> Both<Fill> {
         match self.highlight.flatten() {
-            Some(c) => Fill::Solid(c),
-            None => self.shade.unwrap_or(Fill::Clear),
+            Some(c) => [Fill::Solid(c); 2],
+            None => self.shade.unwrap_or([Fill::Clear; 2]),
         }
     }
 }
@@ -896,7 +924,7 @@ struct OfficeText<'s> {
     location: String,
     profile: Profile,
     styles: &'s Styles,
-    page_bg: Option<Rgb>,
+    page_bg: Option<Both<Rgb>>,
     out: String,
     stack: Vec<Frame>,
     // Word run state.
@@ -909,7 +937,7 @@ struct OfficeText<'s> {
     run: RunProps,
     run_style: Option<String>,
     para_style: Option<String>,
-    para_fill: Option<Fill>,
+    para_fill: Option<Both<Fill>>,
     word_tables: WordTables,
     // DrawingML run size (hundredths of a point).
     a_sz: Option<u32>,
@@ -1100,29 +1128,12 @@ impl<'s> OfficeText<'s> {
                 } else if p.sz.is_some_and(|s| s < 4) {
                     cx.hidden
                         .add("tiny text (< 2 pt)", n, self.location.clone());
-                } else if let Some(fill) = p.letters.or(p.color.map(Fill::Solid)) {
-                    let ink = Ink {
-                        fill,
-                        line: p.line.unwrap_or(Fill::Clear),
-                        // Part of the shading below.
-                        highlight: Fill::Clear,
-                    };
-                    if ink.transparent() {
+                } else if let Some(ink) = p.ink() {
+                    if ink[DRAWN].transparent() {
                         cx.hidden.add("transparent text", n, self.location.clone());
                         return;
                     }
-                    let page = self.page_bg.unwrap_or((255, 255, 255));
-                    let para = self.para_fill.or(p.para).unwrap_or(Fill::Clear);
-                    let behind = p.behind().over(para);
-                    let cell = self.word_tables.fill();
-                    // If another row follows in the table, if none does.
-                    let like =
-                        cell.map(|f| ink.vanishes_on(behind.over(f.unwrap_or(Fill::Solid(page)))));
-                    match like {
-                        [true, true] => self.like_word_bg(n, cx),
-                        [false, false] => {}
-                        [_, last] => self.word_tables.defer(n, last),
-                    }
+                    self.classify_word(&p, ink, n, cx);
                 }
             }
             Some((Ns::A, "t")) if self.table.as_ref().is_some_and(Table::merged_away) => {
@@ -1193,12 +1204,48 @@ impl<'s> OfficeText<'s> {
         }
     }
 
-    /// `n` characters of a Word story coloured like what is under them.
-    fn like_word_bg(&mut self, n: usize, cx: &mut Ctx<'_>) {
-        if n > 0 {
+    /// Compares `n` characters of a Word story with what is under them,
+    /// by both readings of the colours.
+    fn classify_word(&mut self, p: &RunProps, ink: Both<Ink>, n: usize, cx: &mut Ctx<'_>) {
+        let page = self.page_bg.unwrap_or([(255, 255, 255); 2]);
+        let para = self.para_fill.or(p.para).unwrap_or([Fill::Clear; 2]);
+        let vanishes = [DRAWN, STORED].map(|r| {
+            let behind = p.behind()[r].over(para[r]);
+            // If another row follows in the table, if none does.
+            let cell = self.word_tables.fill(r);
+            cell.map(|f| ink[r].vanishes_on(behind.over(f.unwrap_or(Fill::Solid(page[r])))))
+        });
+        // The reading by which it is hidden, as drawn before as stored.
+        let [more, last] = [0, 1].map(|l| [DRAWN, STORED].into_iter().find(|r| vanishes[*r][l]));
+        if more == last {
+            if let Some(r) = more {
+                let mut found = [0; 2];
+                found[r] = n;
+                self.like_word_bg(found, cx);
+            }
+            return;
+        }
+        for (reading, last) in [(more, false), (last, true)] {
+            if let Some(r) = reading {
+                self.word_tables.defer(n, last, r);
+            }
+        }
+    }
+
+    /// Text of a Word story coloured like what is under it: High as drawn,
+    /// Medium if only by the stored colours.
+    fn like_word_bg(&mut self, found: Hidden, cx: &mut Ctx<'_>) {
+        if found[DRAWN] > 0 {
             cx.hidden.add(
                 "text coloured like its background",
-                n,
+                found[DRAWN],
+                self.location.clone(),
+            );
+        }
+        if found[STORED] > 0 {
+            cx.hidden_content.add(
+                "text coloured like its background by its stored colours, not by the theme",
+                found[STORED],
                 self.location.clone(),
             );
         }

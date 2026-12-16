@@ -682,7 +682,6 @@ fn docx_theme_colours_are_compared() {
 fn docx_readable_theme_colours_are_not_flagged() {
     for color in [
         r#"w:val="000000" w:themeColor="text1""#,
-        r#"w:val="FFFFFF" w:themeColor="text1""#,
         r#"w:val="2F5496" w:themeColor="accent1" w:themeShade="BF""#,
         r#"w:val="7F7F7F" w:themeColor="text1" w:themeTint="80""#,
         r#"w:val="auto""#,
@@ -690,8 +689,8 @@ fn docx_readable_theme_colours_are_not_flagged() {
     ] {
         quiet(&word(&word_run(color, "words"), "", ""));
     }
-    // White on a dark theme shading; the stored fill is stale.
-    let body = r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="FFFFFF" w:themeFill="accent1" w:themeFillShade="80"/></w:pPr><w:r><w:rPr><w:color w:val="FFFFFF" w:themeColor="background1"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
+    // White on a dark theme shading; the stored fill is rounded otherwise.
+    let body = r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="1F3763" w:themeFill="accent1" w:themeFillShade="80"/></w:pPr><w:r><w:rPr><w:color w:val="FFFFFF" w:themeColor="background1"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
     quiet(&word(body, "", ""));
 }
 
@@ -1196,7 +1195,7 @@ fn docx_shading_from_styles_and_solid_patterns_is_read() {
     let mark = |id: &str| format!(r#"<w:rStyle w:val="{id}"/>"#);
     let solid = |color: &str| format!(r#"<w:shd w:val="solid" {color} w:fill="FFFFFF"/>"#);
     let blue = solid(r#"w:color="203864""#);
-    let theme = solid(r#"w:color="FFFFFF" w:themeColor="accent1" w:themeShade="80""#);
+    let theme = solid(r#"w:color="203864" w:themeColor="accent1" w:themeShade="80""#);
     let black = solid(r#"w:color="auto""#);
     let same = |ppr: &str, rpr: &str| {
         // White is readable on it, its own colour is not.
@@ -1291,4 +1290,84 @@ fn docx_previous_and_paragraph_mark_formatting_is_ignored() {
     hidden(&word(&word_para(&was, white), "", ""), LIKE_BG);
     let mark = format!("<w:rPr>{dark}</w:rPr>");
     hidden(&word(&word_para(&mark, white), "", ""), LIKE_BG);
+}
+
+/// A colour or fill stored next to a theme colour it contradicts: a
+/// reader that does not apply themes shows the stored one, so text hidden
+/// only there is Medium.
+#[test]
+fn docx_stored_colours_that_contradict_the_theme_are_signalled() {
+    let medium = |r: &crate::Inspected, n: usize| {
+        let s = signal(r, "doc.hidden_text").map(|s| &s.detail);
+        assert!(s.is_none(), "{s:?}");
+        let d = signal(r, "doc.hidden_content").map(|s| s.detail.clone());
+        let want = format!(
+            "text coloured like its background by its stored colours, not by the theme: {n} chars"
+        );
+        assert!(d.as_ref().is_some_and(|d| d.contains(&want)), "{d:?}");
+    };
+    // Black by the theme, white as stored.
+    let white = r#"w:val="FFFFFF" w:themeColor="text1""#;
+    medium(&word(&word_run(white, "words"), "", ""), 5);
+    // From a style.
+    let style = format!(
+        r#"<w:style w:type="character" w:styleId="C"><w:rPr><w:color {white}/></w:rPr></w:style>"#
+    );
+    let body = word_para("", r#"<w:rStyle w:val="C"/>"#);
+    medium(&word(&body, &style, ""), 5);
+    // White text on dark shading that is stored as white, or as none.
+    for stored in ["FFFFFF", "auto"] {
+        let shd = format!(
+            r#"<w:shd w:val="clear" w:fill="{stored}" w:themeFill="accent1" w:themeFillShade="80"/>"#
+        );
+        let run = r#"<w:color w:val="FFFFFF" w:themeColor="background1"/>"#;
+        medium(&word(&word_para(&shd, run), "", ""), 5);
+        let table = word_table("", "", &[(r#"w:val="FFFFFF""#, &shd)]);
+        medium(&word(&table, "", ""), 5);
+    }
+    // The same through a table style, in the last row only.
+    let styles = word_table_styles().replace(r#"w:fill="4472C4""#, r#"w:fill="FFFFFF""#);
+    let rows = [
+        (r#"w:val="000000""#, ""),
+        (r#"w:val="000000""#, ""),
+        (r#"w:val="FFFFFF""#, ""),
+    ];
+    medium(
+        &word(&word_table("Grid4", LOOK_TOTAL, &rows), &styles, ""),
+        5,
+    );
+    // Letters black by their text effect, white as stored.
+    let black = w14_fill(r#"srgbClr w14:val="000000""#, "0");
+    medium(
+        &word(&w14_run(r#"<w:color w:val="FFFFFF"/>"#, &black), "", ""),
+        11,
+    );
+    // Hidden by the theme: High, whatever is stored.
+    let r = word(
+        &word_run(r#"w:val="000000" w:themeColor="background1""#, "words"),
+        "",
+        "",
+    );
+    hidden(&r, LIKE_BG);
+}
+
+/// Stored values differ a little from the theme colour they stand for;
+/// where that alone crosses the limit of what is close, nothing is said.
+#[test]
+fn docx_stored_colours_rounded_otherwise_are_not_signalled() {
+    for color in [
+        r#"w:val="2E74B5" w:themeColor="accent1" w:themeShade="BF""#,
+        // The theme colour is just readable on white (DEDEDE is not).
+        r#"w:val="E3E3E3" w:themeColor="background1" w:themeShade="DC""#,
+        r#"w:themeColor="text1""#,
+        r#"w:val="auto" w:themeColor="text1""#,
+    ] {
+        quiet(&word(&word_run(color, "words"), "", ""));
+    }
+    let shd = r#"<w:shd w:val="clear" w:themeFill="accent1"/>"#;
+    quiet(&word(
+        &word_para(shd, r#"<w:color w:val="FFFFFF"/>"#),
+        "",
+        "",
+    ));
 }
