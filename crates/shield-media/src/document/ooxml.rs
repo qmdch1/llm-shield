@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
+use super::drawing::textbox::{TextBox, TextBoxScan};
 use super::drawing::word::{
-    contradicts, Both, Hidden, MappingScan, WordColors, WordTableStyles, WordTables, DRAWN, STORED,
+    contradicts, Alike, Both, Hidden, MappingScan, WordColors, WordTableStyles, WordTables, DRAWN,
+    STORED,
 };
 use super::drawing::{style_index, Fill, FillReader, FillSpec, Ink, Rgb, Scheme, Theme, ThemeScan};
 use super::sniff::OoxmlKind;
@@ -911,6 +913,20 @@ struct Shape {
     over_drawn: bool,
 }
 
+/// The state of a Word story around a text box, which has paragraphs, runs
+/// and tables of its own.
+struct Around {
+    in_rpr: bool,
+    in_ppr: bool,
+    in_tcpr: bool,
+    run: RunProps,
+    run_style: Option<String>,
+    para_style: Option<String>,
+    para_fill: Option<Both<Fill>>,
+    tables: WordTables,
+    text_box: Option<TextBox>,
+}
+
 struct Frame {
     ns: Ns,
     local: String,
@@ -939,6 +955,12 @@ struct OfficeText<'s> {
     para_style: Option<String>,
     para_fill: Option<Both<Fill>>,
     word_tables: WordTables,
+    /// The text boxes of the story in order, and the number begun.
+    boxes: Vec<TextBox>,
+    next_box: usize,
+    /// The text box being read, and what each open one interrupted.
+    text_box: Option<TextBox>,
+    around: Vec<Around>,
     // DrawingML run size (hundredths of a point).
     a_sz: Option<u32>,
     // Hidden scopes (depth at which they started).
@@ -1012,6 +1034,10 @@ impl<'s> OfficeText<'s> {
             para_style: None,
             para_fill: None,
             word_tables: WordTables::default(),
+            boxes: Vec::new(),
+            next_box: 0,
+            text_box: None,
+            around: Vec::new(),
             a_sz: None,
             hidden_shape: None,
             field_instr: None,
@@ -1204,50 +1230,111 @@ impl<'s> OfficeText<'s> {
         }
     }
 
+    /// Starts a text box of a Word story.
+    fn enter_box(&mut self) {
+        let text_box = self.boxes.get(self.next_box).copied();
+        self.next_box += 1;
+        let mut text_box = text_box.unwrap_or(TextBox {
+            fill: Fill::Unknown,
+            over_drawn: true,
+        });
+        // It may lie on the shading of the paragraph or cell it is in.
+        let shading = self.para_fill.or(self.effective_run().para);
+        text_box.over_drawn |= shading.is_some_and(|f| f[DRAWN] != Fill::Clear)
+            || self.word_tables.fill(DRAWN) != [None; 2]
+            || self.text_box.is_some_and(|b| b.fill != Fill::Clear);
+        self.around.push(Around {
+            in_rpr: std::mem::take(&mut self.in_rpr),
+            in_ppr: std::mem::take(&mut self.in_ppr),
+            in_tcpr: std::mem::take(&mut self.in_tcpr),
+            run: std::mem::take(&mut self.run),
+            run_style: self.run_style.take(),
+            para_style: self.para_style.take(),
+            para_fill: self.para_fill.take(),
+            tables: self.word_tables.enter_box(),
+            text_box: self.text_box.replace(text_box),
+        });
+    }
+
+    /// Ends a text box: the text around it goes on.
+    fn end_box(&mut self) {
+        let Some(a) = self.around.pop() else { return };
+        self.in_rpr = a.in_rpr;
+        self.in_ppr = a.in_ppr;
+        self.in_tcpr = a.in_tcpr;
+        self.run = a.run;
+        self.run_style = a.run_style;
+        self.para_style = a.para_style;
+        self.para_fill = a.para_fill;
+        self.word_tables.resume(a.tables);
+        self.text_box = a.text_box;
+    }
+
     /// Compares `n` characters of a Word story with what is under them,
     /// by both readings of the colours.
     fn classify_word(&mut self, p: &RunProps, ink: Both<Ink>, n: usize, cx: &mut Ctx<'_>) {
         let page = self.page_bg.unwrap_or([(255, 255, 255); 2]);
         let para = self.para_fill.or(p.para).unwrap_or([Fill::Clear; 2]);
-        let vanishes = [DRAWN, STORED].map(|r| {
+        let alike = [DRAWN, STORED].map(|r| {
+            let below = match self.text_box {
+                Some(b) => b.fill.over(Fill::Solid(page[r])),
+                None => Fill::Solid(page[r]),
+            };
             let behind = p.behind()[r].over(para[r]);
             // If another row follows in the table, if none does.
             let cell = self.word_tables.fill(r);
-            cell.map(|f| ink[r].vanishes_on(behind.over(f.unwrap_or(Fill::Solid(page[r])))))
+            cell.map(|f| {
+                let shading = behind.over(f.unwrap_or(Fill::Clear));
+                if !ink[r].vanishes_on(shading.over(below)) {
+                    return None;
+                }
+                Some(match self.text_box {
+                    _ if r == STORED => Alike::Stored,
+                    Some(b) if shading == Fill::Clear => match b.fill {
+                        Fill::Clear | Fill::Veil(..) if b.over_drawn => Alike::Page,
+                        Fill::Clear => Alike::Background,
+                        _ => Alike::TextBox,
+                    },
+                    _ => Alike::Background,
+                })
+            })
         });
-        // The reading by which it is hidden, as drawn before as stored.
-        let [more, last] = [0, 1].map(|l| [DRAWN, STORED].into_iter().find(|r| vanishes[*r][l]));
+        // Hidden as drawn goes before hidden as stored.
+        let [more, last] = [0, 1].map(|l| alike[DRAWN][l].or(alike[STORED][l]));
         if more == last {
-            if let Some(r) = more {
-                let mut found = [0; 2];
-                found[r] = n;
+            if let Some(why) = more {
+                let mut found = Hidden::default();
+                found[why as usize] = n;
                 self.like_word_bg(found, cx);
             }
             return;
         }
-        for (reading, last) in [(more, false), (last, true)] {
-            if let Some(r) = reading {
-                self.word_tables.defer(n, last, r);
+        for (why, last) in [(more, false), (last, true)] {
+            if let Some(why) = why {
+                self.word_tables.defer(n, last, why);
             }
         }
     }
 
-    /// Text of a Word story coloured like what is under it: High as drawn,
-    /// Medium if only by the stored colours.
+    /// Text of a Word story coloured like what is under it.
     fn like_word_bg(&mut self, found: Hidden, cx: &mut Ctx<'_>) {
-        if found[DRAWN] > 0 {
-            cx.hidden.add(
-                "text coloured like its background",
-                found[DRAWN],
-                self.location.clone(),
-            );
-        }
-        if found[STORED] > 0 {
-            cx.hidden_content.add(
-                "text coloured like its background by its stored colours, not by the theme",
-                found[STORED],
-                self.location.clone(),
-            );
+        for (why, n) in Alike::ALL.into_iter().zip(found) {
+            if n == 0 {
+                continue;
+            }
+            let (tally, what) = match why {
+                Alike::Background => (&mut cx.hidden, "text coloured like its background"),
+                Alike::TextBox => (&mut cx.hidden, "text coloured like its text box"),
+                Alike::Page => (
+                    &mut cx.hidden_content,
+                    "text coloured like the page, in a text box without an opaque fill, over a picture or shape?",
+                ),
+                Alike::Stored => (
+                    &mut cx.hidden_content,
+                    "text coloured like its background by its stored colours, not by the theme",
+                ),
+            };
+            tally.add(what, n, self.location.clone());
         }
     }
 
@@ -1428,6 +1515,7 @@ impl Handler for OfficeText<'_> {
                 self.in_rpr = !self.in_ppr;
             }
             (Ns::W, "pPr") => self.in_ppr = true,
+            (Ns::W, "txbxContent") => self.enter_box(),
             (Ns::W, "tcPr") => self.in_tcpr = true,
             (Ns::W, "vanish" | "specVanish") if self.in_rpr => self.run.vanish = Some(on_off(e)),
             (Ns::W, "sz") if self.in_rpr => {
@@ -1670,6 +1758,7 @@ impl Handler for OfficeText<'_> {
             (Ns::W, "rPr") => self.in_rpr = false,
             (Ns::W, "pPr") => self.in_ppr = false,
             (Ns::W, "tcPr") => self.in_tcpr = false,
+            (Ns::W, "txbxContent") => self.end_box(),
             (Ns::W, "tc") => {
                 self.word_tables.end_cell();
                 self.cell_end();
@@ -2000,6 +2089,11 @@ fn word_colors(
     let look = SlideLook {
         scheme: colors.scheme(),
         theme: Rc::new(theme.theme),
+        // A picture in a header may lie under the text of the body.
+        drawn: archive
+            .entries
+            .iter()
+            .any(|e| e.name.to_ascii_lowercase().contains("/media/")),
         ..SlideLook::default()
     };
     Ok((colors, look))
@@ -2022,6 +2116,13 @@ fn office_text(
     part_text(&data, part, location, profile, styles, look, cx)
 }
 
+/// Whether a part may hold Word text boxes (UTF-16 parts are not searched).
+fn has_text_boxes(data: &[u8]) -> bool {
+    data.starts_with(b"\xFF\xFE")
+        || data.starts_with(b"\xFE\xFF")
+        || memchr::memmem::find(data, b"txbxContent").is_some()
+}
+
 /// [`office_text`] of a part already read.
 fn part_text(
     data: &[u8],
@@ -2037,6 +2138,12 @@ fn part_text(
     h.slide_drawn = look.drawn;
     h.table_styles.styles = look.tables.clone();
     h.look = look;
+    if has_text_boxes(data) {
+        let mut scan = TextBoxScan::new(&h.look.scheme, &h.look.theme, h.look.drawn);
+        xml::walk(data, part, true, cx, &mut scan)?;
+        h.boxes = scan.finish();
+        cx.hold(h.boxes.len() * size_of::<TextBox>())?;
+    }
     xml::walk(data, part, true, cx, &mut h)?;
     h.finish_slide(cx);
     cx.use_text(h.out.len());

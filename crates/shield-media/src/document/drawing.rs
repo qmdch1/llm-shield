@@ -5,6 +5,7 @@
 //! guess.
 
 pub(super) mod table;
+pub(super) mod textbox;
 pub(super) mod word;
 
 use std::collections::HashMap;

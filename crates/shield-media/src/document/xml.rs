@@ -34,6 +34,8 @@ pub(crate) enum Ns {
     Mc,
     /// DrawingML wordprocessing drawing.
     Wp,
+    /// Word drawing shapes.
+    Wps,
     /// VML.
     V,
     /// Office relationships (attribute namespace).
@@ -69,6 +71,7 @@ fn classify(uri: &str) -> Ns {
         b"http://schemas.openxmlformats.org/markup-compatibility/2006" => Ns::Mc,
         b"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
         | b"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing" => Ns::Wp,
+        b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape" => Ns::Wps,
         b"urn:schemas-microsoft-com:vml" => Ns::V,
         b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
         | b"http://purl.oclc.org/ooxml/officeDocument/relationships" => Ns::R,

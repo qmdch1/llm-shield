@@ -1371,3 +1371,229 @@ fn docx_stored_colours_rounded_otherwise_are_not_signalled() {
         "",
     ));
 }
+
+const WPS: &str = r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+const VML: &str = r#"xmlns:v="urn:schemas-microsoft-com:vml""#;
+
+/// A paragraph with a text box: shape properties, style, content.
+fn text_box(sp_pr: &str, style: &str, content: &str) -> String {
+    format!(
+        "<w:p><w:r><w:drawing><wps:wsp {WPS}><wps:spPr>{sp_pr}</wps:spPr>{style}<wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></w:drawing></w:r></w:p>"
+    )
+}
+
+/// The same as a VML shape with attributes `attrs`; `before` and `after`
+/// stand around its text.
+fn vml_box(attrs: &str, before: &str, content: &str, after: &str) -> String {
+    format!(
+        r##"<w:p><w:r><w:pict {VML}><v:shape type="#t" {attrs}>{before}<v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox>{after}</v:shape></w:pict></w:r></w:p>"##
+    )
+}
+
+const LIKE_BOX: &str = "text coloured like its text box";
+const OVER: &str =
+    "text coloured like the page, in a text box without an opaque fill, over a picture or shape?";
+
+fn may_be_hidden(r: &crate::Inspected, what: &str) {
+    let s = signal(r, "doc.hidden_text").map(|s| &s.detail);
+    assert!(s.is_none(), "{s:?}");
+    let d = signal(r, "doc.hidden_content").map(|s| s.detail.clone());
+    assert!(d.as_ref().is_some_and(|d| d.contains(what)), "{d:?}");
+}
+
+fn wps_style(idx: &str, color: &str) -> String {
+    format!(
+        r#"<wps:style><a:fillRef idx="{idx}"><a:schemeClr val="{color}"/></a:fillRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></wps:style>"#
+    )
+}
+
+#[test]
+fn docx_text_boxes_are_compared_with_their_fill() {
+    let white = word_run(r#"w:val="FFFFFF""#, "words");
+    let dark = word_run(r#"w:val="203864""#, "words");
+    let accent = r#"<a:solidFill><a:schemeClr val="accent1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill>"#;
+    // White is readable in these, dark blue is not.
+    let navy = r##"<v:fill color="#203864"/>"##;
+    for shape in [
+        text_box(&srgb("203864"), "", "TEXT"),
+        text_box(accent, "", "TEXT"),
+        text_box(accent, &wps_style("1", "bg1"), "TEXT"),
+        vml_box(r##"fillcolor="#203864""##, "", "TEXT", ""),
+        vml_box(r##"fillcolor="#203864 [1604]" filled="t""##, "", "TEXT", ""),
+        vml_box("", navy, "TEXT", ""),
+        // The fill may follow the text.
+        vml_box("", "", "TEXT", navy),
+    ] {
+        let b = |t: &str| shape.replace("TEXT", t);
+        let r = word(&b(&white), "", "");
+        assert!(fwd(&r).contains("words"));
+        quiet(&r);
+        hidden(&word(&b(&dark), "", ""), LIKE_BOX);
+        // Shading inside the box lies over its fill.
+        let mark = r#"<w:color w:val="FFFFFF"/><w:shd w:val="clear" w:fill="FFFFFF"/>"#;
+        hidden(&word(&b(&word_para("", mark)), "", ""), LIKE_BG);
+        let shaded = r#"<w:tcPr><w:shd w:val="clear" w:fill="FFFFFF"/></w:tcPr>"#;
+        let table = format!("<w:tbl><w:tr><w:tc>{shaded}{dark}</w:tc></w:tr></w:tbl>");
+        quiet(&word(&b(&table), "", ""));
+    }
+    quiet(&word(
+        &vml_box(r#"fillcolor="navy""#, "", &white, ""),
+        "",
+        "",
+    ));
+    // A fill from the theme's styles only.
+    let black = word_run(r#"w:val="000000""#, "words");
+    let styled = |t: &str| text_box("", &wps_style("1", "dk1"), t);
+    quiet(&word(&styled(&white), "", ""));
+    hidden(&word(&styled(&black), "", ""), LIKE_BOX);
+    // White boxes, the default of VML included.
+    for b in [
+        text_box(&srgb("FFFFFF"), "", &white),
+        text_box(
+            r#"<a:solidFill><a:schemeClr val="bg1"/></a:solidFill>"#,
+            "",
+            &white,
+        ),
+        vml_box("", "", &white, ""),
+        vml_box(r#"fillcolor="window""#, "", &white, ""),
+        vml_box(r#"fillcolor="white [3201]""#, "", &white, ""),
+        vml_box(r##"fillcolor="#fff""##, "", &white, ""),
+    ] {
+        hidden(&word(&b, "", ""), LIKE_BOX);
+    }
+    // The fill a shape type gives its shapes.
+    let typed = format!(
+        r##"<w:p><w:r><w:pict {VML}><v:shapetype id="t" fillcolor="#203864"/></w:pict></w:r></w:p>{}"##,
+        vml_box("", "", &white, "")
+    );
+    quiet(&word(&typed, "", ""));
+}
+
+#[test]
+fn docx_text_boxes_without_a_known_fill() {
+    let white = word_run(r#"w:val="FFFFFF""#, "words");
+    let black = word_run(r#"w:val="000000""#, "words");
+    // Fills that do not resolve are not compared.
+    for b in [
+        text_box(
+            &gradient(&[
+                r#"<a:srgbClr val="FFFFFF"/>"#,
+                r#"<a:srgbClr val="203864"/>"#,
+            ]),
+            "",
+            &white,
+        ),
+        text_box(r#"<a:blipFill/>"#, "", &white),
+        text_box("", &wps_style("77", "bg1"), &white),
+        vml_box(r#"fillcolor="fill darken(118)""#, "", &white, ""),
+        vml_box("", r#"<v:fill type="frame"/>"#, &white, ""),
+        vml_box("", "", &white, r#"<v:fill type="gradient"/>"#),
+    ] {
+        quiet(&word(&b, "", ""));
+    }
+    // Without a fill the page shows through, and what else is drawn.
+    let clear = [
+        text_box("<a:noFill/>", "", &white),
+        text_box("", "", &white),
+        text_box("<a:noFill/>", &wps_style("1", "dk1"), &white),
+        vml_box(r#"filled="f""#, "", &white, ""),
+        vml_box("", r#"<v:fill on="false"/>"#, &white, ""),
+    ];
+    let shape = text_box(&srgb("203864"), "", "");
+    let picture = format!(
+        r#"<w:p><w:r><w:pict {VML}><v:shape filled="f"><v:imagedata/></v:shape></w:pict></w:r></w:p>"#
+    );
+    for b in &clear {
+        hidden(&word(b, "", ""), LIKE_BG);
+        may_be_hidden(&word(&format!("{b}{shape}"), "", ""), OVER);
+        may_be_hidden(&word(&format!("{picture}{b}"), "", ""), OVER);
+        // In a shaded cell.
+        let table = format!(
+            r#"<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="203864"/></w:tcPr>{b}</w:tc></w:tr></w:tbl>"#
+        );
+        may_be_hidden(&word(&table, "", ""), OVER);
+        quiet(&word(&b.replace("FFFFFF", "000000"), "", ""));
+    }
+    // Translucent fills are blended with the page.
+    let veil = |alpha: &str, t: &str| text_box(&translucent("000000", alpha), "", t);
+    quiet(&word(&veil("70000", &white), "", ""));
+    quiet(&word(&veil("5000", &black), "", ""));
+    hidden(&word(&veil("5000", &white), "", ""), LIKE_BOX);
+    may_be_hidden(
+        &word(&format!("{shape}{}", veil("5000", &white)), "", ""),
+        OVER,
+    );
+    let vml = |opacity: &str| {
+        vml_box(
+            r#"fillcolor="black""#,
+            &format!(r#"<v:fill opacity="{opacity}"/>"#),
+            &white,
+            "",
+        )
+    };
+    for faint in [".05", "3277f", "5%"] {
+        hidden(&word(&vml(faint), "", ""), LIKE_BOX);
+    }
+    for dense in [".7", "45875f", "70%", "1"] {
+        quiet(&word(&vml(dense), "", ""));
+    }
+}
+
+/// A text box has paragraphs and tables of its own; those around it go on
+/// after it.
+#[test]
+fn docx_text_boxes_do_not_change_the_text_around_them() {
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    let dark = r#"<w:shd w:val="clear" w:fill="203864"/>"#;
+    let boxed = text_box(&srgb("203864"), "", &word_para("", white));
+    let boxed = boxed.trim_start_matches("<w:p>").trim_end_matches("</w:p>");
+    let around = |ppr: &str| {
+        format!("<w:p><w:pPr>{ppr}</w:pPr>{boxed}<w:r><w:rPr>{white}</w:rPr><w:t>after</w:t></w:r></w:p>")
+    };
+    quiet(&word(&around(dark), "", ""));
+    quiet(&word(
+        &around(r#"<w:pStyle w:val="Dark"/>"#),
+        SHADED_STYLES,
+        "",
+    ));
+    hidden(
+        &word(&around(""), "", ""),
+        "text coloured like its background: 5 chars",
+    );
+    let cell = |shd: &str| {
+        format!(
+            "<w:tbl><w:tr><w:tc><w:tcPr>{shd}</w:tcPr>{}</w:tc></w:tr></w:tbl>",
+            around("")
+        )
+    };
+    quiet(&word(&cell(dark), "", ""));
+    hidden(
+        &word(&cell(""), "", ""),
+        "text coloured like its background: 5 chars",
+    );
+    // White in a white box, in a dark cell.
+    let light = text_box(&srgb("FFFFFF"), "", &word_para("", white));
+    let table = format!("<w:tbl><w:tr><w:tc><w:tcPr>{dark}</w:tcPr>{light}</w:tc></w:tr></w:tbl>");
+    hidden(&word(&table, "", ""), LIKE_BOX);
+    // Word writes each box twice: as a shape, and in VML for old readers.
+    let both = |fill: &str, vml: &str, color: &str| {
+        let t = word_run(&format!(r#"w:val="{color}""#), "words");
+        format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            text_box(fill, "", &t),
+            vml_box(vml, "", &t, "")
+        )
+    };
+    quiet(&word(
+        &both(&srgb("203864"), r##"fillcolor="#203864""##, "FFFFFF"),
+        "",
+        "",
+    ));
+    hidden(
+        &word(&both("<a:noFill/>", r#"filled="f""#, "FFFFFF"), "", ""),
+        LIKE_BG,
+    );
+    let faint = translucent("000000", "5000");
+    let vml = r#"fillcolor="black" opacity=".05""#;
+    hidden(&word(&both(&faint, vml, "FFFFFF"), "", ""), LIKE_BOX);
+}

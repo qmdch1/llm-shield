@@ -300,9 +300,26 @@ fn number(e: &Start<'_>) -> Option<usize> {
     e.attr("val")?.trim().parse().ok()
 }
 
-/// Characters of text hidden by each reading: as drawn, and only as
-/// stored.
-pub(in crate::document) type Hidden = Both<usize>;
+/// Ways in which text of a story is not to be told from what is under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::document) enum Alike {
+    /// The shading of the text or the page.
+    Background,
+    /// The fill of its text box.
+    TextBox,
+    /// The page, under a text box that may lie over something else.
+    Page,
+    /// The background by the stored colours only ([`STORED`]).
+    Stored,
+}
+
+impl Alike {
+    pub(in crate::document) const ALL: [Alike; 4] =
+        [Self::Background, Self::TextBox, Self::Page, Self::Stored];
+}
+
+/// Characters of hidden text, by [`Alike`].
+pub(in crate::document) type Hidden = [usize; Alike::ALL.len()];
 
 /// A table of a story while it is read.
 #[derive(Debug, Default)]
@@ -365,7 +382,7 @@ impl WordTables {
             _ => {}
         }
         let Some(t) = self.tables.last_mut() else {
-            return [0; 2];
+            return Hidden::default();
         };
         match (parent, e.local) {
             (_, "tr") => {
@@ -424,7 +441,7 @@ impl WordTables {
             }
             _ => {}
         }
-        [0; 2]
+        Hidden::default()
     }
 
     pub(in crate::document) fn end_cell(&mut self) {
@@ -433,7 +450,7 @@ impl WordTables {
 
     /// End of a table: the hidden text of its last row.
     pub(in crate::document) fn end_table(&mut self) -> Hidden {
-        self.tables.pop().map_or([0; 2], |t| t.open[1])
+        self.tables.pop().map_or(Hidden::default(), |t| t.open[1])
     }
 
     /// Shading of the current cell's own.
@@ -490,11 +507,27 @@ impl WordTables {
     }
 
     /// `n` characters that are hidden only if the row is (`last`), or is
-    /// not, the last one, by `reading`.
-    pub(in crate::document) fn defer(&mut self, n: usize, last: bool, reading: usize) {
+    /// not, the last one.
+    pub(in crate::document) fn defer(&mut self, n: usize, last: bool, why: Alike) {
         if let Some(t) = self.tables.last_mut() {
-            t.open[usize::from(last)][reading] += n;
+            t.open[usize::from(last)][why as usize] += n;
         }
+    }
+
+    /// Starts a text box, whose tables are its own: returns those around
+    /// it, for [`Self::resume`].
+    pub(in crate::document) fn enter_box(&mut self) -> WordTables {
+        let inner = WordTables {
+            styles: std::mem::take(&mut self.styles),
+            ..WordTables::default()
+        };
+        std::mem::replace(self, inner)
+    }
+
+    /// Goes on with the tables around a text box after its end.
+    pub(in crate::document) fn resume(&mut self, outer: WordTables) {
+        let styles = std::mem::take(&mut self.styles);
+        *self = WordTables { styles, ..outer };
     }
 }
 
