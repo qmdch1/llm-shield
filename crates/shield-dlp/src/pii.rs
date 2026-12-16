@@ -216,6 +216,17 @@ const RRN_KEYWORDS: &[&str] = &[
     "registration number",
     "registration no",
 ];
+/// Words that say a value is written backwards; `호번` is `번호` written so
+/// (`호번민주`, `호번드카`).
+const BACKWARDS_CUES: &[&str] = &[
+    "거꾸로",
+    "역순",
+    "뒤집",
+    "뒤에서부터",
+    "reverse",
+    "backward",
+    "호번",
+];
 const LICENSE_KEYWORDS: &[&str] = &["면허", "license", "licence"];
 
 /// Known hyphenated account layouts (digit group lengths).
@@ -748,8 +759,76 @@ fn find_line_broken(
     out
 }
 
+/// A registration or card number written backwards in the digit groups `g`
+/// (`digits` of them, as written): its kind, rule and canonical digits.
+///
+/// The check digits alone are too weak here: one in 340 random 13-digit
+/// runs passes as a registration number and one in 28 random 16-digit
+/// runs as a card, in either direction, so reading every run backwards too
+/// would double the false positives (`tests/it/backwards.rs` measures
+/// it). A number counts when
+///
+/// * a registration number stands in the 7-6 layout with a separator other
+///   than a blank: ordinary numbers are not written so;
+/// * or a word before it says that it is written backwards
+///   ([`BACKWARDS_CUES`]).
+///
+/// Kinds without a check digit, and business registration numbers (one in
+/// ten passes), are not read backwards.
+fn backwards(
+    kinds: &HashSet<Kind>,
+    buf: &str,
+    g: &[Group],
+    digits: &[u8],
+    lens: &[usize],
+    whole_run: bool,
+) -> Option<(Kind, &'static str, String)> {
+    let n = digits.len();
+    if !(13..=19).contains(&n) {
+        return None;
+    }
+    let cue = || kw_before(buf, g[0].s, BACKWARDS_CUES, 40);
+    let d: Vec<u8> = digits.iter().rev().copied().collect();
+    if n == 13 && kinds.contains(&Kind::Rrn) && (1..=8).contains(&d[6]) {
+        let two = |i: usize| u32::from(d[i]) * 10 + u32::from(d[i + 1]);
+        let foreign = d[6] >= 5;
+        let checked = v::valid_birth_date(d[6], two(0), two(2), two(4))
+            && if foreign {
+                v::frn_checksum(&d)
+            } else {
+                v::rrn_checksum(&d)
+            };
+        let laid_out = || {
+            lens == [7, 6]
+                && buf[g[0].e..g[1].s]
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !is_skip(c))
+        };
+        if checked && (laid_out() || whole_run && cue()) {
+            let rule = if foreign { RULE_FRN } else { RULE_RRN };
+            return Some((Kind::Rrn, rule, ascii_digits(&d)));
+        }
+    }
+    let card = kinds.contains(&Kind::Card)
+        && (whole_run || lens == [4, 4, 4, 4])
+        && v::luhn(&d)
+        && v::card_iin_ok(&d)
+        && cue();
+    card.then(|| (Kind::Card, RULE_CARD, ascii_digits(&d)))
+}
+
 /// Candidates found through the tolerant digit view.
 pub(crate) fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+    find_tolerant_both(kinds, buf, from, None)
+}
+
+/// [`find_tolerant`], and the numbers written [`backwards`].
+fn find_tolerant_both(
+    kinds: &HashSet<Kind>,
+    buf: &str,
+    from: usize,
+    mut reversed: Option<&mut Vec<Cand>>,
+) -> Vec<Cand> {
     let want_rrn = kinds.contains(&Kind::Rrn);
     let want_phone = kinds.contains(&Kind::Phone);
     let want_card = kinds.contains(&Kind::Card);
@@ -804,6 +883,18 @@ pub(crate) fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Ve
                     prio,
                     low: false,
                 };
+                if let Some(reversed) = reversed.as_deref_mut() {
+                    if let Some((kind, rule, canon)) =
+                        backwards(kinds, buf, &g[i..=j], &digits, &lens, whole_run)
+                    {
+                        let prio = if kind == Kind::Rrn { 90 } else { 70 };
+                        let masked = mask_any(text, 0, 0);
+                        reversed.push(Cand {
+                            canon,
+                            ..mk(kind, rule, 1.0, Method::Deterministic, masked, prio)
+                        });
+                    }
+                }
                 if want_rrn
                     && n == 13
                     && (whole_run || lens == [6, 7])
@@ -1001,11 +1092,17 @@ fn find_all_at(
         return (out, 0..n);
     }
     let mut out = find_strict(kinds, buf, from);
-    let tolerant = find_tolerant(kinds, buf, from);
+    let mut reversed = Vec::new();
+    let tolerant = find_tolerant_both(kinds, buf, from, (depth == 0).then_some(&mut reversed));
     if !tolerant.is_empty() {
         let key = |c: &Cand| (c.kind, c.start, c.end);
         let mut seen: HashSet<_> = out.iter().map(key).collect();
         out.extend(tolerant.into_iter().filter(|c| seen.insert(key(c))));
+    }
+    if !reversed.is_empty() {
+        // (a number that also reads forwards is that number)
+        let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
+        out.extend(reversed.into_iter().filter(|c| taken.claim(c.start, c.end)));
     }
     let plain = out.len();
     find_decoded(kinds, buf, from, final_, depth, &mut out);
