@@ -9,9 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use common::*;
 use shield_core::budget;
-use shield_core::{EventKind, NormalizedText, Normalizer};
+use shield_core::{
+    Detector, DetectorError, EventKind, Finding, InspectCtx, NormalizedText, Normalizer, Stage,
+};
 
 /// Text containing `SLOWBOMB` is "expensive": normalization works until
 /// the detection budget runs out (at most 10 s). Text containing
@@ -226,4 +229,90 @@ async fn exhausted_budget_in_fail_open_is_a_strike() {
     assert_eq!(v[0].stage, shield_core::Stage::RequestPrompt);
     assert!(v[0].enforced);
     assert!(drained(&norm).await);
+}
+
+/// A real detector, with a count of its searches that are still running.
+struct Watched(Arc<dyn Detector>, Arc<AtomicUsize>);
+
+#[async_trait]
+impl Detector for Watched {
+    fn id(&self) -> &'static str {
+        self.0.id()
+    }
+    fn stages(&self) -> &[Stage] {
+        self.0.stages()
+    }
+    async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        let r = self.0.inspect(ctx, text).await;
+        self.1.fetch_sub(1, Ordering::SeqCst);
+        r
+    }
+}
+
+/// The real detectors on more text than the deadline allows for: the
+/// request is answered 503 `inspection_unavailable` soon after the deadline,
+/// and the scan stops there too instead of holding its thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rules_scan_stops_when_the_budget_is_used_up() {
+    const DEADLINE: Duration = Duration::from_millis(40);
+    // Every pass of the pipeline gets a deadline of its own (normalization,
+    // the detectors, the raw text once normalization gave up), and each may
+    // overrun by some ten milliseconds (a debug build: some hundred). Wide
+    // enough for a busy machine; a scan that does not stop stays above it.
+    const LIMIT: Duration = Duration::from_secs(3);
+    let running = Arc::new(AtomicUsize::new(0));
+    let count = running.clone();
+    let s = start(
+        |y| {
+            y.replace(
+                "detector_timeout_ms: 300",
+                "detector_timeout_ms: 40\n  detector_timeout_per_mib_ms: 0\n  max_input_tokens: 10000000\n  risk: { enabled: false }",
+            )
+        },
+        move |r| {
+            let yaml = common::base_yaml("127.0.0.1:1".parse().unwrap());
+            let cfg = shield_config::Config::from_yaml_str_with(&yaml, |_| None).unwrap();
+            let mut r = shield_detect::register(r, &cfg).unwrap();
+            for d in &mut r.detectors {
+                *d = Arc::new(Watched(d.clone(), count.clone()));
+            }
+            r
+        },
+    )
+    .await;
+    let words = [
+        "ignore",
+        "reveal",
+        "prompt",
+        "rules",
+        "system",
+        "previous",
+        "developer",
+        "instructions",
+    ];
+    let mut text = String::new();
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    while text.len() < 2 << 20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        text.push_str(words[(x >> 32) as usize % words.len()]);
+        text.push(' ');
+    }
+    let t = Instant::now();
+    let resp = s.chat(chat_body(&text, false)).await;
+    let took = t.elapsed();
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "inspection_unavailable", "{body}");
+    assert!(took < DEADLINE + LIMIT, "{took:?}");
+    assert_eq!(s.mock.hits(), 0);
+    // Nothing keeps searching after the answer.
+    while running.load(Ordering::SeqCst) > 0 {
+        assert!(t.elapsed() < DEADLINE + LIMIT, "{:?}", t.elapsed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("answered after {took:?}, stopped after {:?}", t.elapsed());
 }
