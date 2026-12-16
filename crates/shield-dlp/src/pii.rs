@@ -1195,7 +1195,8 @@ fn find_decoded(
                     || nested.contains(&i)
                     || grouped(&text[c.start..c.end])
             };
-            if !(c.high_confidence() || d.whole && labelled() && laid_out()) {
+            let whole = || d.whole_at(c.start - at, c.end - at);
+            if !(c.high_confidence() || whole() && labelled() && laid_out()) {
                 continue;
             }
             let (s, e) = d.source(c.start - at, c.end - at);

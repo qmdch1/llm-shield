@@ -873,6 +873,10 @@ fn pem_footer() -> &'static Regex {
 }
 
 const PEM_CAP: usize = 16 * 1024;
+/// Longest private key block in an encoded run that is held until its
+/// footer, in chars of the run (three chars per char of the key, as in
+/// percent-escapes; line breaks and separators count).
+const ENCODED_PEM_CAP: usize = 3 * PEM_CAP;
 
 /// `비번` is short for 비밀번호 (password) and also means "off duty": after
 /// it only a value with letters and digits that is not a date, a time or a
@@ -1088,7 +1092,7 @@ impl SecretScanner {
             }
             let mut inner = SecretScanner {
                 depth: self.depth + 1,
-                reading: match (d.encoded(), d.whole) {
+                reading: match (d.encoded(), d.any_whole()) {
                     (true, true) => Reading::Text,
                     (true, false) => Reading::Part,
                     (false, _) => Reading::Derived,
@@ -1102,12 +1106,23 @@ impl SecretScanner {
             };
             // a run the stream is still writing: a private key in it is
             // held until its footer
-            let writing = !final_ && d.encoded() && d.end == buf.len();
+            let writing = !final_ && d.encoded() && d.open;
             let mut inner_hits = inner.scan_impl(&text, at, !writing, true).hits;
             if let Some(p) = inner.pem_open.filter(|_| writing) {
                 let s = d.source(p - at, p - at + 1).0.max(from);
-                open_from = Some(open_from.map_or(s, |o| o.min(s)));
+                if buf.len() - s < ENCODED_PEM_CAP {
+                    open_from = Some(open_from.map_or(s, |o| o.min(s)));
+                } else {
+                    // as for a plain key without a footer
+                    inner_hits = inner.scan_impl(&text, at, true, true).hits;
+                }
             }
+            // the rules that judge a value by its keyword read whole text
+            inner_hits.retain(|h| {
+                inner.reading != Reading::Text
+                    || definite_rule(&h.finding.rule_id)
+                    || d.whole_at(h.start - at, h.end - at)
+            });
             inner_hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.prio)));
             if d.on_run() {
                 if let Some(best) = inner_hits.iter().max_by_key(|h| h.prio) {
