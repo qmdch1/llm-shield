@@ -1271,3 +1271,24 @@ fn docx_default_paragraph_style_applies() {
     let black = normal(r#"<w:rPr><w:color w:val="333333"/><w:sz w:val="20"/></w:rPr>"#);
     quiet(&word(&word_para("", ""), &black, ""));
 }
+
+/// Formatting kept by change tracking, and that of the paragraph mark, is
+/// not the formatting of the text.
+#[test]
+fn docx_previous_and_paragraph_mark_formatting_is_ignored() {
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    let black = r#"<w:color w:val="000000"/>"#;
+    let changed = |now: &str, was: &str| {
+        format!(r#"{now}<w:rPrChange w:id="1" w:author="A"><w:rPr>{was}</w:rPr></w:rPrChange>"#)
+    };
+    hidden(
+        &word(&word_para("", &changed(white, black)), "", ""),
+        LIKE_BG,
+    );
+    quiet(&word(&word_para("", &changed(black, white)), "", ""));
+    let dark = r#"<w:shd w:val="clear" w:fill="203864"/>"#;
+    let was = format!(r#"<w:pPrChange w:id="2" w:author="A"><w:pPr>{dark}</w:pPr></w:pPrChange>"#);
+    hidden(&word(&word_para(&was, white), "", ""), LIKE_BG);
+    let mark = format!("<w:rPr>{dark}</w:rPr>");
+    hidden(&word(&word_para(&mark, white), "", ""), LIKE_BG);
+}

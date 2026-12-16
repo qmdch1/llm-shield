@@ -903,6 +903,9 @@ struct OfficeText<'s> {
     in_rpr: bool,
     in_ppr: bool,
     in_tcpr: bool,
+    /// Open `w:rPrChange`, `w:pPrChange`, ...: formatting from before a
+    /// tracked change, which no longer applies (it holds no text).
+    in_change: usize,
     run: RunProps,
     run_style: Option<String>,
     para_style: Option<String>,
@@ -975,6 +978,7 @@ impl<'s> OfficeText<'s> {
             in_rpr: false,
             in_ppr: false,
             in_tcpr: false,
+            in_change: 0,
             run: RunProps::default(),
             run_style: None,
             para_style: None,
@@ -1348,6 +1352,16 @@ impl<'s> OfficeText<'s> {
 impl Handler for OfficeText<'_> {
     fn start(&mut self, e: &Start<'_>, cx: &mut Ctx<'_>) {
         let depth = self.stack.len();
+        let change = e.ns == Ns::W && e.local.ends_with("PrChange");
+        if change || self.in_change > 0 {
+            self.in_change += usize::from(change);
+            self.stack.push(Frame {
+                ns: e.ns,
+                local: e.local.to_string(),
+                had_text: false,
+            });
+            return;
+        }
         if let Some((_, f)) = &mut self.fill {
             f.start(e);
         } else if let Some(slot) = self.fill_slot() {
@@ -1384,7 +1398,7 @@ impl Handler for OfficeText<'_> {
                     self.run.shade = Some(fill);
                 } else if self.in_tcpr {
                     self.word_tables.shade(fill);
-                } else if self.in_ppr {
+                } else if self.stack.last().is_some_and(|f| f.local == "pPr") {
                     self.para_fill = Some(fill);
                 }
             }
@@ -1592,6 +1606,10 @@ impl Handler for OfficeText<'_> {
     fn end(&mut self, ns: Ns, local: &str, cx: &mut Ctx<'_>) {
         let frame = self.stack.pop();
         let depth = self.stack.len();
+        if self.in_change > 0 {
+            self.in_change -= usize::from(ns == Ns::W && local.ends_with("PrChange"));
+            return;
+        }
         if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
             if let Some((slot, f)) = self.fill.take() {
                 if let Some(f) = f.finish() {
