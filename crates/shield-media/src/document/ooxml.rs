@@ -1183,7 +1183,7 @@ impl<'s> OfficeText<'s> {
             return;
         };
         if self.shape_fill.last().is_some_and(Option::is_none) {
-            let f = self.style_fill(idx).computed();
+            let f = self.style_fill(idx);
             if f != Fill::Clear {
                 self.set_fill(FillSlot::Shape, f);
             }

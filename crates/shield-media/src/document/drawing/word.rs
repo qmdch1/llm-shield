@@ -187,7 +187,7 @@ impl WordTableStyles {
                     let plain = matches!(e.attr("val"), None | Some("clear" | "nil"));
                     shading.parts[part] = Some(match colors.shading(e) {
                         _ if !plain => Fill::Unknown,
-                        Some(c) => Fill::Derived(c),
+                        Some(c) => Fill::Solid(c),
                         None => Fill::Clear,
                     });
                 }

@@ -400,7 +400,7 @@ impl Table {
             };
             for (color, n) in c.text {
                 if under != Fill::Clear {
-                    if coloured_like(color, under.computed()) {
+                    if coloured_like(color, under) {
                         found.in_cell += n;
                     }
                 } else if !table_bg && slide_bg.is_some_and(|b| coloured_like(color, b)) {

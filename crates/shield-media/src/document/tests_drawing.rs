@@ -872,3 +872,45 @@ pub(super) fn mutation_seeds() -> [Vec<u8>; 2] {
     let map = r#"<w:clrSchemeMapping w:bg1="light1" w:t1="dark1"/>"#;
     [deck, word_bytes(&body, &word_table_styles(), map)]
 }
+
+/// Two plain colours that are alike in brightness only: the reader tells
+/// them apart by hue.
+#[test]
+fn plain_colours_of_different_hue_are_not_flagged() {
+    let parts = theme(BG1);
+    for (text, fill) in [
+        ("FF0000", "004C00"), // red on green
+        ("FF0000", "2F5597"), // red on dark blue
+        ("ED7D31", "5B9BD5"), // orange on light blue
+        ("7F6000", "4472C4"), // gold on blue
+        ("FF0000", "363636"), // red on dark grey
+    ] {
+        quiet(&deck(
+            &tree(&text_shape(&srgb(fill), &srgb(text), "words")),
+            &parts,
+        ));
+        let body = format!(
+            r#"<w:p><w:pPr><w:shd w:val="clear" w:fill="{fill}"/></w:pPr><w:r><w:rPr><w:color w:val="{text}"/></w:rPr><w:t>words</w:t></w:r></w:p>"#
+        );
+        quiet(&word(&body, "", ""));
+    }
+    // The same hue, near greys, and any hue next to white or black.
+    for (text, fill) in [
+        ("FF0000", "E01010"),
+        ("4472C4", "5078B8"),
+        ("606A60", "6A6064"),
+        ("FFFF80", "FFFFFF"),
+        ("9BFFFF", "FFFFFF"),
+        ("5AFFFF", "F2F2F2"),
+        ("600000", "000000"),
+        ("0000A0", "101010"),
+    ] {
+        hidden(
+            &deck(
+                &tree(&text_shape(&srgb(fill), &srgb(text), "words")),
+                &parts,
+            ),
+            "text coloured like its shape fill",
+        );
+    }
+}

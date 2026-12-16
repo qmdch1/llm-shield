@@ -32,60 +32,52 @@ const MAX_STOPS: usize = 16;
 pub(super) enum Fill {
     /// No fill: what is below shows through.
     Clear,
-    /// A colour as written (or the plain theme colour it names).
     Solid(Rgb),
-    /// A computed colour: through transforms or another colour model.
-    Derived(Rgb),
     /// A gradient between similar colours: its darkest and lightest stop.
     Range(Rgb, Rgb),
     /// Any other gradient, a picture or pattern, or a colour Shield does not resolve.
     Unknown,
 }
 
-impl Fill {
-    /// The same fill as a computed one (see [`coloured_like`]).
-    pub(super) fn computed(self) -> Self {
-        match self {
-            Fill::Solid(c) => Fill::Derived(c),
-            other => other,
-        }
-    }
-}
-
 /// Whether text of colour `text` disappears on `under`: the two differ by
 /// less than 0.12 in luminance (weighted sRGB values, 0 to 1; about 31 of
-/// 255 levels of grey). Where a colour was computed, two colours of clearly
-/// different hue (red on dark blue) are told apart by the reader and do
-/// not count.
+/// 255 levels of grey), and not clearly in hue (red on dark blue, which the
+/// reader tells apart).
 pub(super) fn coloured_like(text: Fill, under: Fill) -> bool {
     // All of a gradient has to be close to the other colour.
     if let Fill::Range(a, b) = text {
-        return coloured_like(Fill::Derived(a), under) && coloured_like(Fill::Derived(b), under);
+        return coloured_like(Fill::Solid(a), under) && coloured_like(Fill::Solid(b), under);
     }
     if let Fill::Range(a, b) = under {
-        return coloured_like(text, Fill::Derived(a)) && coloured_like(text, Fill::Derived(b));
+        return coloured_like(text, Fill::Solid(a)) && coloured_like(text, Fill::Solid(b));
     }
-    let (a, b, computed) = match (text, under) {
-        (Fill::Solid(a), Fill::Solid(b)) => (a, b, false),
-        (Fill::Solid(a) | Fill::Derived(a), Fill::Solid(b) | Fill::Derived(b)) => (a, b, true),
-        _ => return false,
-    };
-    (luminance(a) - luminance(b)).abs() < 0.12 && !(computed && hues_differ(a, b))
+    match (text, under) {
+        (Fill::Solid(a), Fill::Solid(b)) => {
+            (luminance(a) - luminance(b)).abs() < 0.12 && !hues_differ(a, b)
+        }
+        _ => false,
+    }
 }
 
 /// Two colours of similar luminance that a reader still tells apart: one
 /// is much redder, or both are saturated with opposite hues. Never true
-/// when one of them is white, black or a light or dark grey.
+/// when one of them is white, a light grey or black, or when both are near
+/// grey.
 fn hues_differ(a: Rgb, b: Rgb) -> bool {
     // Red and blue relative to the luminance (as in video colour
     // difference signals), in 0..=255 units.
     let chroma = |c: Rgb| {
         let y = luminance(c) * 255.0;
-        (f32::from(c.0) - y, f32::from(c.2) - y)
+        (f32::from(c.0) - y, f32::from(c.2) - y, y)
     };
     let (a, b) = (chroma(a), chroma(b));
+    let strength = |c: (f32, f32, f32)| c.0.hypot(c.1);
+    // A bright tint on light grey is as faint as on white.
+    if [a, b].iter().any(|c| strength(*c) < 30.0 && c.2 > 200.0) {
+        return false;
+    }
     (a.0 - b.0).abs() > 120.0
-        || (a.0.hypot(a.1) >= 80.0 && b.0.hypot(b.1) >= 80.0 && a.0 * b.0 + a.1 * b.1 < 0.0)
+        || (strength(a) >= 80.0 && strength(b) >= 80.0 && a.0 * b.0 + a.1 * b.1 < 0.0)
 }
 
 /// A colour while its transforms are applied, in the model the last one
@@ -318,8 +310,6 @@ fn agree(a: Model, b: Model) -> Option<Model> {
 #[derive(Debug, Clone, PartialEq)]
 enum Base {
     Rgb(Rgb),
-    /// A colour given in another model (`scrgbClr`, `hslClr`).
-    Computed(Rgb),
     Scheme(String),
     Unknown,
 }
@@ -365,9 +355,9 @@ impl ColorSpec {
                 _ => None,
             },
             "scrgbClr" => (|| Some([pc("r")?, pc("g")?, pc("b")?]))()
-                .map(|c| Base::Computed(Model::Linear(c).to_rgb8())),
+                .map(|c| Base::Rgb(Model::Linear(c).to_rgb8())),
             "hslClr" => (|| Some([e.attr("hue").and_then(degrees)?, pc("sat")?, pc("lum")?]))()
-                .map(|c| Base::Computed(Model::Hsl(c).to_rgb8())),
+                .map(|c| Base::Rgb(Model::Hsl(c).to_rgb8())),
             _ => None,
         };
         Self {
@@ -400,31 +390,25 @@ impl ColorSpec {
     /// The colour with theme colours `scheme`; `ph` stands for the
     /// placeholder colour of a theme style ([`Fill::Unknown`] elsewhere).
     fn resolve(&self, scheme: &Scheme, ph: Fill) -> Fill {
-        let (rgb, computed) = match &self.base {
-            Base::Rgb(c) => (*c, false),
-            Base::Computed(c) => (*c, true),
+        let rgb = match &self.base {
+            Base::Rgb(c) => *c,
             Base::Scheme(n) if n == "phClr" => match ph {
-                Fill::Solid(c) => (c, false),
-                Fill::Derived(c) => (c, true),
+                Fill::Solid(c) => c,
                 _ => return Fill::Unknown,
             },
             Base::Scheme(n) => match scheme.get(n) {
-                Some(c) => (*c, false),
+                Some(c) => *c,
                 None => return Fill::Unknown,
             },
             Base::Unknown => return Fill::Unknown,
         };
         if self.ops.is_empty() {
-            return if computed {
-                Fill::Derived(rgb)
-            } else {
-                Fill::Solid(rgb)
-            };
+            return Fill::Solid(rgb);
         }
         self.ops
             .iter()
             .try_fold(Model::new(rgb), |c, op| op.apply(c))
-            .map_or(Fill::Unknown, |c| Fill::Derived(c.to_rgb8()))
+            .map_or(Fill::Unknown, |c| Fill::Solid(c.to_rgb8()))
     }
 }
 
@@ -476,7 +460,7 @@ impl FillSpec {
 fn gradient(stops: &[ColorSpec], scheme: &Scheme, ph: Fill) -> Fill {
     let mut range: Option<(Rgb, Rgb)> = None;
     for s in stops {
-        let (Fill::Solid(c) | Fill::Derived(c)) = s.resolve(scheme, ph) else {
+        let Fill::Solid(c) = s.resolve(scheme, ph) else {
             return Fill::Unknown;
         };
         if s.alpha {
@@ -698,9 +682,7 @@ impl Handler for ThemeScan {
             } else if let (Some(name), Some(spec)) = (self.color.take(), spec) {
                 // The first colour scheme is the theme's; others are
                 // alternatives it carries along.
-                if let Fill::Solid(c) | Fill::Derived(c) =
-                    spec.resolve(&Scheme::new(), Fill::Unknown)
-                {
+                if let Fill::Solid(c) = spec.resolve(&Scheme::new(), Fill::Unknown) {
                     self.theme.colors.entry(name).or_insert(c);
                 }
             }
@@ -739,7 +721,7 @@ mod tests {
     }
 
     fn near(base: &str, ops: &[(OpKind, f64)], want: &str) {
-        let Fill::Derived(got) = color(base, ops) else {
+        let Fill::Solid(got) = color(base, ops) else {
             panic!("{base} {ops:?} unresolved");
         };
         let want = hex_color(want).expect("hex");
@@ -819,23 +801,22 @@ mod tests {
     }
 
     #[test]
-    fn hue_only_separates_computed_colours() {
+    fn hue_separates_colours() {
         let c = |v: &str| hex_color(v).expect("hex");
         let white = Fill::Solid(c("FFFFFF"));
         // Everything close to white, black and grey counts, whatever its
         // hue.
         for v in ["F2F2F2", "FFF2CC", "FFFF00", "9BFFFF", "DAE3F3"] {
-            assert!(coloured_like(Fill::Derived(c(v)), white), "{v}");
+            assert!(coloured_like(Fill::Solid(c(v)), white), "{v}");
         }
         for v in ["262626", "800000", "0000FF", "203864"] {
-            let black = Fill::Derived(c("101010"));
+            let black = Fill::Solid(c("101010"));
             let like = coloured_like(Fill::Solid(c(v)), black);
             assert_eq!(like, v != "203864", "{v}");
         }
         // Red on dark blue, orange on light blue.
         for (t, u) in [("FF0000", "2F5597"), ("ED7D31", "5B9BD5")] {
-            assert!(!coloured_like(Fill::Solid(c(t)), Fill::Derived(c(u))));
-            assert!(coloured_like(Fill::Solid(c(t)), Fill::Solid(c(u))));
+            assert!(!coloured_like(Fill::Solid(c(t)), Fill::Solid(c(u))));
         }
         assert!(!coloured_like(white, Fill::Unknown));
         assert!(!coloured_like(white, Fill::Clear));
