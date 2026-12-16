@@ -327,13 +327,20 @@ pub(in crate::document) enum Alike {
     TextBox,
     /// The page, under a text box that may lie over something else.
     Page,
+    /// What is under it, but for a shadow or glow of the letters.
+    Haloed,
     /// The background by the stored colours only ([`STORED`]).
     Stored,
 }
 
 impl Alike {
-    pub(in crate::document) const ALL: [Alike; 4] =
-        [Self::Background, Self::TextBox, Self::Page, Self::Stored];
+    pub(in crate::document) const ALL: [Alike; 5] = [
+        Self::Background,
+        Self::TextBox,
+        Self::Page,
+        Self::Haloed,
+        Self::Stored,
+    ];
 }
 
 /// Characters of hidden text, by [`Alike`].

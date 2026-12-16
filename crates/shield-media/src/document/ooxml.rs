@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::drawing::inherit::{
-    Letters, ListStyle, ListStyleReader, Placeholder, SlideText, TextParts, TextPlace, TextScan,
+    is_halo, Letters, ListStyle, ListStyleReader, Placeholder, SlideText, TextParts, TextPlace,
+    TextScan,
 };
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
 use super::drawing::textbox::{TextBox, TextBoxScan};
@@ -409,6 +410,8 @@ struct RunProps {
     /// `w14:textOutline`).
     letters: Option<Fill>,
     line: Option<Fill>,
+    /// A shadow or glow (`w14:shadow`, `w14:glow`).
+    halo: Option<Fill>,
     /// Highlight (`Some(None)`: none) and shading behind the run.
     highlight: Option<Option<Rgb>>,
     shade: Option<Both<Fill>>,
@@ -431,6 +434,7 @@ impl RunProps {
             self.color = base.color;
         }
         self.line = self.line.or(base.line);
+        self.halo = self.halo.or(base.halo);
         self.highlight = self.highlight.or(base.highlight);
         self.shade = self.shade.or(base.shade);
         self.para = self.para.or(base.para);
@@ -444,6 +448,7 @@ impl RunProps {
             line,
             // Part of the shading below.
             highlight: Fill::Clear,
+            halo: self.halo.unwrap_or(Fill::Clear),
         };
         let Some(letters) = self.letters else {
             return self.color.flatten().map(|c| c.map(Fill::Solid).map(ink));
@@ -462,6 +467,7 @@ impl RunProps {
             fill: Fill::Solid(c),
             line: Fill::Clear,
             highlight: Fill::Clear,
+            halo: Fill::Clear,
         });
         Some([drawn, plain.unwrap_or(drawn)])
     }
@@ -590,9 +596,13 @@ enum FillSlot {
     /// The outline of the letters.
     Line,
     Highlight,
+    /// A shadow or glow of the letters, and of a shape.
+    Halo,
+    ShapeHalo,
     /// The same of a Word run.
     WordLetters,
     WordLine,
+    WordHalo,
     Shape,
     Background,
     /// A table cell, a whole table.
@@ -949,6 +959,8 @@ struct Shape {
     ph: Option<Placeholder>,
     /// The colour of the font reference in its style.
     font: Option<Fill>,
+    /// Its shadow or glow.
+    halo: Option<Fill>,
 }
 
 /// The state of a Word story around a text box, which has paragraphs, runs
@@ -1022,6 +1034,9 @@ struct OfficeText<'s> {
     a_color: Option<Fill>,
     a_line: Option<Fill>,
     a_highlight: Fill,
+    a_halo: Option<Fill>,
+    /// The last element is an effect that surrounds the letters.
+    halo_read: bool,
     /// The run is a link (`Some(true)`: and keeps its own colour).
     a_link: Option<bool>,
     /// Level of the current `a:p`, and a colour its properties give.
@@ -1101,6 +1116,8 @@ impl<'s> OfficeText<'s> {
             a_color: None,
             a_line: None,
             a_highlight: Fill::Clear,
+            a_halo: None,
+            halo_read: false,
             a_link: None,
             level: 0,
             para_color: None,
@@ -1211,7 +1228,7 @@ impl<'s> OfficeText<'s> {
                         .add("tiny text (< 2 pt)", n, self.location.clone());
                 } else if let Some(ink) = p.ink().or_else(|| self.box_ink(&p)) {
                     if ink[DRAWN].transparent() {
-                        cx.hidden.add("transparent text", n, self.location.clone());
+                        self.unseen("transparent text", n, ink[DRAWN].haloed(Fill::Unknown), cx);
                         return;
                     }
                     self.classify_word(&p, ink, n, cx);
@@ -1231,13 +1248,13 @@ impl<'s> OfficeText<'s> {
             Some((Ns::A, "t")) if matches!(self.profile, Profile::Slide { .. }) => {
                 let (ink, styled) = self.slide_ink();
                 if ink.transparent() {
-                    cx.hidden.add("transparent text", n, self.location.clone());
+                    self.unseen("transparent text", n, ink.haloed(Fill::Unknown), cx);
                     return;
                 }
                 if ink.covered() {
                     if ink.vanishes_on(Fill::Unknown) {
-                        cx.hidden
-                            .add("text coloured like its highlight", n, self.location.clone());
+                        let halo = ink.haloed(ink.highlight);
+                        self.unseen("text coloured like its highlight", n, halo, cx);
                     }
                     return;
                 }
@@ -1256,10 +1273,14 @@ impl<'s> OfficeText<'s> {
                     .last()
                     .map_or((None, false), |s| (s.fill, s.over_drawn));
                 let fill = fill.unwrap_or(Fill::Clear);
-                if !ink.vanishes_on(fill.over(slide)) {
+                let under = fill.over(slide);
+                if !ink.vanishes_on(under) {
                     return;
                 }
                 match fill {
+                    _ if ink.haloed(under) => {
+                        self.unseen("text coloured like what is under it", n, true, cx);
+                    }
                     Fill::Clear => self.like_bg += n,
                     Fill::Veil(..) if over_drawn => cx.hidden_content.add(
                         "text coloured like its translucent shape, over a picture or shape?",
@@ -1288,6 +1309,7 @@ impl<'s> OfficeText<'s> {
                 fill,
                 line: p.line.unwrap_or(Fill::Clear),
                 highlight: Fill::Clear,
+                halo: p.halo.unwrap_or(Fill::Clear),
             }; 2],
         )
     }
@@ -1333,6 +1355,17 @@ impl<'s> OfficeText<'s> {
         self.text_box = a.text_box;
     }
 
+    /// Text whose letters are not seen: Medium if it has a shadow or glow
+    /// that may show them.
+    fn unseen(&self, what: &'static str, n: usize, halo: bool, cx: &mut Ctx<'_>) {
+        if halo {
+            let what = "text seen only by its shadow or glow, if at all";
+            cx.hidden_content.add(what, n, self.location.clone());
+        } else {
+            cx.hidden.add(what, n, self.location.clone());
+        }
+    }
+
     /// How the text of the current run of a slide is drawn, and whether
     /// its colour is a default that a table style goes before.
     fn slide_ink(&mut self) -> (Ink, bool) {
@@ -1375,6 +1408,16 @@ impl<'s> OfficeText<'s> {
             fill,
             line: self.a_line.unwrap_or(letters.line),
             highlight: self.a_highlight,
+            // The effects of a shape without a fill are those of its text.
+            halo: match (self.a_halo, self.shapes.last()) {
+                (Some(h), _) => h,
+                (None, Some(s))
+                    if s.halo.is_some() && s.fill.unwrap_or(Fill::Clear) == Fill::Clear =>
+                {
+                    s.halo.unwrap_or(Fill::Clear)
+                }
+                _ => letters.halo,
+            },
         };
         (ink, styled)
     }
@@ -1411,7 +1454,9 @@ impl<'s> OfficeText<'s> {
                 if !ink[r].vanishes_on(shading.over(below)) {
                     return None;
                 }
+                let halo = ink[r].haloed(shading.over(below));
                 Some(match self.text_box {
+                    _ if halo => Alike::Haloed,
                     _ if r == STORED => Alike::Stored,
                     Some(b) if shading == Fill::Clear => match b.fill {
                         Fill::Clear | Fill::Veil(..) if b.over_drawn => Alike::Page,
@@ -1451,6 +1496,10 @@ impl<'s> OfficeText<'s> {
                 Alike::Page => (
                     &mut cx.hidden_content,
                     "text coloured like the page, in a text box without an opaque fill, over a picture or shape?",
+                ),
+                Alike::Haloed => (
+                    &mut cx.hidden_content,
+                    "text seen only by its shadow or glow, if at all",
                 ),
                 Alike::Stored => (
                     &mut cx.hidden_content,
@@ -1502,6 +1551,9 @@ impl<'s> OfficeText<'s> {
             self.slide_bg.or(self.look.inherited_bg),
         );
         self.cell_like_bg += found.on_slide;
+        if found.haloed > 0 {
+            self.unseen("text coloured like its table cell", found.haloed, true, cx);
+        }
         if found.in_cell > 0 {
             cx.hidden.add(
                 "text coloured like its table cell",
@@ -1553,6 +1605,9 @@ impl<'s> OfficeText<'s> {
             return match (parent.ns, parent.local.as_str()) {
                 (Ns::W14, "textFill") if self.in_rpr => Some(FillSlot::WordLetters),
                 (Ns::W14, "textOutline") if self.in_rpr => Some(FillSlot::WordLine),
+                (Ns::W14, "shadow" | "glow") if self.in_rpr && self.halo_read => {
+                    Some(FillSlot::WordHalo)
+                }
                 _ => None,
             };
         }
@@ -1563,6 +1618,14 @@ impl<'s> OfficeText<'s> {
             (Ns::A, "ln") => {
                 let above = self.stack.iter().rev().nth(1)?;
                 (above.ns == Ns::A && above.local == "rPr").then_some(FillSlot::Line)
+            }
+            (Ns::A, "outerShdw" | "innerShdw" | "prstShdw" | "glow") if self.halo_read => {
+                let of = self.stack.iter().rev().nth(2)?;
+                match (of.ns, of.local.as_str()) {
+                    (Ns::A, "rPr") => Some(FillSlot::Halo),
+                    (Ns::P, "spPr") => Some(FillSlot::ShapeHalo),
+                    _ => None,
+                }
             }
             (Ns::P, "spPr") => Some(FillSlot::Shape),
             (Ns::P, "bgPr") => Some(FillSlot::Background),
@@ -1580,6 +1643,13 @@ impl<'s> OfficeText<'s> {
             FillSlot::Run => self.a_color = Some(f),
             FillSlot::Line => self.a_line = Some(f),
             FillSlot::Highlight => self.a_highlight = f,
+            FillSlot::Halo => self.a_halo = Some(f),
+            FillSlot::ShapeHalo => {
+                if let Some(top) = self.shapes.last_mut() {
+                    top.halo = Some(f);
+                }
+            }
+            FillSlot::WordHalo => self.run.halo = Some(f),
             FillSlot::WordLetters => self.run.letters = Some(f),
             FillSlot::WordLine => self.run.line = Some(f),
             FillSlot::Shape => {
@@ -1635,6 +1705,8 @@ impl Handler for OfficeText<'_> {
         } else if let Some(slot) = self.fill_slot() {
             self.fill = FillReader::open(e).map(|f| (slot, f));
         }
+        // Its colour is its first child.
+        self.halo_read = is_halo(e);
         match (e.ns, e.local) {
             (Ns::W, "r") => {
                 self.run = RunProps::default();
@@ -1708,6 +1780,7 @@ impl Handler for OfficeText<'_> {
                     self.a_sz = e.attr("sz").and_then(|v| v.parse().ok());
                     self.a_color = None;
                     self.a_line = None;
+                    self.a_halo = None;
                     self.a_link = None;
                     self.a_highlight = Fill::Clear;
                 }
@@ -1744,6 +1817,7 @@ impl Handler for OfficeText<'_> {
             (Ns::A, "r" | "fld") => {
                 self.a_color = None;
                 self.a_line = None;
+                self.a_halo = None;
                 self.a_link = None;
                 self.a_highlight = Fill::Clear;
             }
@@ -2106,8 +2180,8 @@ fn read_styles(
         in_rpr: bool,
         in_ppr: bool,
         in_default: bool,
-        /// The text effect being read (`true`: the outline) and its fill.
-        effect: Option<bool>,
+        /// The text effect being read and its fill.
+        effect: Option<FillSlot>,
         fill: Option<FillReader>,
         scheme: Scheme,
     }
@@ -2129,8 +2203,11 @@ fn read_styles(
             }
             if e.ns == Ns::W14 && self.in_rpr {
                 match e.local {
-                    "textFill" => self.effect = Some(false),
-                    "textOutline" => self.effect = Some(true),
+                    "textFill" => self.effect = Some(FillSlot::WordLetters),
+                    "textOutline" => self.effect = Some(FillSlot::WordLine),
+                    "shadow" | "glow" => {
+                        self.effect = is_halo(e).then_some(FillSlot::WordHalo);
+                    }
                     _ if self.effect.is_some() => self.fill = FillReader::open(e),
                     _ => {}
                 }
@@ -2183,18 +2260,18 @@ fn read_styles(
                 if f.end() {
                     let spec = self.fill.take().and_then(FillReader::finish);
                     let read = spec.map(|s| s.resolve(&self.scheme, Fill::Unknown));
-                    let line = self.effect == Some(true);
+                    let effect = self.effect;
                     if let Some(p) = self.run() {
-                        if line {
-                            p.line = read;
-                        } else {
-                            p.letters = read;
+                        match effect {
+                            Some(FillSlot::WordLine) => p.line = read,
+                            Some(FillSlot::WordHalo) => p.halo = read,
+                            _ => p.letters = read,
                         }
                     }
                 }
                 return;
             }
-            if ns == Ns::W14 && matches!(local, "textFill" | "textOutline") {
+            if ns == Ns::W14 && matches!(local, "textFill" | "textOutline" | "shadow" | "glow") {
                 self.effect = None;
             }
             if ns != Ns::W {

@@ -108,6 +108,8 @@ pub(super) struct Ink {
     pub line: Fill,
     /// Drawn behind the letters.
     pub highlight: Fill,
+    /// A shadow or glow around them.
+    pub halo: Fill,
 }
 
 impl Ink {
@@ -121,6 +123,16 @@ impl Ink {
     /// The highlight covers what is under the run.
     pub(super) fn covered(self) -> bool {
         !matches!(self.highlight, Fill::Clear | Fill::Veil(..))
+    }
+
+    /// Whether the shadow or glow may make the letters readable on `under`
+    /// (how much of it is seen depends on its size and blur, which are not
+    /// looked at).
+    pub(super) fn haloed(self, under: Fill) -> bool {
+        match self.halo {
+            Fill::Clear | Fill::Veil(_, 0..=FAINT) => false,
+            f => !coloured_like(f.over(under), under),
+        }
     }
 
     /// Whether nothing of the run can be told from its highlight, or from

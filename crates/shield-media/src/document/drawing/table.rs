@@ -312,6 +312,8 @@ struct Cell {
 pub(in crate::document) struct Found {
     /// Coloured like the cell.
     pub in_cell: usize,
+    /// The same, but with a shadow or glow.
+    pub haloed: usize,
     /// In a cell without a fill or with a translucent one, coloured like
     /// what is seen of the slide background.
     pub on_slide: usize,
@@ -455,7 +457,9 @@ impl Table {
                     ink.fill = text;
                 }
                 if ink.vanishes_on(under) {
-                    if on_slide {
+                    if ink.haloed(under) {
+                        found.haloed += n;
+                    } else if on_slide {
                         found.on_slide += n;
                     } else {
                         found.in_cell += n;

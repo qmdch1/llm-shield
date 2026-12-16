@@ -32,6 +32,8 @@ const ANY_LEVEL: usize = LEVELS;
 struct Level {
     fill: Option<FillSpec>,
     line: Option<FillSpec>,
+    /// Shadow or glow.
+    halo: Option<FillSpec>,
 }
 
 /// A list style (`CT_TextListStyle`): the levels it has.
@@ -55,14 +57,44 @@ impl ListStyle {
         let of = |f: &Option<FillSpec>| f.as_ref().map_or(0, FillSpec::held);
         let levels = self.0.iter();
         64 + levels
-            .map(|(_, l)| size_of::<Level>() + of(&l.fill) + of(&l.line))
+            .map(|(_, l)| size_of::<Level>() + of(&l.fill) + of(&l.line) + of(&l.halo))
             .sum::<usize>()
     }
+}
+
+/// An effect of DrawingML or of a Word run that draws something around the
+/// letters: one that is neither behind them nor far from them.
+pub(in crate::document) fn is_halo(e: &Start<'_>) -> bool {
+    // In EMU: half a point to a hundred points.
+    const NEAR_LETTERS: std::ops::RangeInclusive<i64> = 6_350..=1_270_000;
+    let sizes: &[&str] = match e.local {
+        "outerShdw" | "innerShdw" | "prstShdw" | "shadow" => &["blurRad", "dist"],
+        "glow" => &["rad"],
+        _ => return false,
+    };
+    let size = |name: &&str| e.attr(name).and_then(|v| v.parse::<i64>().ok());
+    matches!(e.ns, Ns::A | Ns::W14)
+        && sizes
+            .iter()
+            .filter_map(size)
+            .max()
+            .is_some_and(|s| NEAR_LETTERS.contains(&s))
 }
 
 enum Given<'a> {
     Fill(&'a FillSpec),
     Uncertain,
+}
+
+/// What a fill inside `a:defRPr` is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Place {
+    #[default]
+    Letters,
+    Line,
+    /// Effects, and one of them that surrounds the letters.
+    Effects,
+    Halo,
 }
 
 /// Reads the children of a list style element.
@@ -72,7 +104,7 @@ pub(in crate::document) struct ListStyleReader {
     depth: usize,
     level: Option<usize>,
     in_run: bool,
-    in_line: bool,
+    place: Place,
     fill: Option<FillReader>,
     style: ListStyle,
 }
@@ -98,8 +130,18 @@ impl ListStyleReader {
                 .filter(|_| drawing);
             }
             1 => self.in_run = drawing && e.local == "defRPr",
-            2 if self.in_run && drawing && e.local == "ln" => self.in_line = true,
-            2 | 3 if self.in_run && (self.depth == 2 || self.in_line) => {
+            2 if self.in_run && drawing && e.local == "ln" => self.place = Place::Line,
+            2 if self.in_run && drawing && e.local == "effectLst" => self.place = Place::Effects,
+            3 if self.place == Place::Effects && is_halo(e) => self.place = Place::Halo,
+            2..=4
+                if self.in_run
+                    && self.depth
+                        == match self.place {
+                            Place::Letters => 2,
+                            Place::Line => 3,
+                            Place::Effects | Place::Halo => 4,
+                        } =>
+            {
                 self.fill = FillReader::open(e);
                 if self.fill.is_some() {
                     return;
@@ -117,12 +159,12 @@ impl ListStyleReader {
                 let spec = self.fill.take().and_then(FillReader::finish);
                 if let (Some(level), Some(spec)) = (self.level, spec) {
                     let mut l = Level::default();
-                    if self.in_line {
-                        l.line = Some(spec.of_text());
-                    } else {
-                        l.fill = Some(spec.of_text());
-                    }
-                    // Two per level at most in a valid file; more are not
+                    *match self.place {
+                        Place::Letters => &mut l.fill,
+                        Place::Line => &mut l.line,
+                        Place::Effects | Place::Halo => &mut l.halo,
+                    } = Some(spec.of_text());
+                    // Three per level at most in a valid file; more are not
                     // read (a later one would win).
                     if self.style.0.len() < 4 * LEVELS {
                         self.style.0.push((level, l));
@@ -136,7 +178,8 @@ impl ListStyleReader {
         }
         self.depth -= 1;
         match self.depth {
-            2 => self.in_line = false,
+            3 if self.place == Place::Halo => self.place = Place::Effects,
+            2 => self.place = Place::Letters,
             1 => self.in_run = false,
             _ => {}
         }
@@ -400,6 +443,7 @@ pub(in crate::document) struct SlideText {
 pub(in crate::document) struct Letters {
     pub fill: Fill,
     pub line: Fill,
+    pub halo: Fill,
 }
 
 /// What a shape (or table cell) says of its text.
@@ -456,6 +500,7 @@ impl SlideText {
         let unknown = Letters {
             fill: Fill::Unknown,
             line: Fill::Unknown,
+            halo: Fill::Unknown,
         };
         let Ok([layout, master]) = self.slots(place.ph) else {
             return (unknown, true);
@@ -474,11 +519,11 @@ impl SlideText {
         let level = place.level.min(LEVELS - 1);
         let mut all = near.to_vec();
         all.extend([Some(general), Some(default)]);
-        let line = self
-            .first(&all, level, of_line, scheme)
-            .unwrap_or(Fill::Clear);
+        let around = |of| self.first(&all, level, of, scheme).unwrap_or(Fill::Clear);
+        let (line, halo) = (around(of_line), around(|l| l.halo.as_ref()));
+        let letters = |fill| Letters { fill, line, halo };
         if let Some(fill) = self.first(&near, level, of_fill, scheme) {
-            return (Letters { fill, line }, true);
+            return (letters(fill), true);
         }
         let text1 = match scheme.get("tx1") {
             Some(c) => Fill::Solid(*c),
@@ -499,7 +544,7 @@ impl SlideText {
                 .font
                 .unwrap_or_else(|| below(&[Some(default)]).either(below(&[Some(general)])))
         };
-        (Letters { fill, line }, place.font.is_some())
+        (letters(fill), place.font.is_some())
     }
 
     /// The fill a placeholder without one inherits.

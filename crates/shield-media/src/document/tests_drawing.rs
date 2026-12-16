@@ -2152,3 +2152,61 @@ fn docx_text_boxes_colour_their_text() {
         "",
     ));
 }
+
+/// A shadow or glow may show letters that have the colour of what is under
+/// them: Medium, unless it has that colour too.
+#[test]
+fn text_seen_by_its_shadow_only_may_be_hidden() {
+    let what = "text seen only by its shadow or glow";
+    let effects = |kind: &str, color: &str| {
+        let size = if kind == "glow" { "rad" } else { "blurRad" };
+        format!("<a:effectLst><a:{kind} {size}=\"50800\">{color}</a:{kind}></a:effectLst>")
+    };
+    let black = r#"<a:srgbClr val="000000"/>"#;
+    let white = r#"<a:srgbClr val="FFFFFF"/>"#;
+    let faint = r#"<a:srgbClr val="000000"><a:alpha val="5000"/></a:srgbClr>"#;
+    let none = Inherits::default();
+    let t = |fill: &str, rpr: &str| none.deck(&text_shape(fill, rpr, "words"));
+    for kind in ["outerShdw", "innerShdw", "glow"] {
+        let seen = format!("{WHITE}{}", effects(kind, black));
+        may_be_hidden(&t("", &seen), what);
+        may_be_hidden(&t(WHITE, &seen), what);
+        let cell = table("", "", &[vec![cell(&seen, "words", WHITE)]]);
+        may_be_hidden(&table_deck(&cell, ""), what);
+        for same in [white, faint] {
+            hidden(
+                &t("", &format!("{WHITE}{}", effects(kind, same))),
+                LIKE_SLIDE,
+            );
+        }
+    }
+    // One that is behind the letters, or far from them, shows nothing.
+    for size in ["0", "90000000"] {
+        let nothing = effects("outerShdw", black).replace("50800", size);
+        hidden(&t("", &format!("{WHITE}{nothing}")), LIKE_SLIDE);
+    }
+    // That of a shape without a fill, and one that is inherited.
+    let shadow = effects("outerShdw", black);
+    may_be_hidden(&t(&format!("<a:noFill/>{shadow}"), WHITE), what);
+    hidden(&t(&format!("{WHITE}{shadow}"), WHITE), LIKE_FILL);
+    let list = level(1, &format!("{WHITE}{shadow}"));
+    may_be_hidden(&none.deck(&plain_shape(None, "", "", &list, "")), what);
+    // Word.
+    let w14 = |kind: &str, color: &str, transparency: &str| {
+        let shadow = format!(
+            r#"<w14:{kind} w14:blurRad="50800" w14:rad="50800"><w14:srgbClr w14:val="{color}"><w14:alpha w14:val="{transparency}"/></w14:srgbClr></w14:{kind}>"#
+        );
+        word(&w14_run(r#"<w:color w:val="FFFFFF"/>"#, &shadow), "", "")
+    };
+    for kind in ["shadow", "glow"] {
+        may_be_hidden(&w14(kind, "000000", "60000"), what);
+        hidden(&w14(kind, "000000", "100000"), LIKE_BG);
+        hidden(&w14(kind, "FFFFFF", "0"), LIKE_BG);
+        // Behind the letters.
+        let shadow = format!(
+            r#"<w14:{kind} w14:blurRad="0" w14:rad="0"><w14:srgbClr w14:val="000000"/></w14:{kind}>"#
+        );
+        let behind = w14_run(r#"<w:color w:val="FFFFFF"/>"#, &shadow);
+        hidden(&word(&behind, "", ""), LIKE_BG);
+    }
+}
