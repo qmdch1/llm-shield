@@ -140,12 +140,7 @@ fn pptx_readable_transformed_colours_are_not_flagged() {
             scheme("accent1", r#"<a:lumMod val="100000"/>"#),
             scheme("accent2", r#"<a:lumMod val="75000"/>"#),
         ),
-        // A transform Shield does not resolve, a colour that is none.
-        (scheme("bg1", r#"<a:gamma/>"#), WHITE.to_string()),
-        (
-            scheme("bg1", r#"<a:redMod val="90000"/>"#),
-            WHITE.to_string(),
-        ),
+        // A value that is none, a colour that is none.
         (scheme("bg1", r#"<a:lumMod val="x"/>"#), WHITE.to_string()),
         (scheme("nosuch", lighter80), WHITE.to_string()),
         (scheme("phClr", lighter80), WHITE.to_string()),
@@ -1630,5 +1625,156 @@ fn docx_many_text_boxes_are_bounded() {
         let r = word(&body, &word_table_styles(), "");
         assert!(t.elapsed() < std::time::Duration::from_secs(20));
         quiet(&r);
+    }
+}
+
+/// Every form a colour can be written in: the text has the colour of what
+/// is under it whichever way each of the two is written.
+#[test]
+fn colours_by_preset_name_are_compared() {
+    let parts = theme(BG1);
+    let preset = |v: &str| format!(r#"<a:solidFill><a:prstClr val="{v}"/></a:solidFill>"#);
+    for (text, fill) in [
+        (preset("snow"), WHITE.to_string()),
+        (preset("whiteSmoke"), preset("white")),
+        (preset("dkBlue"), srgb("00008B")),
+        (preset("darkBlue"), preset("navy")),
+        (srgb("ADD8E6"), preset("ltBlue")),
+        (preset("medAquamarine"), preset("mediumAquamarine")),
+    ] {
+        hidden(
+            &deck(&tree(&text_shape(&fill, &text, "words")), &parts),
+            "text coloured like its shape fill",
+        );
+    }
+    hidden(
+        &deck(&tree(&text_shape("", &preset("ivory"), "words")), &parts),
+        "text coloured like the slide background",
+    );
+    for (text, fill) in [
+        (preset("dkBlue"), WHITE.to_string()),
+        (preset("ivory"), preset("dkBlue")),
+        (preset("crimson"), preset("lightGray")),
+        (preset("nosuch"), WHITE.to_string()),
+    ] {
+        quiet(&deck(&tree(&text_shape(&fill, &text, "words")), &parts));
+    }
+    // Word reads the names of HTML in its own attributes.
+    for color in ["white", "Snow", "#FFFFFF", " ivory "] {
+        hidden(
+            &word(&word_run(&format!(r#"w:val="{color}""#), "words"), "", ""),
+            LIKE_BG,
+        );
+    }
+    for color in ["navy", "nosuch", "FFF"] {
+        quiet(&word(
+            &word_run(&format!(r#"w:val="{color}""#), "words"),
+            "",
+            "",
+        ));
+    }
+    let shade = |fill: &str| format!(r#"<w:shd w:val="clear" w:fill="{fill}"/>"#);
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    quiet(&word(&word_para(&shade("navy"), white), "", ""));
+    hidden(
+        &word(
+            &word_para(&shade("navy"), r#"<w:color w:val="000080"/>"#),
+            "",
+            "",
+        ),
+        LIKE_BG,
+    );
+    quiet(&word(
+        &vml_box(r#"fillcolor="indigo""#, "", &word_para("", white), ""),
+        "",
+        "",
+    ));
+}
+
+/// An automatic colour in Word is black or white, whichever is readable,
+/// and goes before the colour of a style.
+#[test]
+fn docx_automatic_colour_overrides_the_colour_of_a_style() {
+    let style = r#"<w:style w:type="paragraph" w:styleId="White"><w:rPr><w:color w:val="FFFFFF"/></w:rPr></w:style>"#;
+    let in_style = |rpr: &str| word(&word_para(r#"<w:pStyle w:val="White"/>"#, rpr), style, "");
+    hidden(&in_style(""), LIKE_BG);
+    // Word ignores a value it does not know.
+    hidden(&in_style(r#"<w:color w:val="nosuch"/>"#), LIKE_BG);
+    for auto in ["auto", "AUTO"] {
+        quiet(&in_style(&format!(r#"<w:color w:val="{auto}"/>"#)));
+    }
+}
+
+#[test]
+fn pptx_all_colour_transforms_are_compared() {
+    let parts = theme(BG1);
+    for (fill, rpr) in [
+        // Nearly white, and white by way of another colour.
+        (scheme("bg1", r#"<a:gamma/>"#), WHITE.to_string()),
+        (scheme("bg1", r#"<a:invGamma/>"#), WHITE.to_string()),
+        (
+            scheme("bg1", r#"<a:redMod val="90000"/>"#),
+            WHITE.to_string(),
+        ),
+        (
+            WHITE.to_string(),
+            scheme("bg1", r#"<a:blueOff val="-5000"/>"#),
+        ),
+        (
+            WHITE.to_string(),
+            scheme(
+                "tx1",
+                r#"<a:red val="100000"/><a:green val="100000"/><a:blue val="100000"/>"#,
+            ),
+        ),
+        (WHITE.to_string(), scheme("bg1", "<a:gray/>")),
+        // Grey in the middle, inverted in linear light.
+        (
+            srgb("808080"),
+            srgb("E5E5E5").replace("/></a:solid", "><a:inv/></a:srgbClr></a:solid"),
+        ),
+        (scheme("accent1", "<a:gray/>"), srgb("707070")),
+        // The system's colour, not the one stored by another system.
+        (
+            WHITE.to_string(),
+            r#"<a:solidFill><a:sysClr val="window" lastClr="000000"/></a:solidFill>"#.to_string(),
+        ),
+        // Saturation of a grey: close to white however it is read.
+        (
+            WHITE.to_string(),
+            srgb("F8F8F8").replace(
+                "/></a:solid",
+                r#"><a:sat val="100000"/></a:srgbClr></a:solid"#,
+            ),
+        ),
+    ] {
+        hidden(
+            &deck(&tree(&text_shape(&fill, &rpr, "same colour")), &parts),
+            "text coloured like its shape fill",
+        );
+    }
+    for (fill, rpr) in [
+        (scheme("bg1", "<a:inv/>"), WHITE.to_string()),
+        (WHITE.to_string(), scheme("accent1", "<a:gray/>")),
+        (WHITE.to_string(), scheme("accent1", "<a:invGamma/>")),
+        (
+            WHITE.to_string(),
+            scheme("bg1", r#"<a:red val="0"/><a:green val="0"/>"#),
+        ),
+        (
+            WHITE.to_string(),
+            r#"<a:solidFill><a:sysClr val="windowText" lastClr="FFFFFF"/></a:solidFill>"#
+                .to_string(),
+        ),
+        // Hidden only as one of two applications draws it.
+        (
+            srgb("FF8080"),
+            srgb("808080").replace(
+                "/></a:solid",
+                r#"><a:sat val="100000"/></a:srgbClr></a:solid"#,
+            ),
+        ),
+    ] {
+        quiet(&deck(&tree(&text_shape(&fill, &rpr, "readable")), &parts));
     }
 }

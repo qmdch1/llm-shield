@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use super::names::named;
 use super::{style_index, Fill, FillReader, Rgb, Scheme, Theme};
 use crate::document::ooxml::hex_color;
 use crate::document::xml::{Handler, Ns, Start};
@@ -120,25 +121,11 @@ fn vml_color(v: &str) -> Option<Rgb> {
             _ => None,
         };
     }
-    Some(match v.to_ascii_lowercase().as_str() {
-        "white" | "window" => (255, 255, 255),
-        "black" | "windowtext" => (0, 0, 0),
-        "silver" => (192, 192, 192),
-        "gray" => (128, 128, 128),
-        "maroon" => (128, 0, 0),
-        "red" => (255, 0, 0),
-        "purple" => (128, 0, 128),
-        "fuchsia" => (255, 0, 255),
-        "green" => (0, 128, 0),
-        "lime" => (0, 255, 0),
-        "olive" => (128, 128, 0),
-        "yellow" => (255, 255, 0),
-        "navy" => (0, 0, 128),
-        "blue" => (0, 0, 255),
-        "teal" => (0, 128, 128),
-        "aqua" => (0, 255, 255),
-        _ => return None,
-    })
+    match v.to_ascii_lowercase().as_str() {
+        "window" => Some((255, 255, 255)),
+        "windowtext" => Some((0, 0, 0)),
+        name => named(name),
+    }
 }
 
 /// A VML fraction: `.5`, `50%` or `32768f` (of 65536).

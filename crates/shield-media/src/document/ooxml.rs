@@ -400,7 +400,8 @@ struct RunProps {
     vanish: Option<bool>,
     /// Half-points.
     sz: Option<u32>,
-    color: Option<Both<Rgb>>,
+    /// `Some(None)`: automatic, also over the colour of a style.
+    color: Option<Option<Both<Rgb>>>,
     /// Fill and outline of the letters by a text effect (`w14:textFill`,
     /// `w14:textOutline`).
     letters: Option<Fill>,
@@ -442,14 +443,18 @@ impl RunProps {
             highlight: Fill::Clear,
         };
         let Some(letters) = self.letters else {
-            return self.color.map(|c| c.map(Fill::Solid).map(ink));
+            return self.color.flatten().map(|c| c.map(Fill::Solid).map(ink));
         };
         let drawn = ink(letters);
         // Without the text effects the plain colour is shown.
-        let stored = self.color.map(|c| c[STORED]).filter(|c| match letters {
-            Fill::Solid(l) | Fill::Veil(l, _) => contradicts(*c, l),
-            _ => true,
-        });
+        let stored = self
+            .color
+            .flatten()
+            .map(|c| c[STORED])
+            .filter(|c| match letters {
+                Fill::Solid(l) | Fill::Veil(l, _) => contradicts(*c, l),
+                _ => true,
+            });
         let plain = stored.map(|c| Ink {
             fill: Fill::Solid(c),
             line: Fill::Clear,

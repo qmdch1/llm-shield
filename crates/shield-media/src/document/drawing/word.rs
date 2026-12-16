@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::names::named;
 use super::table::{part_fill, Flags, Grid, Part, PartFills, Spot};
 use super::{Fill, Model, Rgb, Scheme, Theme};
 use crate::document::ooxml::hex_color;
@@ -25,6 +26,16 @@ pub(in crate::document) const STORED: usize = 1;
 pub(in crate::document) fn contradicts(stored: Rgb, drawn: Rgb) -> bool {
     let far = |a: u8, b: u8| a.abs_diff(b) > 16;
     far(stored.0, drawn.0) || far(stored.1, drawn.1) || far(stored.2, drawn.2)
+}
+
+/// A colour attribute of WordprocessingML: hexadecimal, or (which Word also
+/// reads, though the schema has none) one of the HTML names.
+fn plain_color(v: &str) -> Option<Rgb> {
+    hex_color(v).or_else(|| named(v))
+}
+
+fn is_auto(v: &str) -> bool {
+    v.trim().eq_ignore_ascii_case("auto")
 }
 
 /// Names of `w:themeColor`, the attribute of `w:clrSchemeMapping` that
@@ -99,7 +110,7 @@ impl WordColors {
         plain: &str,
         [theme, tint, shade]: [&str; 3],
     ) -> Option<Both<Rgb>> {
-        let stored = e.attr(plain).and_then(hex_color);
+        let stored = e.attr(plain).and_then(plain_color);
         let named = e.attr(theme).and_then(|n| self.0.get(n.trim()));
         let Some(base) = named else {
             return stored.map(|c| [c; 2]);
@@ -124,9 +135,16 @@ impl WordColors {
         Some([drawn, stored.unwrap_or(drawn)])
     }
 
-    /// The colour of `w:color`.
-    pub(in crate::document) fn text(&self, e: &Start<'_>) -> Option<Both<Rgb>> {
-        self.color(e, "val", ["themeColor", "themeTint", "themeShade"])
+    /// The colour of `w:color` (`Some(None)`: automatic). `None`: a value
+    /// Word does not read, as if the element were not there.
+    ///
+    /// An automatic colour is never hidden text: it is not stored, the
+    /// application takes black or white, whichever stands out from what is
+    /// under the text (17.3.2.6).
+    pub(in crate::document) fn text(&self, e: &Start<'_>) -> Option<Option<Both<Rgb>>> {
+        let color = self.color(e, "val", ["themeColor", "themeTint", "themeShade"]);
+        let auto = || e.attr("val").is_some_and(is_auto);
+        color.map(Some).or_else(|| auto().then_some(None))
     }
 
     /// The colour of `w:background`, or of the pattern of `w:shd`.
@@ -143,7 +161,7 @@ impl WordColors {
                 let mut fill = self
                     .color(e, "fill", names)
                     .map_or([Fill::Clear; 2], |c| c.map(Fill::Solid));
-                if e.attr("fill") == Some("auto") {
+                if e.attr("fill").is_some_and(is_auto) {
                     fill[STORED] = Fill::Clear;
                 }
                 fill
@@ -566,6 +584,7 @@ mod tests {
                     local: "color",
                     attrs: &attrs,
                 })
+                .flatten()
                 .expect("colour")[DRAWN];
             let want = hex_color(want).expect("hex");
             let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
