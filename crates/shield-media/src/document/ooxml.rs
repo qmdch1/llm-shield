@@ -578,6 +578,8 @@ struct SlideLook {
     /// The layout or master draws pictures or filled shapes (below the
     /// slide's own content).
     drawn: bool,
+    /// The text is a collection of building blocks for other pages.
+    blocks: bool,
     scheme: Scheme,
     /// The theme's fill styles.
     theme: Rc<Theme>,
@@ -767,6 +769,7 @@ impl LookParts {
             (None, None) => None,
         };
         SlideLook {
+            blocks: false,
             inherited_bg,
             drawn: self.layout.drawn || self.master.drawn,
             scheme,
@@ -1458,6 +1461,7 @@ impl<'s> OfficeText<'s> {
                 Some(match self.text_box {
                     _ if halo => Alike::Haloed,
                     _ if r == STORED => Alike::Stored,
+                    None if shading == Fill::Clear && self.look.blocks => Alike::Block,
                     Some(b) if shading == Fill::Clear => match b.fill {
                         Fill::Clear | Fill::Veil(..) if b.over_drawn => Alike::Page,
                         Fill::Clear => Alike::Background,
@@ -1496,6 +1500,10 @@ impl<'s> OfficeText<'s> {
                 Alike::Page => (
                     &mut cx.hidden_content,
                     "text coloured like the page, in a text box without an opaque fill, over a picture or shape?",
+                ),
+                Alike::Block => (
+                    &mut cx.hidden_content,
+                    "text of a building block coloured like an empty page",
                 ),
                 Alike::Haloed => (
                     &mut cx.hidden_content,
@@ -2348,6 +2356,20 @@ fn word_colors(
     Ok((colors, look))
 }
 
+/// The styles of a Word document, what its pages look like, and the part
+/// with the styles.
+fn word_styles(
+    archive: &Archive<'_>,
+    rels: &[Rel],
+    cx: &mut Ctx<'_>,
+) -> Result<(Styles, SlideLook, Option<String>), MediaError> {
+    let part = rels.iter().find(|r| r.kind == "styles" && !r.external);
+    let part = part.map(|r| r.target.clone());
+    let (colors, look) = word_colors(archive, rels, cx)?;
+    let styles = read_styles(archive, part.as_deref(), colors, cx)?;
+    Ok((styles, look, part))
+}
+
 /// Extracts one part with [`OfficeText`].
 fn office_text(
     archive: &Archive<'_>,
@@ -3084,12 +3106,7 @@ pub(crate) fn extract(
 
     match kind {
         OoxmlKind::Docx => {
-            let styles_part = main_rels
-                .iter()
-                .find(|r| r.kind == "styles" && !r.external)
-                .map(|r| r.target.clone());
-            let (colors, look) = word_colors(archive, &main_rels, cx)?;
-            let styles = read_styles(archive, styles_part.as_deref(), colors, cx)?;
+            let (styles, look, styles_part) = word_styles(archive, &main_rels, cx)?;
             let (body, d) = office_text(
                 archive,
                 &main,
@@ -3116,14 +3133,34 @@ pub(crate) fn extract(
                     if !done.insert(r.target.to_ascii_lowercase()) {
                         continue;
                     }
+                    // The glossary is a document with styles of its own.
+                    let own = all_rels.get(&r.target).filter(|own| {
+                        want == "glossaryDocument"
+                            && own.iter().any(|r| r.kind == "styles" && !r.external)
+                    });
+                    let glossary = match own {
+                        Some(own) => {
+                            let rels = [own.as_slice(), main_rels.as_slice()].concat();
+                            Some(word_styles(archive, &rels, cx)?)
+                        }
+                        None => None,
+                    };
+                    let (styles, look) = match &glossary {
+                        Some((styles, look, _)) => (styles, look),
+                        None => (&styles, &look),
+                    };
+                    let look = SlideLook {
+                        blocks: want == "glossaryDocument",
+                        ..look.clone()
+                    };
                     let file = r.target.rsplit('/').next().unwrap_or(&r.target).to_string();
                     let (t, d) = office_text(
                         archive,
                         &r.target,
                         file.clone(),
                         Profile::Generic,
-                        &styles,
-                        look.clone(),
+                        styles,
+                        look,
                         cx,
                     )?;
                     deleted += d;

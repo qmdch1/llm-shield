@@ -327,6 +327,8 @@ pub(in crate::document) enum Alike {
     TextBox,
     /// The page, under a text box that may lie over something else.
     Page,
+    /// The page, in a building block that is put on other pages.
+    Block,
     /// What is under it, but for a shadow or glow of the letters.
     Haloed,
     /// The background by the stored colours only ([`STORED`]).
@@ -334,10 +336,11 @@ pub(in crate::document) enum Alike {
 }
 
 impl Alike {
-    pub(in crate::document) const ALL: [Alike; 5] = [
+    pub(in crate::document) const ALL: [Alike; 6] = [
         Self::Background,
         Self::TextBox,
         Self::Page,
+        Self::Block,
         Self::Haloed,
         Self::Stored,
     ];

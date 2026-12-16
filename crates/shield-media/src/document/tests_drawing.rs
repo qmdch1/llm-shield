@@ -2210,3 +2210,46 @@ fn text_seen_by_its_shadow_only_may_be_hidden() {
         hidden(&word(&behind, "", ""), LIKE_BG);
     }
 }
+
+/// The glossary of a Word document holds building blocks: read with its own
+/// styles, and the page they are put on is not known.
+#[test]
+fn docx_building_blocks_are_not_compared_with_the_page() {
+    let style = |color: &str| {
+        format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="P"><w:rPr><w:color w:val="{color}"/></w:rPr></w:style></w:styles>"#
+        )
+    };
+    let glossary = |body: &str, own: &str| {
+        let part = format!(
+            r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{W_NS}"><w:docParts><w:docPart><w:docPartBody>{body}</w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+        );
+        let parts = [
+            ("word/styles.xml", style("FFFFFF")),
+            ("word/glossary/document.xml", part),
+            ("word/glossary/styles.xml", style(own)),
+            (
+                "word/glossary/_rels/document.xml.rels",
+                rels(&[("rId1", "styles", "styles.xml", false)]),
+            ),
+        ];
+        let doc_rels = [
+            ("rId1", "styles", "styles.xml", false),
+            ("rId2", "glossaryDocument", "glossary/document.xml", false),
+        ];
+        run(docx(&w_p("body"), &parts, &doc_rels), None)
+    };
+    let para = |shd: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="P"/>{shd}</w:pPr><w:r><w:t>words</w:t></w:r></w:p>"#
+        )
+    };
+    let r = glossary(&para(""), "FFFFFF");
+    assert!(fwd(&r).contains("words"));
+    may_be_hidden(&r, "building block");
+    quiet(&glossary(&para(""), "404040"));
+    // Shading of its own goes with it.
+    let shd = r#"<w:shd w:val="clear" w:fill="404040"/>"#;
+    hidden(&glossary(&para(shd), "404040"), LIKE_BG);
+    quiet(&glossary(&para(shd), "FFFFFF"));
+}
