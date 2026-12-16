@@ -20,11 +20,13 @@
 //!   before (see [`LeakScanner`]). The extra readings
 //!   cover the first [`MAX_READING_CHARS`] letters and digits of the
 //!   prompt (ROT13 only when the prompt has Latin letters);
-//! * base64 / base64url / hex runs ([`crate::decoded`]: bounded, text only)
-//!   and runs with percent-escapes are decoded and read like the plain
-//!   response; a leak found there is reported on the whole run. An open
-//!   run at the end of a stream is held until it ends (at most
-//!   [`crate::decoded::HOLD_CHARS`] chars).
+//! * base64 / base64url / base32 / hex / Ascii85 runs and runs with
+//!   percent-escapes, up to three layers of them ([`crate::decoded`]:
+//!   bounded, text only), are decoded and read like the plain response; a
+//!   leak found there is reported on the run (in a run longer than
+//!   [`crate::decoded::HOLD_CHARS`] on the part that encodes it). An open
+//!   run at the end of a stream is held until it ends, of a longer one the
+//!   last [`crate::decoded::HOLD_CHARS`] chars.
 //!
 //! A translated prompt shares no characters with the original and is not
 //! found by this check.
@@ -42,8 +44,6 @@ const GRAM: usize = 24;
 /// Letters and digits of the prompt indexed for the reversed and ROT13
 /// readings (the plain views cover the whole prompt).
 pub(crate) const MAX_READING_CHARS: usize = 64 * 1024;
-/// Fewest percent-escapes in a run that is decoded.
-const MIN_ESCAPES: usize = 4;
 
 /// A normalised text: its chars and the byte range each one covers in the
 /// source.
@@ -301,9 +301,13 @@ impl LeakScanner {
         hits
     }
 
-    /// Leaks in decoded runs of `buf[from..]` (base64, hex,
-    /// percent-escapes), reported on the whole run.
-    fn decoded_hits(&self, buf: &str, from: usize, final_: bool, hits: &mut Vec<Hit>) {
+    /// Leaks in decoded runs of `buf[from..]` (every encoded form of
+    /// [`crate::decoded`], nested ones included), reported on the run, in
+    /// a long run on the chars that encode the leak.
+    fn decoded_hits(&self, buf: &str, from: usize, final_: bool, depth: u8, hits: &mut Vec<Hit>) {
+        if depth >= crate::decoded::MAX_DEPTH {
+            return;
+        }
         let found = crate::decoded::find(
             buf,
             from,
@@ -312,89 +316,33 @@ impl LeakScanner {
                 encoded: true,
                 spaced: false,
                 reversed: false,
+                depth,
             },
-            &[],
+            &crate::decoded::Marks::default(),
         );
-        let mut runs: Vec<(usize, usize, String, &'static str)> = found
-            .list
-            .into_iter()
-            .map(|d| (d.start, d.end, d.text, d.form.label()))
-            .collect();
-        percent_runs(buf, from, &mut runs);
-        for (s, e, text, form) in runs {
-            if hits.iter().any(|h| h.start < e && s < h.end) {
-                continue;
+        for d in found.list {
+            let mut inner = self.plain_hits(&d.text, 0);
+            self.decoded_hits(&d.text, 0, true, depth + 1, &mut inner);
+            if d.on_run() {
+                // one hit on the run: the longest overlap
+                inner.sort_by_key(|h| std::cmp::Reverse(h.end - h.start));
+                inner.truncate(1);
             }
-            let inner = self.plain_hits(&text, 0);
-            if let Some(best) = inner.iter().max_by_key(|h| h.end - h.start) {
-                let mut h = Hit::new(s, e, best.prio, best.act.clone(), best.finding.clone());
+            for mut h in inner {
+                let (s, e) = d.source(h.start, h.end);
+                if s < from || hits.iter().any(|o| o.start < e && s < o.end) {
+                    continue;
+                }
+                h.reach = d.reach(e, h.reach, buf.len());
+                (h.start, h.end) = (s, e);
                 h.finding.evidence = shield_core::truncate_evidence(&format!(
-                    "{} ({form} form)",
-                    best.finding.evidence
+                    "{} ({} form)",
+                    h.finding.evidence,
+                    d.form.label()
                 ));
                 hits.push(h);
             }
         }
-    }
-}
-
-/// Runs of non-blank chars in `buf[from..]` with at least [`MIN_ESCAPES`]
-/// percent-escapes, decoded (UTF-8, invalid sequences replaced).
-fn percent_runs(buf: &str, from: usize, out: &mut Vec<(usize, usize, String, &'static str)>) {
-    let b = buf.as_bytes();
-    let escape = |p: usize| {
-        b.get(p + 1).is_some_and(u8::is_ascii_hexdigit)
-            && b.get(p + 2).is_some_and(u8::is_ascii_hexdigit)
-    };
-    // escapes only: most text has none, or a few `%` signs
-    let escapes: Vec<usize> = buf[from..]
-        .match_indices('%')
-        .map(|(p, _)| from + p)
-        .filter(|&p| escape(p))
-        .collect();
-    if escapes.len() < MIN_ESCAPES {
-        return;
-    }
-    let mut last_end = from;
-    for &p in &escapes {
-        if p < last_end {
-            continue;
-        }
-        // the run of non-blank chars around the escape
-        let s = b[from..p]
-            .iter()
-            .rposition(u8::is_ascii_whitespace)
-            .map_or(from, |k| from + k + 1);
-        let e = b[p..]
-            .iter()
-            .position(u8::is_ascii_whitespace)
-            .map_or(b.len(), |k| p + k);
-        last_end = e;
-        let tok = &b[s..e];
-        let n = escapes.iter().filter(|&&q| q >= s && q < e).count();
-        if n < MIN_ESCAPES || !buf.is_char_boundary(s) || !buf.is_char_boundary(e) {
-            continue;
-        }
-        let mut bytes = Vec::with_capacity(tok.len());
-        let mut k = 0;
-        while k < tok.len() {
-            if tok[k] == b'%' && escape(s + k) {
-                let hex = std::str::from_utf8(&tok[k + 1..k + 3]).ok();
-                if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                    bytes.push(v);
-                    k += 3;
-                    continue;
-                }
-            }
-            bytes.push(tok[k]);
-            k += 1;
-        }
-        out.push((
-            s,
-            e,
-            String::from_utf8_lossy(&bytes).into_owned(),
-            "percent",
-        ));
     }
 }
 
@@ -405,24 +353,18 @@ impl Scanner for LeakScanner {
     }
 
     fn context(&self) -> usize {
-        0
+        // shows the decoder that a run was cut (see [`crate::decoded`])
+        64
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
         let mut hits = self.plain_hits(&buf[from..], from);
-        self.decoded_hits(buf, from, final_, &mut hits);
+        self.decoded_hits(buf, from, final_, 0, &mut hits);
         // an encoded run may still be written
         let open_from = if final_ {
             None
         } else {
-            let pct = crate::util::trailing_run_start(buf, crate::decoded::HOLD_CHARS, |c| {
-                !c.is_whitespace()
-            })
-            .filter(|&s| buf[s..].contains('%'));
-            [crate::decoded::hold_from(buf), pct]
-                .into_iter()
-                .flatten()
-                .min()
+            crate::decoded::hold_from(buf)
         };
         Scan { hits, open_from }
     }

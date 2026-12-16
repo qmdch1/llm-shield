@@ -953,13 +953,18 @@ fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
 /// Names in table columns are read from the start of `buf` (see
 /// [`crate::tables`]).
 pub fn find_all(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
-    let mut out = find_all_at(kinds, buf, from, 0);
-    if kinds.contains(&Kind::Name) {
-        let mut names = Vec::new();
-        crate::tables::Tables::default().feed(buf, 0, Some(&mut names));
-        add_names(&mut out, names, from);
-    }
+    let (mut out, _) = find_all_at(kinds, buf, from, true, 0);
+    add_names(&mut out, table_names(kinds, buf), from);
     out
+}
+
+/// Names in the table columns of a whole text.
+fn table_names(kinds: &HashSet<Kind>, text: &str) -> Vec<Cand> {
+    let mut names = Vec::new();
+    if kinds.contains(&Kind::Name) {
+        crate::tables::Tables::default().feed(text, 0, Some(&mut names));
+    }
+    names
 }
 
 /// Adds table-column names at or after `from` that no other name covers.
@@ -975,9 +980,25 @@ fn add_names(out: &mut Vec<Cand>, names: Vec<Cand>, from: usize) {
     }
 }
 
-/// [`find_all`] in text `depth` encoded layers deep (see
-/// [`crate::decoded`]).
-fn find_all_at(kinds: &HashSet<Kind>, buf: &str, from: usize, depth: u8) -> Vec<Cand> {
+/// Every candidate but the names in table columns, in text `depth` encoded
+/// layers deep (see [`crate::decoded`]), and which of them
+/// [`find_decoded`] found.
+fn find_all_at(
+    kinds: &HashSet<Kind>,
+    buf: &str,
+    from: usize,
+    final_: bool,
+    depth: u8,
+) -> (Vec<Cand>, std::ops::Range<usize>) {
+    // every kind holds a digit, an `@` or a char outside ASCII: a decoded
+    // text without one is only searched for a further encoded layer
+    let may_hold = |b: u8| b.is_ascii_digit() || b == b'@' || b >= 0x80;
+    if depth > 0 && !buf.as_bytes()[from..].iter().any(|&b| may_hold(b)) {
+        let mut out = Vec::new();
+        find_decoded(kinds, buf, from, final_, depth, &mut out);
+        let n = out.len();
+        return (out, 0..n);
+    }
     let mut out = find_strict(kinds, buf, from);
     for c in find_tolerant(kinds, buf, from) {
         if !out
@@ -987,11 +1008,11 @@ fn find_all_at(kinds: &HashSet<Kind>, buf: &str, from: usize, depth: u8) -> Vec<
             out.push(c);
         }
     }
-    find_decoded(kinds, buf, from, depth, &mut out);
-    if depth == 0 {
-        find_korean_numerals(kinds, buf, from, &mut out);
-    }
-    out
+    let plain = out.len();
+    find_decoded(kinds, buf, from, final_, depth, &mut out);
+    let decoded = plain..out.len();
+    find_korean_numerals(kinds, buf, from, &mut out);
+    (out, decoded)
 }
 
 /// Value of a Korean digit syllable (`공` / `영` 0, `일` 1, ... `구` 9).
@@ -1189,7 +1210,9 @@ fn numerals_in(want: &HashSet<Kind>, buf: &str, from: usize, to: usize, out: &mu
                 }
             }
         }
-        for c in find_all_at(want, &text, 0, crate::decoded::MAX_DEPTH) {
+        let mut found = find_strict(want, &text, 0);
+        found.extend(find_tolerant(want, &text, 0));
+        for c in found {
             let korean = map[c.start..c.end].iter().filter(|m| m.2).count();
             let checked = match c.kind {
                 Kind::Rrn | Kind::Card => c.high_confidence(),
@@ -1218,48 +1241,98 @@ fn is_hangul_syllable(c: char) -> bool {
     matches!(c, '\u{AC00}'..='\u{D7A3}')
 }
 
-/// Registration and card numbers written base64- or hex-encoded: the
-/// encoded run is a candidate when its decoded text holds one whose check
-/// digits pass ([`Cand::high_confidence`]); it is masked as a whole with
-/// the mask of the plain value.
-fn find_decoded(kinds: &HashSet<Kind>, buf: &str, from: usize, depth: u8, out: &mut Vec<Cand>) {
+/// Whether the digits of a value stand in groups: at most one digit on its
+/// own (`+82 (0)10-...`). A number without a check digit written digit by
+/// digit is not read in decoded text: the path data of an encoded SVG image
+/// is made of such digits (one icon in forty of an icon set held a
+/// "phone number").
+fn grouped(value: &str) -> bool {
+    let digit = |c: char| digit_val(c).is_some();
+    value
+        .split(|c| !digit(c))
+        .filter(|g| g.chars().count() == 1)
+        .count()
+        <= 1
+}
+
+/// Personal data in other written forms ([`crate::decoded`]: base64,
+/// base32, hex, Ascii85, percent-escapes). The decoded text is read with
+/// every kind, like the plain text, together with the plain text before
+/// its run (a label there counts); a candidate covers the encoded run (the
+/// chars of the value in a long run or with percent-escapes), with the
+/// mask of the plain value.
+///
+/// What a run must be:
+///
+/// * a registration or card number whose check digits pass counts in every
+///   run that decodes to text;
+/// * the kinds without a check digit (phone, e-mail, account, passport,
+///   licence, address, name) count when the run decodes to text as a
+///   whole: ids, digests and images practically never do, so the collision
+///   rate is the one of the plain kind on real text
+///   (`tests/it/encoded_more.rs`, `corpus_dump.rs` measure it); a phone or
+///   account number not when its digits stand alone ([`grouped`]);
+/// * a registration number whose check digit fails needs a label
+///   ([`RRN_KEYWORDS`]), which the plain form needs only without a hyphen.
+fn find_decoded(
+    kinds: &HashSet<Kind>,
+    buf: &str,
+    from: usize,
+    final_: bool,
+    depth: u8,
+    out: &mut Vec<Cand>,
+) {
     if depth >= crate::decoded::MAX_DEPTH {
-        return;
-    }
-    if !(kinds.contains(&Kind::Rrn) || kinds.contains(&Kind::Card)) {
         return;
     }
     let found = crate::decoded::find(
         buf,
         from,
-        true,
+        final_,
         crate::decoded::Forms {
             encoded: true,
             spaced: false,
             reversed: false,
+            depth,
         },
-        &[],
+        &crate::decoded::Marks::default(),
     );
-    if found.list.is_empty() {
-        return;
-    }
-    let want: HashSet<Kind> = [Kind::Rrn, Kind::Card]
-        .into_iter()
-        .filter(|k| kinds.contains(k))
-        .collect();
+    let plain = out.len();
     for d in found.list {
-        if out.iter().any(|o| o.start < d.end && d.start < o.end) {
-            continue;
-        }
-        let best = find_all_at(&want, &d.text, 0, depth + 1)
-            .into_iter()
-            .filter(Cand::high_confidence)
-            .max_by_key(|c| c.prio);
-        if let Some(c) = best {
+        let (text, at) = d.with_context(buf);
+        let (mut inner, nested) = find_all_at(kinds, &text, at, true, depth + 1);
+        let checked = inner.len();
+        // tables are read from the start of the decoded text
+        let names = table_names(kinds, &d.text).into_iter().map(|c| Cand {
+            start: c.start + at,
+            end: c.end + at,
+            reach: c.reach + at,
+            ..c
+        });
+        add_names(&mut inner, names.collect(), at);
+        for (i, c) in inner.into_iter().enumerate() {
+            let labelled = || {
+                !(c.low && c.kind == Kind::Rrn)
+                    || nested.contains(&i)
+                    || i >= checked
+                    || kw_before(&text, c.start, RRN_KEYWORDS, 30)
+            };
+            let laid_out = || {
+                !matches!(c.kind, Kind::Phone | Kind::Account)
+                    || nested.contains(&i)
+                    || grouped(&text[c.start..c.end])
+            };
+            if !(c.high_confidence() || d.whole && labelled() && laid_out()) {
+                continue;
+            }
+            let (s, e) = d.source(c.start - at, c.end - at);
+            if s < from || out[..plain].iter().any(|o| o.start < e && s < o.end) {
+                continue;
+            }
             out.push(Cand {
-                start: d.start,
-                end: d.end,
-                reach: d.end,
+                start: s,
+                end: e,
+                reach: d.reach(e, c.reach - at, buf.len()),
                 ..c
             });
         }
@@ -1686,6 +1759,21 @@ fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     out
 }
 
+/// One encoded run can hold several values, all reported on the same range:
+/// the one with the strongest action stands for the run (then the highest
+/// priority), so a kind that is only reported never hides one that is
+/// masked or blocked.
+fn strongest_per_run(mut hits: Vec<Hit>) -> Vec<Hit> {
+    let strength = |h: &Hit| match h.act {
+        Act::Block => 2,
+        Act::Replace(_) => 1,
+        Act::Alert => 0,
+    };
+    hits.sort_by_key(|h| (h.start, h.end, std::cmp::Reverse((strength(h), h.prio))));
+    hits.dedup_by(|b, a| a.start == b.start && a.end == b.end);
+    hits
+}
+
 /// How much of a redacted PII value is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PiiMask {
@@ -1767,7 +1855,9 @@ impl Scanner for PiiScanner {
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
         let mut hits = Vec::new();
-        let mut cands = find_all_at(&self.kinds, buf, from, 0);
+        // hits in encoded runs
+        let mut in_run: Vec<Hit> = Vec::new();
+        let (mut cands, decoded) = find_all_at(&self.kinds, buf, from, final_, 0);
         // names in table columns: the state of the released text, then
         // the held text
         let mut table_open = None;
@@ -1778,7 +1868,7 @@ impl Scanner for PiiScanner {
             add_names(&mut cands, names, from);
             table_open = t.open_cell();
         }
-        for mut c in cands {
+        for (i, mut c) in cands.into_iter().enumerate() {
             if self.allowed.contains(&(c.kind, c.canon.clone())) {
                 continue;
             }
@@ -1809,21 +1899,23 @@ impl Scanner for PiiScanner {
                 c.score,
             )
             .with_evidence(&c.masked);
-            hits.push(
-                Hit::new(c.start, c.end, c.prio, act, f)
-                    .with_reach(c.reach)
-                    .with_sensitive(c.high_confidence()),
-            );
+            let h = Hit::new(c.start, c.end, c.prio, act, f)
+                .with_reach(c.reach)
+                .with_sensitive(c.high_confidence());
+            if decoded.contains(&i) {
+                in_run.push(h);
+            } else {
+                hits.push(h);
+            }
         }
+        hits.extend(strongest_per_run(in_run));
         let open_from = if final_ {
             None
         } else {
             let a = trailing_run_start(buf, 320, |c| !c.is_whitespace());
             let b = digit_tail_start(buf);
-            // a number may be written encoded (see [`find_decoded`])
-            let c = (self.kinds.contains(&Kind::Rrn) || self.kinds.contains(&Kind::Card))
-                .then(|| crate::decoded::hold_from(buf))
-                .flatten();
+            // a value may be written encoded (see [`find_decoded`])
+            let c = crate::decoded::hold_from(buf);
             [a, b, c, table_open].into_iter().flatten().min()
         };
         Scan { hits, open_from }
