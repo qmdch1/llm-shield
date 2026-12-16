@@ -54,6 +54,8 @@ impl Kind {
     }
 }
 
+/// High tier, before [`INSTRUCTION`]: Windsurf's hooks and extensions.
+const AGENT_HOOKS: &[&str] = &[".windsurf/hooks.json", ".windsurf/extensions/**"];
 /// Routine tier (instruction files are read, not executed).
 const INSTRUCTION: &[&str] = &[
     ".cursor/rules/**",
@@ -114,8 +116,13 @@ const AGENT_SETTINGS: &[&str] = &[
     ".vscode-oss/extensions/**",
     ".vscode-server/extensions/**",
     ".cursor-server/extensions/**",
+    ".windsurf-server/extensions/**",
+    ".devin/extensions/**",
     // Windsurf (MCP, rules), Zed and Goose user configuration.
     ".codeium/**",
+    "Application Support/Windsurf/hooks.json",
+    "etc/windsurf/hooks.json",
+    "ProgramData/Windsurf/hooks.json",
     ".config/zed/**",
     ".config/goose/**",
     // Kiro hooks run commands on file events; OpenCode and Amazon Q agent
@@ -347,6 +354,7 @@ const WEAK_SEGS: &[&str] = &[
     "launch.json",
     "extensions.json",
     "workspace.xml",
+    "hooks.json",
 ];
 
 /// Longest segment (in tokens) matched glob-against-glob; longer ones are
@@ -1124,6 +1132,7 @@ impl ConfigWritePolicy {
         let mut builtin = Vec::new();
         // First match wins: routine `.cursor/rules/**` before `.cursor/**`.
         for (kind, list, high) in [
+            (Kind::AgentSettings, AGENT_HOOKS, true),
             (Kind::Instruction, INSTRUCTION, false),
             (Kind::AgentSettings, AGENT_SETTINGS_ROUTINE, false),
             (Kind::AgentSettings, AGENT_SETTINGS, true),
@@ -4514,6 +4523,9 @@ fn tool_settings(
         "code-oss",
         "cursor",
         "code-server",
+        "windsurf",
+        "surf",
+        "devin-desktop",
         "systemctl",
         "launchctl",
     ];
@@ -4624,6 +4636,9 @@ fn tool_settings(
         "code-oss",
         "cursor",
         "code-server",
+        "windsurf",
+        "surf",
+        "devin-desktop",
     ]
     .contains(&prog)
     {
@@ -4632,6 +4647,8 @@ fn tool_settings(
             "code-insiders" => "~/.vscode-insiders/extensions",
             "codium" | "code-oss" => "~/.vscode-oss/extensions",
             "code-server" => "~/.local/share/code-server/extensions",
+            "windsurf" | "surf" => "~/.windsurf/extensions",
+            "devin-desktop" => "~/.devin/extensions",
             _ => "~/.vscode/extensions",
         };
         let mut dir = default.to_string();

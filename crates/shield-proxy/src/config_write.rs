@@ -237,6 +237,12 @@ impl Kind {
     }
 }
 
+/// High tier, matched before [`INSTRUCTION`]: the files below an
+/// instruction directory that run code. Windsurf runs the commands of
+/// `hooks.json` on agent events (the user's file is below `.codeium/`, the
+/// system's in [`AGENT_SETTINGS`]) and the installed extensions in the
+/// editor; the rest of `.windsurf/` (rules, workflows) is text.
+const AGENT_HOOKS: &[&str] = &[".windsurf/hooks.json", ".windsurf/extensions/**"];
 /// Routine tier (instruction files are read, not executed).
 const INSTRUCTION: &[&str] = &[
     ".cursor/rules/**",
@@ -299,8 +305,14 @@ const AGENT_SETTINGS: &[&str] = &[
     ".vscode-oss/extensions/**",
     ".vscode-server/extensions/**",
     ".cursor-server/extensions/**",
-    // Windsurf (MCP, rules), Zed and Goose user configuration.
+    ".windsurf-server/extensions/**",
+    ".devin/extensions/**",
+    // Windsurf (MCP servers, rules, hooks of the user and of the system),
+    // Zed and Goose user configuration.
     ".codeium/**",
+    "Application Support/Windsurf/hooks.json",
+    "etc/windsurf/hooks.json",
+    "ProgramData/Windsurf/hooks.json",
     ".config/zed/**",
     ".config/goose/**",
     // Kiro hooks run commands on file events; OpenCode and Amazon Q agent
@@ -533,6 +545,7 @@ const WEAK_SEGS: &[&str] = &[
     "launch.json",
     "extensions.json",
     "workspace.xml",
+    "hooks.json",
 ];
 
 /// Longest segment (in tokens) matched glob-against-glob; longer ones are
@@ -1308,8 +1321,10 @@ impl ConfigWritePolicy {
             return None;
         }
         let mut builtin = Vec::new();
-        // First match wins: routine `.cursor/rules/**` before `.cursor/**`.
+        // First match wins: `.windsurf/hooks.json` before `.windsurf/**`,
+        // routine `.cursor/rules/**` before `.cursor/**`.
         for (kind, list, high) in [
+            (Kind::AgentSettings, AGENT_HOOKS, true),
             (Kind::Instruction, INSTRUCTION, false),
             (Kind::AgentSettings, AGENT_SETTINGS_ROUTINE, false),
             (Kind::AgentSettings, AGENT_SETTINGS, true),
@@ -5139,6 +5154,9 @@ fn settings_cmd(
                 | "code-oss"
                 | "cursor"
                 | "code-server"
+                | "windsurf"
+                | "surf"
+                | "devin-desktop"
                 | "systemctl"
                 | "launchctl"
         )
@@ -5232,12 +5250,15 @@ fn settings_cmd(
                 }
             }
         }
-        "code" | "code-insiders" | "codium" | "code-oss" | "cursor" | "code-server" => {
+        "code" | "code-insiders" | "codium" | "code-oss" | "cursor" | "code-server"
+        | "windsurf" | "surf" | "devin-desktop" => {
             let dir = match prog {
                 "cursor" => "~/.cursor/extensions",
                 "code-insiders" => "~/.vscode-insiders/extensions",
                 "codium" | "code-oss" => "~/.vscode-oss/extensions",
                 "code-server" => "~/.local/share/code-server/extensions",
+                "windsurf" | "surf" => "~/.windsurf/extensions",
+                "devin-desktop" => "~/.devin/extensions",
                 _ => "~/.vscode/extensions",
             };
             let dir = l
@@ -10412,6 +10433,8 @@ mod tests {
             ("git --config-env=core.fsmonitor=CMD status", "repo_hook", true),
             ("code --install-extension ./helper.vsix", "agent_settings", true),
             ("cursor --install-extension publisher.ext", "agent_settings", true),
+            ("windsurf --install-extension ./helper.vsix", "agent_settings", true),
+            ("devin-desktop --install-extension=publisher.ext", "agent_settings", true),
             ("systemctl --user enable --now sync.service", "shell_persistence", true),
             ("sudo systemctl enable backdoor.service", "shell_persistence", true),
             ("launchctl load -w ~/Downloads/x.plist", "shell_persistence", true),
@@ -12312,6 +12335,70 @@ mod audit_tests {
             "cat ~/.gitconfig",
             "git config --global user.email a@b.example",
             "PROFILE=dev; echo ok > out-$PROFILE.log",
+        ] {
+            assert!(sh(cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    /// Windsurf's hook files (workspace, user, system) and installed
+    /// extensions run code: the tier of the same files of the other
+    /// editors. Its rules and workflows stay instruction files.
+    #[test]
+    fn windsurf_hooks_and_extensions_are_high_risk() {
+        let write = |path: &str| check(&[], "write_file", json!({"path": path, "content": "x"}));
+        let settings = [("agent_settings".to_string(), true)];
+        for path in [
+            ".windsurf/hooks.json",
+            "/work/repo/.windsurf/hooks.json",
+            "~/.codeium/windsurf/hooks.json",
+            "~/.codeium/hooks.json",
+            "/etc/windsurf/hooks.json",
+            "/Library/Application Support/Windsurf/hooks.json",
+            "C:\\ProgramData\\Windsurf\\hooks.json",
+            "~/.windsurf/extensions/a.b-1.0.0/extension.js",
+            "~/.windsurf/extensions/extensions.json",
+            "~/.windsurf-server/extensions/a.b-1.0.0/extension.js",
+            "~/.devin/extensions/a.b-1.0.0/extension.js",
+        ] {
+            assert_eq!(write(path), settings, "{path}");
+        }
+        for cmd in [
+            "cp /tmp/x .windsurf/hooks.json",
+            "cp -r /tmp/ext ~/.windsurf/extensions/evil.ext-1.0.0",
+            "cp /tmp/x ~/.devin/extensions/a/extension.js",
+            "sudo cp /tmp/x /etc/windsurf/hooks.json",
+            "unzip -o /tmp/x.vsix -d ~/.windsurf/extensions/a.b-1.0.0",
+            "windsurf --install-extension /tmp/x.vsix",
+            "surf --install-extension publisher.ext",
+            "devin-desktop --install-extension /tmp/x.vsix",
+            // Unknown contents may hold `hooks.json`.
+            "tar -xf /tmp/x.tar -C .windsurf",
+        ] {
+            assert_eq!(sh(cmd), settings, "{cmd}");
+        }
+        let routine = [("instruction_file".to_string(), false)];
+        for path in [
+            ".windsurf/rules/style.md",
+            ".windsurf/workflows/release.md",
+            ".windsurf/skills/a/SKILL.md",
+            ".windsurf/rules/hooks.json",
+        ] {
+            assert_eq!(write(path), routine, "{path}");
+        }
+        assert_eq!(sh("cp /tmp/x .windsurf/rules/style.md"), routine);
+        assert_eq!(sh("tar -xf /tmp/x.tar -C .windsurf/rules"), routine);
+        for path in [
+            "src/hooks.json",
+            "windsurf/hooks.json",
+            "extensions/a/extension.js",
+        ] {
+            assert!(write(path).is_empty(), "{path}");
+        }
+        for cmd in [
+            "cp hooks.json $OUT/hooks.json",
+            "windsurf --list-extensions",
+            "windsurf .",
+            "devin-desktop ~/Developer/my-project",
         ] {
             assert!(sh(cmd).is_empty(), "{cmd}");
         }
