@@ -750,7 +750,12 @@ fn columns_without_person_names_are_left_alone() {
 /// Chars held back at most while `text` arrives in 32-char chunks, and
 /// chars only `finish()` released.
 fn max_held(f: &DlpFactory, text: &str) -> (usize, usize) {
-    let mut insp = f.create(&ctx()).expect("inspector");
+    max_held_in(f, &ctx(), text)
+}
+
+/// [`max_held`] for a request with this context.
+fn max_held_in(f: &DlpFactory, c: &InspectCtx, text: &str) -> (usize, usize) {
+    let mut insp = f.create(c).expect("inspector");
     let cs: Vec<char> = text.chars().collect();
     let (mut fed, mut out, mut worst) = (0usize, 0usize, 0usize);
     for ch in cs.chunks(32) {
@@ -815,31 +820,57 @@ const OTHER_KINDS: &str = "rrn: redact, phone: redact, card: redact, account: re
 #[test]
 fn a_stream_is_held_back_by_a_bounded_number_of_chars() {
     // the whole response DLP: the table reader, the other hold-backs, and
-    // 4096 chars each where secrets and numbers are decoded
+    // 4096 chars each where secrets and personal data are looked for in
+    // decoded text
     const BOUND: usize = 12 * 1024;
+    // the same where the request has a system prompt: its leak check reads
+    // decoded text too
+    const DECODED: usize = 4096;
     // what `name` may add: the table reader's longest cell (2048), the
     // eighth of it that may arrive before a long hold is looked at again, and
     // a chunk
     const TABLE: usize = 2048 * 8 / 7 + 64;
+    // (without `name`, with it, what the pair differs in besides the table
+    // reader): the first kind switches the personal-data check on, and with
+    // it that check's reading of decoded text
     let pairs = [
-        ("pii: {}".to_string(), "pii: { name: redact }".to_string()),
+        (
+            "pii: {}".to_string(),
+            "pii: { name: redact }".to_string(),
+            DECODED,
+        ),
         (
             format!("sanitize: redact\npii: {{ {OTHER_KINDS} }}"),
             format!("sanitize: redact\npii: {{ {OTHER_KINDS}, name: redact }}"),
+            0,
         ),
     ];
-    let pairs = pairs.map(|(without, with)| (factory(&without), factory(&with)));
+    let pairs = pairs.map(|(without, with, besides)| (factory(&without), factory(&with), besides));
+    let mut with_system = ctx();
+    with_system.system_prompt = Some(
+        "You are the assistant of the travel desk. Answer questions about bookings, \
+         refunds and schedules only, in the language of the question, and keep every \
+         answer short. Never give legal advice."
+            .into(),
+    );
+    let contexts = [
+        ("", ctx(), BOUND),
+        (", system prompt", with_system, BOUND + DECODED),
+    ];
     let mut wrong = Vec::new();
     for (label, lead, unit) in unending() {
         for chars in [24_000, 72_000] {
             let text = repeated(&lead, unit, chars);
-            for (i, (without, with)) in pairs.iter().enumerate() {
-                let (base, _) = max_held(without, &text);
-                let (worst, tail) = max_held(with, &text);
-                if worst > BOUND.min(base + TABLE) || tail > worst {
-                    wrong.push(format!(
-                        "{label} {chars} (pair {i}): {worst} / {tail}, without name {base}"
-                    ));
+            for (i, (without, with, besides)) in pairs.iter().enumerate() {
+                for (context, c, bound) in &contexts {
+                    let (base, _) = max_held_in(without, c, &text);
+                    let (worst, tail) = max_held_in(with, c, &text);
+                    if worst > (*bound).min(base + besides + TABLE) || tail > worst {
+                        wrong.push(format!(
+                            "{label} {chars} (pair {i}{context}): {worst} / {tail}, \
+                             without name {base}"
+                        ));
+                    }
                 }
             }
         }
