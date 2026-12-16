@@ -2036,6 +2036,9 @@ impl Handler for OfficeText<'_> {
                 }
             }
         }
+        if let Some(t) = self.table.as_mut().filter(|_| ns == Ns::A) {
+            t.end(local);
+        }
         match (ns, local) {
             (Ns::A, "fillRef") => self.end_shape_style(),
             (Ns::P, "bgRef") => self.end_bg_style(),

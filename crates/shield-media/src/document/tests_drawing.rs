@@ -2533,3 +2533,76 @@ fn docx_shading_patterns_are_compared() {
     quiet(&over_dark("FFFFFF"));
     quiet(&over_dark("203864"));
 }
+
+/// Under a cell without a fill lies what the table or its style draws
+/// there.
+#[test]
+fn pptx_table_backgrounds_are_compared() {
+    let none = r#"<a:noFill/>"#;
+    let at = |style: &str, background: &str, color: &str, own: &str| {
+        let t = table("", STYLE_ID, &[vec![cell(color, "words", own)]]);
+        let t = t.replace("<a:tableStyleId>", &format!("{style}<a:tableStyleId>"));
+        table_deck(&t, &format!("<a:tblBg>{background}</a:tblBg>"))
+    };
+    let in_cell = "text coloured like its table cell";
+    let dark = srgb("203864");
+    let fill = |f: &str| format!("<a:fill>{f}</a:fill>");
+    let themed = |idx: u32, color: &str| {
+        format!(
+            r#"<a:fillRef idx="{idx}"><a:schemeClr val="{color}"/></a:fillRef><a:effectRef idx="1"><a:schemeClr val="tx1"/></a:effectRef>"#
+        )
+    };
+    hidden(&at("", &fill(&dark), &dark, none), in_cell);
+    hidden(
+        &at("", &themed(1, "accent1"), &scheme("accent1", ""), none),
+        in_cell,
+    );
+    hidden(&at("", &themed(2, "accent1"), WHITE, none), in_cell);
+    // A fill of the table itself.
+    hidden(&at(&dark, "", &dark, none), in_cell);
+    hidden(&at(&dark, &fill(WHITE), &dark, none), in_cell);
+    // White text on a dark background, on a white slide.
+    quiet(&at("", &fill(&dark), WHITE, none));
+    quiet(&at("", &themed(1, "accent1"), WHITE, none));
+    quiet(&at(&dark, "", WHITE, none));
+    quiet(&at(&dark, &fill(WHITE), WHITE, none));
+    // It is not seen under a cell with a fill: that of the style, or its
+    // own.
+    quiet(&at("", &fill(&dark), &dark, ""));
+    quiet(&at("", &fill(&dark), &dark, WHITE));
+    hidden(&at("", &fill(&dark), WHITE, WHITE), in_cell);
+    // A picture, and effects alone.
+    quiet(&at("", &themed(4, "accent1"), WHITE, none));
+    let effect = r#"<a:effectRef idx="1"><a:schemeClr val="tx1"/></a:effectRef>"#;
+    hidden(&at("", effect, WHITE, none), LIKE_SLIDE);
+}
+
+/// A table style may be written in the table itself.
+#[test]
+fn pptx_table_styles_in_the_table_are_read() {
+    let style = |text: &str, fill: &str| {
+        format!(
+            r#"<a:tableStyle styleId="{STYLE_ID}" styleName="own"><a:wholeTbl><a:tcTxStyle>{text}</a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fill>{fill}</a:fill></a:tcStyle></a:wholeTbl></a:tableStyle>"#
+        )
+    };
+    let at = |style: &str, id: &str, color: &str| {
+        let t = table("", id, &[vec![cell(color, "words", "")]]);
+        let t = t.replacen("</a:tblPr>", &format!("{style}</a:tblPr>"), 1);
+        assert!(t.contains("wholeTbl"));
+        table_deck(&t, "")
+    };
+    let in_cell = "text coloured like its table cell";
+    let (white, dark) = (
+        r#"<a:srgbClr val="FFFFFF"/>"#,
+        r#"<a:srgbClr val="203864"/>"#,
+    );
+    let on_dark = style(white, &srgb("203864"));
+    hidden(&at(&on_dark, "", &srgb("203864")), in_cell);
+    hidden(&at(&style(dark, &srgb("203864")), "", ""), in_cell);
+    hidden(&at(&style(white, WHITE), "", ""), in_cell);
+    quiet(&at(&on_dark, "", ""));
+    quiet(&at(&on_dark, "", WHITE));
+    quiet(&at(&style(dark, WHITE), "", ""));
+    // With the id of another one it is not certain which is meant.
+    quiet(&at(&style(white, WHITE), STYLE_ID, ""));
+}
