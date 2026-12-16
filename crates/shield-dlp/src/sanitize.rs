@@ -13,7 +13,7 @@ use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner};
 use crate::exfil::open_construct;
-use crate::util::{drive_regex, find_ci, TagFinder};
+use crate::util::{drive_regex, find_ci, QuoteLines, QuoteMarkers, TagFinder};
 
 pub const DETECTOR: &str = "dlp.sanitize";
 pub const RULE_SCRIPT: &str = "dlp.sanitize.script";
@@ -50,6 +50,8 @@ fn res() -> &'static Res {
 
 pub struct SanitizeScanner {
     action: DlpAction,
+    /// The block quote the released text ends in.
+    lines: QuoteLines,
 }
 
 impl SanitizeScanner {
@@ -78,6 +80,10 @@ impl Scanner for SanitizeScanner {
 
     fn context(&self) -> usize {
         8
+    }
+
+    fn released(&mut self, text: &str) {
+        self.lines.feed(text);
     }
 
     fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
@@ -128,7 +134,8 @@ impl Scanner for SanitizeScanner {
         // event handlers / javascript: URLs inside tags. A tag without
         // either rules out every later tag inside its attributes that closes
         // at the same `>`: their attributes are a suffix of its own.
-        let mut tags = TagFinder::new(buf);
+        let markers = QuoteMarkers::new(buf, from, self.lines, final_);
+        let mut tags = TagFinder::with_markers(buf, &markers);
         let mut clean_to: Option<usize> = None;
         let mut pos = from;
         while let Some(t) = tags.next_from(pos) {
@@ -136,7 +143,7 @@ impl Scanner for SanitizeScanner {
                 pos = t.start + 1;
                 continue;
             }
-            let attrs = &buf[t.attrs.clone()];
+            let attrs = &*markers.blanked(buf, t.attrs.clone());
             let base = t.attrs.start;
             let mut local = Vec::new();
             for a in r.on_attr.captures_iter(attrs) {
@@ -194,7 +201,7 @@ impl Scanner for SanitizeScanner {
         hits.extend(found);
 
         if open_from.is_none() && !final_ {
-            open_from = open_construct(buf);
+            open_from = open_construct(buf, &markers);
         }
         Scan { hits, open_from }
     }
@@ -223,6 +230,9 @@ pub fn factory(
     holdback: usize,
 ) -> ScanFactory<impl Fn(&InspectCtx) -> Option<Box<dyn Scanner>> + Send + Sync> {
     ScanFactory::new("dlp.sanitize", holdback, move |_| {
-        Some(Box::new(SanitizeScanner { action }))
+        Some(Box::new(SanitizeScanner {
+            action,
+            lines: QuoteLines::default(),
+        }))
     })
 }

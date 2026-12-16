@@ -65,7 +65,7 @@ use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
 use crate::engine::{Act, CodeRule, Hit, Scan, ScanFactory, Scanner, TextKind};
-use crate::util::{entropy, Tag, TagFinder};
+use crate::util::{entropy, QuoteLines, QuoteMarkers, Tag, TagFinder};
 
 pub const DETECTOR: &str = "dlp.exfil";
 pub const RULE_MD_IMAGE: &str = "dlp.exfil.md_image";
@@ -576,6 +576,8 @@ pub struct ExfilScanner {
     rendered: bool,
     /// State of the text released so far.
     carry: Carry,
+    /// The block quote the released text ends in.
+    lines: QuoteLines,
     /// The `[` of the last scan that may open a reference definition, from
     /// the first byte not released.
     defs: Vec<usize>,
@@ -657,8 +659,12 @@ impl ExfilScanner {
         Hit::new(s, e, 70, act, f).with_code(CodeRule::Rendered)
     }
 
-    fn tag_hit(&self, buf: &str, t: &Tag) -> Option<Hit> {
-        let (rule, j) = self.judge_tag(&buf[t.name.clone()], &buf[t.attrs.clone()], 0)?;
+    fn tag_hit(&self, buf: &str, markers: &QuoteMarkers, t: &Tag) -> Option<Hit> {
+        let mut attrs = std::borrow::Cow::from(&buf[t.attrs.clone()]);
+        if markers.any_in(&t.attrs) {
+            attrs = strip_quote_markers(&buf[t.attrs.clone()]);
+        }
+        let (rule, j) = self.judge_tag(&buf[t.name.clone()], &attrs, 0)?;
         Some(self.hit(rule, t.start, t.end, &j, ""))
     }
 
@@ -1772,7 +1778,7 @@ fn tag_cap(b: &[u8], s: usize, eq: Option<usize>) -> usize {
 }
 
 /// `<tag`s near the end of `buf` that no `>` outside quotes closes yet.
-fn open_tags(buf: &str) -> Vec<usize> {
+fn open_tags(buf: &str, markers: &QuoteMarkers) -> Vec<usize> {
     let b = buf.as_bytes();
     let w = b.len().saturating_sub(HOLD);
     if !b[w..].contains(&b'<') {
@@ -1795,7 +1801,7 @@ fn open_tags(buf: &str) -> Vec<usize> {
                 Some(b'/' | b'!' | b'?') if !any_gt && held <= TAG_CAP => out.push(i),
                 _ => {}
             },
-            b'>' => (closes, any_gt) = (true, true),
+            b'>' if !markers.may_have(i) => (closes, any_gt) = (true, true),
             b'=' => eq = Some(i),
             q @ (b'"' | b'\'') => {
                 let t = usize::from(q == b'\'');
@@ -1840,7 +1846,7 @@ fn open_brackets(buf: &str, ix: &Index) -> Vec<usize> {
 }
 
 /// Start of an unterminated construct near the end of `buf`, if any.
-pub(crate) fn open_construct(buf: &str) -> Option<usize> {
+pub(crate) fn open_construct(buf: &str, markers: &QuoteMarkers) -> Option<usize> {
     let w = floor_boundary(buf, buf.len().saturating_sub(REF_WINDOW));
     let near = &buf[w..];
     let ix = Index::new(near, 0, Carry::default());
@@ -1850,12 +1856,12 @@ pub(crate) fn open_construct(buf: &str) -> Option<usize> {
         .filter(|l| near.len() - l.start <= HOLD)
         .filter(|l| ix.parse(near, l, usize::MAX, false) == Dest::Open)
         .map(|l| l.start);
-    open_tags(near)
+    open_brackets(near, &ix)
         .into_iter()
-        .chain(open_brackets(near, &ix))
         .chain(links)
-        .min()
         .map(|p| w + p)
+        .chain(open_tags(buf, markers))
+        .min()
 }
 
 /// The text of a hit that is certain to be held, so also the text of the
@@ -1882,6 +1888,7 @@ impl Cover {
 /// order for each of the three, found when they are asked for.
 struct Others<'a> {
     buf: &'a str,
+    markers: &'a QuoteMarkers,
     tags: TagFinder<'a>,
     /// Start and end of the CSS and mermaid matches seen, hits or not.
     urls: Vec<(usize, usize)>,
@@ -1890,10 +1897,11 @@ struct Others<'a> {
 }
 
 impl<'a> Others<'a> {
-    fn new(scanner: &ExfilScanner, buf: &'a str, from: usize) -> Self {
+    fn new(scanner: &ExfilScanner, buf: &'a str, from: usize, markers: &'a QuoteMarkers) -> Self {
         let mut o = Self {
             buf,
-            tags: TagFinder::new(buf),
+            markers,
+            tags: TagFinder::with_markers(buf, markers),
             urls: Vec::new(),
             next: [None, None, None],
         };
@@ -1938,7 +1946,7 @@ impl<'a> Others<'a> {
             return None;
         }
         while let Some(t) = self.tags.next_from(pos) {
-            if let Some(h) = scanner.tag_hit(buf, &t) {
+            if let Some(h) = scanner.tag_hit(buf, self.markers, &t) {
                 return Some(h);
             }
             pos = t.start + 1;
@@ -2208,6 +2216,7 @@ impl Scanner for ExfilScanner {
     }
 
     fn released(&mut self, text: &str) {
+        self.lines.feed(text);
         for (i, &c) in text.as_bytes().iter().enumerate() {
             let def = c == b'[' && self.defs.binary_search(&i).is_ok();
             self.carry.step(c, def);
@@ -2259,7 +2268,8 @@ impl Scanner for ExfilScanner {
             }
         }
 
-        let mut others = Others::new(self, buf, from);
+        let markers = QuoteMarkers::new(buf, from, self.lines, final_);
+        let mut others = Others::new(self, buf, from, &markers);
         let (mut hits, covers, mut open) = self.sweep(buf, from, &ix, hits, &mut others, final_);
         let undecided = covers.iter();
         let undecided = undecided.filter_map(|c| self.undecided(c, &ix, &mut others));
@@ -2270,7 +2280,7 @@ impl Scanner for ExfilScanner {
                 open_from: None,
             };
         }
-        open.extend(open_tags(buf));
+        open.extend(open_tags(buf, &markers));
         open.extend(open_brackets(buf, &ix));
         let urls = others.urls.iter();
         open.extend(urls.filter(|m| m.1 >= buf.len()).map(|m| m.0));
@@ -2311,6 +2321,7 @@ pub fn factory_with(
             actions,
             rendered: TextKind::of(ctx) == TextKind::Markdown,
             carry: Carry::default(),
+            lines: QuoteLines::default(),
             defs: Vec::new(),
             decided: Vec::new(),
         }))
@@ -2320,7 +2331,9 @@ pub fn factory_with(
 #[cfg(test)]
 mod cost;
 #[cfg(test)]
-mod forms;
+pub(crate) mod forms;
+#[cfg(test)]
+mod quoted_tags;
 #[cfg(test)]
 mod streams;
 
