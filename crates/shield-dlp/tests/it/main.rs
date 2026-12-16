@@ -11,6 +11,7 @@ mod hardening;
 mod hit_cost;
 mod leak_more;
 mod leak_readings;
+mod numerals_more;
 mod numerals_tables;
 mod prompt_dlp;
 mod proxy_tool_args;

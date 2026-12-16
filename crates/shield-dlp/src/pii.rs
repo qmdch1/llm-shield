@@ -335,7 +335,7 @@ fn digit_str(s: &str) -> String {
 // tolerant digit view
 
 /// Decimal value of ASCII, fullwidth, Arabic-Indic and mathematical digits.
-fn digit_val(c: char) -> Option<u8> {
+pub(crate) fn digit_val(c: char) -> Option<u8> {
     let cp = c as u32;
     let base = match cp {
         0x30..=0x39 => 0x30,
@@ -348,7 +348,7 @@ fn digit_val(c: char) -> Option<u8> {
     Some((cp - base) as u8)
 }
 
-fn is_sep(c: char) -> bool {
+pub(crate) fn is_sep(c: char) -> bool {
     matches!(
         c,
         ' ' | '\t' | '.' | '-' | '_' | '/' | '\u{00A0}' | '\u{00B7}' | '\u{2022}' | '\u{2000}'
@@ -379,7 +379,7 @@ fn is_digitish(c: char) -> bool {
     digit_val(c).is_some() || is_sep(c) || is_skip(c)
 }
 
-const MAX_SEP: usize = 3;
+pub(crate) const MAX_SEP: usize = 3;
 const MAX_GROUPS: usize = 40;
 const MAX_RUN_CHARS: usize = 120;
 
@@ -749,7 +749,7 @@ fn find_line_broken(
 }
 
 /// Candidates found through the tolerant digit view.
-fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+pub(crate) fn find_tolerant(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let want_rrn = kinds.contains(&Kind::Rrn);
     let want_phone = kinds.contains(&Kind::Phone);
     let want_card = kinds.contains(&Kind::Card);
@@ -1010,242 +1010,8 @@ fn find_all_at(
     let plain = out.len();
     find_decoded(kinds, buf, from, final_, depth, &mut out);
     let decoded = plain..out.len();
-    find_korean_numerals(kinds, buf, from, &mut out);
+    crate::numerals::find(kinds, buf, from, &mut out);
     (out, decoded)
-}
-
-/// Value of a Korean digit syllable (`공` / `영` 0, `일` 1, ... `구` 9).
-fn korean_digit(c: char) -> Option<u8> {
-    Some(match c {
-        '공' | '영' => 0,
-        '일' => 1,
-        '이' => 2,
-        '삼' => 3,
-        '사' => 4,
-        '오' => 5,
-        '육' | '륙' => 6,
-        '칠' => 7,
-        '팔' => 8,
-        '구' => 9,
-        _ => return None,
-    })
-}
-
-/// Fewest Korean digit syllables in a run read as a number.
-const MIN_KOREAN_DIGITS: usize = 4;
-/// Fewest digits in such a run (a landline number without area code has
-/// 9 with it).
-const MIN_RUN_DIGITS: usize = 9;
-
-/// Phone, registration and card numbers written with Korean digit
-/// syllables (`공일공 일이삼사 오육칠팔`). Those syllables are among the
-/// commonest in Korean, so a run is read only when it is made of digits
-/// (Korean or ASCII) and separators alone, has at least
-/// [`MIN_KOREAN_DIGITS`] Korean ones and [`MIN_RUN_DIGITS`] digits, and
-/// is not glued to other Hangul before it (`통일`); a word glued after it
-/// (a particle) needs three digit syllables in the last group. The run is
-/// read with the ASCII finders, and a number counts only when its kind's
-/// own check passes: check digits for registration and card numbers, the
-/// layout and prefixes for phone numbers, with at least
-/// [`MIN_KOREAN_DIGITS`] Korean digits inside the number.
-fn find_korean_numerals(kinds: &HashSet<Kind>, buf: &str, from: usize, out: &mut Vec<Cand>) {
-    let kinds_of = [Kind::Rrn, Kind::Phone, Kind::Card];
-    if !kinds_of.iter().any(|k| kinds.contains(k)) {
-        return;
-    }
-    let regions = numeral_regions(buf, from);
-    if regions.is_empty() {
-        return;
-    }
-    let want: HashSet<Kind> = kinds_of.into_iter().filter(|k| kinds.contains(k)).collect();
-    let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
-    for (rs, re) in regions {
-        numerals_in(&want, buf, rs, re, &mut taken, out);
-    }
-}
-
-/// Bit per Hangul syllable (U+AC00..=U+D7A3) that is a Korean digit.
-static KOREAN_DIGIT_BITS: [u64; 175] = {
-    let mut t = [0u64; 175];
-    let digits = [
-        '공', '영', '일', '이', '삼', '사', '오', '육', '륙', '칠', '팔', '구',
-    ];
-    let mut k = 0;
-    while k < digits.len() {
-        let i = digits[k] as usize - 0xAC00;
-        t[i / 64] |= 1 << (i % 64);
-        k += 1;
-    }
-    t
-};
-
-/// Bytes before and after a cluster of Korean digits that the run
-/// analysis reads (a run holds at most 19 digits and their separators).
-const NUMERAL_MARGIN: usize = 96;
-
-/// Parts of `buf[from..]` around [`MIN_KOREAN_DIGITS`] Korean digit
-/// syllables close together (one byte loop; the run analysis is far
-/// costlier per char and runs only there).
-fn numeral_regions(buf: &str, from: usize) -> Vec<(usize, usize)> {
-    let b = buf.as_bytes();
-    let mut pos: Vec<usize> = Vec::new();
-    let mut i = from;
-    while i + 2 < b.len() {
-        let b0 = b[i];
-        if b0.wrapping_sub(0xEA) < 4 {
-            let cp = (usize::from(b0 & 0x0F) << 12)
-                | (usize::from(b[i + 1] & 0x3F) << 6)
-                | usize::from(b[i + 2] & 0x3F);
-            if let Some(k) = cp.checked_sub(0xAC00).filter(|&k| k < 11172) {
-                if KOREAN_DIGIT_BITS[k / 64] >> (k % 64) & 1 != 0 {
-                    pos.push(i);
-                }
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut regions: Vec<(usize, usize)> = Vec::new();
-    // four digit syllables with at most three separators between each
-    let span = MIN_KOREAN_DIGITS * 3 + (MIN_KOREAN_DIGITS - 1) * 3;
-    for w in pos.windows(MIN_KOREAN_DIGITS) {
-        if w[MIN_KOREAN_DIGITS - 1] - w[0] > span {
-            continue;
-        }
-        let mut rs = w[0].saturating_sub(NUMERAL_MARGIN).max(from);
-        while !buf.is_char_boundary(rs) {
-            rs += 1;
-        }
-        let mut re = (w[MIN_KOREAN_DIGITS - 1] + 3 + NUMERAL_MARGIN).min(buf.len());
-        while !buf.is_char_boundary(re) {
-            re -= 1;
-        }
-        match regions.last_mut() {
-            Some(last) if rs <= last.1 => last.1 = last.1.max(re),
-            _ => regions.push((rs, re)),
-        }
-    }
-    regions
-}
-
-/// The run analysis of [`find_korean_numerals`] over `buf[from..to]`.
-fn numerals_in(
-    want: &HashSet<Kind>,
-    buf: &str,
-    from: usize,
-    to: usize,
-    taken: &mut Taken,
-    out: &mut Vec<Cand>,
-) {
-    // runs: (start, end, korean digits, all digits)
-    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut cur: Option<(usize, usize, usize, usize)> = None;
-    let mut seps = 0usize;
-    // Korean digits of the current group, and whether the group is glued
-    // to Hangul before it
-    let mut group = 0usize;
-    let mut prev: Option<char> = buf[..from].chars().next_back();
-    let close = |cur: &mut Option<(usize, usize, usize, usize)>, runs: &mut Vec<_>| {
-        if let Some(r) = cur.take() {
-            if r.2 >= MIN_KOREAN_DIGITS && r.3 >= MIN_RUN_DIGITS {
-                runs.push(r);
-            }
-        }
-    };
-    for (i, c) in buf[from..to].char_indices() {
-        let at = from + i;
-        let end = at + c.len_utf8();
-        let kd = korean_digit(c);
-        if kd.is_some() || c.is_ascii_digit() {
-            let glued_before = group == 0
-                && seps == 0
-                && cur.is_none()
-                && prev.is_some_and(|p| is_hangul_syllable(p) && korean_digit(p).is_none());
-            if glued_before {
-                prev = Some(c);
-                continue;
-            }
-            if seps > MAX_SEP {
-                close(&mut cur, &mut runs);
-            }
-            let r = cur.get_or_insert((at, end, 0, 0));
-            r.1 = end;
-            r.2 += usize::from(kd.is_some());
-            r.3 += 1;
-            group += usize::from(kd.is_some());
-            seps = 0;
-        } else if is_sep(c) && cur.is_some() {
-            seps += 1;
-            group = 0;
-        } else {
-            if is_hangul_syllable(c) && group > 0 && group < 3 {
-                // `...사이` / `오이`: a glued word, not a particle after a
-                // number; drop the run
-                cur = None;
-            }
-            close(&mut cur, &mut runs);
-            seps = 0;
-            group = 0;
-            // a non-digit glued word: the next digits are part of it
-            if is_hangul_syllable(c) {
-                prev = Some(c);
-                // skip the rest of this word
-                continue;
-            }
-        }
-        prev = Some(c);
-    }
-    close(&mut cur, &mut runs);
-    for (s, e, _, _) in runs {
-        // the run with ASCII digits, and the source of every byte
-        let mut text = String::new();
-        let mut map: Vec<(usize, usize, bool)> = Vec::new();
-        for (i, c) in buf[s..e].char_indices() {
-            let (a, b) = (s + i, s + i + c.len_utf8());
-            match korean_digit(c) {
-                Some(d) => {
-                    text.push(char::from(b'0' + d));
-                    map.push((a, b, true));
-                }
-                None => {
-                    let before = text.len();
-                    text.push(c);
-                    for _ in before..text.len() {
-                        map.push((a, b, false));
-                    }
-                }
-            }
-        }
-        let mut found = find_strict(want, &text, 0);
-        found.extend(find_tolerant(want, &text, 0));
-        for c in found {
-            let korean = map[c.start..c.end].iter().filter(|m| m.2).count();
-            let checked = match c.kind {
-                Kind::Rrn | Kind::Card => c.high_confidence(),
-                Kind::Phone => true,
-                _ => false,
-            };
-            if !checked || korean < MIN_KOREAN_DIGITS {
-                continue;
-            }
-            let (cs, ce) = (map[c.start].0, map[c.end - 1].1);
-            if !taken.claim(cs, ce) {
-                continue;
-            }
-            out.push(Cand {
-                start: cs,
-                end: ce,
-                reach: ce.max(e),
-                ..c
-            });
-        }
-    }
-}
-
-#[inline]
-fn is_hangul_syllable(c: char) -> bool {
-    matches!(c, '\u{AC00}'..='\u{D7A3}')
 }
 
 /// Whether the digits of a value stand in groups: at most one digit on its
@@ -1349,7 +1115,7 @@ fn find_decoded(
     }
 }
 
-fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
+pub(crate) fn find_strict(kinds: &HashSet<Kind>, buf: &str, from: usize) -> Vec<Cand> {
     let r = res();
     let mut out = Vec::new();
 
