@@ -21,6 +21,8 @@ const MAX_TYPES: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::document) struct TextBox {
     pub fill: Fill,
+    /// The colour its style gives text without one (`a:fontRef`).
+    pub font: Option<Fill>,
     /// The story draws something else, which may lie under the box.
     pub over_drawn: bool,
 }
@@ -32,8 +34,9 @@ enum Tag {
     Props,
     /// `wps:style`
     Style,
-    /// `a:fillRef` in it
+    /// `a:fillRef` and `a:fontRef` in it
     FillRef,
+    FontRef,
     Wps,
     Vml,
     VmlType,
@@ -150,6 +153,7 @@ struct Open {
     /// Theme style and the colour given to it.
     style: Option<u32>,
     style_color: Option<Fill>,
+    font: Option<Fill>,
     vml: VmlFill,
     /// VML: `id` of a shape type, or the type a shape names.
     kind: Option<String>,
@@ -166,8 +170,8 @@ pub(in crate::document) struct TextBoxScan<'a> {
     types: HashMap<String, VmlFill>,
     /// The fill being read and the element it is in.
     fill: Option<(Tag, FillReader)>,
-    /// The fill under each box.
-    boxes: Vec<Fill>,
+    /// The fill under each box and the colour of its text.
+    boxes: Vec<(Fill, Option<Fill>)>,
     changes: usize,
     fallbacks: usize,
     /// Filled shapes outside and inside `mc:Fallback`, which repeats the
@@ -204,11 +208,12 @@ impl<'a> TextBoxScan<'a> {
         } = self;
         boxes
             .into_iter()
-            .map(|fill| {
+            .map(|(fill, font)| {
                 // A translucent box is one of the filled shapes itself.
                 let own = usize::from(fill != Fill::Clear);
                 TextBox {
                     fill,
+                    font,
                     over_drawn: pictures || filled.iter().any(|n| *n > own),
                 }
             })
@@ -221,6 +226,7 @@ impl<'a> TextBoxScan<'a> {
             (Ns::Wps, "spPr") => Tag::Props,
             (Ns::Wps, "style") => Tag::Style,
             (Ns::A, "fillRef") if self.stack.last() == Some(&Tag::Style) => Tag::FillRef,
+            (Ns::A, "fontRef") if self.stack.last() == Some(&Tag::Style) => Tag::FontRef,
             (Ns::V, "shapetype") => Tag::VmlType,
             (Ns::V, "shape" | "rect" | "roundrect" | "oval" | "arc" | "curve" | "polyline") => {
                 Tag::Vml
@@ -257,7 +263,7 @@ impl<'a> TextBoxScan<'a> {
         }
         for i in s.boxes {
             if let Some(b) = self.boxes.get_mut(i) {
-                *b = fill;
+                *b = (fill, s.font);
             }
         }
     }
@@ -277,7 +283,7 @@ impl Handler for TextBoxScan<'_> {
         }
         if let Some((_, f)) = &mut self.fill {
             f.start(e);
-        } else if matches!(parent, Tag::Props | Tag::FillRef) {
+        } else if matches!(parent, Tag::Props | Tag::FillRef | Tag::FontRef) {
             self.fill = FillReader::open(e).map(|f| (parent, f));
         }
         match tag {
@@ -315,7 +321,7 @@ impl Handler for TextBoxScan<'_> {
             (Ns::A, l) if parent == Tag::Backdrop && l != "noFill" => self.pictures = true,
             (Ns::W, "txbxContent") => {
                 let i = self.boxes.len();
-                self.boxes.push(Fill::Unknown);
+                self.boxes.push((Fill::Unknown, None));
                 if let Some(s) = self.shapes.last_mut() {
                     s.boxes.push(i);
                 }
@@ -334,10 +340,10 @@ impl Handler for TextBoxScan<'_> {
             let read = self.fill.take().and_then(|(t, f)| Some((t, f.finish()?)));
             if let (Some((place, spec)), Some(s)) = (read, self.shapes.last_mut()) {
                 let fill = Some(spec.resolve(self.scheme, Fill::Unknown));
-                if place == Tag::Props {
-                    s.own = fill;
-                } else {
-                    s.style_color = fill;
+                match place {
+                    Tag::Props => s.own = fill,
+                    Tag::FontRef => s.font = fill,
+                    _ => s.style_color = fill,
                 }
             }
         }

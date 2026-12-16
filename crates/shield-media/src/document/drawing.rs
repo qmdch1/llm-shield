@@ -4,6 +4,7 @@
 //! apart. What is not resolved exactly is [`Fill::Unknown`], never a
 //! guess.
 
+pub(super) mod inherit;
 pub(super) mod names;
 pub(super) mod table;
 pub(super) mod textbox;

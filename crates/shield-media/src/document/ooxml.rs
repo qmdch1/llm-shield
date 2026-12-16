@@ -11,6 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use super::drawing::inherit::{
+    Letters, ListStyle, ListStyleReader, Placeholder, SlideText, TextParts, TextPlace, TextScan,
+};
 use super::drawing::table::{SlideStyles, Table, TableStyleScan, TableStyles};
 use super::drawing::textbox::{TextBox, TextBoxScan};
 use super::drawing::word::{
@@ -574,12 +577,16 @@ struct SlideLook {
     theme: Rc<Theme>,
     /// The presentation's table styles.
     tables: Rc<TableStyles>,
+    /// What text without a colour of its own inherits.
+    text: SlideText,
 }
 
 /// Where a DrawingML fill applies.
 #[derive(Debug, Clone, Copy)]
 enum FillSlot {
     Run,
+    /// Properties of text in a paragraph (`a:pPr/a:defRPr`).
+    Paragraph,
     /// The outline of the letters.
     Line,
     Highlight,
@@ -594,6 +601,8 @@ enum FillSlot {
     /// The colour a reference to a theme style (`p:bgRef`, `a:fillRef`)
     /// gives it.
     StyleColor,
+    /// The colour of the font reference in a shape's style.
+    Font,
 }
 
 /// A background as a layout or master writes it.
@@ -635,10 +644,14 @@ struct LookScan {
     clr_map: HashMap<String, String>,
     in_sppr: bool,
     drawn: bool,
+    scan: TextScan,
+    /// Placeholders and text styles, when the part is read.
+    text: Rc<TextParts>,
 }
 
 impl Handler for LookScan {
     fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+        self.scan.start(e);
         if let Some(f) = &mut self.bg_fill {
             f.start(e);
         } else if self.in_bg && self.bg.is_none() {
@@ -668,6 +681,7 @@ impl Handler for LookScan {
         }
     }
     fn end(&mut self, ns: Ns, local: &str, _cx: &mut Ctx<'_>) {
+        self.scan.end();
         if self.bg_fill.as_mut().is_some_and(FillReader::end) {
             // Without a fill the background is inherited.
             self.bg = self
@@ -748,6 +762,13 @@ impl LookParts {
             scheme,
             theme: self.theme.clone(),
             tables: Rc::default(),
+            text: SlideText {
+                layout: self.layout.text.clone(),
+                master: self.master.text.clone(),
+                presentation: Rc::default(),
+                layout_scheme: (map.is_none() && !self.layout.clr_map.is_empty())
+                    .then(|| Rc::new(scheme_of(&self.layout.clr_map))),
+            },
         }
     }
 }
@@ -760,6 +781,8 @@ struct Looks {
     masters: HashMap<String, Rc<LookScan>>,
     themes: HashMap<String, Rc<Theme>>,
     tables: Rc<TableStyles>,
+    /// The text style of the presentation.
+    text: Rc<TextParts>,
 }
 
 fn look_scan(
@@ -773,15 +796,18 @@ fn look_scan(
         xml::walk(&data, part, true, cx, &mut h)?;
     }
     let bg = h.bg.as_ref().map_or(0, |b| b.fill.held());
-    cx.hold(512 + 96 * h.clr_map.len() + bg)?;
+    h.text = Rc::new(std::mem::take(&mut h.scan).parts);
+    cx.hold(512 + 96 * h.clr_map.len() + bg + h.text.held())?;
     Ok(Rc::new(h))
 }
 
 impl Looks {
-    /// With the table styles of the presentation (`part`).
+    /// With the table styles of the presentation (`part`) and its text
+    /// style.
     fn new(
         archive: &Archive<'_>,
         part: Option<&str>,
+        text: TextParts,
         cx: &mut Ctx<'_>,
     ) -> Result<Self, MediaError> {
         let mut h = TableStyleScan::default();
@@ -789,9 +815,10 @@ impl Looks {
             let data = archive.read(i, cx)?;
             xml::walk(&data, part, true, cx, &mut h)?;
         }
-        cx.hold(h.styles.held())?;
+        cx.hold(h.styles.held() + text.held())?;
         Ok(Self {
             tables: Rc::new(h.styles),
+            text: Rc::new(text),
             ..Self::default()
         })
     }
@@ -862,6 +889,7 @@ impl Looks {
             };
             let mut look = parts.look(None);
             look.tables = self.tables.clone();
+            look.text.presentation = self.text.clone();
             cx.hold(64 * (look.scheme.len() + 1))?;
             self.layouts.insert(layout.clone(), (parts, look));
         }
@@ -894,6 +922,7 @@ impl Looks {
         };
         let mut look = parts.look(map.as_ref());
         look.tables = self.tables.clone();
+        look.text.presentation = self.text.clone();
         Ok(look)
     }
 }
@@ -916,6 +945,10 @@ struct Shape {
     fill: Option<Fill>,
     /// Something was drawn before it (it may lie on a picture or shape).
     over_drawn: bool,
+    /// The placeholder it fills.
+    ph: Option<Placeholder>,
+    /// The colour of the font reference in its style.
+    font: Option<Fill>,
 }
 
 /// The state of a Word story around a text box, which has paragraphs, runs
@@ -987,8 +1020,19 @@ struct OfficeText<'s> {
     look: SlideLook,
     /// Colour of the current `a:r` (from its `a:rPr`).
     a_color: Option<Fill>,
-    a_line: Fill,
+    a_line: Option<Fill>,
     a_highlight: Fill,
+    /// The run is a link (`Some(true)`: and keeps its own colour).
+    a_link: Option<bool>,
+    /// Level of the current `a:p`, and a colour its properties give.
+    level: usize,
+    para_color: Option<Fill>,
+    /// The list style of the current text body, and the one being read.
+    list: ListStyle,
+    list_reader: Option<ListStyleReader>,
+    /// What text of the current paragraph inherits (worked out when there
+    /// is some), and whether that goes before a table style.
+    letters: Option<(Letters, bool)>,
     /// The fill being read and where it applies.
     fill: Option<(FillSlot, FillReader)>,
     /// Each open `p:sp` (innermost last).
@@ -1055,8 +1099,14 @@ impl<'s> OfficeText<'s> {
             pivot_cache: part.to_ascii_lowercase().contains("pivotcache/"),
             look: SlideLook::default(),
             a_color: None,
-            a_line: Fill::Clear,
+            a_line: None,
             a_highlight: Fill::Clear,
+            a_link: None,
+            level: 0,
+            para_color: None,
+            list: ListStyle::default(),
+            list_reader: None,
+            letters: None,
             fill: None,
             shapes: Vec::new(),
             slide_bg: None,
@@ -1159,7 +1209,7 @@ impl<'s> OfficeText<'s> {
                 } else if p.sz.is_some_and(|s| s < 4) {
                     cx.hidden
                         .add("tiny text (< 2 pt)", n, self.location.clone());
-                } else if let Some(ink) = p.ink() {
+                } else if let Some(ink) = p.ink().or_else(|| self.box_ink(&p)) {
                     if ink[DRAWN].transparent() {
                         cx.hidden.add("transparent text", n, self.location.clone());
                         return;
@@ -1179,14 +1229,7 @@ impl<'s> OfficeText<'s> {
                     .add("tiny text (< 2 pt)", n, self.location.clone());
             }
             Some((Ns::A, "t")) if matches!(self.profile, Profile::Slide { .. }) => {
-                let Some(fill) = self.a_color else {
-                    return;
-                };
-                let ink = Ink {
-                    fill,
-                    line: self.a_line,
-                    highlight: self.a_highlight,
-                };
+                let (ink, styled) = self.slide_ink();
                 if ink.transparent() {
                     cx.hidden.add("transparent text", n, self.location.clone());
                     return;
@@ -1200,7 +1243,7 @@ impl<'s> OfficeText<'s> {
                 }
                 if let Some(t) = &mut self.table {
                     // Judged when the fill of the cell is known.
-                    t.text(ink, n);
+                    t.text(ink, styled, n);
                     return;
                 }
                 if self.in_elem(Ns::P, "graphicFrame") {
@@ -1235,12 +1278,27 @@ impl<'s> OfficeText<'s> {
         }
     }
 
+    /// The letters of text in a text box that has no colour from a run or a
+    /// style: those of the font reference of the box. An automatic colour
+    /// is a colour in this sense.
+    fn box_ink(&self, p: &RunProps) -> Option<Both<Ink>> {
+        let fill = self.text_box?.font.filter(|_| p.color.is_none())?;
+        Some(
+            [Ink {
+                fill,
+                line: p.line.unwrap_or(Fill::Clear),
+                highlight: Fill::Clear,
+            }; 2],
+        )
+    }
+
     /// Starts a text box of a Word story.
     fn enter_box(&mut self) {
         let text_box = self.boxes.get(self.next_box).copied();
         self.next_box += 1;
         let mut text_box = text_box.unwrap_or(TextBox {
             fill: Fill::Unknown,
+            font: None,
             over_drawn: true,
         });
         // It may lie on the shading of the paragraph or cell it is in.
@@ -1273,6 +1331,66 @@ impl<'s> OfficeText<'s> {
         self.para_fill = a.para_fill;
         self.word_tables.resume(a.tables);
         self.text_box = a.text_box;
+    }
+
+    /// How the text of the current run of a slide is drawn, and whether
+    /// its colour is a default that a table style goes before.
+    fn slide_ink(&mut self) -> (Ink, bool) {
+        let (letters, strong) = match self.letters {
+            Some(l) => l,
+            None => {
+                let shape = self.shapes.last().filter(|_| self.table.is_none());
+                let place = TextPlace {
+                    ph: shape.and_then(|s| s.ph),
+                    list: &self.list,
+                    font: shape.and_then(|s| s.font),
+                    level: self.level,
+                };
+                let l = self.look.text.letters(&place, &self.look.scheme);
+                *self.letters.insert(l)
+            }
+        };
+        let mut styled = false;
+        let mut fill = match (self.a_color, self.para_color) {
+            (Some(f), _) => f,
+            // Not every application reads these properties.
+            (None, Some(p)) => p.either(letters.fill),
+            (None, None) => {
+                styled = !strong;
+                letters.fill
+            }
+        };
+        if self.a_link == Some(false) {
+            // Drawn in the link colour of the theme, though older
+            // applications keep a colour of its own.
+            let link = self.look.scheme.get("hlink");
+            let link = link.map_or(Fill::Unknown, |c| Fill::Solid(*c));
+            fill = match self.a_color {
+                Some(own) => own.either(link),
+                None => link,
+            };
+            styled = false;
+        }
+        let ink = Ink {
+            fill,
+            line: self.a_line.unwrap_or(letters.line),
+            highlight: self.a_highlight,
+        };
+        (ink, styled)
+    }
+
+    /// The fill a shape of a slide takes from its placeholder.
+    fn inherit_fill(&mut self) {
+        let Some(top) = self.shapes.last().filter(|s| s.fill.is_none()) else {
+            return;
+        };
+        let text = &self.look.text;
+        let fill = top
+            .ph
+            .and_then(|ph| text.shape_fill(ph, &self.look.theme, &self.look.scheme));
+        if let Some(f) = fill {
+            self.set_fill(FillSlot::Shape, f);
+        }
     }
 
     /// Compares `n` characters of a Word story with what is under them,
@@ -1440,6 +1558,7 @@ impl<'s> OfficeText<'s> {
         }
         match (parent.ns, parent.local.as_str()) {
             (Ns::A, "rPr") => Some(FillSlot::Run),
+            (Ns::A, "defRPr") => Some(FillSlot::Paragraph),
             (Ns::A, "highlight") => Some(FillSlot::Highlight),
             (Ns::A, "ln") => {
                 let above = self.stack.iter().rev().nth(1)?;
@@ -1451,6 +1570,7 @@ impl<'s> OfficeText<'s> {
             (Ns::A, "tblPr") => Some(FillSlot::Table),
             (Ns::P, "bgRef") => Some(FillSlot::StyleColor),
             (Ns::A, "fillRef") if self.shape_style.is_some() => Some(FillSlot::StyleColor),
+            (Ns::A, "fontRef") if self.in_elem(Ns::P, "sp") => Some(FillSlot::Font),
             _ => None,
         }
     }
@@ -1458,7 +1578,7 @@ impl<'s> OfficeText<'s> {
     fn set_fill(&mut self, slot: FillSlot, f: Fill) {
         match slot {
             FillSlot::Run => self.a_color = Some(f),
-            FillSlot::Line => self.a_line = f,
+            FillSlot::Line => self.a_line = Some(f),
             FillSlot::Highlight => self.a_highlight = f,
             FillSlot::WordLetters => self.run.letters = Some(f),
             FillSlot::WordLine => self.run.line = Some(f),
@@ -1484,6 +1604,12 @@ impl<'s> OfficeText<'s> {
                 }
             }
             FillSlot::StyleColor => self.style_color = Some(f),
+            FillSlot::Paragraph => self.para_color = Some(f),
+            FillSlot::Font => {
+                if let Some(top) = self.shapes.last_mut() {
+                    top.font = Some(f);
+                }
+            }
         }
     }
 }
@@ -1501,7 +1627,10 @@ impl Handler for OfficeText<'_> {
             });
             return;
         }
-        if let Some((_, f)) = &mut self.fill {
+        let slide = matches!(self.profile, Profile::Slide { .. });
+        if let Some(l) = &mut self.list_reader {
+            l.start(e);
+        } else if let Some((_, f)) = &mut self.fill {
             f.start(e);
         } else if let Some(slot) = self.fill_slot() {
             self.fill = FillReader::open(e).map(|f| (slot, f));
@@ -1578,14 +1707,44 @@ impl Handler for OfficeText<'_> {
                 if e.local == "rPr" {
                     self.a_sz = e.attr("sz").and_then(|v| v.parse().ok());
                     self.a_color = None;
-                    self.a_line = Fill::Clear;
+                    self.a_line = None;
+                    self.a_link = None;
                     self.a_highlight = Fill::Clear;
                 }
+            }
+            (Ns::A | Ns::P, "txBody") if slide => {
+                self.list = ListStyle::default();
+                if e.ns == Ns::P {
+                    self.inherit_fill();
+                }
+            }
+            (Ns::A, "lstStyle") if slide && self.list_reader.is_none() => {
+                self.list_reader = Some(ListStyleReader::default());
+            }
+            (Ns::A, "p") => {
+                self.level = 0;
+                self.para_color = None;
+                self.letters = None;
+            }
+            (Ns::A, "pPr") => {
+                self.level = e
+                    .attr("lvl")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+            }
+            (Ns::P, "ph") => {
+                if let Some(s) = self.shapes.last_mut() {
+                    s.ph = Some(Placeholder::parse(e));
+                }
+            }
+            (Ns::Other, "hlinkClr") if self.a_link.is_some() => {
+                self.a_link = Some(e.attr("val") == Some("tx"));
             }
             // A field without run properties has no colour of its own.
             (Ns::A, "r" | "fld") => {
                 self.a_color = None;
-                self.a_line = Fill::Clear;
+                self.a_line = None;
+                self.a_link = None;
                 self.a_highlight = Fill::Clear;
             }
             (Ns::A, "br") => self.out.push('\n'),
@@ -1674,6 +1833,9 @@ impl Handler for OfficeText<'_> {
         // document variables (DOCX settings), pivot cache values (XLSX).
         match (e.ns, e.local) {
             (Ns::W, "hyperlink") | (Ns::A, "hlinkClick" | "hlinkHover" | "hlinkMouseOver") => {
+                if e.local == "hlinkClick" && self.stack.last().is_some_and(|f| f.local == "rPr") {
+                    self.a_link = Some(false);
+                }
                 if let Some(v) = e.attr("tooltip") {
                     self.attr_line("tooltip: ", v, cx);
                 }
@@ -1750,7 +1912,12 @@ impl Handler for OfficeText<'_> {
             self.in_change -= usize::from(ns == Ns::W && local.ends_with("PrChange"));
             return;
         }
-        if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
+        if let Some(l) = &mut self.list_reader {
+            if l.end() {
+                let read = self.list_reader.take().map(ListStyleReader::finish);
+                self.list = read.unwrap_or_default();
+            }
+        } else if self.fill.as_mut().is_some_and(|(_, f)| f.end()) {
             if let Some((slot, f)) = self.fill.take() {
                 if let Some(f) = f.finish() {
                     self.set_fill(slot, f.resolve(&self.look.scheme, Fill::Unknown));
@@ -3052,9 +3219,11 @@ pub(crate) fn extract(
             struct Pres {
                 size: (i64, i64),
                 ids: Vec<String>,
+                text: TextScan,
             }
             impl Handler for Pres {
                 fn start(&mut self, e: &Start<'_>, _cx: &mut Ctx<'_>) {
+                    self.text.start(e);
                     if e.ns != Ns::P {
                         return;
                     }
@@ -3071,12 +3240,15 @@ pub(crate) fn extract(
                         _ => {}
                     }
                 }
-                fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {}
+                fn end(&mut self, _: Ns, _: &str, _: &mut Ctx<'_>) {
+                    self.text.end();
+                }
                 fn text(&mut self, _: &str, _: &mut Ctx<'_>) {}
             }
             let mut pres = Pres {
                 size: (9_144_000, 6_858_000),
                 ids: Vec::new(),
+                text: TextScan::default(),
             };
             let pi = archive.find(&main).unwrap_or(0);
             let pdata = archive.read(pi, cx)?;
@@ -3101,7 +3273,7 @@ pub(crate) fn extract(
                 .iter()
                 .find(|r| r.kind == "tableStyles" && !r.external)
                 .map(|r| r.target.as_str());
-            let mut looks = Looks::new(archive, table_styles, cx)?;
+            let mut looks = Looks::new(archive, table_styles, pres.text.parts, cx)?;
             for (n, rid) in pres.ids.iter().enumerate() {
                 cx.deadline.check("document:slide")?;
                 let Some(target) = main_rels
