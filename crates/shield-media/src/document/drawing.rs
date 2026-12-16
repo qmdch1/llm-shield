@@ -32,6 +32,9 @@ const CLOSE: f32 = 0.12;
 /// Opacity from which a colour counts as opaque (88 %): what is below
 /// changes its luminance by less than [`CLOSE`].
 const OPAQUE: u8 = 225;
+/// Opacity up to which text cannot be read on any background (12 %): even
+/// black on white then differs by less than [`CLOSE`].
+const FAINT: u8 = 30;
 
 /// A DrawingML fill as far as the text-colour check needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +70,31 @@ impl Fill {
             (Fill::Veil(..), _) => Fill::Unknown,
             _ => self,
         }
+    }
+}
+
+/// What the letters of a run are drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Ink {
+    pub fill: Fill,
+    /// The outline of the letters.
+    pub line: Fill,
+}
+
+impl Ink {
+    /// Letters and outline are not drawn, or too faint for any background.
+    pub(super) fn transparent(self) -> bool {
+        [self.fill, self.line]
+            .iter()
+            .all(|f| matches!(f, Fill::Clear | Fill::Veil(_, 0..=FAINT)))
+    }
+
+    /// Whether nothing of the run can be told from `under`.
+    pub(super) fn vanishes_on(self, under: Fill) -> bool {
+        [self.fill, self.line].iter().all(|f| match f {
+            Fill::Clear => true,
+            f => coloured_like(f.over(under), under),
+        })
     }
 }
 
@@ -362,9 +390,9 @@ pub(super) struct ColorSpec {
     alpha: f64,
 }
 
-/// The DrawingML colour elements.
+/// The DrawingML colour elements (also under their Word 2010 names).
 fn is_color(e: &Start<'_>) -> bool {
-    e.ns == Ns::A
+    matches!(e.ns, Ns::A | Ns::W14)
         && matches!(
             e.local,
             "srgbClr" | "sysClr" | "schemeClr" | "prstClr" | "scrgbClr" | "hslClr"
@@ -406,7 +434,7 @@ impl ColorSpec {
 
     /// A child element of the colour.
     fn child(&mut self, e: &Start<'_>) {
-        if e.ns != Ns::A {
+        if !matches!(e.ns, Ns::A | Ns::W14) {
             return;
         }
         if matches!(e.local, "alpha" | "alphaMod" | "alphaOff") {
@@ -414,6 +442,8 @@ impl ColorSpec {
                 self.base = Base::Unknown;
                 return;
             };
+            // Word's `w14:alpha` is the transparency.
+            let v = if e.ns == Ns::W14 { 1.0 - v } else { v };
             self.alpha = match e.local {
                 "alpha" => v,
                 "alphaMod" => self.alpha * v,
@@ -558,9 +588,9 @@ impl FillReader {
     /// A reader for the element `e`, if it is a fill or a colour.
     pub(super) fn open(e: &Start<'_>) -> Option<Self> {
         let kind = match (e.ns, e.local) {
-            (Ns::A, "noFill") => FillKind::Clear,
-            (Ns::A, "solidFill") => FillKind::Color,
-            (Ns::A, "gradFill") => FillKind::Gradient,
+            (Ns::A | Ns::W14, "noFill") => FillKind::Clear,
+            (Ns::A | Ns::W14, "solidFill") => FillKind::Color,
+            (Ns::A | Ns::W14, "gradFill") => FillKind::Gradient,
             (Ns::A, "blipFill" | "pattFill" | "grpFill") => FillKind::Other,
             _ if is_color(e) => FillKind::Color,
             _ => return None,

@@ -57,6 +57,24 @@ impl WordColors {
         Self(colors)
     }
 
+    /// The same colours by their DrawingML names, for text effects and
+    /// shapes.
+    pub(in crate::document) fn scheme(&self) -> Scheme {
+        let mut out = Scheme::new();
+        for (name, attr, short) in NAMES {
+            let drawing = match attr {
+                "t1" => "tx1",
+                "t2" => "tx2",
+                "bg1" | "bg2" => attr,
+                _ => short,
+            };
+            if let Some(c) = self.0.get(name) {
+                out.insert(drawing.to_string(), *c);
+            }
+        }
+        out
+    }
+
     /// The colour an element gives: the theme colour its attribute
     /// `theme` names, with the tint or shade of `tint` / `shade`, or the
     /// plain value of `plain`.

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{coloured_like, style_index, Fill, FillReader, FillSpec, Scheme, Theme};
+use super::{style_index, Fill, FillReader, FillSpec, Ink, Scheme, Theme};
 use crate::document::xml::{Handler, Ns, Start};
 use crate::document::Ctx;
 
@@ -270,8 +270,8 @@ pub(super) struct Spot {
 struct Cell {
     at: Spot,
     own: Option<Fill>,
-    /// Characters of text by colour.
-    text: HashMap<Fill, usize>,
+    /// Characters of text by their look.
+    text: HashMap<Ink, usize>,
 }
 
 /// Characters of text found to have the colour under them.
@@ -352,10 +352,10 @@ impl Table {
         self.style.extend(t.trim().chars().take(left));
     }
 
-    /// `n` characters of text of colour `color`.
-    pub(in crate::document) fn text(&mut self, color: Fill, n: usize) {
+    /// `n` characters of text drawn with `ink`.
+    pub(in crate::document) fn text(&mut self, ink: Ink, n: usize) {
         if let Some(c) = &mut self.cell {
-            *c.text.entry(color).or_default() += n;
+            *c.text.entry(ink).or_default() += n;
         }
     }
 
@@ -405,8 +405,8 @@ impl Table {
             };
             let on_slide = matches!(under, Fill::Clear | Fill::Veil(..));
             let under = under.over(below);
-            for (color, n) in c.text {
-                if coloured_like(color, under) {
+            for (ink, n) in c.text {
+                if ink.vanishes_on(under) {
                     if on_slide {
                         found.on_slide += n;
                     } else {

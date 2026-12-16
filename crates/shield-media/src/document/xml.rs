@@ -22,6 +22,8 @@ use crate::{MediaError, MediaKind, Severity};
 pub(crate) enum Ns {
     /// WordprocessingML.
     W,
+    /// Word 2010 extensions (text effects).
+    W14,
     /// DrawingML main.
     A,
     /// PresentationML.
@@ -57,6 +59,7 @@ fn classify(uri: &str) -> Ns {
     match uri.as_bytes() {
         b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
         | b"http://purl.oclc.org/ooxml/wordprocessingml/main" => Ns::W,
+        b"http://schemas.microsoft.com/office/word/2010/wordml" => Ns::W14,
         b"http://schemas.openxmlformats.org/drawingml/2006/main"
         | b"http://purl.oclc.org/ooxml/drawingml/main" => Ns::A,
         b"http://schemas.openxmlformats.org/presentationml/2006/main"

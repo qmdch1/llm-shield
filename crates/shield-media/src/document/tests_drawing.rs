@@ -967,3 +967,139 @@ fn pptx_translucent_fills_are_blended() {
     );
     quiet(&table_deck(&own(&translucent("000000", "50000")), ""));
 }
+
+#[test]
+fn pptx_transparent_text_is_hidden() {
+    let parts = theme(BG1);
+    let what = "transparent text";
+    let black = |a: &str| translucent("000000", a);
+    let stop = |a: &str| format!(r#"<a:srgbClr val="000000"><a:alpha val="{a}"/></a:srgbClr>"#);
+    let line = |fill: &str| format!(r#"<a:ln w="9525">{fill}</a:ln>"#);
+    let cases = [
+        black("0"),
+        black("5000"),
+        "<a:noFill/>".to_string(),
+        format!("{}<a:noFill/>", line("<a:noFill/>")),
+        format!("{}<a:noFill/>", line(&black("3000"))),
+        gradient(&[&stop("0"), &stop("0")]),
+        scheme("tx1", r#"<a:alpha val="50000"/><a:alphaMod val="10000"/>"#),
+    ];
+    for rpr in &cases {
+        // Whatever is under it: the page, a dark shape, a picture fill.
+        for fill in ["", &srgb("203864"), "<a:blipFill/>"] {
+            let r = deck(&tree(&text_shape(fill, rpr, "unseen words")), &parts);
+            assert!(fwd(&r).contains("unseen words"));
+            hidden(&r, what);
+        }
+        let t = table("", "", &[vec![cell(rpr, "unseen words", "")]]);
+        hidden(&table_deck(&t, ""), what);
+    }
+    // So translucent that the blend is the colour under it.
+    let pale = translucent("808080", "20000");
+    hidden(
+        &deck(&tree(&text_shape("", &pale, "words")), &parts),
+        "text coloured like the slide background",
+    );
+    // An outline in the colour of the page.
+    let r = deck(
+        &tree(&text_shape(
+            "",
+            &format!("{}<a:noFill/>", line(WHITE)),
+            "words",
+        )),
+        &parts,
+    );
+    hidden(&r, "text coloured like the slide background");
+}
+
+#[test]
+fn pptx_readable_translucent_and_outlined_text_is_not_flagged() {
+    let parts = theme(BG1);
+    let outline = |fill: &str| format!(r#"<a:ln w="9525">{}</a:ln>{fill}"#, srgb("000000"));
+    for (fill, rpr) in [
+        // Semi-transparent decoration.
+        ("", translucent("000000", "15000")),
+        ("", translucent("4472C4", "40000")),
+        ("<a:blipFill/>", translucent("FFFFFF", "30000")),
+        // Hollow letters.
+        ("", outline("<a:noFill/>")),
+        ("", outline(WHITE)),
+        (WHITE, outline(WHITE)),
+        ("", outline(&translucent("FFFFFF", "0"))),
+        // A fading gradient, a picture in the letters.
+        (
+            "",
+            gradient(&[
+                r#"<a:srgbClr val="000000"/>"#,
+                r#"<a:srgbClr val="000000"><a:alpha val="0"/></a:srgbClr>"#,
+            ]),
+        ),
+        ("", "<a:blipFill/>".to_string()),
+    ] {
+        quiet(&deck(&tree(&text_shape(fill, &rpr, "words")), &parts));
+        let t = table("", "", &[vec![cell(&rpr, "words", fill)]]);
+        quiet(&table_deck(&t, ""));
+    }
+}
+
+const W14: &str = r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+fn w14_run(color: &str, effects: &str) -> String {
+    format!("<w:p {W14}><w:r><w:rPr>{color}{effects}</w:rPr><w:t>unseen words</w:t></w:r></w:p>")
+}
+
+/// `w14:alpha` is the transparency, not the opacity.
+fn w14_fill(color: &str, alpha: &str) -> String {
+    format!(
+        r#"<w14:textFill><w14:solidFill><w14:{color}><w14:alpha w14:val="{alpha}"/></w14:{}></w14:solidFill></w14:textFill>"#,
+        color.split(' ').next().unwrap_or("")
+    )
+}
+
+#[test]
+fn docx_transparent_text_is_hidden() {
+    let black = r#"<w:color w:val="000000"/>"#;
+    let full = w14_fill(r#"srgbClr w14:val="000000""#, "100000");
+    let none = "<w14:textFill><w14:noFill/></w14:textFill>".to_string();
+    for color in ["", black] {
+        for effects in [&full, &none] {
+            let r = word(&w14_run(color, effects), "", "");
+            assert!(fwd(&r).contains("unseen words"));
+            hidden(&r, "transparent text");
+        }
+    }
+    // From a style.
+    let style = format!(
+        r#"<w:style {W14} w:type="character" w:styleId="C"><w:rPr>{black}{none}</w:rPr></w:style>"#
+    );
+    let styled = r#"<w:p><w:r><w:rPr><w:rStyle w:val="C"/></w:rPr><w:t>words</w:t></w:r></w:p>"#;
+    hidden(&word(styled, &style, ""), "transparent text");
+    // The fill of the letters decides, as Word draws it.
+    let white = w14_fill(r#"schemeClr w14:val="bg1""#, "0");
+    hidden(&word(&w14_run(black, &white), "", ""), LIKE_BG);
+}
+
+#[test]
+fn docx_readable_text_effects_are_not_flagged() {
+    let black = r#"<w:color w:val="000000"/>"#;
+    let white = r#"<w:color w:val="FFFFFF"/>"#;
+    let line = r#"<w14:textOutline w14:w="9525"><w14:solidFill><w14:schemeClr w14:val="accent1"/></w14:solidFill></w14:textOutline>"#;
+    let no_line = "<w14:textOutline><w14:noFill/></w14:textOutline>";
+    let none = "<w14:textFill><w14:noFill/></w14:textFill>";
+    let white_fill = w14_fill(r#"srgbClr w14:val="FFFFFF""#, "0");
+    for (color, effects) in [
+        (black, w14_fill(r#"srgbClr w14:val="000000""#, "0")),
+        (black, w14_fill(r#"srgbClr w14:val="000000""#, "60000")),
+        (black, no_line.to_string()),
+        ("", no_line.to_string()),
+        // Word's outlined presets.
+        (white, format!("{line}{white_fill}")),
+        (black, format!("{line}{none}")),
+    ] {
+        quiet(&word(&w14_run(color, &effects), "", ""));
+    }
+    hidden(
+        &word(&w14_run(white, &format!("{no_line}{white_fill}")), "", ""),
+        LIKE_BG,
+    );
+}
