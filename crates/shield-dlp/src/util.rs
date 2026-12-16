@@ -204,6 +204,30 @@ pub fn entity_at(s: &str, i: usize) -> Option<(char, usize)> {
     Some((ch, j))
 }
 
+/// [`entity_at`] as a browser reads it in a URL: a number may have any
+/// number of leading zeros.
+pub fn char_ref_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&b'&') || b.get(i + 1) != Some(&b'#') {
+        return entity_at(s, i);
+    }
+    let hex = matches!(b.get(i + 2), Some(b'x' | b'X'));
+    let digits = i + 2 + usize::from(hex);
+    let zeros = b[digits..].iter().take_while(|&&c| c == b'0').count();
+    let first = digits + zeros;
+    let radix = if hex { 16 } else { 10 };
+    let n = b[first..].iter().take(8);
+    let n = n.take_while(|&&c| (c as char).is_digit(radix)).count();
+    if zeros + n == 0 {
+        return None;
+    }
+    let v = u32::from_str_radix(&s[first..first + n], radix).unwrap_or(0);
+    let c = char::from_u32(v).filter(|&c| c != '\0');
+    let end = first + n;
+    let end = end + usize::from(b.get(end) == Some(&b';'));
+    Some((c.unwrap_or('\u{FFFD}'), end))
+}
+
 /// True when `tail` (the end of a buffer, starting at `&` or `%`) could
 /// still grow into a character reference / percent escape.
 pub fn partial_escape(tail: &str) -> bool {
@@ -233,7 +257,7 @@ pub fn decode_entities(s: &str) -> Option<String> {
     let mut i = 0;
     while let Some(k) = s[i..].find('&') {
         let at = i + k;
-        match entity_at(s, at) {
+        match char_ref_at(s, at) {
             Some((c, end)) => {
                 out.push_str(&s[last..at]);
                 out.push(c);
@@ -723,6 +747,10 @@ mod tests {
             "https://a/b/c&"
         );
         assert_eq!(decode_entities("&#45&#x2d;").unwrap(), "--");
+        assert_eq!(
+            decode_entities("&#00000000000104;&#x000000000074;").unwrap(),
+            "ht"
+        );
         assert_eq!(decode_entities("a & b &unknown; &#;"), None);
         assert_eq!(decode_entities("plain"), None);
     }

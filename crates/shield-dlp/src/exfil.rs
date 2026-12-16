@@ -832,7 +832,7 @@ fn trim_ws(s: &str) -> &str {
 
 /// `s` with the block quote markers of its continued lines removed, as the
 /// renderer strips them before it reads the inline content.
-fn strip_quote_markers(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_quote_markers(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('>') || !s.contains(['\n', '\r']) {
         return s.into();
     }
@@ -852,7 +852,7 @@ fn strip_quote_markers(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// `s` with its Markdown backslash escapes resolved (`\:` -> `:`); `None`
 /// when it has none.
-fn unescape_md(s: &str) -> Option<String> {
+pub(crate) fn unescape_md(s: &str) -> Option<String> {
     if !s.contains('\\') {
         return None;
     }
@@ -897,7 +897,7 @@ fn starts_relative(s: &str, unescape: bool) -> bool {
                     i += 1;
                 }
             },
-            b'&' => match crate::util::entity_at(s, i) {
+            b'&' => match crate::util::char_ref_at(s, i) {
                 // It may go on: `&#10` is the start of `&#104;`.
                 Some((_, end)) if end >= b.len() && b[end - 1] != b';' => return false,
                 Some((ch, end)) => {
@@ -975,6 +975,14 @@ impl Default for Carry {
 }
 
 impl Carry {
+    /// Reads `text`, in which labels open at `defs`.
+    fn feed(&mut self, text: &str, defs: &[usize]) {
+        for (i, &c) in text.as_bytes().iter().enumerate() {
+            let def = c == b'[' && defs.binary_search(&i).is_ok();
+            self.step(c, def);
+        }
+    }
+
     /// Reads one byte; `def` when it is a `[` that opens a label.
     fn step(&mut self, c: u8, def: bool) {
         if c & 0xC0 != 0x80 {
@@ -1778,7 +1786,7 @@ fn tag_cap(b: &[u8], s: usize, eq: Option<usize>) -> usize {
 }
 
 /// `<tag`s near the end of `buf` that no `>` outside quotes closes yet.
-fn open_tags(buf: &str, markers: &QuoteMarkers) -> Vec<usize> {
+pub(crate) fn open_tags(buf: &str, markers: &QuoteMarkers) -> Vec<usize> {
     let b = buf.as_bytes();
     let w = b.len().saturating_sub(HOLD);
     if !b[w..].contains(&b'<') {
@@ -1829,8 +1837,15 @@ fn open_brackets(buf: &str, ix: &Index) -> Vec<usize> {
             out.push(c.start());
         }
     }
-    // `[label]: destination` that may still grow (a destination touching
-    // the end of the buffer can get longer)
+    out.extend(open_defs(buf, ix));
+    out
+}
+
+/// Starts of the reference definitions that may still grow (a destination
+/// touching the end of the buffer can get longer).
+fn open_defs(buf: &str, ix: &Index) -> Vec<usize> {
+    let n = buf.len();
+    let mut out = Vec::new();
     let defs = ix.defs.iter().filter(|&&s| n - s <= REF_WINDOW);
     let defs = defs.map(|&s| (s, refdef_at(buf, s, false)));
     let long = ix.long_labels.iter().filter(|&&p| n - p <= REF_WINDOW);
@@ -1845,23 +1860,83 @@ fn open_brackets(buf: &str, ix: &Index) -> Vec<usize> {
     out
 }
 
-/// Start of an unterminated construct near the end of `buf`, if any.
-pub(crate) fn open_construct(buf: &str, markers: &QuoteMarkers) -> Option<usize> {
-    let w = floor_boundary(buf, buf.len().saturating_sub(REF_WINDOW));
-    let near = &buf[w..];
-    let ix = Index::new(near, 0, Carry::default());
-    let links = ix
-        .links
-        .iter()
-        .filter(|l| near.len() - l.start <= HOLD)
-        .filter(|l| ix.parse(near, l, usize::MAX, false) == Dest::Open)
-        .map(|l| l.start);
-    open_brackets(near, &ix)
-        .into_iter()
-        .chain(links)
-        .map(|p| w + p)
-        .chain(open_tags(buf, markers))
-        .min()
+/// Where a Markdown link, image or reference definition points to.
+#[derive(Debug)]
+pub(crate) struct Destination {
+    /// The `(` of the link, the `[` of the definition.
+    pub start: usize,
+    /// The destination, as the renderers read it (they can differ).
+    pub urls: Vec<(usize, usize)>,
+    /// The end of the text this depends on.
+    pub end: usize,
+    /// Longer than the bounds of the inspection: `urls` is its first part.
+    pub cut: bool,
+}
+
+/// Reads the destinations of the Markdown links in a stream, for a check of
+/// another kind: the same ones that the link check judges.
+#[derive(Default)]
+pub(crate) struct Destinations {
+    carry: Carry,
+    defs: Vec<usize>,
+}
+
+impl Destinations {
+    /// Text before the first byte not released that a scan needs.
+    pub const CONTEXT: usize = GAP_CAP + 4;
+
+    /// The destinations in `buf` from `from` on, and the starts of those
+    /// that more text can complete. `last` when no text follows.
+    pub fn read(&mut self, buf: &str, from: usize, last: bool) -> (Vec<Destination>, Vec<usize>) {
+        let ix = Index::new(buf, from, self.carry);
+        self.defs = ix.defs.iter().map(|s| s - from).collect();
+        let (mut out, mut open) = (Vec::new(), Vec::new());
+        for l in &ix.links {
+            let paren = ix.parens[l.paren].at;
+            match ix.parse(buf, l, usize::MAX, last) {
+                Dest::Found { urls, end } => out.push(Destination {
+                    start: paren,
+                    urls,
+                    end,
+                    cut: false,
+                }),
+                Dest::TooLong => {
+                    let end = floor_boundary(buf, buf.len().min(paren + 1 + URL_CAP));
+                    let start = ix.run_at(paren + 1).map_or(paren + 1, |r| r.end);
+                    out.push(Destination {
+                        start: paren,
+                        urls: vec![(start.min(end), end)],
+                        end,
+                        cut: true,
+                    });
+                }
+                Dest::Open => open.push(paren),
+                Dest::No => {}
+            }
+        }
+        let defs = ix.defs.iter().map(|&s| (s, refdef_at(buf, s, last)));
+        let long = ix.long_labels.iter();
+        let long = long.map(|&p| (p, refdef_dest(buf, p, last)));
+        for (start, def) in defs.chain(long) {
+            if let RefDef::Found { us, ue, end } = def {
+                out.push(Destination {
+                    start,
+                    urls: vec![(us, ue)],
+                    end,
+                    cut: false,
+                });
+            }
+        }
+        if !last {
+            open.extend(open_defs(buf, &ix));
+        }
+        (out, open)
+    }
+
+    /// To be called with the text released after each scan.
+    pub fn released(&mut self, text: &str) {
+        self.carry.feed(text, &self.defs);
+    }
 }
 
 /// The text of a hit that is certain to be held, so also the text of the
@@ -2217,10 +2292,7 @@ impl Scanner for ExfilScanner {
 
     fn released(&mut self, text: &str) {
         self.lines.feed(text);
-        for (i, &c) in text.as_bytes().iter().enumerate() {
-            let def = c == b'[' && self.defs.binary_search(&i).is_ok();
-            self.carry.step(c, def);
-        }
+        self.carry.feed(text, &self.defs);
         self.decided.retain_mut(|d| {
             d.start = d.start.and_then(|s| s.checked_sub(text.len()));
             let ahead = d.paren.checked_sub(text.len());

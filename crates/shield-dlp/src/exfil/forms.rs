@@ -40,6 +40,12 @@ pub(crate) struct Verdict {
 }
 
 impl Verdict {
+    /// Findings by detector: which one reports first depends on the pieces.
+    fn sort(&mut self, detectors: &[&str]) {
+        let rank = |rule: &str| detectors.iter().position(|d| rule.starts_with(d));
+        self.findings.sort_by_key(|f| rank(&f.0));
+    }
+
     pub fn rules(&self) -> Vec<&str> {
         self.findings.iter().map(|f| f.0.as_str()).collect()
     }
@@ -78,10 +84,12 @@ pub(crate) fn feed_for(
         let piece: String = c.iter().collect();
         add(&mut v, insp.feed(&piece));
         if v.blocked {
+            v.sort(detectors);
             return v;
         }
     }
     add(&mut v, insp.finish());
+    v.sort(detectors);
     v
 }
 

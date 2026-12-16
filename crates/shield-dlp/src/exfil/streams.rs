@@ -6,11 +6,11 @@ use std::sync::Arc;
 use shield_config::DlpAction;
 use shield_core::{InspectCtx, ResponseInspector, ResponseInspectorFactory};
 
-use super::forms::{ctx, dlp, feed, DATA, PLAIN};
+use super::forms::{ctx, dlp, feed, feed_for, DATA, PLAIN};
 use super::{factory_with, Allowlist, ExfilActions, HOLD};
 use crate::codectx::{ROLE_COMBINED, ROLE_TOOL_ARGUMENTS};
 use crate::util::TagFinder;
-use crate::DlpFactory;
+use crate::{sanitize, DlpFactory};
 
 /// Small fixed-seed generator (xorshift).
 pub(super) struct Rng(pub u64);
@@ -105,6 +105,20 @@ fn parts() -> Vec<String> {
         "a.b",
         "//",
         "https:",
+        "\n> > ",
+        "\n>",
+        "<a ",
+        "<img\n",
+        " src=\"",
+        " href='",
+        " href=",
+        " onclick=\"",
+        "/>",
+        "java\tscript:run(1)",
+        "javascript:run(1)",
+        "[r]: javascript:",
+        "](<javascript:",
+        "<data:text/html,",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -138,7 +152,7 @@ fn rare() -> Vec<String> {
 #[test]
 fn verdicts_do_not_depend_on_the_pieces() {
     let (parts, rare) = (parts(), rare());
-    let factories: [Box<dyn ResponseInspectorFactory>; 8] = [
+    let factories: [Box<dyn ResponseInspectorFactory>; 11] = [
         Box::new(dlp("{}")),
         Box::new(dlp(
             "{ markdown_exfil: { action: redact, links: redact, autoload_without_data: redact },
@@ -152,6 +166,9 @@ fn verdicts_do_not_depend_on_the_pieces() {
         Box::new(Role(dlp("{}"), ROLE_COMBINED)),
         Box::new(alone(DlpAction::Block)),
         Box::new(alone(DlpAction::Redact)),
+        Box::new(dlp("{ sanitize: redact, markdown_exfil: null }")),
+        Box::new(dlp("{ sanitize: redact }")),
+        Box::new(sanitize::factory(DlpAction::Redact, 0)),
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let rounds = std::env::var("EXFIL_ROUNDS").map_or(400, |s| s.parse().unwrap());
@@ -166,7 +183,11 @@ fn verdicts_do_not_depend_on_the_pieces() {
             }
         }
         let f = &*factories[round % factories.len()];
-        let whole = feed(f, &text, 0);
+        // (a response the link check stops may end before the other reports)
+        let both = [super::DETECTOR, sanitize::DETECTOR];
+        let all = feed_for(f, &text, 0, &both);
+        let detectors = if all.blocked { &both[..1] } else { &both };
+        let whole = feed_for(f, &text, 0, detectors);
         // A tag longer than what is held is found in the whole text only.
         let mut tags = TagFinder::new(&text);
         let mut lengths = (0..text.len()).filter_map(|i| tags.at(i).map(|t| t.end - t.start));
@@ -176,7 +197,7 @@ fn verdicts_do_not_depend_on_the_pieces() {
         blocked += usize::from(whole.blocked);
         flagged += usize::from(!whole.findings.is_empty());
         for chunk in [1, 7, 64, 257] {
-            let v = feed(f, &text, chunk);
+            let v = feed_for(f, &text, chunk, detectors);
             let at = format!("round {round}, chunk {chunk}: {text:?}");
             assert_eq!(v.findings, whole.findings, "{at}");
             assert_eq!(v.blocked, whole.blocked, "{at}");
