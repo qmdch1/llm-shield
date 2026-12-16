@@ -36,7 +36,7 @@
 //! The output text of a created response, as the client gets it, joins the
 //! history of its binding ([`output_text`], `crate::responses_store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -1298,7 +1298,9 @@ pub(crate) fn output_text(items: &[Value]) -> String {
 
 /// The tool calls of output items as the client got them, in order:
 /// (call id, name, arguments) of function calls and of the built-in tool
-/// items that act like calls ([`toolguard::builtin_call`]).
+/// items that act like calls ([`toolguard::builtin_call`]). The latter come
+/// without their id: a result that answers one stays an unknown tool
+/// result, as in a conversation sent in full.
 pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
     items
         .iter()
@@ -1318,7 +1320,7 @@ pub(crate) fn output_calls(items: &[Value]) -> Vec<(String, String, String)> {
                         .to_string(),
                     call_args(o),
                 )),
-                _ => toolguard::builtin_call(o).map(|(name, args)| (id, name, args)),
+                _ => toolguard::builtin_call(o).map(|(name, args)| (String::new(), name, args)),
             }
         })
         .collect()
@@ -1332,6 +1334,15 @@ pub(crate) fn turn_tools(
 ) -> Option<Arc<crate::responses_store::ToolContext>> {
     let mut ctx = fwd.tools.as_deref()?.clone();
     toolguard::add_output_calls(&mut ctx, &output_calls(items));
+    // Nor does the result of a built-in call resolve to a function call
+    // with the same id.
+    let builtin: HashSet<&str> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|o| o.get("type").and_then(Value::as_str) != Some("function_call"))
+        .filter_map(|o| o.get("call_id")?.as_str())
+        .collect();
+    ctx.calls.retain(|(id, _)| !builtin.contains(id.as_str()));
     Some(Arc::new(ctx))
 }
 

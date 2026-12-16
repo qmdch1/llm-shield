@@ -458,6 +458,14 @@ pub(crate) struct Native {
     /// The view's message 0 is the client's `instructions` (never part of
     /// the stored history: the model server does not carry them over).
     instructions_msg: bool,
+    /// The built-in tool calls of the input as calls of the view
+    /// ([`crate::toolguard::builtin_view_call`]), per assistant message (its
+    /// number among the view's assistant messages), each with the number of
+    /// function calls in front of it. Their strings are text of that
+    /// message, which is what the request side inspects and counts; the
+    /// calls join the view for the tool guard once that text was taken
+    /// ([`Native::complete`]).
+    builtin_calls: Vec<(usize, Vec<(usize, Value)>)>,
 }
 
 /// What the forward step needs about a created response.
@@ -783,6 +791,9 @@ struct Msg {
     reasoning: String,
     refusal: String,
     calls: Vec<Value>,
+    /// Built-in tool calls among `calls` (the number of function calls in
+    /// front of each): see [`Native::builtin_calls`].
+    builtin_calls: Vec<(usize, Value)>,
     tool_call_id: Option<String>,
 }
 
@@ -1432,6 +1443,14 @@ pub(crate) fn translate(
         }
     }
 
+    let builtin_calls = msgs
+        .msgs
+        .iter_mut()
+        .filter(|m| m.role == "assistant")
+        .enumerate()
+        .filter(|(_, m)| !m.builtin_calls.is_empty())
+        .map(|(n, m)| (n, std::mem::take(&mut m.builtin_calls)))
+        .collect();
     view.insert(
         "messages".into(),
         Value::Array(msgs.msgs.into_iter().map(Msg::into_value).collect()),
@@ -1455,6 +1474,7 @@ pub(crate) fn translate(
         prior,
         prior_tools,
         instructions_msg,
+        builtin_calls,
         body,
     };
     Ok((Value::Object(view), native))
@@ -1641,7 +1661,10 @@ fn input_item(tx: &mut Tx<'_>, item: &mut Value, msgs: &mut Messages) -> Result<
                     m.text = text;
                     msgs.push(m);
                 } else {
-                    push_line(&mut msgs.assistant().text, &text);
+                    let call = crate::toolguard::builtin_view_call(o);
+                    let m = msgs.assistant();
+                    push_line(&mut m.text, &text);
+                    m.builtin_calls.extend(call.map(|c| (m.calls.len(), c)));
                 }
                 Ok(true)
             }
@@ -2049,7 +2072,12 @@ impl Native {
     /// native body (clamped `max_output_tokens`), adds the text that has no
     /// place in the view as extra segments (input-token limit checked
     /// again), the allowed built-in tool types for RBAC and the stripped
-    /// field names for the alert events.
+    /// field names for the alert events, and puts the built-in tool calls
+    /// of the input among the view's calls, at their place: the segments
+    /// and the token estimate were taken from the view before, and it is
+    /// never forwarded, so only what reads the calls of the conversation
+    /// afterwards sees them (the round count of `crate::tool_hygiene` and
+    /// the tool guard's history).
     pub(crate) fn complete(&mut self, prepared: &mut Prepared) -> Result<(), Rejection> {
         let max = prepared.body.get("max_tokens").and_then(Value::as_u64);
         if max != self.view_max_tokens {
@@ -2140,7 +2168,43 @@ impl Native {
             .stripped_server_fields
             .append(&mut self.stripped_owned);
         prepared.stripped_fields.append(&mut self.stripped_unknown);
+        self.add_builtin_calls(&mut prepared.body);
         Ok(())
+    }
+
+    /// Puts [`Native::builtin_calls`] into the `tool_calls` of their
+    /// assistant messages. The chat validation may have removed or added
+    /// system messages, never an assistant message or one of its calls.
+    fn add_builtin_calls(&mut self, view: &mut Map<String, Value>) {
+        let mut add = std::mem::take(&mut self.builtin_calls)
+            .into_iter()
+            .peekable();
+        let Some(Value::Array(messages)) = view.get_mut("messages") else {
+            return;
+        };
+        let assistant = messages
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
+        for (n, m) in assistant.enumerate() {
+            let Some((_, builtin)) = add.next_if(|(at, _)| *at == n) else {
+                continue;
+            };
+            let calls = match m.remove("tool_calls") {
+                Some(Value::Array(c)) => c,
+                _ => Vec::new(),
+            };
+            let mut all = Vec::with_capacity(calls.len() + builtin.len());
+            let mut builtin = builtin.into_iter().peekable();
+            for (i, c) in calls.into_iter().enumerate() {
+                while let Some((_, b)) = builtin.next_if(|(before, _)| *before <= i) {
+                    all.push(b);
+                }
+                all.push(c);
+            }
+            all.extend(builtin.map(|(_, b)| b));
+            m.insert("tool_calls".into(), Value::Array(all));
+        }
     }
 
     /// Neutralizes special tokens in the client text of the native body
@@ -2329,6 +2393,154 @@ mod tests {
             .map_err(|r| r.rule_id.to_string())?;
         native.complete(&mut p).map_err(|r| r.rule_id.to_string())?;
         Ok((p, native))
+    }
+
+    /// Built-in call items join the calls of the view at their place, after
+    /// its text was taken: their strings are inspected and counted once.
+    #[test]
+    fn builtin_calls_join_the_view_at_their_place() {
+        let mut cfg = InboundConfig::default();
+        cfg.responses_api.allow_builtin_tools = vec![
+            shield_config::BuiltinToolType::Shell,
+            shield_config::BuiltinToolType::Custom,
+        ];
+        let shell = |i: usize, cmd: &str| {
+            json!({"type": "shell_call", "call_id": format!("s{i}"),
+                "action": {"commands": [cmd]}})
+        };
+        let function = |i: usize| {
+            json!({"type": "function_call", "call_id": format!("f{i}"), "name": format!("f{i}"),
+                "arguments": "{}"})
+        };
+        for policy in [SystemRolePolicy::Allow, SystemRolePolicy::Replace] {
+            cfg.client_system_role = policy;
+            cfg.system_prompt = Some("Be brief.".into());
+            let input = json!([
+                {"role": "system", "content": "a"},
+                {"role": "assistant", "content": "On it."},
+                {"role": "user", "content": "go"},
+                shell(0, "make marker-one"), function(0), function(1), shell(1, "ls"),
+                {"type": "custom_tool_call", "call_id": "x", "name": "apply_patch", "input": "p"},
+                function(2),
+                {"type": "shell_call_output", "call_id": "s0", "output": [{"stdout": "done"}]},
+                {"role": "developer", "content": "b"},
+                shell(2, "pwd")]);
+            let body = json!({"model": "m", "input": input});
+            let (p, _) = run(body, &cfg).unwrap();
+            let calls: Vec<Vec<&str>> = p.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .map(|m| {
+                    m["tool_calls"].as_array().map_or(Vec::new(), |c| {
+                        c.iter()
+                            .map(|c| c["function"]["name"].as_str().unwrap())
+                            .collect()
+                    })
+                })
+                .collect();
+            assert_eq!(
+                calls,
+                [
+                    vec![],
+                    vec!["shell", "f0", "f1", "shell", "apply_patch", "f2"],
+                    vec!["shell"]
+                ]
+            );
+            let segments: String = p.segments.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(segments.matches("marker-one").count(), 1, "{segments}");
+        }
+        // More of them in a row than function calls may come: still taken.
+        let many: Vec<Value> = (0..3 * MAX_TOOLS).map(|i| shell(i, "ls")).collect();
+        let (p, _) = run(json!({"model": "m", "input": many}), &cfg).unwrap();
+        let calls = p.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| m["tool_calls"].as_array())
+            .unwrap();
+        assert_eq!(calls.len(), 3 * MAX_TOOLS);
+    }
+
+    /// Request-side time (translation, validation, history) of a
+    /// conversation with `n` earlier built-in calls, and of the same one
+    /// with function calls of the same name and arguments.
+    #[test]
+    #[ignore = "timing; run in release with --ignored --nocapture"]
+    fn builtin_history_timing() {
+        let mut cfg = InboundConfig::default();
+        cfg.responses_api.allow_builtin_tools = vec![
+            shield_config::BuiltinToolType::Shell,
+            shield_config::BuiltinToolType::Custom,
+        ];
+        cfg.max_messages = usize::MAX;
+        cfg.max_input_tokens = usize::MAX;
+        let commands = [
+            "cargo test --workspace 2>&1 | tail -40",
+            "rg -n 'fn main' src && sed -n 1,80p src/main.rs",
+            "cat > build.sh <<'EOF'\n#!/bin/sh\nset -e\ncargo build --release\ncp target/release/app out/\nEOF\nchmod +x build.sh",
+            "git status --short; git diff --stat",
+        ];
+        let item = |i: usize| {
+            if i.is_multiple_of(2) {
+                json!({"type": "shell_call", "call_id": format!("c{i}"),
+                    "action": {"commands": [commands[(i / 2) % commands.len()]]}})
+            } else {
+                let code: String = (0..40 + i % 60)
+                    .map(|l| format!("+    let v{l} = self.items.get({l}).map(|x| x.len());\n"))
+                    .collect();
+                json!({"type": "custom_tool_call", "call_id": format!("c{i}"), "name": "apply_patch",
+                    "input": format!("*** Begin Patch\n*** Add File: src/m{}.rs\n{code}*** End Patch\n", i % 97)})
+            }
+        };
+        let body = |n: usize, builtin: bool| {
+            let mut input = vec![json!({"role": "user", "content": "Implement the feature."})];
+            for i in 0..n {
+                let it = item(i);
+                let id = it["call_id"].clone();
+                if builtin {
+                    let out = format!("{}_output", it["type"].as_str().unwrap());
+                    input.push(it);
+                    input.push(json!({"type": out, "call_id": id, "output": "ok"}));
+                } else {
+                    let (name, args) =
+                        crate::toolguard::builtin_call(it.as_object().unwrap()).unwrap();
+                    input.push(json!({"type": "function_call", "call_id": id, "name": name,
+                        "arguments": args}));
+                    input.push(
+                        json!({"type": "function_call_output", "call_id": id, "output": "ok"}),
+                    );
+                }
+            }
+            json!({"model": "m", "input": input})
+        };
+        let ms = |mut t: Vec<f64>| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        };
+        println!("earlier calls | kind | translate + validate | history");
+        for n in [200, 1000, 5000] {
+            for builtin in [false, true] {
+                let (mut view, mut history) = (Vec::new(), Vec::new());
+                for _ in 0..21 {
+                    let b = body(n, builtin);
+                    let t = std::time::Instant::now();
+                    let (p, _) = run(b, &cfg).unwrap();
+                    view.push(t.elapsed().as_secs_f64() * 1e3);
+                    let t = std::time::Instant::now();
+                    let tools = crate::toolguard::request_tools_with(&p.body, None);
+                    history.push(t.elapsed().as_secs_f64() * 1e3);
+                    assert!(tools.is_some_and(|t| t.called_tools.len() == 2));
+                }
+                let kind = if builtin { "built-in" } else { "function" };
+                println!(
+                    "{n:>13} | {kind} | {:>7.2} ms | {:>7.2} ms",
+                    ms(view),
+                    ms(history)
+                );
+            }
+        }
     }
 
     /// The view's bounds are enforced while it is built: a body of tiny
