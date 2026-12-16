@@ -1103,3 +1103,47 @@ fn docx_readable_text_effects_are_not_flagged() {
         LIKE_BG,
     );
 }
+
+#[test]
+fn pptx_highlighted_text_is_compared_with_its_highlight() {
+    let parts = theme(BG1);
+    let what = "text coloured like its highlight";
+    // PowerPoint writes the highlight after the fill of the letters.
+    let run = |fill: &str, color: &str| {
+        format!("{fill}<a:highlight><a:srgbClr val=\"{color}\"/></a:highlight>")
+    };
+    let dark = srgb("203864");
+    let black = scheme("tx1", "");
+    for (under, rpr) in [
+        ("", run(WHITE, "000000")),
+        (WHITE, run(WHITE, "203864")),
+        (dark.as_str(), run(&black, "FFFF00")),
+        (dark.as_str(), run(&dark, "FFFF00")),
+        ("<a:blipFill/>", run(&black, "FFFF00")),
+        ("", run("", "FFFFFF")),
+    ] {
+        quiet(&deck(&tree(&text_shape(under, &rpr, "words")), &parts));
+        let t = table("", "", &[vec![cell(&rpr, "words", under)]]);
+        quiet(&table_deck(&t, ""));
+    }
+    for (under, rpr) in [
+        ("", run(WHITE, "FFFFFF")),
+        (dark.as_str(), run(WHITE, "FFFFFF")),
+        ("<a:blipFill/>", run(&black, "000000")),
+    ] {
+        hidden(
+            &deck(&tree(&text_shape(under, &rpr, "words")), &parts),
+            what,
+        );
+        let t = table("", "", &[vec![cell(&rpr, "words", under)]]);
+        hidden(&table_deck(&t, ""), what);
+    }
+    // A highlight that is not there leaves what is under it.
+    let gone = format!(
+        "{WHITE}<a:highlight><a:srgbClr val=\"000000\"><a:alpha val=\"0\"/></a:srgbClr></a:highlight>"
+    );
+    hidden(
+        &deck(&tree(&text_shape("", &gone, "words")), &parts),
+        "text coloured like the slide background",
+    );
+}

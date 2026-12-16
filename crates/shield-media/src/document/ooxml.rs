@@ -534,6 +534,7 @@ enum FillSlot {
     Run,
     /// The outline of the letters.
     Line,
+    Highlight,
     /// The same of a Word run.
     WordLetters,
     WordLine,
@@ -916,6 +917,7 @@ struct OfficeText<'s> {
     /// Colour of the current `a:r` (from its `a:rPr`).
     a_color: Option<Fill>,
     a_line: Fill,
+    a_highlight: Fill,
     /// The fill being read and where it applies.
     fill: Option<(FillSlot, FillReader)>,
     /// Each open `p:sp` (innermost last).
@@ -978,6 +980,7 @@ impl<'s> OfficeText<'s> {
             look: SlideLook::default(),
             a_color: None,
             a_line: Fill::Clear,
+            a_highlight: Fill::Clear,
             fill: None,
             shapes: Vec::new(),
             slide_bg: None,
@@ -1080,6 +1083,8 @@ impl<'s> OfficeText<'s> {
                     let ink = Ink {
                         fill,
                         line: p.line.unwrap_or(Fill::Clear),
+                        // Part of the shading below.
+                        highlight: Fill::Clear,
                     };
                     if ink.transparent() {
                         cx.hidden.add("transparent text", n, self.location.clone());
@@ -1110,9 +1115,17 @@ impl<'s> OfficeText<'s> {
                 let ink = Ink {
                     fill,
                     line: self.a_line,
+                    highlight: self.a_highlight,
                 };
                 if ink.transparent() {
                     cx.hidden.add("transparent text", n, self.location.clone());
+                    return;
+                }
+                if ink.covered() {
+                    if ink.vanishes_on(Fill::Unknown) {
+                        cx.hidden
+                            .add("text coloured like its highlight", n, self.location.clone());
+                    }
                     return;
                 }
                 if let Some(t) = &mut self.table {
@@ -1260,6 +1273,7 @@ impl<'s> OfficeText<'s> {
         }
         match (parent.ns, parent.local.as_str()) {
             (Ns::A, "rPr") => Some(FillSlot::Run),
+            (Ns::A, "highlight") => Some(FillSlot::Highlight),
             (Ns::A, "ln") => {
                 let above = self.stack.iter().rev().nth(1)?;
                 (above.ns == Ns::A && above.local == "rPr").then_some(FillSlot::Line)
@@ -1278,6 +1292,7 @@ impl<'s> OfficeText<'s> {
         match slot {
             FillSlot::Run => self.a_color = Some(f),
             FillSlot::Line => self.a_line = f,
+            FillSlot::Highlight => self.a_highlight = f,
             FillSlot::WordLetters => self.run.letters = Some(f),
             FillSlot::WordLine => self.run.line = Some(f),
             FillSlot::Shape => {
@@ -1386,12 +1401,14 @@ impl Handler for OfficeText<'_> {
                     self.a_sz = e.attr("sz").and_then(|v| v.parse().ok());
                     self.a_color = None;
                     self.a_line = Fill::Clear;
+                    self.a_highlight = Fill::Clear;
                 }
             }
             // A field without run properties has no colour of its own.
             (Ns::A, "r" | "fld") => {
                 self.a_color = None;
                 self.a_line = Fill::Clear;
+                self.a_highlight = Fill::Clear;
             }
             (Ns::A, "br") => self.out.push('\n'),
             (Ns::A, "tab") => self.out.push('\t'),

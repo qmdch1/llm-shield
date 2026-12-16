@@ -79,6 +79,8 @@ pub(super) struct Ink {
     pub fill: Fill,
     /// The outline of the letters.
     pub line: Fill,
+    /// Drawn behind the letters.
+    pub highlight: Fill,
 }
 
 impl Ink {
@@ -89,8 +91,15 @@ impl Ink {
             .all(|f| matches!(f, Fill::Clear | Fill::Veil(_, 0..=FAINT)))
     }
 
-    /// Whether nothing of the run can be told from `under`.
+    /// The highlight covers what is under the run.
+    pub(super) fn covered(self) -> bool {
+        !matches!(self.highlight, Fill::Clear | Fill::Veil(..))
+    }
+
+    /// Whether nothing of the run can be told from its highlight, or from
+    /// `under` where it has none.
     pub(super) fn vanishes_on(self, under: Fill) -> bool {
+        let under = self.highlight.over(under);
         [self.fill, self.line].iter().all(|f| match f {
             Fill::Clear => true,
             f => coloured_like(f.over(under), under),
