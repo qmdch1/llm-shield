@@ -2253,3 +2253,67 @@ fn docx_building_blocks_are_not_compared_with_the_page() {
     hidden(&glossary(&para(shd), "404040"), LIKE_BG);
     quiet(&glossary(&para(shd), "FFFFFF"));
 }
+
+/// Text in a Word table takes the colour its table style gives it, before
+/// the one of the document defaults.
+#[test]
+fn docx_table_text_takes_the_colour_of_the_style() {
+    // `first` and `whole`: text colour and shading of the first row and of
+    // the table.
+    let styles = |default: &str, first: [&str; 2], whole: [&str; 2]| {
+        let rpr = |c: &str| match c {
+            "" => String::new(),
+            c => format!(r#"<w:rPr><w:color w:val="{c}"/></w:rPr>"#),
+        };
+        let part = |[text, fill]: [&str; 2]| {
+            format!(
+                r#"{}<w:tcPr><w:shd w:val="clear" w:fill="{fill}"/></w:tcPr>"#,
+                rpr(text)
+            )
+        };
+        format!(
+            r#"<w:docDefaults><w:rPrDefault>{}</w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Red">{}</w:style><w:style w:type="table" w:styleId="T">{}<w:tblStylePr w:type="firstRow">{}</w:tblStylePr></w:style><w:style w:type="table" w:styleId="Child"><w:basedOn w:val="T"/></w:style>"#,
+            rpr(default),
+            rpr("C00000"),
+            part(whole),
+            part(first),
+        )
+    };
+    let table = |style: &str, para: &str| {
+        let row = format!(
+            r#"<w:tr><w:tc><w:p><w:pPr>{para}</w:pPr><w:r><w:t>words</w:t></w:r></w:p></w:tc></w:tr>"#
+        );
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="{style}"/>{LOOK}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid>{row}{row}{row}</w:tbl>"#
+        )
+    };
+    let dark = "1F2933";
+    for style in ["T", "Child"] {
+        // A dark header with white text, in a document with dark text.
+        let usual = styles(dark, ["FFFFFF", "1B365D"], ["", "auto"]);
+        quiet(&word(&table(style, ""), &usual, ""));
+        // Text in the colour of the header, or of the page.
+        let same = styles(dark, ["1B365D", "1B365D"], ["", "auto"]);
+        hidden(
+            &word(&table(style, ""), &same, ""),
+            "its background: 5 chars",
+        );
+        let page = styles(dark, ["FFFFFF", "1B365D"], ["FFFFFF", "auto"]);
+        hidden(
+            &word(&table(style, ""), &page, ""),
+            "its background: 10 chars",
+        );
+        // A paragraph style goes before the table style.
+        let red = r#"<w:pStyle w:val="Red"/>"#;
+        quiet(&word(&table(style, red), &same, ""));
+        // Automatic text stands out from any shading, the defaults' do not
+        // count.
+        let auto = styles(dark, ["auto", dark], ["", "auto"]);
+        quiet(&word(&table(style, ""), &auto, ""));
+        let none = styles(dark, ["", dark], ["", "auto"]);
+        hidden(
+            &word(&table(style, ""), &none, ""),
+            "its background: 5 chars",
+        );
+    }
+}

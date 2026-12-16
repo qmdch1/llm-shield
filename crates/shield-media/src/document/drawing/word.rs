@@ -199,15 +199,18 @@ const MAX_TABLE_STYLES: usize = 4096;
 /// Styles followed along `w:basedOn`.
 const MAX_BASED_ON: usize = 16;
 
-/// The cell shading of a table style.
+/// The cell shading and text colours of a table style.
 #[derive(Debug, Default, Clone)]
 struct Shading {
     parts: Both<PartFills>,
+    /// (`Fill::Unknown`: automatic, which stands out from any shading.)
+    text: Both<PartFills>,
     /// Rows and columns per band.
     band: (Option<usize>, Option<usize>),
 }
 
-/// The table styles of `styles.xml` that shade cells, by style id.
+/// The table styles of `styles.xml` that shade cells or colour their text,
+/// by style id.
 #[derive(Debug, Default)]
 pub(in crate::document) struct WordTableStyles {
     styles: HashMap<String, (Shading, Option<String>)>,
@@ -263,6 +266,15 @@ impl WordTableStyles {
                     }
                 }
             }
+            // Only run properties have this element.
+            "color" => {
+                if let (Some(part), Some(c)) = (self.part, colors.text(e)) {
+                    let fills = c.map_or([Fill::Unknown; 2], |c| c.map(Fill::Solid));
+                    for (parts, f) in shading.text.iter_mut().zip(fills) {
+                        parts[part] = Some(f);
+                    }
+                }
+            }
             "tblStyleRowBandSize" => shading.band.0 = number(e),
             "tblStyleColBandSize" => shading.band.1 = number(e),
             _ => {}
@@ -287,8 +299,8 @@ impl WordTableStyles {
         }
     }
 
-    /// The shading of style `id` with what it inherits. `None`: it has
-    /// none.
+    /// Shading and text colours of style `id` with what it inherits.
+    /// `None`: it has none.
     fn get(&self, id: &str) -> Option<Shading> {
         let mut out = Shading::default();
         let mut next = Some(id);
@@ -296,20 +308,22 @@ impl WordTableStyles {
             let Some(id) = next else { break };
             let style = self.styles.get(id);
             if step == MAX_BASED_ON || (style.is_none() && self.more) {
-                for parts in &mut out.parts {
+                for parts in out.parts.iter_mut().chain(&mut out.text) {
                     parts[Part::Whole as usize] = Some(Fill::Unknown);
                 }
                 break;
             }
             let Some((s, based_on)) = style else { break };
-            let theirs = s.parts.iter().flatten();
-            for (o, p) in out.parts.iter_mut().flatten().zip(theirs) {
-                *o = o.or(*p);
+            for (ours, theirs) in [(&mut out.parts, &s.parts), (&mut out.text, &s.text)] {
+                for (o, p) in ours.iter_mut().flatten().zip(theirs.iter().flatten()) {
+                    *o = o.or(*p);
+                }
             }
             out.band = (out.band.0.or(s.band.0), out.band.1.or(s.band.1));
             next = based_on.as_deref();
         }
-        out.parts[DRAWN].iter().any(Option::is_some).then_some(out)
+        let mut given = out.parts[DRAWN].iter().chain(&out.text[DRAWN]);
+        given.any(Option::is_some).then_some(out)
     }
 }
 
@@ -492,9 +506,33 @@ impl WordTables {
     /// shaded), if its row is followed by another one, and if it is the
     /// last. `reading`: [`DRAWN`] or [`STORED`].
     pub(in crate::document) fn fill(&self, reading: usize) -> [Option<Fill>; 2] {
+        self.first(|c, last| match c.own {
+            Some(own) => own[reading],
+            None => self.styled(c, last, |s| &s.parts[reading]),
+        })
+    }
+
+    /// The colour the table style gives the text of the current cell
+    /// (`Fill::Unknown`: automatic, or not the same in a last row as in
+    /// another).
+    pub(in crate::document) fn text(&self) -> Option<Both<Fill>> {
+        let of = |reading: usize| {
+            let [a, b] = self.first(|c, last| self.styled(c, last, |s| &s.text[reading]));
+            match (a, b) {
+                (None, None) => None,
+                (Some(a), Some(b)) => Some(a.either(b)),
+                _ => Some(Fill::Unknown),
+            }
+        };
+        Some([of(DRAWN)?, of(STORED)?])
+    }
+
+    /// What the innermost cell that has one gives, if its row is followed
+    /// by another one, and if it is the last.
+    fn first(&self, of: impl Fn(&WordCell, bool) -> Fill) -> [Option<Fill>; 2] {
         let mut out = [None; 2];
         for (i, c) in self.cells.iter().rev().enumerate() {
-            let [mut a, mut b] = [false, true].map(|last| self.cell_fill(c, last, reading));
+            let [mut a, mut b] = [false, true].map(|last| of(c, last));
             // A row of an outer table is judged without its place.
             if i > 0 && a != b {
                 (a, b) = (Fill::Unknown, Fill::Unknown);
@@ -511,15 +549,13 @@ impl WordTables {
         out
     }
 
-    fn cell_fill(&self, c: &WordCell, last: bool, reading: usize) -> Fill {
-        if let Some(own) = c.own {
-            return own[reading];
-        }
+    /// What the parts of the table style give a cell.
+    fn styled(&self, c: &WordCell, last: bool, parts: impl Fn(&Shading) -> &PartFills) -> Fill {
         let table = c.table.and_then(|i| self.tables.get(i));
         let Some((t, s)) = table.and_then(|t| Some((t, t.style.as_ref()?))) else {
             return Fill::Clear;
         };
-        let parts = &s.parts[reading];
+        let parts = parts(s);
         if t.look {
             return part_fill(&t.grid, c.at, last, parts);
         }

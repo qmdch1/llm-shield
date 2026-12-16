@@ -1160,6 +1160,14 @@ impl<'s> OfficeText<'s> {
         {
             p.merge_from(&self.styles.get(s));
         }
+        // A table style goes before the defaults only.
+        if p.color.is_none() && p.letters.is_none() {
+            match self.word_tables.text() {
+                Some([Fill::Solid(a), Fill::Solid(b)]) => p.color = Some(Some([a, b])),
+                Some(_) => p.color = Some(None),
+                None => {}
+            }
+        }
         p.merge_from(&self.styles.defaults);
         p
     }
