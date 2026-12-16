@@ -2103,8 +2103,9 @@ fn otp_code(flag: Option<&str>, env: Option<&str>) -> anyhow::Result<Option<Stri
 /// `otp_invalid`, `otp_unavailable`). Never shows the token or the code.
 /// A 429 of the admin API, explained: the one-time codes of this token are
 /// locked (`"reason": "otp_locked"`, wrong codes from any address), or this
-/// address is locked out (failed authentications from it), and how long
-/// to wait (`Retry-After`, in seconds).
+/// address is locked out (failed authentications from it, or from many
+/// other addresses at once when it has not authenticated lately), and how
+/// long to wait (`Retry-After`, in seconds).
 fn lockout_hint(v: &Value, retry_after: Option<&str>, token_source: &str) -> String {
     let wait = retry_after
         .map(str::trim)
@@ -2121,7 +2122,10 @@ fn lockout_hint(v: &Value, retry_after: Option<&str>, token_source: &str) -> Str
         ),
         _ => format!(
             "the admin API locked this address out after too many failed authentications (429): \
-             wait {wait} (Retry-After), then try again with a valid token"
+             wait {wait} (Retry-After), then try again with a valid token. If nobody at this \
+             address entered a wrong token: so many other addresses are failing that further \
+             ones share one limit, and this address has not authenticated in the last 7 days. \
+             Run the command on the Shield host itself, which other addresses cannot lock out"
         ),
     }
 }
@@ -2842,6 +2846,9 @@ mod tests {
         let h = lockout_hint(&addr, Some("42"), src);
         assert!(h.contains("locked this address out"), "{h}");
         assert!(h.contains("wait 42 s"), "{h}");
+        // The lockout that other addresses cause, and the way in.
+        assert!(h.contains("on the Shield host itself"), "{h}");
+        assert!(!h.contains('\n'), "{h}");
         // No or an unusable Retry-After (an HTTP date, garbage).
         for ra in [None, Some(""), Some("Wed, 21 Oct 2026 07:28:00 GMT")] {
             assert!(
