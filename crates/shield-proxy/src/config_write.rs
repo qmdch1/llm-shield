@@ -11204,6 +11204,7 @@ fn prints_credential(prog: &str, rest: &[String]) -> bool {
             Some(("", "")) => credential_variable(w),
             // `default.aws_secret_access_key`
             Some(_) => w.rsplit('.').next().is_some_and(credential_variable),
+            None if !p.contains(['*', '?']) => p.eq_ignore_ascii_case(w),
             None => tool_glob_match(p, w),
         })
     };
@@ -11262,6 +11263,26 @@ static CREDENTIAL_DIRS: std::sync::LazyLock<Vec<PathPattern>> = std::sync::LazyL
     dirs.map(|p| PathPattern::new(p)).collect()
 });
 
+/// False when a path written in plain characters cannot be one
+/// [`CredentialScan::directory`] looks for: most words of a command are
+/// dismissed here, before they are normalized.
+fn directory_like(path: &str, home: bool) -> bool {
+    static NAMES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+        let dirs = HEURISTIC_CREDENTIAL_DIRS.iter();
+        let mut names: Vec<&str> = dirs.filter_map(|p| p.rsplit('/').next()).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    let b = path.as_bytes();
+    let special = |b: &u8| !b.is_ascii() || b.is_ascii_control() || b"%*?[:'\"`$".contains(b);
+    if b.iter().any(special) || (home && matches!(b.first(), Some(b'/' | b'\\' | b'~'))) {
+        return true;
+    }
+    let path = path.to_ascii_lowercase();
+    NAMES.iter().any(|n| path.contains(n))
+}
+
 /// Programs that print the files they are given.
 const READERS: &[&str] = &[
     "cat",
@@ -11310,6 +11331,9 @@ impl CredentialScan {
                 _ => w.to_string(),
             };
             if w.is_empty() || at.len() > MAX_EXPANDED {
+                return false;
+            }
+            if !directory_like(&at, home) {
                 return false;
             }
             if home && home_or_root(&at) {
@@ -11557,7 +11581,10 @@ impl CredentialScan {
                     Some(w[d.len()..].trim_matches(['/', '\\', '*']).to_string())
                 });
                 let listed = matches!(prog, "dir" | "ls" | "gci" | "get-childitem")
-                    && names().iter().any(|w| self.directory(w, env, false));
+                    && names()
+                        .iter()
+                        .take(256)
+                        .any(|w| self.directory(w, env, false));
                 match drive {
                     Some(v) if v.is_empty() => Output::environment(),
                     Some(v) => variables(&[&v]),
@@ -11709,12 +11736,18 @@ fn finds_credentials(
                 .and_then(|_| tests.get(1)),
         )
         .collect();
-    dirs.iter().filter(|d| dir(d)).any(|d| {
-        names.is_empty()
-            || names
-                .iter()
-                .any(|n| n.as_str() == "*" || file(&format!("{d}/{n}")))
-    })
+    let mut dirs = dirs.iter().filter(|d| dir(d));
+    if names.is_empty() {
+        return dirs.next().is_some();
+    }
+    // More than this is no ordinary command: it counts.
+    let many = names.len() > 64;
+    let dirs: Vec<&String> = dirs.take(17).collect();
+    dirs.len() > 16
+        || dirs.iter().any(|d| {
+            let named = |n: &&String| n.as_str() == "*" || file(&format!("{d}/{n}"));
+            many || names.iter().any(named)
+        })
 }
 
 /// What `tar` with the words `rest` puts into an archive, each with the
@@ -17560,5 +17593,40 @@ mod credential_tests {
         let code = "x = 'a' + \"b\"\n".repeat(50_000);
         assert!(!named("run_code", json!({ "code": code })));
         assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn credential_access_is_bounded() {
+        let t = std::time::Instant::now();
+        let n = 1 << 16;
+        let fill = |s: &str| s.repeat(n / s.len());
+        let find = format!(
+            "find {} {} -exec cat {{}} +",
+            fill("~/.ssh "),
+            fill("-name a ")
+        );
+        assert!(access(&find).is_some(), "past the bound: counted");
+        for cmd in [
+            fill(&format!("kubectl {}\n", "get -a ".repeat(40))),
+            format!("env | {} wc -l", fill("grep x | ")),
+            format!("x {}{}", "$(a ".repeat(n / 8), ")".repeat(n / 8)),
+            fill("gh pr view -w n\n"),
+            format!("tar cf x {}", "-C a b ".repeat(500)),
+        ] {
+            assert_eq!(access(&cmd), None, "{}", &cmd[..40]);
+        }
+        for code in [
+            fill("x = process.env.A_KEY; "),
+            format!("log {}", fill("f(process.env.A_KEY) + ")),
+            format!(
+                "print('x')\na = os.environ['A_KEY']\n{}",
+                fill("b = a\nc = b\n")
+            ),
+            format!("print(1)\nx = f\"env{}\"", fill("{")),
+            format!("print(1)\n{}", fill("a.environ.b().c()")),
+        ] {
+            assert!(!named("python", json!({ "code": code })), "{}", &code[..40]);
+        }
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
     }
 }
