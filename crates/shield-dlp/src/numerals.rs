@@ -22,11 +22,20 @@
 //!   front sets those apart from amounts, while three in a hundred lists
 //!   of four amounts pass as a card number (`tests/it/numerals_more.rs`
 //!   measures both).
+//!
+//! The groups of a number may also be joined by a word that is said for the
+//! hyphen (`공일공 다시 일이삼사 다시 오육칠팔`, `010에 1234에 5678`), in
+//! numerals and in ASCII digits; see [`Join`] for the words and
+//! [`joined_number`] for what each kind needs. The mask has a `-` for the
+//! word.
 
 use std::collections::HashSet;
 
-use crate::pii::{digit_val, find_strict, find_tolerant, is_sep, Cand, Kind, MAX_SEP};
-use crate::util::Taken;
+use crate::pii::{
+    account_layout, digit_val, find_strict, find_tolerant, is_sep, rrn_label_before, Cand, Kind,
+    MAX_SEP,
+};
+use crate::util::{look_back, Taken};
 
 /// Fewest digits in a run.
 const MIN_RUN_DIGITS: usize = 9;
@@ -37,6 +46,63 @@ const MIN_GLUED: usize = 4;
 const MAX_TRIMMED_RUN: usize = 40;
 /// Chars before the first numeral that are searched for digits.
 const LOOK_BEHIND: usize = 64;
+/// Most chars of a number joined by words: the scanner holds 96 back, so
+/// such a number is whole in one window of a stream.
+const MAX_JOINED_CHARS: usize = 90;
+/// Chars before a joined run that are searched for a label.
+const LABEL_CHARS: usize = 30;
+
+/// What stands between two groups of a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// A name of the sign, or `다시`, which is how it is read aloud.
+    Hyphen,
+    /// The particles that join the groups of a spoken phone number, also
+    /// after `국`, the exchange (`02에 345국에 6789`).
+    Particle,
+    Comma,
+}
+
+/// The words, longest first where one starts another.
+const JOINS: [(&str, Join); 12] = [
+    ("다시", Join::Hyphen),
+    ("대시", Join::Hyphen),
+    ("대쉬", Join::Hyphen),
+    ("하이픈", Join::Hyphen),
+    ("작대기", Join::Hyphen),
+    ("dash", Join::Hyphen),
+    ("hyphen", Join::Hyphen),
+    ("에", Join::Particle),
+    ("의", Join::Particle),
+    ("국에", Join::Particle),
+    ("국의", Join::Particle),
+    (",", Join::Comma),
+];
+
+/// What a run is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// Numerals, with signs and blanks between the groups.
+    Numerals,
+    /// Groups joined by words.
+    Words,
+    /// Groups joined by commas.
+    Commas,
+}
+
+/// The word or comma between two groups at the start of `s`, and its
+/// length.
+fn join(s: &str, read: Read) -> Option<(Join, usize)> {
+    if read == Read::Numerals {
+        return None;
+    }
+    let b = s.as_bytes();
+    let wanted = |j| (j == Join::Comma) == (read == Read::Commas);
+    JOINS.iter().filter(|w| wanted(w.1)).find_map(|&(w, j)| {
+        let same = b.get(..w.len())?.eq_ignore_ascii_case(w.as_bytes());
+        same.then_some((j, w.len()))
+    })
+}
 
 /// Value of a digit syllable.
 fn sino(c: char) -> Option<u8> {
@@ -109,6 +175,8 @@ enum Written {
     /// A group with place values: its digits.
     Places,
     Sep,
+    /// A word or comma that joins two groups, with the blanks around it.
+    Joined(Join),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +192,11 @@ struct Token {
 impl Token {
     fn korean(&self) -> bool {
         matches!(self.written, Written::Numeral | Written::Places)
+    }
+
+    /// Whether this stands between groups.
+    fn gap(&self) -> bool {
+        matches!(self.written, Written::Sep | Written::Joined(_))
     }
 }
 
@@ -196,30 +269,153 @@ fn token(s: &str, at: usize) -> Option<Token> {
     sino(c).map(|d| one(Written::Numeral, b'0' + d, c.len_utf8()))
 }
 
-/// Adds the numbers written with Korean numerals in `buf[from..]` that
-/// overlap nothing found so far.
+/// Adds the numbers written with Korean numerals or joined by words in
+/// `buf[from..]` that overlap nothing found so far.
 pub(crate) fn find(kinds: &HashSet<Kind>, buf: &str, from: usize, out: &mut Vec<Cand>) {
-    let kinds_of = [Kind::Rrn, Kind::Phone, Kind::Card];
-    if !kinds_of.iter().any(|k| kinds.contains(k)) {
-        return;
-    }
-    let parts = stretches(buf);
-    if parts.is_empty() {
-        return;
-    }
-    let want: HashSet<Kind> = kinds_of.into_iter().filter(|k| kinds.contains(k)).collect();
-    let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
-    for (s, e) in parts.into_iter().filter(|p| p.1 > from) {
-        for run in runs(buf, s, e) {
-            read_run(&want, buf, from, &run, e, &mut taken, out);
+    let all = [Kind::Rrn, Kind::Phone, Kind::Card, Kind::Account, Kind::Brn];
+    for (kinds_of, joined) in [(&all[..3], false), (&all[..], true)] {
+        if !kinds_of.iter().any(|k| kinds.contains(k)) {
+            continue;
+        }
+        let parts = if joined {
+            joined_stretches(buf)
+        } else {
+            stretches(buf)
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        let want: HashSet<Kind> = kinds_of
+            .iter()
+            .filter(|k| kinds.contains(k))
+            .copied()
+            .collect();
+        let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
+        for (s, e, read) in parts.into_iter().filter(|p| p.1 > from) {
+            for run in runs(buf, s, e, read) {
+                read_run(&want, buf, from, &run, e, &mut taken, out);
+            }
         }
     }
+}
+
+/// Parts of `buf` made of numeral syllables, digits, separators and
+/// [`JOINS`] that may hold [`MIN_RUN_DIGITS`] digits, such a word between
+/// two digits among them. The words are looked for first: one between two
+/// digits is far rarer than either. Not so the comma, so it counts only
+/// after a first group that can start a phone number, and a fourth group is
+/// enough to see that the row is longer than one.
+fn joined_stretches(buf: &str) -> Vec<(usize, usize, Read)> {
+    let b = buf.as_bytes();
+    let member = |c: char| digit_val(c).is_some() || is_numeral_syllable(c);
+    let mut out = Vec::new();
+    let mut i = 0;
+    // end of the stretch with words before: none is read by two of them
+    let mut done = 0;
+    while i < b.len() {
+        let read = match b[i] {
+            b',' => Read::Commas,
+            // (a word stands after a digit, a blank or a syllable)
+            b'd' | b'D' | b'h' | b'H' if i > 0 && !b[i - 1].is_ascii_alphabetic() => Read::Words,
+            0xEA..=0xED if starts_a_word(&b[i..]) => Read::Words,
+            0xEA..=0xED => {
+                i += 3;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some((_, len)) = join(&buf[i..], read) else {
+            i += if b[i] < 0x80 { 1 } else { 3 };
+            continue;
+        };
+        let mut before = buf[done..i].chars().rev().skip_while(|c| c.is_whitespace());
+        let mut after = buf[i + len..].chars().skip_while(|c| c.is_whitespace());
+        if !before.next().is_some_and(member)
+            || !after.next().is_some_and(member)
+            || read == Read::Commas && !starts_with_zero(&buf[..i])
+        {
+            i += len;
+            continue;
+        }
+        let (mut start, mut most) = (i, 0);
+        for (j, c) in buf[done..i].char_indices().rev().take(LOOK_BEHIND) {
+            if member(c) {
+                // (`천` is four digits: see [`stretches`])
+                most += 4;
+            } else if !is_sep(c) {
+                break;
+            }
+            start = done + j;
+        }
+        let (mut end, mut joins) = (i, 0);
+        while let Some(c) = buf[end..].chars().next() {
+            // (the words first: `다` and `하` also start numerals)
+            end += if let Some((_, len)) = join(&buf[end..], read) {
+                joins += 1;
+                if read == Read::Commas && joins > 3 {
+                    break;
+                }
+                len
+            } else if member(c) {
+                most += if matches!(c, '천' | '백') { 4 } else { 1 };
+                c.len_utf8()
+            } else if is_sep(c) {
+                c.len_utf8()
+            } else {
+                break;
+            };
+        }
+        if most >= MIN_RUN_DIGITS {
+            out.push((start, end, read));
+        }
+        i = end;
+        if read == Read::Words {
+            done = end;
+        }
+    }
+    out
+}
+
+/// Whether the syllable at the start of `b` starts one of [`JOINS`]: nearly
+/// every syllable of a text stops here.
+#[inline]
+fn starts_a_word(b: &[u8]) -> bool {
+    const FIRST: [[u8; 3]; 7] = {
+        let s = "에의다대하작국".as_bytes();
+        let mut t = [[0; 3]; 7];
+        let mut i = 0;
+        while i < s.len() {
+            t[i / 3][i % 3] = s[i];
+            i += 1;
+        }
+        t
+    };
+    b.first_chunk::<3>().is_some_and(|c| FIRST.contains(c))
+}
+
+/// Whether `s` ends with a group of digits that can start a phone number:
+/// it starts with a zero, perhaps after the end of a word in numeral
+/// syllables, and has no comma before it.
+fn starts_with_zero(s: &str) -> bool {
+    let zero = |c: char| digit_val(c).or_else(|| sino(c)) == Some(0);
+    let mut cs = s.chars().rev().take(LOOK_BEHIND).peekable();
+    while cs.next_if(|c| c.is_whitespace()).is_some() {}
+    let (mut first, mut any) = (None, false);
+    while let Some(c) = cs.next_if(|&c| digit_val(c).is_some() || is_numeral_syllable(c)) {
+        first = Some(c);
+        any |= zero(c);
+    }
+    first.is_some_and(|c| zero(c) || any && digit_val(c).is_none())
+        && cs.find(|c| !c.is_whitespace()) != Some(',')
 }
 
 /// Parts of `buf` made of numeral syllables, digits and separators alone
 /// that may hold [`MIN_RUN_DIGITS`] digits, a numeral among them: one loop
 /// over the bytes, as the syllables are too common for anything costlier.
-fn stretches(buf: &str) -> Vec<(usize, usize)> {
+fn stretches(buf: &str) -> Vec<(usize, usize, Read)> {
     let b = buf.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -263,7 +459,7 @@ fn stretches(buf: &str) -> Vec<(usize, usize)> {
             };
         }
         if most >= MIN_RUN_DIGITS {
-            out.push((start, end));
+            out.push((start, end, Read::Numerals));
         }
         i = end;
         done = end;
@@ -279,7 +475,8 @@ struct NumeralRun {
     followed: bool,
 }
 
-fn runs(buf: &str, from: usize, to: usize) -> Vec<NumeralRun> {
+/// The runs in `buf[from..to]` that hold what they are read for.
+fn runs(buf: &str, from: usize, to: usize, read: Read) -> Vec<NumeralRun> {
     let hangul = |c: Option<char>| c.is_some_and(is_hangul_syllable);
     let mut out = Vec::new();
     let mut cur: Vec<Token> = Vec::new();
@@ -288,12 +485,12 @@ fn runs(buf: &str, from: usize, to: usize) -> Vec<NumeralRun> {
         cur.truncate(cur.len() - *seps);
         *seps = 0;
         let tokens = std::mem::take(cur);
-        let digits: usize = tokens
-            .iter()
-            .filter(|t| t.written != Written::Sep)
-            .map(|t| t.len)
-            .sum();
-        if digits < MIN_RUN_DIGITS || !tokens.iter().any(Token::korean) {
+        let digits: usize = tokens.iter().filter(|t| !t.gap()).map(|t| t.len).sum();
+        let wanted = |t: &Token| match read {
+            Read::Numerals => t.korean(),
+            _ => matches!(t.written, Written::Joined(_)),
+        };
+        if digits < MIN_RUN_DIGITS || !tokens.iter().any(wanted) {
             return;
         }
         out.push(NumeralRun {
@@ -304,6 +501,35 @@ fn runs(buf: &str, from: usize, to: usize) -> Vec<NumeralRun> {
     };
     let mut at = from;
     while at < to {
+        if let Some((j, len)) = join(&buf[at..to], read) {
+            // one separator with the blanks around it, after a digit
+            let blank = |t: &Token| t.written == Written::Sep && t.digits[0] == b' ';
+            while cur.last().is_some_and(blank) {
+                cur.pop();
+                seps -= 1;
+            }
+            let start = at;
+            at += len;
+            if cur.is_empty() || seps > 0 {
+                close(&mut cur, &mut seps);
+                continue;
+            }
+            for c in buf[at..to].chars().take(MAX_SEP) {
+                if !c.is_whitespace() || !is_sep(c) {
+                    break;
+                }
+                at += c.len_utf8();
+            }
+            cur.push(Token {
+                start,
+                end: at,
+                written: Written::Joined(j),
+                digits: [b'-', 0, 0, 0],
+                len: 1,
+            });
+            seps = 1;
+            continue;
+        }
         match token(&buf[at..], at) {
             Some(t) if t.written == Written::Sep => {
                 if !cur.is_empty() {
@@ -343,6 +569,9 @@ fn read_run(
 ) {
     let tokens = &run.tokens;
     let n = tokens.len();
+    let joined = tokens
+        .iter()
+        .any(|t| matches!(t.written, Written::Joined(_)));
     let syllable = |i: usize| tokens[i].written == Written::Numeral;
     // ends of a word before the run (`회사공일공...`) and of one after it
     // (`...오육칠팔이에요`, `...오육칠팔이 맞나요`) that are numerals
@@ -363,23 +592,35 @@ fn read_run(
         .flat_map(|h| (0..tails).map(move |t| (h, t)))
         .collect();
     cuts.sort_by_key(|(h, t)| h + t);
-    let reach = if part_end == buf.len() {
-        part_end
+    // what comes later decides no more once this much of the run is there
+    let reach = |last: usize| match tokens.get(last + 2 * MAX_TRIMMED_RUN) {
+        Some(t) => t.end,
+        None if part_end == buf.len() => part_end,
+        None => tokens[n - 1].end,
+    };
+    // a label before the run (without its digits, which are not the run's)
+    let label: String = if joined {
+        look_back(buf, tokens[0].start, LABEL_CHARS)
+            .chars()
+            .map(|c| if digit_val(c).is_some() { '#' } else { c })
+            .chain([' '])
+            .collect()
     } else {
-        tokens[n - 1].end
+        String::new()
     };
     for (head, tail) in cuts {
         // the run with ASCII digits, and the token of every byte
-        let mut text = String::new();
-        let mut map: Vec<usize> = Vec::new();
+        let mut text = label.clone();
+        let at = text.len();
+        let mut map: Vec<usize> = vec![0; at];
         for (i, t) in tokens.iter().enumerate().take(n - tail).skip(head) {
             for &d in &t.digits[..t.len] {
                 text.push(char::from(d));
                 map.push(i);
             }
         }
-        let mut found = find_strict(want, &text, 0);
-        found.extend(find_tolerant(want, &text, 0));
+        let mut found = find_strict(want, &text, at);
+        found.extend(find_tolerant(want, &text, at));
         // of readings that overlap, the one the engine keeps for ASCII
         // digits: leftmost, highest priority, longest
         found.sort_by(|a, b| {
@@ -394,13 +635,15 @@ fn read_run(
             let (s, e) = (tokens[a].start, tokens[b].end);
             let places = number.iter().any(|t| t.written == Written::Places);
             let checked = match c.kind {
+                Kind::Rrn if joined && c.low => !places && rrn_label_before(&text, c.start),
                 Kind::Rrn | Kind::Card => c.high_confidence() && !places,
                 Kind::Phone => true,
-                _ => false,
+                _ => joined && !places,
             };
             let korean = number.iter().filter(|t| t.korean());
             let korean: usize = korean.map(|t| t.len).sum();
-            let glued = run.glued && a == 0 || a == head && head > 0;
+            let glued = (run.glued && a == 0 || a == head && head > 0)
+                && !(joined && tokens[a].written == Written::Digit);
             // digit syllables alone, as a word of their own
             let plain = !glued
                 && korean >= 4
@@ -408,11 +651,19 @@ fn read_run(
                     .iter()
                     .all(|t| !t.korean() || buf[t.start..t.end].chars().all(|c| sino(c).is_some()));
             let followed = run.followed && b + 1 == n || b + 1 + tail == n && tail > 0;
+            // the groups around the number are joined to it as well
+            let more = [a.checked_sub(1), Some(b + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| tokens.get(i))
+                .any(|t| matches!(t.written, Written::Joined(_)));
             if !checked
-                || korean == 0
+                || joined && !joined_number(c.kind, number, more)
+                || joined && buf[s..e].chars().count() > MAX_JOINED_CHARS
+                || korean == 0 && !joined
                 || s < from
                 || glued && korean < MIN_GLUED
-                || !plain && c.kind != Kind::Phone && !even_groups(number)
+                || !plain && matches!(c.kind, Kind::Rrn | Kind::Card) && !even_groups(number)
                 || places && amounts(number)
                 || prose_at_edge(number)
                 || followed && ends_like_a_word(number)
@@ -423,10 +674,86 @@ fn read_run(
             out.push(Cand {
                 start: s,
                 end: e,
-                reach: reach.max(e),
+                reach: reach(b).max(e),
                 ..c
             });
         }
+    }
+}
+
+/// The digits of each group, and what joins it to the next one (`None`: a
+/// blank or a sign). Digits with blanks between them (`공 일 공 다시 ...`)
+/// are one group when words join the others.
+fn groups(number: &[Token]) -> (Vec<usize>, Vec<Option<Join>>) {
+    let (mut lens, mut joins) = (Vec::new(), Vec::new());
+    for part in number.split_inclusive(|t| matches!(t.written, Written::Joined(_))) {
+        let of: Vec<usize> = part
+            .split(Token::gap)
+            .map(|g| g.iter().map(|t| t.len).sum())
+            .filter(|&n| n > 0)
+            .collect();
+        if of.iter().all(|&n| n == 1) {
+            lens.push(of.len());
+        } else {
+            joins.extend(of.iter().skip(1).map(|_| None));
+            lens.extend(of);
+        }
+        if let Some(Written::Joined(j)) = part.last().map(|t| t.written) {
+            joins.push(Some(j));
+        }
+    }
+    (lens, joins)
+}
+
+/// Whether a number whose groups are joined by words is written as one of
+/// its `kind`; `more`: the group before or after it is joined to it too.
+/// The words and the comma are common, so besides the check of the kind:
+///
+/// * a card, account or business number is joined by them throughout, in
+///   its own layout and not part of a longer row; three groups of four
+///   digits after a word like `입금` may be amounts, so particles do not
+///   make an account number of them;
+/// * a particle or a comma joins the three groups of a phone number, or
+///   the two of a registration number whose check digit passes. A row of
+///   numbers with commas is common, so a comma is read in a phone number
+///   only, joined by commas throughout, with nothing else in the row and
+///   no zero in front of the second group (`02, 031, 0505`).
+fn joined_number(kind: Kind, number: &[Token], more: bool) -> bool {
+    let (lens, joins) = groups(number);
+    if !joins.iter().any(Option::is_some) {
+        return false;
+    }
+    let comma = joins.contains(&Some(Join::Comma));
+    let throughout = joins.iter().all(Option::is_some);
+    match kind {
+        Kind::Phone => {
+            let hyphens = joins.iter().all(|j| matches!(j, None | Some(Join::Hyphen)));
+            let second = number.iter().skip_while(|t| !t.gap()).find(|t| !t.gap());
+            // (`02` is the only prefix of two digits: not `01, 1920, 1664`)
+            let mut digits = number.iter().filter(|t| !t.gap());
+            let seoul = digits.nth(1).is_some_and(|t| t.digits[0] == b'2');
+            let prefix = lens[0] != 2 || seoul;
+            prefix
+                && (hyphens || matches!(lens[..], [2..=3, 3..=4, 4]))
+                && (!comma
+                    || joins == [Some(Join::Comma); 2]
+                        && !more
+                        && second.is_some_and(|t| t.digits[0] != b'0'))
+        }
+        Kind::Rrn => !comma && lens == [6, 7],
+        Kind::Card => {
+            let layout = matches!(
+                lens[..],
+                [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5] | [4, 6, 4]
+            );
+            !comma && throughout && !more && layout
+        }
+        Kind::Brn => !comma && throughout && !more && lens == [3, 2, 5],
+        Kind::Account => {
+            let amounts = lens == [4, 4, 4] && joins.contains(&Some(Join::Particle));
+            !comma && throughout && !more && account_layout(&lens) && !amounts
+        }
+        _ => false,
     }
 }
 
@@ -443,7 +770,7 @@ fn prose_at_edge(number: &[Token]) -> bool {
         for t in it {
             match t.written {
                 Written::Digit => break,
-                Written::Sep => blank = t.digits[0] == b' ',
+                Written::Sep | Written::Joined(_) => blank = t.digits[0] == b' ',
                 Written::Numeral => {
                     few += 1;
                     blank = false;
@@ -467,7 +794,7 @@ fn prose_at_edge(number: &[Token]) -> bool {
 /// of numeral syllables in a row would do too often.
 fn even_groups(number: &[Token]) -> bool {
     let lens: Vec<usize> = number
-        .split(|t| t.written == Written::Sep)
+        .split(Token::gap)
         .map(|g| g.iter().map(|t| t.len).sum())
         .filter(|&n| n > 0)
         .collect();
@@ -479,7 +806,7 @@ fn even_groups(number: &[Token]) -> bool {
 /// Whether the groups with place values are amounts after a word (`공이
 /// 이천 이천이백 개`): `공이` and `영이` are words too.
 fn amounts(number: &[Token]) -> bool {
-    let blank = number.iter().position(|t| t.written == Written::Sep);
+    let blank = number.iter().position(Token::gap);
     blank == Some(2)
         && number[2].digits[0] == b' '
         && number
@@ -493,10 +820,20 @@ fn ends_like_a_word(number: &[Token]) -> bool {
     if !number.last().is_some_and(Token::korean) {
         return false;
     }
-    let group = number
-        .iter()
-        .rev()
-        .take_while(|t| t.written != Written::Sep);
+    let group = number.iter().rev().take_while(|t| !t.gap());
     let korean = group.filter(|t| t.korean()).map(|t| t.len);
     korean.sum::<usize>() < 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_hangul_word_passes_the_first_look() {
+        for (w, _) in JOINS.iter().filter(|(w, _)| !w.is_ascii()) {
+            assert!(starts_a_word(w.as_bytes()), "{w}");
+        }
+        assert!(!starts_a_word("가".as_bytes()) && !starts_a_word(b"a"));
+    }
 }

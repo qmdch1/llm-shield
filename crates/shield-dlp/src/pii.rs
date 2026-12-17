@@ -283,6 +283,16 @@ fn kw_before(buf: &str, pos: usize, kws: &[&str], n: usize) -> bool {
     kws.iter().any(|k| w.contains(k))
 }
 
+/// Whether a label of a registration number stands before `pos`.
+pub(crate) fn rrn_label_before(buf: &str, pos: usize) -> bool {
+    kw_before(buf, pos, RRN_KEYWORDS, 30)
+}
+
+/// Whether account numbers are written in groups of these lengths.
+pub(crate) fn account_layout(lens: &[usize]) -> bool {
+    ACCOUNT_FORMATS.contains(&lens)
+}
+
 fn not_digit_before(buf: &str, s: usize) -> bool {
     !char_before(buf, s).is_some_and(|c| c.is_ascii_digit())
 }
