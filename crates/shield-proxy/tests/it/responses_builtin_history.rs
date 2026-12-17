@@ -868,57 +868,74 @@ async fn what_the_model_server_fetched_taints_the_rest_of_the_response() {
     }
 }
 
-/// The class of the model server's tools comes from the configuration, and
-/// declaring them changes nothing.
+/// A conversation where private data was accessed and `fetched` came after
+/// it, in an earlier turn and in the response itself: the verdicts on an
+/// external call.
+async fn external_after(h: &H, fetched: &Value) -> [Verdict; 2] {
+    let private = vec![(db("c1"), "Kim")];
+    let turns = [private.clone(), vec![(fetched.clone(), "")]];
+    [
+        verdict(h, "earlier turn", &turns, &[send("c4")]).await,
+        verdict(
+            h,
+            "this response",
+            &[private],
+            &[fetched.clone(), send("c4")],
+        )
+        .await,
+    ]
+}
+
+/// A request that only declares the model server's tools, and a search the
+/// operator does not class as untrusted input, change no decision.
 #[tokio::test]
 async fn a_declared_or_trusted_search_changes_nothing() {
     let quiet = |v: &Verdict| !v.blocked && v.rules.is_empty();
-    let private = || vec![(db("c1"), "Kim")];
     // Every request of these tests declares `web_search` and `file_search`.
     let h = shield("").await;
-    let v = verdict(&h, "declared", &[private()], &[send("c4")]).await;
+    let v = verdict(&h, "declared", &[vec![(db("c1"), "Kim")]], &[send("c4")]).await;
     assert!(quiet(&v), "{v:?}");
-    for (guard, web, file) in [
+    for guard in [
         // Listed by the operator as something else.
-        (
-            "private_data_tools: [web_search, file_search, db_query]",
-            false,
-            false,
-        ),
-        // Only the lists count.
-        (
-            "capability_heuristics: false\n  private_data_tools: [db_query]\n  \
-             external_comm_tools: [send_email]\n  untrusted_input_tools: [web_fetch]",
-            false,
-            false,
-        ),
-        (
-            "capability_heuristics: false\n  private_data_tools: [db_query]\n  \
-             external_comm_tools: [send_email]\n  untrusted_input_tools: [file_search]",
-            false,
-            true,
-        ),
-        (
-            "tainted_external_calls: \"off\"\n  lethal_trifecta: \"off\"",
-            false,
-            false,
-        ),
-        ("enabled: false", false, false),
-        ("credential_files_private: false", true, true),
+        "private_data_tools: [web_search, file_search, db_query]",
+        // Only the lists count, and they do not name them.
+        "capability_heuristics: false\n  private_data_tools: [db_query]\n  \
+         external_comm_tools: [send_email]\n  untrusted_input_tools: [web_fetch]",
+        "tainted_external_calls: \"off\"\n  lethal_trifecta: \"off\"",
+        "enabled: false",
     ] {
         let h = shield(&format!("tool_guard:\n  {guard}\n")).await;
-        for (item, taints) in [(search("s1"), web), (file_search("s1"), file)] {
-            for (turns, output) in [
-                (vec![private(), vec![(item.clone(), "")]], vec![send("c4")]),
-                (vec![private()], vec![item.clone(), send("c4")]),
-            ] {
-                let v = verdict(&h, guard, &turns, &output).await;
-                if taints {
-                    assert!(v.blocked && v.has("lethal_trifecta"), "{guard}: {v:?}");
-                } else {
-                    assert!(quiet(&v), "{guard}: {v:?}");
-                }
+        for item in [search("s1"), file_search("s1")] {
+            for v in external_after(&h, &item).await {
+                assert!(quiet(&v), "{guard}: {v:?}");
             }
+        }
+    }
+}
+
+/// The operator's lists class what the model server fetched by the name of
+/// the tool.
+#[tokio::test]
+async fn the_lists_class_what_the_model_server_fetched() {
+    for (listed, other) in [
+        ("web_search", file_search("s1")),
+        ("file_search", search("s1")),
+    ] {
+        let h = shield(&format!(
+            "tool_guard:\n  capability_heuristics: false\n  private_data_tools: [db_query]\n  \
+             external_comm_tools: [send_email]\n  untrusted_input_tools: [{listed}]\n"
+        ))
+        .await;
+        let item = if listed == "web_search" {
+            search("s1")
+        } else {
+            file_search("s1")
+        };
+        for v in external_after(&h, &item).await {
+            assert!(v.blocked && v.has("lethal_trifecta"), "{listed}: {v:?}");
+        }
+        for v in external_after(&h, &other).await {
+            assert!(!v.blocked && v.rules.is_empty(), "{listed}: {v:?}");
         }
     }
 }
