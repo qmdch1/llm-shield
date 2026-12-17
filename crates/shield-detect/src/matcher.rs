@@ -16,8 +16,10 @@
 //!
 //! Outside a budget scope every search runs to its end.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use aho_corasick::AhoCorasick;
 use regex::Regex;
@@ -63,25 +65,84 @@ const ONE_CACHE_BYTES: usize = 2 << 20;
 const MAX_CREDIT: isize = 4 << 20;
 const BYTES_PER_CREDIT: isize = 2;
 
+/// How long a search state beyond [`kept_states`] stays in its pool unused.
+/// Long enough that load which comes back every few minutes finds its states
+/// again: a state that starts empty makes the searches of a burst take about
+/// half as long again.
+const SPARE_STATE_IDLE: Duration = Duration::from_secs(600);
+
+/// States a pool keeps however long they go unused: one per CPU, 2 to 64,
+/// which is how many threads the proxy inspects requests on.
+fn kept_states() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 64)
+    })
+}
+
 /// Reusable search state, one per thread searching at the same time.
-struct Pool<T>(Mutex<Vec<T>>);
+///
+/// A state holds what its automata have built so far (tens of MiB once it
+/// has read varied text), and every search that runs at the same time needs
+/// one of its own. The states that more searches at once than
+/// [`kept_states`] added are dropped again, one per search, once they went
+/// unused for [`SPARE_STATE_IDLE`]: the memory follows the load instead of
+/// its highest point since the start.
+struct Pool<T> {
+    /// The states not in use with when each came back, the last used last.
+    idle: Mutex<VecDeque<(Instant, T)>>,
+    keep: usize,
+    spare_idle: Duration,
+}
 
 impl<T> Pool<T> {
-    const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
+    fn new() -> Self {
+        Self::keeping(kept_states(), SPARE_STATE_IDLE)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<T>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn keeping(keep: usize, spare_idle: Duration) -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::new()),
+            keep,
+            spare_idle,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<(Instant, T)>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs `f` with a pooled state (a panic in `f` drops the state).
     fn with<R>(&self, new: impl FnOnce() -> T, f: impl FnOnce(&mut T) -> R) -> R {
-        let pooled = self.lock().pop();
-        let mut t = pooled.unwrap_or_else(new);
+        let pooled = self.lock().pop_back();
+        let mut t = pooled.map_or_else(new, |(_, t)| t);
         let r = f(&mut t);
-        self.lock().push(t);
+        let now = Instant::now();
+        let spare = {
+            let mut idle = self.lock();
+            idle.push_back((now, t));
+            // States are taken from the back: the front one is the one
+            // unused for the longest time.
+            let unused = idle.len() > self.keep
+                && idle
+                    .front()
+                    .is_some_and(|(since, _)| now.duration_since(*since) >= self.spare_idle);
+            if unused {
+                idle.pop_front()
+            } else {
+                None
+            }
+        };
+        // Freed after the lock is released.
+        drop(spare);
         r
+    }
+
+    #[cfg(test)]
+    fn idle_states(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -761,6 +822,46 @@ mod tests {
 
     fn set(pats: &[String]) -> PatternSet {
         PatternSet::new(pats.to_vec(), true).unwrap()
+    }
+
+    /// `n` searches of `pool` at the same time, each with a state of its
+    /// own.
+    fn at_once(pool: &Pool<Vec<u8>>, n: usize) {
+        pool.with(Vec::new, |_| {
+            if n > 1 {
+                at_once(pool, n - 1);
+            }
+        });
+    }
+
+    #[test]
+    fn a_pool_keeps_the_spare_states_only_while_they_are_used() {
+        // The last used state is the next one taken.
+        let pool: Pool<Vec<u8>> = Pool::keeping(2, Duration::from_secs(3600));
+        pool.with(Vec::new, |state| state.push(1));
+        pool.with(Vec::new, |state| assert_eq!(state.as_slice(), [1]));
+        // Used a moment ago: all five stay.
+        at_once(&pool, 5);
+        assert_eq!(pool.idle_states(), 5);
+        // Unused for long enough: all but the two that are always kept go.
+        let pool: Pool<Vec<u8>> = Pool::keeping(2, Duration::ZERO);
+        at_once(&pool, 5);
+        assert_eq!(pool.idle_states(), 2);
+        for _ in 0..3 {
+            at_once(&pool, 1);
+            assert_eq!(pool.idle_states(), 2);
+        }
+        // One spare state goes per search, the one unused for longest.
+        let pool: Pool<Vec<u8>> = Pool::keeping(1, Duration::ZERO);
+        for id in 1..=3u8 {
+            pool.lock().push_back((Instant::now(), vec![id]));
+        }
+        pool.with(Vec::new, |state| assert_eq!(state.as_slice(), [3]));
+        assert_eq!(pool.idle_states(), 2);
+        pool.with(Vec::new, |state| assert_eq!(state.as_slice(), [3]));
+        assert_eq!(pool.idle_states(), 1);
+        pool.with(Vec::new, |state| assert_eq!(state.as_slice(), [3]));
+        assert_eq!(pool.idle_states(), 1);
     }
 
     #[test]
