@@ -33,7 +33,7 @@ use shield_core::budget;
 const NFA_SIZE_LIMIT: usize = 64 << 20;
 /// Bytes a set pass reads between two budget checks. A byte that needs a new
 /// state of the automaton of all patterns costs several microseconds.
-const SET_STEP_BYTES: usize = 1024;
+const SET_STEP_BYTES: usize = 256;
 /// Bytes the search for one pattern reads between two budget checks.
 const FIND_STEP_BYTES: usize = 4096;
 /// Text up to this size is searched by the `regex` crate in one go: some
@@ -54,11 +54,14 @@ const PART_CACHE_BYTES: usize = 4 << 20;
 const ONE_CACHE_BYTES: usize = 2 << 20;
 /// What the states of the automaton of all patterns may grow by before a
 /// text is read by the parts instead: [`MAX_CREDIT`] bytes, one of them
-/// earned back with every [`BYTES_PER_CREDIT`] bytes of text read. Building
-/// states costs about 10 ns per byte of them, reading a text with the parts
-/// 10 to 30 ns per byte of it: past this rate the parts are the cheaper way.
-const MAX_CREDIT: usize = 4 << 20;
-const BYTES_PER_CREDIT: usize = 2;
+/// earned back with every [`BYTES_PER_CREDIT`] bytes of text read. What the
+/// last step before that took too much is owed: texts in the words of the
+/// rules, one after the other, are read by the parts and do not each build
+/// states that the next one throws away. Building states costs about 10 ns
+/// per byte of them, reading a text with the parts 10 to 40 ns per byte of
+/// it: past this rate the parts are the cheaper way.
+const MAX_CREDIT: isize = 4 << 20;
+const BYTES_PER_CREDIT: isize = 2;
 
 /// Reusable search state, one per thread searching at the same time.
 struct Pool<T>(Mutex<Vec<T>>);
@@ -105,7 +108,7 @@ struct Part {
 #[derive(Default)]
 struct SetState {
     whole: Option<Cache>,
-    credit: usize,
+    credit: isize,
     parts: Vec<Option<Cache>>,
 }
 
@@ -224,7 +227,7 @@ impl PatternSet {
     }
 
     fn scan(&self, state: &mut SetState, text: &str, found: &mut [bool]) {
-        if let Some(dfa) = &self.whole {
+        if let Some(dfa) = self.whole.as_ref().filter(|_| state.credit > 0) {
             let cache = state.whole.get_or_insert_with(|| dfa.create_cache());
             if !whole_pass(dfa, cache, text, &mut state.credit, found) {
                 return;
@@ -253,8 +256,11 @@ impl PatternSet {
     }
 }
 
-fn earned(credit: usize, bytes: usize) -> usize {
-    (credit + bytes / BYTES_PER_CREDIT).min(MAX_CREDIT)
+fn earned(credit: isize, bytes: usize) -> isize {
+    let bytes = isize::try_from(bytes).unwrap_or(isize::MAX);
+    credit
+        .saturating_add(bytes / BYTES_PER_CREDIT)
+        .min(MAX_CREDIT)
 }
 
 /// One pass of the automaton of all patterns over `text`. True when its
@@ -265,7 +271,7 @@ fn whole_pass(
     dfa: &DFA,
     cache: &mut Cache,
     text: &str,
-    credit: &mut usize,
+    credit: &mut isize,
     found: &mut [bool],
 ) -> bool {
     let (mut used, mut emptied) = (cache.memory_usage(), cache.clear_count());
@@ -293,14 +299,15 @@ fn whole_pass(
         let grown = if now.1 == emptied {
             now.0.saturating_sub(used)
         } else {
-            WHOLE_CACHE_BYTES
+            // It was full in between.
+            WHOLE_CACHE_BYTES.saturating_sub(used) + now.0
         };
         (used, emptied) = now;
-        let Some(left) = credit.checked_sub(grown) else {
-            *credit = 0;
+        let grown = isize::try_from(grown).unwrap_or(isize::MAX);
+        *credit = earned(credit.saturating_sub(grown), step.len());
+        if *credit <= 0 {
             return true;
-        };
-        *credit = earned(left, step.len());
+        }
     }
     let Ok(id) = dfa.next_eoi_state(cache, id) else {
         return true;
@@ -853,6 +860,29 @@ mod tests {
         );
         s.scan(&mut state, &text, &mut found);
         assert!(found.iter().all(|f| *f));
+
+        // What was taken too much is owed: the next texts build no states
+        // of the automaton of all patterns until it is paid for.
+        let built = |state: &SetState| {
+            let cache = state.whole.as_ref().unwrap();
+            (cache.memory_usage(), cache.clear_count())
+        };
+        let (before, owed) = (built(&state), -64 * 1024);
+        state.credit = owed;
+        let mut read = 0;
+        while state.credit <= 0 {
+            assert!(read <= owed.unsigned_abs() * 2 && built(&state) == before);
+            let part = &text[read..read + 4096];
+            found.fill(false);
+            s.scan(&mut state, part, &mut found);
+            let all: Vec<bool> = pats
+                .iter()
+                .map(|p| Regex::new(p).unwrap().is_match(part))
+                .collect();
+            assert!(all.iter().zip(&found).all(|(m, f)| !m || *f));
+            read += part.len();
+        }
+        assert!(read >= owed.unsigned_abs() * 2, "{read}");
     }
 
     #[test]
