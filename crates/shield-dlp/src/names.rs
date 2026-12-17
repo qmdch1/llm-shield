@@ -233,13 +233,18 @@ pub(crate) fn column_of(header: &str) -> Column {
 }
 
 /// Words of column labels that names have too (`Unit Price`, `Last Day`).
-const LABEL_WORDS: &[&str] = &["class", "day", "grade", "no", "page", "price"];
+#[rustfmt::skip]
+const LABEL_WORDS: &[&str] = &[
+    "class", "colour", "color", "day", "dietary", "favorite", "favourite", "field", "grade",
+    "group", "hourly", "level", "needs", "no", "page", "price", "rate", "room", "shift", "shirt",
+    "shoe", "size", "town",
+];
 
 /// A cell right of a label (`성명`, `Full Name`) that holds its value, so that
 /// the two are a field of a form and not two header cells: nothing but a
 /// placeholder, a person's name, an address, a number or a sentence.
 pub(crate) fn is_value(text: &str) -> bool {
-    let t = text.trim_matches(is_mark);
+    let t = text[marks(text)..].trim_end_matches(is_mark);
     if t.chars().count() > MAX_HEADER || t.contains('@') {
         return true;
     }
@@ -250,22 +255,32 @@ pub(crate) fn is_value(text: &str) -> bool {
     if t.chars().all(|c| matches!(c, 'O' | 'X' | 'ㅇ')) {
         return true;
     }
+    is_person(t)
+}
+
+/// Whether `text` starts with what is clearly a person's name and no column
+/// label: of a Korean one three syllables (four with a family name of two).
+/// `전공` and `최종학력` are labels, as is [`label_like`].
+pub(crate) fn is_person(text: &str) -> bool {
+    let t = &text[marks(text)..];
     if t.starts_with(is_hangul) {
-        // (`전공`, `지급일` and `최종학력` are labels)
-        let person = |c: &Cand| {
-            let two = c
-                .canon
-                .char_indices()
-                .nth(2)
-                .map_or("", |(i, _)| &c.canon[..i]);
-            let derived = STOP.contains(&two) && !WHOLE_ONLY.contains(&two);
-            let double = DOUBLE_SURNAMES.contains(&two);
-            c.canon.chars().count() == if double { 4 } else { 3 } && !derived
-        };
-        return parse_cell(t).as_ref().is_some_and(person);
+        return parse_cell(t).is_some_and(|c| {
+            let double = DOUBLE_SURNAMES.iter().any(|d| c.canon.starts_with(d));
+            c.canon.chars().count() == if double { 4 } else { 3 } && !label_like(&c.canon)
+        });
     }
     let label = |w: &str| LABEL_WORDS.contains(&w.to_lowercase().as_str());
     !t.split(' ').any(label) && latin_person(t, 0).is_some()
+}
+
+/// A stop word with the last syllable of a label (`지급일`, `고객사`,
+/// `변수명`). Names begin with stop words too (`이유진`, `유지민`).
+fn label_like(name: &str) -> bool {
+    let Some(last) = name.chars().next_back() else {
+        return false;
+    };
+    "명일지처률율액금증란값비료자사서실번형팀기권건객군층점생".contains(last)
+        && STOP.contains(&&name[..name.len() - last.len_utf8()])
 }
 
 /// Longest header cell (chars) that is not taken for a sentence.
@@ -302,7 +317,15 @@ const NOT_IN_CELL: &[&str] = &[
     "주주", "유족", "원고", "임차인", "임대인", "민원인", "이용객", "하청", "원청", "원생",
     "장남", "장녀", "차남", "차녀", "손자", "손녀", "조카", "조부", "조모", "모친", "부친",
     "장인", "장모", "처남", "고모", "이모", "신랑", "신부", "선수", "심판", "선장", "조장",
-    "방장", "소장", "노인", "유아", "남아", "여아",
+    "방장", "소장", "노인", "유아", "남아", "여아", "주치의",
+    // labels and goods
+    "강의실", "공급가", "공급자", "구주소", "국문명", "기숙사", "선수명", "신주소", "연월일", "원산지",
+    "원자재", "이사일", "이수일", "이체일", "전소속", "전임자", "전입일", "전주소", "전직장", "전출일",
+    "전화기", "주거지", "주성분", "주원료", "주전공", "주특기", "차대번", "한문명", "한자명", "현소속",
+    "현위치", "현주소", "현직장",
+    // types and forms of a value
+    "고유값", "고정값", "공백", "문자값", "문자열", "문자형", "배열", "변수", "변수값", "상수", "임의값",
+    "정규식", "정수", "정수값", "정수형",
 ];
 
 /// Cities and counties that start like a family name. Alone or with `시` /
@@ -418,6 +441,21 @@ const LATIN_PLACES: &[&str] = &[
     "south korea", "sri lanka", "tel aviv",
 ];
 
+/// Acronyms and commands that can be read as a word, as in `JSON Schema`.
+#[rustfmt::skip]
+const ACRONYMS: &[&str] = &[
+    "ACPI", "AJAX", "AMOLED", "ANSI", "ASCII", "ASEAN", "AUTH", "AUTO", "BASIC", "BIOS", "CAPTCHA",
+    "CELT", "CERN", "CERT", "CMOS", "COBOL", "CONNECT", "CORS", "CRUD", "CUDA", "CUPS", "DELETE",
+    "EBITDA", "EEPROM", "EPUB", "ESMTP", "EXIF", "FIFO", "FIPS", "GATT", "GIMP", "GPIO", "GUID",
+    "HDMI", "HELO", "EHLO", "HIPAA", "IANA", "ICANN", "IEEE", "IETF", "IMAP", "INSERT", "ISBN",
+    "JPEG", "JSON", "LAPACK", "LDAP", "LIFO", "LORA", "MIDI", "MIME", "MODBUS", "NASA", "NATO",
+    "NAND", "NFKC", "NUMA", "NVIDIA", "NVME", "OASIS", "OAUTH", "OCSP", "OECD", "OLED", "OSHA",
+    "OWASP", "PATCH", "POSIX", "POST", "PCIE", "QLED", "RADIUS", "RAID", "README", "REST", "RISC",
+    "SAML", "SASL", "SATA", "SCSI", "SEPA", "SELECT", "SILK", "SIMD", "SMIME", "SOAP", "SONAR",
+    "SPARC", "SRAM", "DRAM", "STEM", "TOEFL", "TOEIC", "TODO", "TOML", "UART", "UEFI", "UNESCO",
+    "UNICEF", "UNIX", "UPDATE", "USAGE", "USIM", "UUID", "VISA", "VOIP", "WASM", "WIFI", "YAML",
+];
+
 /// Common Korean family names as passports write them.
 #[rustfmt::skip]
 const KOREAN_FAMILY_NAMES: &[&str] = &[
@@ -505,9 +543,11 @@ fn latin_stop(word: &str) -> bool {
 ///
 /// Words in capitals are read in a name that is all capitals (`HONG
 /// GILDONG`): at least one of them has three letters, and one that long has a
-/// vowel (`HR IT` and `TBC XXX` are no names). In front of capitalised words
-/// one is read as the family name if a comma follows or it is a Korean one
-/// (`SMITH, John`, `KIM Minsu`, but not `API Key`).
+/// vowel (`HR IT` and `TBC XXX` are no names). Beside capitalised words, one in
+/// front is read as the family name if a comma follows (`SMITH, John`), and
+/// one at either end of two or three words if it is a Korean family name
+/// (`KIM Minsu`) or has four letters and is no word of [`ACRONYMS`]
+/// (`John SMITH`, but not `API Key` and `JSON Schema`).
 fn latin_full_name(name: &str) -> bool {
     let words: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).take(7).collect();
     if !(2..=6).contains(&words.len()) || name.chars().count() > crate::tables::MAX_LATIN {
@@ -558,8 +598,15 @@ fn latin_full_name(name: &str) -> bool {
     }
     let shape = match capitals[..] {
         [] => capitalised > 0,
-        [(0, long)] if capitalised > 0 => {
-            long && words[0].ends_with(',') || KOREAN_FAMILY_NAMES.contains(&words[0])
+        [(i, long)] if capitalised > 0 => {
+            let word = words[i].trim_end_matches(',');
+            let end = i == 0 || i + 1 == words.len();
+            let letters = word.chars().filter(|&c| latin_letter(c)).count();
+            !ACRONYMS.contains(&word)
+                && (long && words[i].ends_with(',')
+                    || end
+                        && words.len() <= 3
+                        && (KOREAN_FAMILY_NAMES.contains(&word) || letters > 3))
         }
         _ => capitalised == 0 && capitals.iter().any(|&(_, long)| long),
     };
@@ -808,9 +855,131 @@ fn title(s: &str) -> usize {
     end
 }
 
-/// The Korean or (if `latin`) Latin name at byte `at` of `line`, and where the
-/// title and the parenthesis behind it end.
-fn person(line: &str, at: usize, latin: bool) -> Option<(Cand, usize)> {
+/// How the common family names are written in Latin script (lowercase).
+#[rustfmt::skip]
+const ROMANISED: &[(&str, &[&str])] = &[
+    ("김", &["kim", "gim"]), ("이", &["lee", "yi", "rhee", "ri"]), ("박", &["park", "bak", "pak"]),
+    ("최", &["choi", "choe"]), ("정", &["jung", "jeong", "chung", "cheong"]),
+    ("강", &["kang", "gang"]), ("조", &["cho", "jo"]), ("윤", &["yoon", "yun"]),
+    ("장", &["jang", "chang"]), ("임", &["lim", "im"]), ("한", &["han"]), ("오", &["oh", "o"]),
+    ("서", &["seo", "suh"]), ("신", &["shin", "sin"]), ("권", &["kwon", "gwon"]),
+    ("황", &["hwang"]), ("안", &["ahn", "an"]), ("송", &["song"]), ("전", &["jeon", "chun", "jun"]),
+    ("홍", &["hong"]), ("유", &["yoo", "yu", "ryu"]), ("고", &["ko", "go", "koh"]),
+    ("문", &["moon", "mun"]), ("양", &["yang"]), ("손", &["son", "sohn"]),
+    ("배", &["bae", "pae"]), ("백", &["baek", "paik"]), ("허", &["heo", "hur", "huh"]),
+    ("남", &["nam"]), ("심", &["shim", "sim"]), ("노", &["noh", "roh", "no"]), ("하", &["ha"]),
+    ("곽", &["kwak", "gwak"]), ("성", &["sung", "seong"]), ("차", &["cha"]),
+    ("주", &["joo", "ju"]), ("우", &["woo", "wu"]), ("구", &["koo", "ku", "gu"]),
+    ("민", &["min"]), ("류", &["ryu", "yoo"]), ("나", &["na", "ra"]), ("진", &["jin", "chin"]),
+    ("지", &["ji", "chi"]), ("엄", &["um", "eom"]), ("채", &["chae"]), ("원", &["won"]),
+    ("천", &["cheon", "chun"]), ("방", &["bang"]), ("공", &["kong", "gong"]),
+    ("현", &["hyun", "hyeon"]), ("함", &["ham"]), ("변", &["byun", "byeon"]),
+    ("남궁", &["namgung", "namkoong"]), ("황보", &["hwangbo"]), ("제갈", &["jegal"]),
+    ("선우", &["sunwoo", "seonwoo"]),
+];
+
+/// Whether the Latin name has the family name of the Korean one as a word.
+fn same_family(korean: &str, latin: &str) -> bool {
+    ROMANISED.iter().any(|(family, forms)| {
+        korean.starts_with(family)
+            && latin
+                .split(|c: char| !latin_letter(c))
+                .any(|w| forms.contains(&w.to_lowercase().as_str()))
+    })
+}
+
+/// The name behind byte `end` of `line` that writes the name `first` in
+/// another script, and where what belongs to it ends: in a parenthesis
+/// (`홍길동(Hong Gildong)`, `Hong Gildong (홍길동)`, `홍길동(洪吉童)`) or behind a
+/// `/`. In a column of Korean names only, a Latin name must have the same
+/// family name.
+fn second_script(line: &str, first: &Cand, end: usize, latin: bool) -> Option<(Cand, usize)> {
+    let at = end + marks(&line[end..]);
+    let open = line[at..].chars().next()?;
+    let from = at + open.len_utf8();
+    let korean = first.canon.starts_with(is_hangul);
+    // text of the other script, and where the first is read on
+    let (to, next) = match open {
+        '(' | '（' => {
+            let n = line[from..].find([')', '）'])?;
+            (from + n, end + parenthesis(&line[end..]))
+        }
+        // (in a column of both scripts this is a list of two names)
+        '/' | '／' if korean => (line.len(), line.len()),
+        _ => return None,
+    };
+    let text = line[from..to].trim_end_matches(is_mark);
+    let start = from + marks(&line[from..to]);
+    let mut c = if !korean {
+        // the whole parenthesis, and no role
+        let c = parse_cell(text.get(start - from..)?)?;
+        let clear = c.canon.len() == text.len() - (start - from);
+        if !clear || !is_person(&c.canon) || is_title(&c.canon) {
+            return None;
+        }
+        c
+    } else if text.get(start - from..)?.chars().all(is_han) {
+        let han = &line[start..from + text.len()];
+        if han.chars().count() != first.canon.chars().count() {
+            return None;
+        }
+        han_cand(han)
+    } else {
+        let (c, _) = latin_person(&line[..to], start)?;
+        if !latin && !same_family(&first.canon, &c.canon) {
+            return None;
+        }
+        return Some((c, next));
+    };
+    c.start += start;
+    c.end += start;
+    Some((c, next))
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// A name in Chinese characters, masked like a Korean one.
+fn han_cand(name: &str) -> Cand {
+    let last = name.chars().count() - 1;
+    let masked = name
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let keep = i == 0 || i == last && last > 1;
+            if keep {
+                c
+            } else {
+                '*'
+            }
+        })
+        .collect();
+    Cand {
+        masked,
+        ..latin_cand(name, 0, name.len())
+    }
+}
+
+/// The Korean or (if `latin`) Latin name at byte `at` of `line`, the same name
+/// in another script behind it, and where the title and the parenthesis
+/// behind it end.
+fn person(line: &str, at: usize, latin: bool) -> Option<(Vec<Cand>, usize)> {
+    let (name, end) = one_person(line, at, latin)?;
+    let mut name_end = name.end;
+    if name.canon.starts_with(is_hangul) {
+        name_end += title(&line[name_end..]);
+    }
+    Some(match second_script(line, &name, name_end, latin) {
+        Some((second, next)) => {
+            let next = next + title(&line[next..]);
+            (vec![name, second], next.max(end))
+        }
+        None => (vec![name], end),
+    })
+}
+
+fn one_person(line: &str, at: usize, latin: bool) -> Option<(Cand, usize)> {
     let at = at + marks(&line[at..]);
     if !line[at..].starts_with(is_hangul) {
         return latin.then(|| latin_person(line, at)).flatten();
@@ -818,11 +987,15 @@ fn person(line: &str, at: usize, latin: bool) -> Option<(Cand, usize)> {
     let mut c = parse_cell(&line[at..])?;
     c.start += at;
     c.end += at;
-    let mut end = c.end;
+    let end = behind(line, c.end);
+    Some((c, end))
+}
+
+/// Where the title and the parenthesis behind a Korean name end.
+fn behind(line: &str, mut end: usize) -> usize {
     end += title(&line[end..]);
     end += parenthesis(&line[end..]);
-    end += title(&line[end..]);
-    Some((c, end))
+    end + title(&line[end..])
 }
 
 /// Bytes of what separates two names at the start of `s`, marks included.
@@ -895,7 +1068,7 @@ fn list_of_names(line: &str, latin: bool) -> Option<Vec<Cand>> {
     let mut at = 0;
     loop {
         if let Some((name, end)) = person(line, at, latin) {
-            names.push(name);
+            names.extend(name);
             at = end;
         } else {
             let n = if names.is_empty() {
@@ -920,14 +1093,40 @@ fn list_of_names(line: &str, latin: bool) -> Option<Vec<Cand>> {
 }
 
 /// What a line of a table is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Line {
     /// A line of a cell: text may follow the name.
+    #[default]
     Cell,
     /// A row of one cell, which is often prose: nothing but Korean names.
     Row,
     /// A field of delimited text: a Korean name stands alone in it.
     Field,
+    /// The cell behind a label in a form row. Tables of options look the
+    /// same (`이름 | 공백 없이 입력`), so behind a Korean name only a title, a
+    /// parenthesis, a remark of [`REMARKS`] or other than Hangul may follow.
+    Form,
+}
+
+/// What forms put behind a name: a seal, a signature, the sex.
+const REMARKS: &[&str] = &["인", "남", "여", "본인", "서명", "귀하", "외"];
+
+/// Whether the Korean name `c` of `line` is one as a value of a form.
+fn form_value(line: &str, c: &Cand) -> bool {
+    let name = c.canon.as_str();
+    let n = name.chars().count();
+    let double = DOUBLE_SURNAMES.iter().any(|d| name.starts_with(d));
+    if label_like(name) || n == 4 && !double {
+        return false;
+    }
+    let rest = &line[behind(line, c.end)..];
+    let rest = &rest[marks(rest)..];
+    let word = hangul_word(rest);
+    if n == 2 {
+        rest.is_empty()
+    } else {
+        word.is_empty() || REMARKS.contains(&word)
+    }
 }
 
 /// The names in `line`, text of a cell under a header cell read as `column`:
@@ -939,26 +1138,43 @@ pub(crate) fn names_in(line: &str, column: Column, kind: Line) -> Vec<Cand> {
     }
     let latin = column == Column::KoreanOrLatin && kind != Line::Row;
     if let Some(names) = list_of_names(line, latin) {
-        return names;
+        let label = |c: &Cand| c.canon.starts_with(is_hangul) && label_like(&c.canon);
+        if kind != Line::Form || !names.iter().any(label) {
+            return names;
+        }
     }
     let at = marks(line);
-    let name = if line[at..].starts_with(is_hangul) {
-        let short = line.trim_end().chars().count() <= crate::tables::MAX_CELL;
-        short
-            .then(|| parse_cell(&line[at..]))
-            .flatten()
-            .filter(|c| kind == Line::Cell || name_alone(&line[at + c.end..]))
-            .map(|mut c| {
-                c.start += at;
-                c.end += at;
-                c
-            })
-    } else if latin {
-        latin_person(line, at).map(|(c, _)| c)
-    } else {
-        None
+    // `홍길동<br>(Hong Gildong)`
+    let inner = line[at..]
+        .strip_prefix('(')
+        .and_then(|t| t.trim_end_matches(is_mark).strip_suffix(')'))
+        .filter(|t| matches!(kind, Line::Cell | Line::Form) && !t.contains('(') && is_person(t));
+    if let Some(inner) = inner {
+        let mut names = names_in(inner, column, kind);
+        for c in &mut names {
+            c.start += at + 1;
+            c.end += at + 1;
+        }
+        return names;
+    }
+    let korean = line[at..].starts_with(is_hangul);
+    if korean && line.trim_end().chars().count() > crate::tables::MAX_CELL {
+        return Vec::new();
+    }
+    let Some((names, _)) = person(line, at, latin) else {
+        return Vec::new();
     };
-    name.into_iter().collect()
+    let alone = !korean
+        || match kind {
+            Line::Cell => true,
+            Line::Row | Line::Field => name_alone(&line[names[0].end..]),
+            Line::Form => form_value(line, &names[0]),
+        };
+    if alone {
+        names
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

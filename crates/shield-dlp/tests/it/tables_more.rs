@@ -164,6 +164,11 @@ fn full_names_in_capitals_are_masked() {
         ("HONG/GILDONG MR", "H***/G****** MR", 1),
         ("KIM Minsu", "K** M****", 1),
         ("SMITH, John", "S****, J***", 1),
+        ("John SMITH", "J*** S****", 1),
+        ("SMITH John", "S**** J***", 1),
+        ("John F. SMITH", "J*** F. S****", 1),
+        ("Minsu KIM", "M**** K**", 1),
+        ("Gil-dong HONG", "G**-d*** H***", 1),
         ("JOHN SMITH, ANNA LEE", "J*** S****, A*** L**", 2),
         ("JOHN SMITH (SALES)", "J*** S**** (SALES)", 1),
     ];
@@ -195,6 +200,12 @@ fn capitals_that_are_no_names_are_left_alone() {
             "SMITH TRADING CO LTD",
             "HANBIT CO",
             "API Key",
+            "Key API",
+            "JSON Schema",
+            "Open SSL",
+            "ACME Widgets Limited",
+            "Samsung TV",
+            "Sales TEAM",
             "Galaxy TAB",
             "SMITH & SONS",
             "SMITH BARNEY, INC.",
@@ -335,11 +346,9 @@ fn td_cells_that_head_nothing_are_data() {
         // a label inside a sentence
         "<table><tr><td>성명을 적어 주세요</td><td>-</td></tr><tr><td>홍길동</td><td>-</td></tr></table>",
         "<table><tr><td>고객 성명 및 연락처</td></tr><tr><td>홍길동</td></tr></table>",
-        // a form: the value stands right of the label, or is still to come
-        "<table><tr><td>성명</td><td>홍길동</td></tr><tr><td>지원분야</td><td>영업</td></tr></table>",
+        // a form whose value is no name, or is still to come
         "<table><tr><td>성명</td><td></td></tr><tr><td>지원분야</td><td></td></tr></table>",
         "<table><tr><td>담당자</td><td>010-0000-0000</td></tr><tr><td>고객사</td><td>-</td></tr></table>",
-        "<table><tr><td>Full Name</td><td>John Smith</td></tr><tr><td>Home Town</td><td>-</td></tr></table>",
         // a column that ended with its table
         "<table><tr><td>성명</td></tr></table><table><tr><td>지역</td></tr><tr><td>홍길동</td></tr></table>",
         // no table at all
@@ -504,6 +513,33 @@ fn unending() -> Vec<(&'static str, &'static str, &'static str)> {
         ("quoted field without end", "성명,부서\n\"", "홍길동, "),
         ("header lines", "", "성명,부서,비고\n"),
         ("header line without end", "", "성명,"),
+        ("form rows", "", "| 성명 | 홍길동 | 부서 | 영업 |\n"),
+        ("form row without end", "", "| 성명 | 홍길동 "),
+        ("cells behind a form value", "| 성명 | 홍길동 |", " 가 |"),
+        ("cell behind a form value", "| 성명 | 홍길동 | ", prose),
+        ("open cell of a form", "| 성명 | 홍길동", prose),
+        (
+            "delimiter cells behind a form row",
+            "| 성명 | 홍길동 |\n",
+            "|---",
+        ),
+        (
+            "cell below a form row",
+            "| 성명 | 홍길동 |\n|---|---|\n",
+            "부서 ",
+        ),
+        (
+            "HTML form rows",
+            "<table>",
+            "<tr><th>성명</th><td>홍길동</td><td>담당자</td><td>김철수</td></tr>",
+        ),
+        (
+            "open HTML cell of a form",
+            "<table><tr><th>성명</th><td>",
+            prose,
+        ),
+        ("definition list", "<dl>", "<dt>성명</dt><dd>홍길동</dd>"),
+        ("terms without end", "<dl><dt>", "성명<dd>"),
     ]
 }
 
@@ -522,7 +558,7 @@ fn a_stream_is_held_back_by_a_bounded_number_of_chars() {
     let f = names();
     let mut wrong = Vec::new();
     for (label, lead, unit) in unending() {
-        let bound = if label.contains("cell") || label.contains("list") {
+        let bound = if ["cell", "list", "form"].iter().any(|w| label.contains(w)) {
             TABLE
         } else {
             LINE
@@ -601,10 +637,29 @@ fn streamed_output_equals_the_output_of_the_whole_text() {
         "&",
         " and ",
         "John Smith",
+        "(Hong Gildong)",
+        "(洪吉童)",
+        "John SMITH",
         "ANNA LEE",
         "PhD",
         "| ",
         "**",
+        "| 성명 | 홍길동 |\n",
+        "| 성명 | 홍길동 | 담당자 | 김철수 |\n",
+        "Full Name | John Smith\n",
+        "|---|---|\n",
+        "--- | ---\n",
+        "|---|",
+        "> ",
+        "|",
+        "-",
+        "이름 | ",
+        "<tr><th>성명</th><td>홍길동</td>",
+        "<tr><td>담당자</td><td>",
+        "<dl><dt>성명</dt><dd>홍길동",
+        "<dt>",
+        "<dd>",
+        "</dl>",
         "<br>",
         &long,
     ];
@@ -618,4 +673,303 @@ fn streamed_output_equals_the_output_of_the_whole_text() {
             assert_eq!(r.text, whole.text, "round {round}, chunk {chunk}: {text:?}");
         }
     }
+}
+
+#[test]
+fn a_name_behind_its_label_in_a_form_row_is_masked() {
+    assert_texts(&[
+        (
+            "| 항목 | 내용 |\n|---|---|\n| 성명 | 홍길동 |\n| 연락처 | 010-1234-5678 |\n",
+            "| 항목 | 내용 |\n|---|---|\n| 성명 | 홍*동 |\n| 연락처 | 010-1234-5678 |\n",
+            1,
+        ),
+        // no header row
+        (
+            "| 성명 | 홍길동 |\n| 부서 | 영업 |\n",
+            "| 성명 | 홍*동 |\n| 부서 | 영업 |\n",
+            1,
+        ),
+        ("| 성명 | 홍길동 |", "| 성명 | 홍*동 |", 1),
+        // no outer pipes, quoted, in a list item
+        (
+            "성명 | 홍길동\n부서 | 영업\n",
+            "성명 | 홍*동\n부서 | 영업\n",
+            1,
+        ),
+        (
+            "> | 부서 | 영업 |\n> | **성 명** | **홍길동** |\n",
+            "> | 부서 | 영업 |\n> | **성 명** | **홍*동** |\n",
+            1,
+        ),
+        (
+            "- | 성명 | 홍길동 |\n  | 부서 | 영업 |\n",
+            "- | 성명 | 홍*동 |\n  | 부서 | 영업 |\n",
+            1,
+        ),
+        // two pairs in a row, and a label in front of a label
+        (
+            "| 성명 | 홍길동 | 부서 | 영업 |\n| 직위 | 과장 | 담당자 | 김철수 |\n",
+            "| 성명 | 홍*동 | 부서 | 영업 |\n| 직위 | 과장 | 담당자 | 김*수 |\n",
+            2,
+        ),
+        (
+            "| 신청인 | 성명 | 홍길동 과장, 김철수 |\n",
+            "| 신청인 | 성명 | 홍*동 과장, 김*수 |\n",
+            2,
+        ),
+        // the first row in the place of the header
+        (
+            "| 성명 | 홍길동 |\n|---|---|\n| 지원분야 | 영업 |\n",
+            "| 성명 | 홍*동 |\n|---|---|\n| 지원분야 | 영업 |\n",
+            1,
+        ),
+        (
+            "| 성명 | 이유진 |\n|---|---|\n\n",
+            "| 성명 | 이*진 |\n|---|---|\n\n",
+            1,
+        ),
+        // Latin names
+        (
+            "| Field | Value |\n|---|---|\n| Full Name | John Smith |\n| Email | a@example.com |\n",
+            "| Field | Value |\n|---|---|\n| Full Name | J*** S**** |\n| Email | a@example.com |\n",
+            1,
+        ),
+        (
+            "| Customer Name | John Smith |\n| Plan | Pro |\n",
+            "| Customer Name | J*** S**** |\n| Plan | Pro |\n",
+            1,
+        ),
+        (
+            "| 구분 | 값 |\n|---|---|\n| 성명 | HONG GILDONG (sales) |\n",
+            "| 구분 | 값 |\n|---|---|\n| 성명 | H*** G****** (sales) |\n",
+            1,
+        ),
+        // a name of two syllables where the row can be no header
+        (
+            "| 부서 | 영업 |\n| 성명 | 김훈 |\n",
+            "| 부서 | 영업 |\n| 성명 | 김* |\n",
+            1,
+        ),
+        // a seal or a signature behind the name
+        (
+            "| 부서 | 영업 |\n| 성명 | 홍길동 (인) |\n| 대표자 | 김철수 서명 |\n",
+            "| 부서 | 영업 |\n| 성명 | 홍*동 (인) |\n| 대표자 | 김*수 서명 |\n",
+            2,
+        ),
+    ]);
+    assert_texts(&[
+        (
+            "<table><tr><th>성명</th><td>홍길동</td></tr><tr><th>부서</th><td>영업</td></tr></table>",
+            "<table><tr><th>성명</th><td>홍*동</td></tr><tr><th>부서</th><td>영업</td></tr></table>",
+            1,
+        ),
+        (
+            "<table><tr><td>성명</td><td>홍길동</td><td>생년월일</td><td>1990-01-01</td></tr></table>",
+            "<table><tr><td>성명</td><td>홍*동</td><td>생년월일</td><td>1990-01-01</td></tr></table>",
+            1,
+        ),
+        (
+            "<table><tr><th>No</th><td>1</td><th>성명</th><td><b>김훈</b></td></tr></table>",
+            "<table><tr><th>No</th><td>1</td><th>성명</th><td><b>김*</b></td></tr></table>",
+            1,
+        ),
+        (
+            "<table><tr><td>부서</td><td>영업</td></tr><tr><td>Full Name</td><td>JOHN SMITH</td></tr></table>",
+            "<table><tr><td>부서</td><td>영업</td></tr><tr><td>Full Name</td><td>J*** S****</td></tr></table>",
+            1,
+        ),
+        // the labels below a form row are no names
+        (
+            "<table><tr><td>성명</td><td>홍길동</td></tr><tr><td>지원분야</td><td>영업</td></tr></table>",
+            "<table><tr><td>성명</td><td>홍*동</td></tr><tr><td>지원분야</td><td>영업</td></tr></table>",
+            1,
+        ),
+        // definition lists
+        (
+            "<dl><dt>성명</dt><dd>홍길동</dd><dt>담당자</dt><dd>미정</dd></dl>",
+            "<dl><dt>성명</dt><dd>홍*동</dd><dt>담당자</dt><dd>미정</dd></dl>",
+            1,
+        ),
+    ]);
+}
+
+#[test]
+fn a_header_row_is_no_form_row() {
+    assert_texts(&[
+        // a label that is shaped like a name
+        (
+            "| 성명 | 고유명 |\n|---|---|\n| 홍길동 | - |\n",
+            "| 성명 | 고유명 |\n|---|---|\n| 홍*동 | - |\n",
+            1,
+        ),
+        (
+            "| 성명 | 주인공 |\n|---|---|\n| 홍길동 | - |\n",
+            "| 성명 | 주인공 |\n|---|---|\n| 홍*동 | - |\n",
+            1,
+        ),
+        (
+            "| Full Name | Pink Elephant |\n|---|---|\n| John Smith | - |\n",
+            "| Full Name | Pink Elephant |\n|---|---|\n| J*** S**** | - |\n",
+            1,
+        ),
+        (
+            "| 성명 | 전공 |\n|---|---|\n| 미정 | - |\n| 홍길동 | - |\n",
+            "| 성명 | 전공 |\n|---|---|\n| 미정 | - |\n| 홍*동 | - |\n",
+            1,
+        ),
+        // in a table with a name column the column goes first; the header
+        // repeated in it stays
+        (
+            "| 구분 | 성명 | 비고 |\n|---|---|---|\n| 담당자 | 홍길동 | - |\n| - | 성명 | 주인공 |\n",
+            "| 구분 | 성명 | 비고 |\n|---|---|---|\n| 담당자 | 홍*동 | - |\n| - | 성명 | 주인공 |\n",
+            1,
+        ),
+        // a form row beside the name column
+        (
+            "| 성명 | 구분 | 비고 |\n|---|---|---|\n| 홍길동 | 보호자 | 김철수 |\n",
+            "| 성명 | 구분 | 비고 |\n|---|---|---|\n| 홍*동 | 보호자 | 김*수 |\n",
+            2,
+        ),
+    ]);
+    assert_texts_untouched(&[
+        "| 성명 | 부서 |\n",
+        "| 이름 | 가격 |\n| 노트북 | 1000 |\n",
+        "| 성명 | 전공 | 지급일 |\n| - | - | - |\n",
+        "<table><tr><th>성명</th><th>주인공</th></tr></table>",
+        "<table><tr><td>성명</td><td>전공</td><td>지급일</td></tr></table>",
+    ]);
+}
+
+#[test]
+fn values_of_forms_that_are_no_names_are_left_alone() {
+    let values = [
+        "",
+        "-",
+        "N/A",
+        "미정",
+        "필수",
+        "선택",
+        "공석",
+        "서울",
+        "성남시",
+        "영업팀",
+        "지원부",
+        "팀장",
+        "합계",
+        "1,200",
+        "2026-12-16",
+        "010-1234-5678",
+        "문자열",
+        "string",
+        "한글 2~4자",
+        "최대 10자",
+        "사용자의 이름",
+        "공백 없이 입력",
+        "주문한 사람의 이름",
+        "변수명으로 쓰입니다",
+        "변수명",
+        "고객사",
+        "최종학력",
+        "영문 이름을 적습니다.",
+        "성명 변경 절차",
+        "First and last name",
+        "The name of the customer",
+        "Required",
+        "Not Available",
+        "ACME INC",
+        "john smith",
+    ];
+    let mut texts = Vec::new();
+    for label in ["성명", "이름", "담당자", "Full Name"] {
+        for value in values {
+            texts.push(format!(
+                "| 항목 | 설명 |\n|---|---|\n| {label} | {value} |\n"
+            ));
+            texts.push(format!("| {label} | {value} |\n| 부서 | - |\n"));
+            texts.push(format!(
+                "<table><tr><th>{label}</th><td>{value}</td></tr></table>"
+            ));
+        }
+    }
+    let mut texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    texts.extend([
+        // a label in a longer text, at the end of a row, or of something else
+        "| 성명 변경 절차 | 홍길동 |\n",
+        "| 홍길동 | 성명 |\n| 부서 | - |\n",
+        "| 성명 | | 홍길동 |\n",
+        "| Name | John Smith |\n| 제품명 | 홍길동 |\n",
+        // a role label reads Korean names only
+        "| 담당자 | John Smith |\n| recipient | JOHN SMITH |\n",
+        // the label ends with its row
+        "| 부서 | 성명 |\n홍길동\n",
+        "<table><tr><th>성명</th></tr></table><td>홍길동</td>",
+    ]);
+    assert_texts_untouched(&texts);
+}
+
+#[test]
+fn the_same_name_in_a_second_script_is_masked() {
+    let both = [
+        ("홍길동(Hong Gildong)", "홍*동(H*** G******)", 2),
+        ("홍길동 (HONG GILDONG)", "홍*동 (H*** G******)", 2),
+        ("홍길동 / Hong Gildong", "홍*동 / H*** G******", 2),
+        ("홍길동(洪吉童)", "홍*동(洪*童)", 2),
+        ("이영희 (Younghee LEE)", "이*희 (Y******* L**)", 2),
+        (
+            "홍길동 과장(Hong Gildong), 김철수(KIM, CHULSOO)",
+            "홍*동 과장(H*** G******), 김*수(K**, C******)",
+            4,
+        ),
+        (
+            "**홍길동** (**Hong Gildong**)",
+            "**홍*동** (**H*** G********)",
+            2,
+        ),
+        // a role or a remark stays
+        ("홍길동(팀장)", "홍*동(팀장)", 1),
+        ("홍길동(Sales Team)", "홍*동(Sales Team)", 1),
+        ("홍길동(營業)", "홍*동(營業)", 1),
+    ];
+    for header in ["성명", "담당자"] {
+        assert_cells(header, &both);
+    }
+    assert_cells(
+        "Full Name",
+        &[
+            ("Hong Gildong (홍길동)", "H*** G****** (홍*동)", 2),
+            ("Hong Gildong / 홍길동", "H*** G****** / 홍*동", 2),
+            ("홍길동<br>(Hong Gildong)", "홍*동<br>(H*** G******)", 2),
+            ("John Smith (manager)", "J*** S**** (manager)", 1),
+            ("John Smith (팀장)", "J*** S**** (팀장)", 1),
+            ("John Smith (신입생)", "J*** S**** (신입생)", 1),
+            ("John Smith (조교수)", "J*** S**** (조교수)", 1),
+            ("John Smith (영업)", "J*** S**** (영업)", 1),
+        ],
+    );
+    // under a role header the family names have to agree
+    assert_cells(
+        "담당자",
+        &[
+            ("홍길동(Samsung Securities)", "홍*동(Samsung Securities)", 1),
+            ("홍길동 / Galaxy Securities", "홍*동 / Galaxy Securities", 1),
+            ("Hong Gildong (홍길동)", "Hong Gildong (홍길동)", 0),
+        ],
+    );
+    assert_texts(&[
+        (
+            "| 부서 | 영업 |\n| 성명 | 홍길동(Hong Gildong) |\n",
+            "| 부서 | 영업 |\n| 성명 | 홍*동(H*** G******) |\n",
+            2,
+        ),
+        (
+            "<table><tr><th>담당자</th><td>홍길동 (HONG GILDONG)</td></tr></table>",
+            "<table><tr><th>담당자</th><td>홍*동 (H*** G******)</td></tr></table>",
+            2,
+        ),
+        (
+            "성명,부서\n홍길동(Hong Gildong),영업\n",
+            "성명,부서\n홍*동(H*** G******),영업\n",
+            2,
+        ),
+    ]);
 }

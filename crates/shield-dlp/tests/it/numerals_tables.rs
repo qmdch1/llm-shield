@@ -210,8 +210,6 @@ const BENIGN: &[&str] = &[
     "| 지역 | 담당 |\n|---|---|\n| 서울 | 홍길동 |\n",
     "| 성명 | 비고 |\n|---|---|\n| 미정 | - |\n| 홍보팀 | 공석 |\n| 해당 없음 | |\n",
     "| 성명 |\n| 홍길동 |\n",
-    "<table><tr><td>성명</td><td>홍길동</td></tr></table>",
-    "| 항목 | 값 |\n|---|---|\n| 이름 | 홍길동 |\n",
     "주문 123 45 67890 처리 완료, 좌표 120 37 12345",
     "사업 계획: 2024 12 15 회의, 버전 1.2.3",
 ];
@@ -249,6 +247,35 @@ fn request_dlp_reads_the_same_forms() {
     for s in BENIGN {
         let ms = dlp.scan(s);
         assert!(ms.is_empty(), "{s:?}: {ms:?}");
+    }
+}
+
+/// The name behind its label in a row of a form is masked, in a response and
+/// in a request. (These rows stood among the texts that are left alone until
+/// the rows of forms were read.)
+#[test]
+fn a_name_behind_its_label_in_a_row_is_masked() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "<table><tr><td>성명</td><td>홍길동</td></tr></table>",
+            &["홍길동"],
+            &["<td>성명</td>"],
+        ),
+        (
+            "| 항목 | 값 |\n|---|---|\n| 이름 | 홍길동 |\n",
+            &["홍길동"],
+            &["| 항목 | 값 |", "| 이름 | "],
+        ),
+        ("이름 | 홍길동\n", &["홍길동"], &["이름 | "]),
+    ];
+    assert_names(&all_pii(), cases);
+    let cfg: PromptDlpConfig =
+        serde_yaml::from_str("enabled: true\nsecrets: null\npii: { name: redact }").unwrap();
+    let dlp = PromptDlp::from_config(&cfg).unwrap().unwrap();
+    for (text, _, _) in cases {
+        let ms = dlp.scan(text);
+        let ks: Vec<&str> = ms.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(ks, ["name"], "{text:?}");
     }
 }
 
@@ -350,7 +377,6 @@ fn pipes_outside_tables_and_ended_tables_are_left_alone() {
         &f,
         &[
             "cat 명단.txt | grep 홍길동 | sort | uniq -c\n",
-            "이름 | 홍길동\n",
             "성명 | 부서\n홍길동 | 영업\n",
             "if a || b {\n    run(홍길동)\n}\n",
             "선택지는 A | B 입니다.\n홍길동\n",
