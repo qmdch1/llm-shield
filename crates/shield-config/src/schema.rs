@@ -913,6 +913,18 @@ pub struct InboundConfig {
     /// on every request.
     #[serde(default = "d_inspect_cache_mb")]
     pub inspect_cache_mb: u64,
+    /// Requests whose text is inspected at the same time (each needs
+    /// working memory of its own); further ones wait for a free slot,
+    /// clients that hold the fewest slots first. `0` = one per detection
+    /// thread (CPUs, 2 to 64). At most 1024.
+    #[serde(default)]
+    pub inspect_concurrency: usize,
+    /// Longest wait for an inspection slot, in milliseconds (the detection
+    /// deadlines start after it). Then the request gets 503
+    /// `inspection_busy` with `Retry-After`, whatever `failure_policy`
+    /// says. `0` = refuse at once when no slot is free. At most 60000.
+    #[serde(default = "d_inspect_queue_wait_ms")]
+    pub inspect_queue_wait_ms: u64,
     /// Detector sections keyed by detector name. `enabled`/`weight` are
     /// common; everything else is detector-specific (see [`DetectorConfig::settings`]).
     #[serde(default)]
@@ -954,6 +966,10 @@ impl Default for InboundConfig {
 
 fn d_inspect_cache_mb() -> u64 {
     64
+}
+
+fn d_inspect_queue_wait_ms() -> u64 {
+    2000
 }
 
 fn d_max_buffered_request_mb() -> u64 {
