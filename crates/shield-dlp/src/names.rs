@@ -346,62 +346,60 @@ fn no_person(word: &str) -> bool {
 #[rustfmt::skip]
 const LATIN_STOP: &[&str] = &[
     "above", "absent", "academy", "account", "accounting", "active", "address", "admin",
-    "administration", "agency", "air", "alaska", "all", "amount", "analyst", "analytics", "and",
-    "annual", "anonymous", "api", "app", "applicable", "apps", "are", "argentina", "arizona", "as",
-    "asap", "assigned", "association", "assurance", "at", "attendee", "attendees", "audit",
-    "available", "average", "bangladesh", "bank", "banned", "base", "be", "beijing", "belgium",
-    "below", "beverage", "birth", "blank", "board", "brazil", "bureau", "busan", "business", "by",
+    "administration", "agency", "air", "alaska", "all", "amount", "analytics", "and", "annual",
+    "anonymous", "api", "app", "applicable", "apps", "are", "argentina", "arizona", "as", "asap",
+    "assigned", "association", "assurance", "at", "attendee", "attendees", "audit", "available",
+    "average", "bangladesh", "bank", "banned", "base", "be", "beijing", "belgium", "below",
+    "beverage", "birth", "blank", "board", "brazil", "bureau", "busan", "business", "by",
     "california", "canada", "canceled", "cancelled", "capital", "care", "category", "center",
-    "central", "centre", "ceo", "cfo", "chairman", "chemical", "chief", "city", "client", "clinic",
-    "closed", "cloud", "club", "co", "code", "coffee", "college", "colombia", "colorado", "comment",
+    "central", "centre", "ceo", "cfo", "chemical", "chief", "city", "client", "clinic", "closed",
+    "cloud", "club", "co", "code", "coffee", "college", "colombia", "colorado", "comment",
     "comments", "commerce", "committee", "company", "confidential", "confirmed", "construction",
-    "consultant", "consulting", "contact", "contractor", "coo", "corp", "corporation", "correct",
-    "council", "county", "created", "cto", "currency", "customer", "data", "database", "date",
-    "deceased", "deleted", "delivery", "demo", "denmark", "department", "dept", "description",
-    "design", "desk", "determined", "developer", "development", "device", "digital", "director",
-    "district", "division", "doctor", "draft", "duplicate", "edition", "education", "egypt",
-    "electric", "electronics", "email", "emirates", "employee", "employer", "employment", "empty",
-    "end", "energy", "engineer", "engineering", "enterprise", "enterprises", "entertainment",
-    "entry", "error", "europe", "example", "executive", "expired", "expiry", "express", "factory",
-    "false", "female", "finance", "financial", "finland", "first", "florida", "food", "foods",
-    "for", "foundation", "france", "free", "from", "full", "function", "galaxy", "gateway",
-    "gender", "general", "germany", "global", "gmbh", "government", "grand", "greece", "group",
-    "guest", "hawaii", "health", "heavy", "help", "helpdesk", "hire", "hired", "hold", "holding",
-    "holdings", "home", "hospital", "hotel", "human", "id", "illinois", "in", "inactive",
-    "inapplicable", "inc", "incheon", "incorporated", "incorrect", "index", "indonesia",
-    "industrial", "industries", "industry", "information", "institute", "insurance", "intern",
-    "international", "invalid", "investment", "iowa", "ipad", "iphone", "is", "island", "item",
-    "japan", "job", "joined", "junior", "kansas", "kentucky", "keyboard", "kingdom", "korea",
-    "korean", "lab", "laboratory", "labs", "laptop", "last", "layer", "leader", "left", "legal",
-    "life", "limited", "list", "llc", "llp", "location", "logistics", "louisiana", "ltd", "macbook",
-    "mail", "main", "malaysia", "male", "management", "manager", "manual", "manufacturing",
-    "marital", "marketing", "massachusetts", "media", "medical", "member", "mexico", "michigan",
-    "middle", "mini", "ministry", "minnesota", "missing", "mobile", "model", "monitor", "morocco",
-    "motor", "motors", "multiple", "museum", "name", "national", "nationality", "nebraska",
-    "netherlands", "network", "nevada", "new", "nigeria", "no", "none", "norway", "not", "notebook",
-    "notes", "null", "number", "nurse", "occupation", "of", "office", "officer", "ohio", "oklahoma",
-    "on", "online", "open", "operation", "operations", "optional", "or", "order", "oregon", "osaka",
-    "other", "others", "out", "owner", "package", "pakistan", "part", "partner", "partners",
-    "passport", "pay", "payment", "pending", "pennsylvania", "person", "peru", "philippines",
-    "phone", "pieces", "pilot", "planning", "platform", "plaza", "plc", "poland", "portal",
+    "consulting", "contact", "coo", "corp", "corporation", "correct", "council", "county",
+    "created", "cto", "currency", "customer", "data", "database", "date", "deceased", "deleted",
+    "delivery", "demo", "denmark", "department", "dept", "description", "design", "desk",
+    "determined", "developer", "development", "device", "digital", "director", "district",
+    "division", "draft", "duplicate", "edition", "education", "egypt", "electric", "electronics",
+    "email", "emirates", "employee", "employment", "empty", "end", "energy", "engineer",
+    "engineering", "enterprise", "enterprises", "entertainment", "entry", "error", "europe",
+    "example", "executive", "expired", "expiry", "express", "factory", "false", "female", "finance",
+    "financial", "finland", "first", "florida", "food", "foods", "for", "foundation", "france",
+    "free", "from", "full", "function", "galaxy", "gateway", "gender", "general", "germany",
+    "global", "gmbh", "government", "grand", "greece", "group", "guest", "hawaii", "health",
+    "heavy", "help", "helpdesk", "hire", "hired", "hold", "holding", "holdings", "home", "hospital",
+    "hotel", "human", "id", "illinois", "in", "inactive", "inapplicable", "inc", "incheon",
+    "incorporated", "incorrect", "index", "indonesia", "industrial", "industries", "industry",
+    "information", "institute", "insurance", "international", "invalid", "investment", "iowa",
+    "ipad", "iphone", "is", "island", "italy", "item", "japan", "joined", "kansas", "kentucky",
+    "keyboard", "kingdom", "korea", "korean", "lab", "laboratory", "labs", "laptop", "last",
+    "layer", "leader", "left", "legal", "life", "limited", "llc", "llp", "location", "logistics",
+    "louisiana", "ltd", "macbook", "mail", "main", "malaysia", "male", "management", "manager",
+    "manual", "manufacturing", "marital", "marketing", "massachusetts", "media", "medical",
+    "member", "mexico", "michigan", "middle", "mini", "ministry", "minnesota", "missing", "mobile",
+    "model", "monitor", "morocco", "motor", "motors", "multiple", "museum", "name", "national",
+    "nationality", "nebraska", "netherlands", "network", "nevada", "new", "nigeria", "no", "none",
+    "norway", "not", "notebook", "notes", "null", "number", "occupation", "of", "office", "officer",
+    "ohio", "oklahoma", "on", "online", "open", "operation", "operations", "optional", "order",
+    "oregon", "osaka", "other", "others", "out", "package", "pakistan", "part", "partner",
+    "partners", "passport", "pay", "payment", "pending", "pennsylvania", "person", "peru",
+    "philippines", "phone", "pieces", "planning", "platform", "plaza", "plc", "poland", "portal",
     "portugal", "position", "premium", "president", "printer", "private", "pro", "processing",
-    "procurement", "product", "production", "professor", "project", "province", "pte", "pty",
-    "public", "quality", "quantity", "queue", "rank", "read", "ready", "redacted", "ref",
-    "reference", "region", "registry", "rejected", "relation", "relationship", "remark", "remarks",
-    "removed", "republic", "required", "research", "reserved", "resigned", "resources", "result",
-    "results", "retail", "retired", "review", "road", "role", "russia", "salary", "sales", "same",
-    "sample", "school", "science", "score", "secretary", "security", "see", "self", "senior",
-    "seoul", "series", "server", "service", "services", "shanghai", "shipping", "shop", "signature",
-    "singapore", "society", "software", "sold", "solution", "solutions", "somebody", "someone",
-    "spain", "special", "staff", "standard", "start", "state", "states", "station", "status",
-    "store", "studio", "subtotal", "supervisor", "supply", "support", "surname", "sweden",
-    "switzerland", "system", "systems", "table", "tablet", "taiwan", "tax", "tbd", "team", "tech",
-    "technologies", "technology", "telecom", "temp", "temporary", "tennessee", "terminated", "test",
-    "texas", "thailand", "the", "time", "title", "to", "tokyo", "total", "tower", "trade",
-    "trading", "trainee", "training", "travel", "true", "trust", "turkey", "type", "uk", "ukraine",
-    "ultra", "unassigned", "undefined", "union", "unit", "united", "university", "unknown",
-    "unnamed", "unspecified", "usa", "user", "utah", "vacant", "valid", "value", "various",
-    "version", "vice", "vietnam", "view", "visa", "visitor", "visitors", "visual", "walk",
+    "procurement", "product", "production", "project", "province", "pte", "pty", "public",
+    "quality", "quantity", "queue", "read", "ready", "redacted", "ref", "reference", "region",
+    "registry", "rejected", "relation", "relationship", "remark", "remarks", "removed", "republic",
+    "required", "research", "reserved", "resigned", "resources", "result", "results", "retail",
+    "retired", "review", "road", "role", "russia", "salary", "sales", "same", "sample", "school",
+    "science", "score", "secretary", "security", "see", "seoul", "series", "server", "service",
+    "services", "shanghai", "shipping", "shop", "signature", "singapore", "society", "software",
+    "sold", "solution", "solutions", "somebody", "someone", "spain", "special", "staff", "standard",
+    "state", "states", "station", "status", "store", "studio", "subtotal", "supervisor", "supply",
+    "support", "surname", "sweden", "switzerland", "system", "systems", "table", "tablet", "taiwan",
+    "tax", "tbd", "team", "tech", "technologies", "technology", "telecom", "temp", "temporary",
+    "tennessee", "terminated", "test", "texas", "thailand", "the", "time", "title", "to", "tokyo",
+    "total", "tower", "trade", "trading", "training", "travel", "true", "trust", "turkey", "type",
+    "uk", "ukraine", "ultra", "unassigned", "undefined", "union", "unit", "united", "university",
+    "unknown", "unnamed", "unspecified", "usa", "user", "utah", "vacant", "valid", "value",
+    "various", "version", "vice", "vietnam", "view", "visa", "visitor", "visitors", "visual",
     "warehouse", "web", "wisconsin", "with", "withheld", "without", "work", "works", "yes", "zip",
 ];
 
@@ -438,6 +436,20 @@ const LATIN_TAIL: &[&str] = &[
     "M.B.A.", "MSc", "BSc", "M.Sc.", "B.Sc.", "MPH", "CPA", "CFA", "PMP", "Esq", "Esq.", "MR",
     "MRS", "MS", "MISS", "MSTR", "DR",
 ];
+
+/// Occupations: no name ends in one (`Senior Analyst`), but one may stand in
+/// front of a name or behind it.
+#[rustfmt::skip]
+const LATIN_ROLES: &[&str] = &[
+    "accountant", "analyst", "assistant", "chairman", "consultant", "contractor", "doctor",
+    "driver", "employer", "intern", "lawyer", "nurse", "owner", "professor", "specialist",
+    "student", "teacher", "technician", "trainee",
+];
+
+/// A degree, a title or an occupation behind a name.
+fn latin_tail(word: &str) -> bool {
+    LATIN_TAIL.contains(&word) || LATIN_ROLES.contains(&word.to_lowercase().as_str())
+}
 
 /// Words behind `,`, `&` or `and` that make the words in front of them the
 /// name of a company.
@@ -528,7 +540,7 @@ fn latin_full_name(name: &str) -> bool {
         if initial || suffix || particle {
             continue;
         }
-        if latin_stop(word) {
+        if latin_stop(word) || last && LATIN_ROLES.contains(&word.to_lowercase().as_str()) {
             return false;
         }
         match latin_word(word) {
@@ -678,7 +690,7 @@ fn latin_person(line: &str, at: usize) -> Option<(Cand, usize)> {
         let len = rest[word..]
             .find(|c: char| !latin_letter(c) && c != '.')
             .unwrap_or(rest.len() - word);
-        if word == 0 || !LATIN_TAIL.contains(&&rest[word..word + len]) {
+        if word == 0 || !latin_tail(&rest[word..word + len]) {
             break;
         }
         end += word + len;
@@ -715,7 +727,7 @@ fn latin_len(core: &str) -> Option<usize> {
         // `John Smith PhD`
         let mut n = trimmed(core);
         while let Some((front, word)) = core[..n].rsplit_once(' ') {
-            if !LATIN_TAIL.contains(&word) || !front.trim_end().contains(' ') {
+            if !latin_tail(word) || !front.trim_end().contains(' ') {
                 break;
             }
             n = trimmed(front);
@@ -727,7 +739,7 @@ fn latin_len(core: &str) -> Option<usize> {
     let both = trimmed(&core[..first.len() + 1 + second.len()]);
     let word = |p: &str| {
         let p = p.trim_matches(is_mark);
-        !p.contains(' ') && !LATIN_TAIL.contains(&p) && latin_word(p).is_some() && !latin_stop(p)
+        !p.contains(' ') && !latin_tail(p) && latin_word(p).is_some() && !latin_stop(p)
     };
     if let Some(n) = latin_len(first) {
         if n < one {
@@ -736,7 +748,7 @@ fn latin_len(core: &str) -> Option<usize> {
         // `Garcia Lopez, Maria` and `John Smith, Jr.`, but not
         // `John Smith, Sales`
         let more = third.is_none() && !latin_full_name(second.trim_matches(is_mark));
-        let tail = LATIN_TAIL.contains(&second.trim_matches(is_mark));
+        let tail = latin_tail(second.trim_matches(is_mark));
         return Some(if more && !tail && latin_full_name(&core[..both]) {
             both
         } else {
