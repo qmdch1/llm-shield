@@ -276,12 +276,14 @@ opt-level = 3
 [profile.dev.package.fdeflate]
 opt-level = 3
 
-# The rule detector's regex set (one union of every rule, Unicode classes
-# for the multilingual rules) runs one to two orders of magnitude slower
-# unoptimised: on a slow CI runner a single short prompt exceeded the
-# default 200 ms detector timeout in a debug test, which fails closed
-# (503) instead of blocking (403). Release builds are unaffected; this
-# keeps the tests representative of them.
+# The rule detector's automata (one of all rules as the filter, one for
+# each pattern, Unicode classes for the multilingual rules) run one to two
+# orders of magnitude slower unoptimised: on a slow CI runner a single short
+# prompt exceeded the default 200 ms detector timeout in a debug test, which
+# fails closed (503) instead of blocking (403). Release builds are
+# unaffected; this keeps the tests representative of them. shield-detect
+# itself needs no entry: measured in a debug build, a 64 KiB document takes
+# the same 130 ms with the stepwise searches of `matcher.rs` as before them.
 [profile.dev.package.regex]
 opt-level = 3
 
