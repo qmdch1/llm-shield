@@ -26,6 +26,21 @@
 //! cell, as GFM has it; since that is often prose, only a cell that is
 //! nothing but a name (with a title) counts there.
 //!
+//! The cell behind a label is a name cell too, in the rows of forms
+//! (`| 성명 | 홍길동 |`, `<th>성명</th><td>홍길동</td>`, `<dt>` and `<dd>`):
+//! each pair of a row is read ([`Line::Form`]). A row is a header or a row of
+//! a form, not both:
+//!
+//! * A Markdown row that a delimiter row follows is a header, unless a clear
+//!   name ([`crate::names::is_person`]) stands behind the label and none below
+//!   it (tables without a header are written with their first row in its
+//!   place). The names of a row are held until that is known ([`FormRow`]).
+//! * The first row of a table without a delimiter row, and an HTML row of
+//!   `<td>` cells in the place of the header, may be headers: there only a
+//!   clear name is read.
+//! * In a table with name columns, the columns go first: a label inside a name
+//!   column says nothing about the next cell.
+//!
 //! Consecutive lines with as many comma- or tab-separated fields (quoted as
 //! RFC 4180 has it, but not across lines) as the line of short labels in
 //! front of them are a table too ([`Delimited`]). Lines of prose hold commas
@@ -72,8 +87,8 @@ const MAX_CELL_SOURCE: usize = 2048;
 const MAX_TAG_BODY: usize = 1024;
 /// The tags read outside a cell. Inside a cell every tag is markup.
 const TABLE_TAGS: &[&str] = &[
-    "table", "/table", "thead", "/thead", "tbody", "/tbody", "tfoot", "/tfoot", "tr", "/tr", "td",
-    "/td", "th", "/th",
+    "dl", "/dl", "dt", "/dt", "dd", "/dd", "table", "/table", "thead", "/thead", "tbody", "/tbody",
+    "tfoot", "/tfoot", "tr", "/tr", "td", "/td", "th", "/th",
 ];
 /// Longest line of delimited text (chars), the most held back for it, and
 /// longest header line.
@@ -179,6 +194,11 @@ impl Cell {
         let piece_end = self.pieces.get(i + 1).map_or(self.text.len(), |p| p.at);
         let p = &self.pieces[i];
         (end <= piece_end).then(|| p.src + (start - p.at))
+    }
+
+    /// Starts with a clear name ([`crate::names::is_person`]).
+    fn is_person(&self) -> bool {
+        !self.spoiled && !self.done && crate::names::is_person(&self.text)
     }
 
     /// What the column under this header cell is read as.
@@ -303,37 +323,84 @@ impl Source {
     }
 }
 
-/// Appends the names of a cell of a name column. `alone`: the cell is a row of
-/// its own, which is often prose. `reach`: set for a cell that is still open.
-fn judge(
-    cell: &Cell,
-    column: Column,
-    alone: bool,
-    reach: Option<usize>,
-    origin: Origin,
-    out: &mut Vec<Cand>,
-) {
+/// The names of a cell read as `column`, at their stream offsets.
+fn cell_names(cell: &Cell, column: Column, kind: Line) -> Vec<Cand> {
+    let mut names = Vec::new();
     if column == Column::Other || cell.spoiled || cell.done {
-        return;
+        return names;
     }
-    let kind = if alone { Line::Row } else { Line::Cell };
     let mut next = 0;
     for line in cell.text.split('\n') {
         let from = next;
         next += line.len() + 1;
         for mut c in crate::names::names_in(line, column, kind) {
-            let Some(start) = cell
-                .source(from + c.start, from + c.end)
-                .and_then(|s| origin.local(s))
-            else {
-                continue;
-            };
-            c.end = start + (c.end - c.start);
-            c.start = start;
-            c.reach = reach.unwrap_or(c.end);
-            out.push(c);
+            if let Some(start) = cell.source(from + c.start, from + c.end) {
+                c.end = start + (c.end - c.start);
+                c.start = start;
+                names.push(c);
+            }
         }
     }
+    names
+}
+
+/// Appends names at stream offsets to `out`, with the caller's offsets.
+/// `reach`: set for names that the text behind them may still undo.
+fn report(names: Vec<Cand>, reach: Option<usize>, origin: Origin, out: &mut Vec<Cand>) {
+    for mut c in names {
+        let Some(start) = origin.local(c.start) else {
+            continue;
+        };
+        c.end = start + (c.end - c.start);
+        c.start = start;
+        c.reach = reach.unwrap_or(c.end);
+        out.push(c);
+    }
+}
+
+/// How a cell is read: its column (or the label in front of it), as what, and
+/// whether only a clear name counts ([`crate::names::is_person`]) because
+/// the cell may also be a label of a header row.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reading {
+    column: Column,
+    kind: Line,
+    clear: bool,
+}
+
+impl Reading {
+    fn names(self, cell: &Cell) -> Vec<Cand> {
+        if self.column == Column::Other || self.clear && !cell.is_person() {
+            return Vec::new();
+        }
+        cell_names(cell, self.column, self.kind)
+    }
+}
+
+/// Names behind labels in a Markdown row that is a header if a delimiter row
+/// follows.
+#[derive(Debug, Clone)]
+struct FormRow {
+    /// At stream offsets.
+    names: Vec<Cand>,
+    /// Stream offset of the first cell with a name, and the chars read since.
+    start: usize,
+    read: usize,
+    /// Place and column of the first label in front of a clear name.
+    label: Option<(usize, Column)>,
+    stage: Stage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The row itself is being read.
+    Row,
+    /// The line behind it: a delimiter row?
+    Next,
+    /// The first row behind the delimiter row. Tables without a header are
+    /// written with their first row in its place (`성명 | 홍길동`); it is the
+    /// header if a name stands below the label.
+    Below,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -589,6 +656,11 @@ pub(crate) struct Tables {
     md_names: Option<Vec<Column>>,
     /// A line without `|` was read in the table: another may start here.
     md_prose: bool,
+    /// The line before is a row: this one is not the first of a table.
+    md_rows: bool,
+    /// What the cell in front of the current one is a label of.
+    md_label: Column,
+    md_form: Option<FormRow>,
     // --- HTML
     /// Name of the tag being read; chars read behind it.
     tag: Option<String>,
@@ -597,6 +669,8 @@ pub(crate) struct Tables {
     html_col: usize,
     html_cell: Option<(bool, Cell)>,
     html_row: Vec<HeadCell>,
+    /// The row is a term of a definition list with what describes it.
+    html_list: bool,
     /// No row of the table was read yet, but for a title; inside `<thead>`.
     html_first: bool,
     html_thead: bool,
@@ -622,6 +696,7 @@ impl Tables {
     fn busy(&self) -> bool {
         self.md_names.is_some()
             || self.md_header.is_some()
+            || self.md_form.is_some()
             || self.tag.is_some()
             || self.html_cell.is_some()
             || self.html_names.is_some()
@@ -629,30 +704,67 @@ impl Tables {
             || (self.md == Md::Line && self.md_pipes)
     }
 
-    /// The name column of the open Markdown cell.
-    fn md_column(&self) -> Column {
-        if self.md == Md::Line {
-            column_at(&self.md_names, self.md_col)
-        } else {
-            Column::Other
+    /// A row of the Markdown table being read may be a header.
+    fn md_heads(&self) -> bool {
+        self.md_names.is_none() || self.md_prose
+    }
+
+    /// How the open Markdown cell is read: as its column says, otherwise as
+    /// the label in front of it says.
+    fn md_reading(&self) -> Reading {
+        if self.md != Md::Line {
+            return Reading::default();
+        }
+        let column = column_at(&self.md_names, self.md_col);
+        if column == Column::Other {
+            return Reading {
+                column: self.md_label,
+                kind: Line::Form,
+                clear: self.md_heads() && !self.md_rows,
+            };
+        }
+        Reading {
+            column,
+            kind: if self.md_pipes { Line::Cell } else { Line::Row },
+            clear: false,
         }
     }
 
-    /// Start of the name cell still open at the end of the text read (the
+    /// [`Tables::md_reading`] for the open HTML cell.
+    fn html_reading(&self) -> Reading {
+        let column = column_at(&self.html_names, self.html_col);
+        if column != Column::Other {
+            return Reading {
+                column,
+                kind: Line::Cell,
+                clear: false,
+            };
+        }
+        let label = self.html_row.last().filter(|_| {
+            self.html_row.len() == self.html_col
+                && column_at(&self.html_names, self.html_col - 1) == Column::Other
+        });
+        label.map_or(Reading::default(), |l| Reading {
+            column: l.column,
+            kind: Line::Form,
+            clear: !l.th && (self.html_first || self.html_thead),
+        })
+    }
+
+    /// Start of the first cell still open at the end of the text read (the
     /// text from there on decides it).
     pub(crate) fn open_cell(&self) -> Option<usize> {
-        let md = (self.md_column() != Column::Other && !self.md_cell.spoiled)
+        let md = (self.md_reading().column != Column::Other && !self.md_cell.spoiled)
             .then_some(self.md_cell.start);
+        let form = self.md_form.as_ref().map(|f| f.start);
         let html = self
             .html_cell
             .as_ref()
             .filter(|(th, c)| {
-                !th && !c.spoiled
-                    && !c.done
-                    && column_at(&self.html_names, self.html_col) != Column::Other
+                !th && !c.spoiled && !c.done && self.html_reading().column != Column::Other
             })
             .and_then(|(_, c)| c.opened);
-        [md, html, self.delimited.open()]
+        [md, form, html, self.delimited.open()]
             .into_iter()
             .flatten()
             .min()
@@ -674,6 +786,7 @@ impl Tables {
                 skip = i + 1;
                 self.md = Md::LineStart;
                 self.md_quote = 0;
+                self.md_rows = false;
             }
         }
         for (i, ch) in text[skip..].char_indices() {
@@ -686,19 +799,63 @@ impl Tables {
         // here (in a stream it is held and judged again)
         if let Some(out) = out {
             let end = Some(base + text.len());
-            let column = self.md_column();
-            if column != Column::Other && (self.md_pipes || !self.md_cell.starts_block()) {
-                let cell = self.md_cell.visible();
-                judge(&cell, column, !self.md_pipes, end, self.origin, out);
+            let reading = self.md_reading();
+            let mut cell = None;
+            if reading.column != Column::Other && (self.md_pipes || !self.md_cell.starts_block()) {
+                cell = Some(self.md_cell.visible());
+            }
+            if let Some(f) = &self.md_form {
+                match &cell {
+                    Some(c) if self.md_below_label() => {
+                        if !c.is_person() {
+                            report(f.names.clone(), end, self.origin, out);
+                            cell = None;
+                        }
+                    }
+                    _ => report(f.names.clone(), end, self.origin, out),
+                }
+            }
+            if let Some(c) = &cell {
+                report(reading.names(c), end, self.origin, out);
             }
             if let Some((false, c)) = &self.html_cell {
-                let column = column_at(&self.html_names, self.html_col);
-                judge(c, column, false, end, self.origin, out);
+                report(self.html_reading().names(c), end, self.origin, out);
+            }
+        }
+    }
+
+    /// The open cell stands below the label of a [`FormRow`] and decides
+    /// whether that is a header.
+    fn md_below_label(&self) -> bool {
+        self.md == Md::Line
+            && self.md_form.as_ref().is_some_and(|f| {
+                f.stage == Stage::Below && f.label.is_some_and(|(col, _)| col == self.md_col)
+            })
+    }
+
+    /// Ends the open [`FormRow`]: `form` says it is one and no header.
+    fn md_settle(&mut self, form: bool, out: &mut Option<&mut Vec<Cand>>) {
+        let Some(f) = self.md_form.take() else {
+            return;
+        };
+        if form {
+            if f.stage == Stage::Below {
+                self.md_names = None;
+            }
+            if let Some(out) = out.as_deref_mut() {
+                report(f.names, None, self.origin, out);
             }
         }
     }
 
     fn md_char(&mut self, ch: char, at: usize, next: usize, out: &mut Option<&mut Vec<Cand>>) {
+        if let Some(f) = &mut self.md_form {
+            f.read += 1;
+            if f.read > MAX_CELL_SOURCE {
+                // too long to wait for what follows
+                self.md_settle(true, out);
+            }
+        }
         if self.md == Md::LineStart {
             match ch {
                 ' ' | '\t' | '\r' => return,
@@ -707,14 +864,14 @@ impl Tables {
                     return;
                 }
                 '\n' => {
-                    self.md_end_table();
+                    self.md_end_table(out);
                     self.md_quote = 0;
                     return;
                 }
                 _ => {}
             }
             if self.md_quote != self.md_table_quote {
-                self.md_end_table();
+                self.md_end_table(out);
             }
             self.md = Md::Line;
             self.md_col = 0;
@@ -723,8 +880,18 @@ impl Tables {
             self.md_pipes = false;
             self.md_leading = ch == '|';
             self.md_marker = false;
+            self.md_label = Column::Other;
             self.md_escape = false;
             self.md_cell = Source::at(at);
+        }
+        // no delimiter row holds another char
+        if !matches!(ch, '|' | '-' | ':' | ' ' | '\t' | '\r' | '\n')
+            && self
+                .md_form
+                .as_ref()
+                .is_some_and(|f| f.stage == Stage::Next)
+        {
+            self.md_settle(true, out);
         }
         if std::mem::take(&mut self.md_escape) && ch != '\n' {
             self.md_cell.push(ch);
@@ -757,51 +924,93 @@ impl Tables {
         let cell = std::mem::take(&mut self.md_cell);
         // `- item | more` is a list, not a row
         if self.md_col == 0 && !self.md_leading && !cell.is_delimiter() && cell.starts_block() {
-            self.md_end_table();
+            self.md_end_table(out);
         }
         if self.md_col == 0 && !self.md_leading {
             self.md_marker = cell.is_list_marker();
         }
-        let column = column_at(&self.md_names, self.md_col);
-        // only a row that may be a header needs its cells' text
-        let heads = self.md_names.is_none() || self.md_prose;
-        let visible = (heads || column != Column::Other).then(|| cell.visible());
+        let visible = cell.visible();
+        if self.md_below_label() {
+            self.md_settle(!visible.is_person(), out);
+        }
+        let heads = self.md_heads();
+        let mut reading = self.md_reading();
+        if reading.kind == Line::Row {
+            // a `|` stands behind it
+            reading.kind = Line::Cell;
+        }
+        let column = visible.column();
+        let pending = heads && reading.kind == Line::Form;
+        // (`out` is `None` for text that was judged before)
+        let names = if pending || out.is_some() {
+            reading.names(&visible)
+        } else {
+            Vec::new()
+        };
+        if !pending {
+            if let Some(out) = out.as_deref_mut() {
+                report(names, None, self.origin, out);
+            }
+        } else if !names.is_empty() {
+            // a header, if a delimiter row follows
+            let label = visible
+                .is_person()
+                .then(|| (self.md_col - 1, reading.column));
+            let f = self.md_form.get_or_insert_with(|| FormRow {
+                names: Vec::new(),
+                start: cell.start,
+                read: cell.chars,
+                label: None,
+                stage: Stage::Row,
+            });
+            f.names.extend(names);
+            f.label = f.label.or(label);
+        }
         if self.md_columns.len() < MAX_COLS {
-            let label = visible.as_ref().filter(|_| heads);
             self.md_columns
-                .push(label.map_or(Column::Other, Cell::column));
+                .push(if heads { column } else { Column::Other });
         }
         self.md_delimiters &= cell.is_delimiter();
-        if let (Some(visible), Some(out)) = (visible, out.as_deref_mut()) {
-            judge(&visible, column, false, None, self.origin, out);
-        }
+        // in a column of names a label is no label of the next cell
+        let free = column_at(&self.md_names, self.md_col) == Column::Other;
+        self.md_label = if free { column } else { Column::Other };
         self.md_col += 1;
     }
 
     fn md_end_row(&mut self, out: &mut Option<&mut Vec<Cand>>) {
         if !self.md_pipes {
+            self.md_settle(true, out);
             // GFM: such a line is a one-cell row of the table it follows
             if self.md_names.is_none() || self.md_cell.starts_block() {
-                self.md_end_table();
+                self.md_end_table(out);
                 return;
             }
             if let Some(out) = out.as_deref_mut() {
-                let column = column_at(&self.md_names, 0);
-                let cell = self.md_cell.visible();
-                judge(&cell, column, true, None, self.origin, out);
+                let names = self.md_reading().names(&self.md_cell.visible());
+                report(names, None, self.origin, out);
             }
             self.md_header = None;
             self.md_prose = true;
+            self.md_rows = false;
             return;
         }
         // the blank behind a trailing pipe is no cell
         if !self.md_cell.raw.trim().is_empty() {
             self.md_close_cell(out);
         }
+        let delimiters = self.md_delimiters && !self.md_columns.is_empty();
+        match self.md_form.as_ref().map(|f| f.stage) {
+            Some(Stage::Next) if !delimiters => self.md_settle(true, out),
+            // no cell stands below the label
+            Some(Stage::Below) => self.md_settle(true, out),
+            _ => {}
+        }
+        self.md_rows = true;
         if self.md_columns.is_empty() {
             return;
         }
         if self.md_delimiters {
+            let mut head = false;
             // the row before it is the header, if the cell counts agree (a
             // table written with leading pipes is read even if they do not)
             if let Some(mut h) = self.md_header.take() {
@@ -813,6 +1022,19 @@ impl Tables {
                 if (h.leading && self.md_leading) || h.columns.len() == self.md_columns.len() {
                     self.md_names = any_named(&h.columns).then_some(h.columns);
                     self.md_prose = false;
+                    head = true;
+                }
+                let behind = usize::from(h.marker && self.md_leading);
+                match &mut self.md_form {
+                    Some(FormRow {
+                        label: Some((col, _)),
+                        stage,
+                        ..
+                    }) if head => {
+                        *col -= behind;
+                        *stage = Stage::Below;
+                    }
+                    _ => self.md_settle(!head, out),
                 }
             }
         } else if self.md_names.is_none() || self.md_prose {
@@ -822,15 +1044,20 @@ impl Tables {
                 marker: self.md_marker,
             });
             self.md_table_quote = self.md_quote;
+            if let Some(f) = &mut self.md_form {
+                f.stage = Stage::Next;
+            }
         } else {
             self.md_header = None;
         }
     }
 
-    fn md_end_table(&mut self) {
+    fn md_end_table(&mut self, out: &mut Option<&mut Vec<Cand>>) {
+        self.md_settle(true, out);
         self.md_header = None;
         self.md_names = None;
         self.md_prose = false;
+        self.md_rows = false;
     }
 
     fn html_char(&mut self, ch: char, next: usize, out: &mut Option<&mut Vec<Cand>>) {
@@ -918,12 +1145,12 @@ impl Tables {
 
     /// Judges the open cell on what it has shown, and leaves it at that.
     fn html_give_up(&mut self, out: &mut Option<&mut Vec<Cand>>) {
-        let column = column_at(&self.html_names, self.html_col);
+        let reading = self.html_reading();
         let Some((th, cell)) = &mut self.html_cell else {
             return;
         };
         if let (false, Some(out)) = (*th, out.as_deref_mut()) {
-            judge(cell, column, false, None, self.origin, out);
+            report(reading.names(cell), None, self.origin, out);
         }
         cell.done = true;
     }
@@ -932,25 +1159,22 @@ impl Tables {
         let Some((th, cell)) = self.html_cell.take() else {
             return;
         };
-        if self.html_row.len() < MAX_COLS {
-            // the cells of other rows head nothing
-            let may_head = self.html_first || self.html_thead;
-            let column = if th || may_head {
-                cell.column()
-            } else {
-                Column::Other
-            };
-            // only the cell right of a label is asked
-            let behind = self
-                .html_row
-                .last()
-                .is_some_and(|c| c.column != Column::Other);
-            let value = may_head && behind && (cell.spoiled || crate::names::is_value(&cell.text));
-            self.html_row.push(HeadCell { th, column, value });
-        }
         if let (false, Some(out)) = (th, out.as_deref_mut()) {
-            let column = column_at(&self.html_names, self.html_col);
-            judge(&cell, column, false, None, self.origin, out);
+            report(self.html_reading().names(&cell), None, self.origin, out);
+        }
+        if self.html_row.len() < MAX_COLS {
+            let may_head = self.html_first || self.html_thead;
+            // only the cell right of a label is asked
+            let value = self.html_row.last().is_some_and(|l| {
+                l.column != Column::Other
+                    && (may_head || l.th && !th)
+                    && (cell.spoiled || crate::names::is_value(&cell.text))
+            });
+            self.html_row.push(HeadCell {
+                th,
+                column: cell.column(),
+                value,
+            });
         }
         self.html_col += 1;
     }
@@ -961,15 +1185,19 @@ impl Tables {
         self.html_close_cell(out);
         self.html_col = 0;
         let row = std::mem::take(&mut self.html_row);
-        if row.is_empty() {
+        if std::mem::take(&mut self.html_list) || row.is_empty() {
             return;
         }
         let cells: Vec<(Column, bool)> = row.iter().map(|c| (c.column, c.value)).collect();
         let placed = (self.html_first || self.html_thead) && crate::names::heads(&cells);
+        // `<th>성명</th><td>홍길동</td>` is a row of a form
+        let form = row
+            .windows(2)
+            .any(|w| w[0].th && w[0].column != Column::Other && !w[1].th && w[1].value);
         let columns: Vec<Column> = row
             .iter()
             .map(|c| {
-                if c.th || placed {
+                if c.th && !form || placed {
                     c.column
                 } else {
                     Column::Other
@@ -997,6 +1225,21 @@ impl Tables {
                 self.html_end_row(out);
                 self.html_thead = name == "thead";
             }
+            // a list inside a cell of a table is text of the cell
+            "dl" | "/dl" | "dt" | "/dt" | "dd" | "/dd"
+                if self.html_cell.is_some() && !self.html_list => {}
+            "dl" | "/dl" => self.html_end_row(out),
+            "dt" | "dd" => {
+                // `<dt>성명</dt><dd>홍길동</dd>` reads like a row of a form
+                if name == "dt" {
+                    self.html_end_row(out);
+                } else {
+                    self.html_close_cell(out);
+                }
+                self.html_list = true;
+                self.html_cell = Some((name == "dt", Cell::default()));
+            }
+            "/dt" | "/dd" => self.html_close_cell(out),
             "td" | "th" => {
                 self.html_close_cell(out);
                 self.html_cell = Some((name == "th", Cell::default()));

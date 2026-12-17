@@ -233,13 +233,18 @@ pub(crate) fn column_of(header: &str) -> Column {
 }
 
 /// Words of column labels that names have too (`Unit Price`, `Last Day`).
-const LABEL_WORDS: &[&str] = &["class", "day", "grade", "no", "page", "price"];
+#[rustfmt::skip]
+const LABEL_WORDS: &[&str] = &[
+    "class", "colour", "color", "day", "dietary", "favorite", "favourite", "field", "grade",
+    "group", "hourly", "level", "needs", "no", "page", "price", "rate", "room", "shift", "shirt",
+    "shoe", "size", "town",
+];
 
 /// A cell right of a label (`성명`, `Full Name`) that holds its value, so that
 /// the two are a field of a form and not two header cells: nothing but a
 /// placeholder, a person's name, an address, a number or a sentence.
 pub(crate) fn is_value(text: &str) -> bool {
-    let t = text.trim_matches(is_mark);
+    let t = text[marks(text)..].trim_end_matches(is_mark);
     if t.chars().count() > MAX_HEADER || t.contains('@') {
         return true;
     }
@@ -250,22 +255,32 @@ pub(crate) fn is_value(text: &str) -> bool {
     if t.chars().all(|c| matches!(c, 'O' | 'X' | 'ㅇ')) {
         return true;
     }
+    is_person(t)
+}
+
+/// Whether `text` starts with what is clearly a person's name and no column
+/// label: of a Korean one three syllables (four with a family name of two).
+/// `전공` and `최종학력` are labels, as is [`label_like`].
+pub(crate) fn is_person(text: &str) -> bool {
+    let t = &text[marks(text)..];
     if t.starts_with(is_hangul) {
-        // (`전공`, `지급일` and `최종학력` are labels)
-        let person = |c: &Cand| {
-            let two = c
-                .canon
-                .char_indices()
-                .nth(2)
-                .map_or("", |(i, _)| &c.canon[..i]);
-            let derived = STOP.contains(&two) && !WHOLE_ONLY.contains(&two);
-            let double = DOUBLE_SURNAMES.contains(&two);
-            c.canon.chars().count() == if double { 4 } else { 3 } && !derived
-        };
-        return parse_cell(t).as_ref().is_some_and(person);
+        return parse_cell(t).is_some_and(|c| {
+            let double = DOUBLE_SURNAMES.iter().any(|d| c.canon.starts_with(d));
+            c.canon.chars().count() == if double { 4 } else { 3 } && !label_like(&c.canon)
+        });
     }
     let label = |w: &str| LABEL_WORDS.contains(&w.to_lowercase().as_str());
     !t.split(' ').any(label) && latin_person(t, 0).is_some()
+}
+
+/// A stop word with the last syllable of a label (`지급일`, `고객사`,
+/// `변수명`). Names begin with stop words too (`이유진`, `유지민`).
+fn label_like(name: &str) -> bool {
+    let Some(last) = name.chars().next_back() else {
+        return false;
+    };
+    "명일지처률율액금증란값비료자사서실번형팀기권건객군층점생".contains(last)
+        && STOP.contains(&&name[..name.len() - last.len_utf8()])
 }
 
 /// Longest header cell (chars) that is not taken for a sentence.
@@ -302,7 +317,15 @@ const NOT_IN_CELL: &[&str] = &[
     "주주", "유족", "원고", "임차인", "임대인", "민원인", "이용객", "하청", "원청", "원생",
     "장남", "장녀", "차남", "차녀", "손자", "손녀", "조카", "조부", "조모", "모친", "부친",
     "장인", "장모", "처남", "고모", "이모", "신랑", "신부", "선수", "심판", "선장", "조장",
-    "방장", "소장", "노인", "유아", "남아", "여아",
+    "방장", "소장", "노인", "유아", "남아", "여아", "주치의",
+    // labels and goods
+    "강의실", "공급가", "공급자", "구주소", "국문명", "기숙사", "선수명", "신주소", "연월일", "원산지",
+    "원자재", "이사일", "이수일", "이체일", "전소속", "전임자", "전입일", "전주소", "전직장", "전출일",
+    "전화기", "주거지", "주성분", "주원료", "주전공", "주특기", "차대번", "한문명", "한자명", "현소속",
+    "현위치", "현주소", "현직장",
+    // types and forms of a value
+    "고유값", "고정값", "공백", "문자값", "문자열", "문자형", "배열", "변수", "변수값", "상수", "임의값",
+    "정규식", "정수", "정수값", "정수형",
 ];
 
 /// Cities and counties that start like a family name. Alone or with `시` /
@@ -818,11 +841,15 @@ fn person(line: &str, at: usize, latin: bool) -> Option<(Cand, usize)> {
     let mut c = parse_cell(&line[at..])?;
     c.start += at;
     c.end += at;
-    let mut end = c.end;
+    let end = behind(line, c.end);
+    Some((c, end))
+}
+
+/// Where the title and the parenthesis behind a Korean name end.
+fn behind(line: &str, mut end: usize) -> usize {
     end += title(&line[end..]);
     end += parenthesis(&line[end..]);
-    end += title(&line[end..]);
-    Some((c, end))
+    end + title(&line[end..])
 }
 
 /// Bytes of what separates two names at the start of `s`, marks included.
@@ -920,14 +947,40 @@ fn list_of_names(line: &str, latin: bool) -> Option<Vec<Cand>> {
 }
 
 /// What a line of a table is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Line {
     /// A line of a cell: text may follow the name.
+    #[default]
     Cell,
     /// A row of one cell, which is often prose: nothing but Korean names.
     Row,
     /// A field of delimited text: a Korean name stands alone in it.
     Field,
+    /// The cell behind a label in a form row. Tables of options look the
+    /// same (`이름 | 공백 없이 입력`), so behind a Korean name only a title, a
+    /// parenthesis, a remark of [`REMARKS`] or other than Hangul may follow.
+    Form,
+}
+
+/// What forms put behind a name: a seal, a signature, the sex.
+const REMARKS: &[&str] = &["인", "남", "여", "본인", "서명", "귀하", "외"];
+
+/// Whether the Korean name `c` of `line` is one as a value of a form.
+fn form_value(line: &str, c: &Cand) -> bool {
+    let name = c.canon.as_str();
+    let n = name.chars().count();
+    let double = DOUBLE_SURNAMES.iter().any(|d| name.starts_with(d));
+    if label_like(name) || n == 4 && !double {
+        return false;
+    }
+    let rest = &line[behind(line, c.end)..];
+    let rest = &rest[marks(rest)..];
+    let word = hangul_word(rest);
+    if n == 2 {
+        rest.is_empty()
+    } else {
+        word.is_empty() || REMARKS.contains(&word)
+    }
 }
 
 /// The names in `line`, text of a cell under a header cell read as `column`:
@@ -939,7 +992,10 @@ pub(crate) fn names_in(line: &str, column: Column, kind: Line) -> Vec<Cand> {
     }
     let latin = column == Column::KoreanOrLatin && kind != Line::Row;
     if let Some(names) = list_of_names(line, latin) {
-        return names;
+        let label = |c: &Cand| c.canon.starts_with(is_hangul) && label_like(&c.canon);
+        if kind != Line::Form || !names.iter().any(label) {
+            return names;
+        }
     }
     let at = marks(line);
     let name = if line[at..].starts_with(is_hangul) {
@@ -947,11 +1003,15 @@ pub(crate) fn names_in(line: &str, column: Column, kind: Line) -> Vec<Cand> {
         short
             .then(|| parse_cell(&line[at..]))
             .flatten()
-            .filter(|c| kind == Line::Cell || name_alone(&line[at + c.end..]))
             .map(|mut c| {
                 c.start += at;
                 c.end += at;
                 c
+            })
+            .filter(|c| match kind {
+                Line::Cell => true,
+                Line::Row | Line::Field => name_alone(&line[c.end..]),
+                Line::Form => form_value(line, c),
             })
     } else if latin {
         latin_person(line, at).map(|(c, _)| c)
