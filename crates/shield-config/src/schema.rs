@@ -1054,10 +1054,10 @@ pub const MODELS_DIR_ENV: &str = "SHIELD_MODELS_DIR";
 /// most 1024 x 1024 pixels). The speech model takes about 1 GB resident
 /// with `whisper-small` (`whisper-base`: about 0.3 GB; loading streams the
 /// weights, so there is no extra peak) plus 100-200 MB per running audio
-/// inspection. Measured idle after startup (release build, macOS arm64):
-/// text only ~140 MB, with the OCR models ~525 MB (`[korean, english]`:
-/// ~320 MB), with OCR + whisper-small ~1.48 GB (`[korean, english]`:
-/// ~1.27 GB). With the defaults plan for about 3.2 GB under load; on small
+/// inspection. Measured idle after startup (release build, Linux arm64):
+/// text only ~235 MB, with the OCR models ~620 MB (`[korean, english]`:
+/// ~415 MB), with OCR + whisper-small ~1.61 GB (`[korean, english]`:
+/// ~1.41 GB). With the defaults plan for about 3.3 GB under load; on small
 /// hosts lower `concurrency`, use `languages: [korean, english]` (images
 /// with Chinese or Japanese text are then not read), `audio.model:
 /// whisper-base` or set `audio.enabled: false` (audio is then refused and
