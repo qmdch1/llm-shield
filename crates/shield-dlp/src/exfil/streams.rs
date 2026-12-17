@@ -6,11 +6,11 @@ use std::sync::Arc;
 use shield_config::DlpAction;
 use shield_core::{InspectCtx, ResponseInspector, ResponseInspectorFactory};
 
-use super::forms::{ctx, dlp, feed, DATA, PLAIN};
+use super::forms::{ctx, dlp, feed, feed_for, DATA, PLAIN};
 use super::{factory_with, Allowlist, ExfilActions, HOLD};
 use crate::codectx::{ROLE_COMBINED, ROLE_TOOL_ARGUMENTS};
-use crate::util::TagFinder;
-use crate::DlpFactory;
+use crate::util::MARKER_GAP;
+use crate::{sanitize, DlpFactory};
 
 /// Small fixed-seed generator (xorshift).
 pub(super) struct Rng(pub u64);
@@ -105,6 +105,20 @@ fn parts() -> Vec<String> {
         "a.b",
         "//",
         "https:",
+        "\n> > ",
+        "\n>",
+        "<a ",
+        "<img\n",
+        " src=\"",
+        " href='",
+        " href=",
+        " onclick=\"",
+        "/>",
+        "java\tscript:run(1)",
+        "javascript:run(1)",
+        "[r]: javascript:",
+        "](<javascript:",
+        "<data:text/html,",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -132,13 +146,119 @@ fn rare() -> Vec<String> {
         "가나다 ".repeat(300),
         "\\".repeat(301),
         format!("{DATA}{}", "A".repeat(2500)),
+        "long text ".repeat(600),
+        "L0ng".repeat(1300),
+        "<img alt=\"".into(),
+        "<a title='".into(),
+        " srcset=\"a.png 1x, ".into(),
+        " style=\"color:red;background:url&#40;&quot;".into(),
+        " srcdoc='&lt;img src=".into(),
+        "<meta content=\"0;url=".into(),
     ]
+}
+
+/// What tags are made of, with attributes longer than what is held.
+fn tag_parts() -> Vec<String> {
+    let mut v: Vec<String> = [
+        "<img ",
+        "<a ",
+        "<a\n",
+        "<b",
+        "<meta ",
+        "<iframe/",
+        "<https://",
+        "<i/",
+        "</b>",
+        ">",
+        "/>",
+        ">",
+        "\"",
+        "\"",
+        "'",
+        "\" ",
+        "' ",
+        "=",
+        " = ",
+        "src=",
+        " src=\"",
+        " href='",
+        " href=\"",
+        " srcset=\"",
+        "srcdoc='",
+        " style=\"",
+        " content=\"0;url=",
+        " alt=\"",
+        " title='",
+        " onclick=\"",
+        " onload=",
+        "url(",
+        "url&#40;",
+        "\\75 rl(",
+        "u&#114;l(&quot;",
+        "&quot;)",
+        "&#",
+        "&#0",
+        "&",
+        "\\",
+        ")",
+        ",",
+        " 2x, ",
+        " ",
+        "\n",
+        "\n> ",
+        "> ",
+        "\n\n",
+        "\r\n> > ",
+        "word",
+        "a.png",
+        "\u{ac00} ",
+        "[x](",
+        "![x](",
+        ")",
+        "\n[r]: ",
+        "data:image/png;base64,",
+        "javascript:",
+        "java&Tab;script:run",
+        "http-equiv=refresh ",
+        "u",
+        "ur",
+        "url",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for _ in 0..4 {
+        v.push(DATA.into());
+        v.push(PLAIN.into());
+        v.push(format!(" src=\"{DATA}\""));
+    }
+    for n in [90, 700, 1500, 2100, 4000, 4600, 6000] {
+        v.push("x".repeat(n));
+        v.push("some words ".repeat(n / 11));
+    }
+    for n in [100, 2100, 5000] {
+        v.push(" ".repeat(n));
+        v.push("a=\"b\" ".repeat(n / 6));
+        v.push("<i/a=".repeat(n / 5));
+        v.push("<b a ".repeat(n / 5));
+    }
+    v
 }
 
 #[test]
 fn verdicts_do_not_depend_on_the_pieces() {
-    let (parts, rare) = (parts(), rare());
-    let factories: [Box<dyn ResponseInspectorFactory>; 8] = [
+    pieces_agree(&parts(), &rare(), 400);
+}
+
+#[test]
+fn verdicts_in_long_tags_do_not_depend_on_the_pieces() {
+    pieces_agree(&tag_parts(), &rare(), 300);
+}
+
+/// Random texts of `parts` (now and then of `rare`) are judged and changed
+/// the same in pieces of any size, by each check alone and by all of them.
+fn pieces_agree(parts: &[String], rare: &[String], rounds: usize) {
+    let factories: [Box<dyn ResponseInspectorFactory>; 11] = [
         Box::new(dlp("{}")),
         Box::new(dlp(
             "{ markdown_exfil: { action: redact, links: redact, autoload_without_data: redact },
@@ -152,9 +272,12 @@ fn verdicts_do_not_depend_on_the_pieces() {
         Box::new(Role(dlp("{}"), ROLE_COMBINED)),
         Box::new(alone(DlpAction::Block)),
         Box::new(alone(DlpAction::Redact)),
+        Box::new(dlp("{ sanitize: redact, markdown_exfil: null }")),
+        Box::new(dlp("{ sanitize: redact }")),
+        Box::new(sanitize::factory(DlpAction::Redact, 0)),
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let rounds = std::env::var("EXFIL_ROUNDS").map_or(400, |s| s.parse().unwrap());
+    let rounds = std::env::var("EXFIL_ROUNDS").map_or(rounds, |s| s.parse().unwrap());
     let (mut blocked, mut flagged) = (0, 0);
     for round in 0..rounds {
         let mut text = String::new();
@@ -166,17 +289,15 @@ fn verdicts_do_not_depend_on_the_pieces() {
             }
         }
         let f = &*factories[round % factories.len()];
-        let whole = feed(f, &text, 0);
-        // A tag longer than what is held is found in the whole text only.
-        let mut tags = TagFinder::new(&text);
-        let mut lengths = (0..text.len()).filter_map(|i| tags.at(i).map(|t| t.end - t.start));
-        if lengths.any(|n| n > HOLD) {
-            continue;
-        }
+        // (a response the link check stops may end before the other reports)
+        let both = [super::DETECTOR, sanitize::DETECTOR];
+        let all = feed_for(f, &text, 0, &both);
+        let detectors = if all.blocked { &both[..1] } else { &both };
+        let whole = feed_for(f, &text, 0, detectors);
         blocked += usize::from(whole.blocked);
         flagged += usize::from(!whole.findings.is_empty());
         for chunk in [1, 7, 64, 257] {
-            let v = feed(f, &text, chunk);
+            let v = feed_for(f, &text, chunk, detectors);
             let at = format!("round {round}, chunk {chunk}: {text:?}");
             assert_eq!(v.findings, whole.findings, "{at}");
             assert_eq!(v.blocked, whole.blocked, "{at}");
@@ -259,26 +380,10 @@ fn a_hit_after_an_overlap_is_found() {
     }
 }
 
-/// A tag longer than the bound is found in a whole text, whatever is in it.
-#[test]
-fn a_hit_longer_than_the_bound() {
-    let words = "word <b> url(b) ".repeat(700);
-    let tag = format!("<img src=\"{DATA}\" alt=\"{words}\"> ");
-    let text = format!("a {tag}b <{DATA}> {}", "word ".repeat(2000));
-    assert!(tag.len() > 2 * HOLD);
-    for act in [DlpAction::Block, DlpAction::Redact, DlpAction::Alert] {
-        let f = alone(act);
-        let whole = feed(&f, &text, 0);
-        assert_eq!(whole.rules()[0], super::RULE_HTML_AUTOLOAD);
-        for chunk in [7, 257, HOLD, 3 * HOLD] {
-            assert!(!feed(&f, &text, chunk).rules().is_empty());
-        }
-    }
-}
-
-/// Most chars fed and not sent on: [`HOLD`], and what the engine lets
-/// arrive before it scans a held text again (1/8 of it).
-const MAX_HELD: usize = HOLD + HOLD / 8 + 1;
+/// Most chars fed and not sent on: [`HOLD`] with the text a quote marker
+/// waits for, and what the engine lets arrive before it scans a held text
+/// again (1/8 of it).
+const MAX_HELD: usize = (HOLD + MARKER_GAP) / 8 * 9 + 1;
 
 /// The most chars held while `text` is fed in pieces of `chunk`.
 fn held(f: &dyn ResponseInspectorFactory, text: &str, chunk: usize) -> usize {
@@ -295,10 +400,8 @@ fn held(f: &dyn ResponseInspectorFactory, text: &str, chunk: usize) -> usize {
     most
 }
 
-#[test]
-fn held_text_is_bounded() {
-    // Alerts only, so that what is sent is what was fed.
-    let f = alone(DlpAction::Alert);
+/// Texts that keep constructs open for long.
+fn open_texts() -> Vec<String> {
     let s = |n: usize| " ".repeat(n);
     let (w, a) = ("word ".repeat(2000), "a".repeat(9000));
     let t1500 = "t".repeat(1500);
@@ -331,10 +434,27 @@ fn held_text_is_bounded() {
         format!("[{t1500}]({DATA} \"{t1500} <b \"){a}"),
         format!("[{t1500}]({DATA} \"{t1500}\n[y\"){a}"),
         format!("[{t1500}]({DATA} \"{t1500}\n[y]: <\"){a}"),
+        // long tags
+        format!("<img alt=\"{w}\" src=\"{DATA}{a}"),
+        format!("<img alt=\"{w}\" src=\"images/{a}"),
+        format!("<img src=\"data:image/png;base64,{a}"),
+        format!("<img alt=\"{w}\" src{}=", s(9000)),
+        format!("<img alt=\"{w}\" srcset=\"{a}"),
+        format!("<img alt=\"{w}\" style=\"url&#40;{DATA}{a}"),
+        format!("<img alt=\"{w}\" srcdoc=\"{a}"),
+        format!("<a title=\"{w}\" onclick=\"{a}"),
+        format!("<a title=\"{w}\" href=\"javascript:{a}"),
+        format!("[{t1500}]({DATA} \"{t1500} <img alt=x src=\"){a}"),
+        "<i/src=".repeat(2000),
+        format!("> <b\n> {}", "> ".repeat(4000)),
+        format!("> <img alt=x\n>{}", s(9000)),
     ];
-    let (parts, rare) = (parts(), rare());
+    let (mut parts, rare) = (parts(), rare());
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    for _ in 0..150 {
+    for round in 0..80 {
+        if round == 60 {
+            parts = tag_parts();
+        }
         let mut text = String::new();
         for _ in 0..60 {
             if rng.pick(12) == 0 {
@@ -345,16 +465,33 @@ fn held_text_is_bounded() {
         }
         texts.push(text.replace("\n\n", "\n"));
     }
-    let mut most = 0;
-    for text in &texts {
-        for chunk in [1, 32] {
-            let h = held(&f, text, chunk);
-            let head: String = text.chars().take(80).collect();
-            assert!(h <= MAX_HELD + chunk, "{h} held: {head:?}");
-            most = most.max(h);
+    texts
+}
+
+#[test]
+fn held_text_is_bounded() {
+    // Alerts only, so that what is sent is what was fed.
+    let links = alone(DlpAction::Alert);
+    let scripts = sanitize::factory(DlpAction::Alert, 0);
+    // The script check waits for what starts inside a hit as long as for
+    // anything else, so there the bound holds for both together. (An open
+    // `<script>` is held for its own 16 KiB.)
+    let checks: [(&str, &dyn ResponseInspectorFactory, usize); 2] = [
+        ("links", &links, MAX_HELD),
+        ("scripts", &scripts, 2 * MAX_HELD),
+    ];
+    for (check, f, bound) in checks {
+        let mut most = 0;
+        for text in &open_texts() {
+            for chunk in [1, 32] {
+                let h = held(f, text, chunk);
+                let head: String = text.chars().take(80).collect();
+                assert!(h <= bound + chunk, "{check}: {h} held: {head:?}");
+                most = most.max(h);
+            }
         }
+        // The bound is reached, so it is the one to state.
+        assert!(most > HOLD, "{check}: {most}");
+        println!("{check}: most chars held {most}, bound {bound}");
     }
-    // The bound is reached, so it is the one to state.
-    assert!(most > HOLD, "{most}");
-    println!("most chars held: {most}, bound {MAX_HELD}");
 }

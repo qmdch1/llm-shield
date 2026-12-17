@@ -204,6 +204,30 @@ pub fn entity_at(s: &str, i: usize) -> Option<(char, usize)> {
     Some((ch, j))
 }
 
+/// [`entity_at`] as a browser reads it in a URL: a number may have any
+/// number of leading zeros.
+pub fn char_ref_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&b'&') || b.get(i + 1) != Some(&b'#') {
+        return entity_at(s, i);
+    }
+    let hex = matches!(b.get(i + 2), Some(b'x' | b'X'));
+    let digits = i + 2 + usize::from(hex);
+    let zeros = b[digits..].iter().take_while(|&&c| c == b'0').count();
+    let first = digits + zeros;
+    let radix = if hex { 16 } else { 10 };
+    let n = b[first..].iter().take(8);
+    let n = n.take_while(|&&c| (c as char).is_digit(radix)).count();
+    if zeros + n == 0 {
+        return None;
+    }
+    let v = u32::from_str_radix(&s[first..first + n], radix).unwrap_or(0);
+    let c = char::from_u32(v).filter(|&c| c != '\0');
+    let end = first + n;
+    let end = end + usize::from(b.get(end) == Some(&b';'));
+    Some((c.unwrap_or('\u{FFFD}'), end))
+}
+
 /// True when `tail` (the end of a buffer, starting at `&` or `%`) could
 /// still grow into a character reference / percent escape.
 pub fn partial_escape(tail: &str) -> bool {
@@ -233,7 +257,7 @@ pub fn decode_entities(s: &str) -> Option<String> {
     let mut i = 0;
     while let Some(k) = s[i..].find('&') {
         let at = i + k;
-        match entity_at(s, at) {
+        match char_ref_at(s, at) {
             Some((c, end)) => {
                 out.push_str(&s[last..at]);
                 out.push(c);
@@ -332,6 +356,208 @@ pub fn new_regex(pat: &str) -> Result<regex::Regex, regex::Error> {
         .build()
 }
 
+// ------------------------------------------------------ block quote markers
+
+/// Where a line stands in front of its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineStart {
+    /// Blanks, quote markers and list markers so far.
+    Markers,
+    /// After a `-`, `+` or `*`, or the `.` or `)` of a number: a list
+    /// marker if a blank follows.
+    Bullet,
+    Digits,
+    Text,
+}
+
+/// The block quote a paragraph is in, read byte by byte. A renderer takes
+/// the quote markers (`>`) of the lines that continue a paragraph away
+/// before it reads tags, so such a `>` closes none.
+#[derive(Debug, Clone, Copy)]
+pub struct QuoteLines {
+    /// Markers of the earlier lines of the paragraph (the most on a line:
+    /// a continued line may leave them out).
+    depth: usize,
+    /// Markers on this line so far.
+    count: usize,
+    at: LineStart,
+    /// The line holds more than blanks and quote markers.
+    text: bool,
+    /// The last byte was a carriage return.
+    cr: bool,
+}
+
+impl Default for QuoteLines {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            count: 0,
+            at: LineStart::Markers,
+            text: false,
+            cr: false,
+        }
+    }
+}
+
+impl QuoteLines {
+    /// Reads one byte; whether it repeats a marker of the lines before.
+    pub fn step(&mut self, c: u8) -> bool {
+        let cr = std::mem::replace(&mut self.cr, c == b'\r');
+        match c {
+            b'\n' if cr => {}
+            b'\n' | b'\r' => {
+                // a line without text ends the paragraph
+                let depth = if self.text {
+                    self.depth.max(self.count)
+                } else {
+                    0
+                };
+                *self = Self {
+                    depth,
+                    cr: self.cr,
+                    ..Self::default()
+                };
+            }
+            _ if self.at == LineStart::Text => {}
+            b' ' | b'\t' if self.at != LineStart::Digits => self.at = LineStart::Markers,
+            b'>' if self.at == LineStart::Markers => {
+                self.count += 1;
+                return self.count <= self.depth;
+            }
+            _ => {
+                self.at = match (c, self.at) {
+                    (b'-' | b'+' | b'*', LineStart::Markers) => LineStart::Bullet,
+                    (b'0'..=b'9', LineStart::Markers | LineStart::Digits) => LineStart::Digits,
+                    (b'.' | b')', LineStart::Digits) => LineStart::Bullet,
+                    _ => LineStart::Text,
+                };
+                self.text = true;
+            }
+        }
+        false
+    }
+
+    /// Reads a text.
+    pub fn feed(&mut self, text: &str) {
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            self.step(b[i]);
+            i = self.next(b, i + 1);
+        }
+    }
+
+    /// The next byte at or after `i` that [`QuoteLines::step`] has to read.
+    fn next(&self, b: &[u8], i: usize) -> usize {
+        if self.at != LineStart::Text {
+            return i;
+        }
+        let end = b[i..].iter().position(|c| matches!(c, b'\n' | b'\r'));
+        end.map_or(b.len(), |k| i + k)
+    }
+}
+
+/// Most blanks and markers after a marker that are looked through for the
+/// text of its line; where there are more, text is taken to follow.
+pub const MARKER_GAP: usize = 64;
+
+/// The quote markers of continued lines in a text (see [`QuoteLines`]).
+#[derive(Debug, Default)]
+pub struct QuoteMarkers {
+    at: Vec<usize>,
+    /// From this `>` on it is not known yet: the line has no text so far.
+    open: Option<usize>,
+}
+
+impl QuoteMarkers {
+    /// Reads `buf` from `from` on, where the state is `lines`; `last` when
+    /// no text follows. A line that has markers only is no continued line:
+    /// its first `>` counts as one that closes a tag.
+    pub fn new(buf: &str, from: usize, mut lines: QuoteLines, last: bool) -> Self {
+        let b = buf.as_bytes();
+        let mut m = Self::default();
+        // Where the markers of the current line end, and whether text follows.
+        let mut line: Option<(usize, bool)> = None;
+        let mut i = from;
+        while i < b.len() {
+            if lines.step(b[i]) {
+                let text = match line {
+                    Some((end, text)) if i < end => text,
+                    _ => {
+                        let blank = |c: &&u8| matches!(c, b' ' | b'\t' | b'>');
+                        let gap = b[i..].iter().take(MARKER_GAP).take_while(blank).count();
+                        let k = i + gap;
+                        if k == b.len() && gap < MARKER_GAP && !last {
+                            m.open = Some(i);
+                            return m;
+                        }
+                        let text = b.get(k).is_some_and(|c| !matches!(c, b'\n' | b'\r'));
+                        let text = text || gap == MARKER_GAP;
+                        line = Some((k, text));
+                        text
+                    }
+                };
+                if text {
+                    m.at.push(i);
+                }
+            }
+            i = lines.next(b, i + 1);
+        }
+        m
+    }
+
+    /// The `>` at `i` is the marker of a continued line.
+    pub fn has(&self, i: usize) -> bool {
+        self.at.binary_search(&i).is_ok()
+    }
+
+    pub fn positions(&self) -> &[usize] {
+        &self.at
+    }
+
+    /// Text after the buffer decides on the `>` at `i`.
+    pub fn unknown(&self, i: usize) -> bool {
+        self.open.is_some_and(|o| i >= o)
+    }
+
+    /// Text after the buffer decides on a `>` before `i`.
+    pub fn unknown_before(&self, i: usize) -> bool {
+        self.open.is_some_and(|o| o < i)
+    }
+
+    /// The `>` at `i` is one, or may turn out to be one.
+    pub fn may_have(&self, i: usize) -> bool {
+        self.unknown(i) || self.has(i)
+    }
+
+    pub fn any_in(&self, r: &std::ops::Range<usize>) -> bool {
+        let k = self.at.partition_point(|&i| i < r.start);
+        self.at.get(k).is_some_and(|&i| i < r.end)
+    }
+
+    /// `buf[r]` with the markers in it written as blanks.
+    pub fn blanked<'a>(
+        &self,
+        buf: &'a str,
+        r: std::ops::Range<usize>,
+    ) -> std::borrow::Cow<'a, str> {
+        let text = &buf[r.clone()];
+        if !self.any_in(&r) {
+            return text.into();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut done = r.start;
+        let k = self.at.partition_point(|&i| i < r.start);
+        for &i in self.at[k..].iter().take_while(|&&i| i < r.end) {
+            out.push_str(&buf[done..i]);
+            out.push(' ');
+            done = i + 1;
+        }
+        out.push_str(&buf[done..r.end]);
+        out.into()
+    }
+}
+
 // ---------------------------------------------------------------- HTML tags
 
 /// Most attribute units (a character outside quotes, or a whole quoted
@@ -371,8 +597,14 @@ enum Walk {
 /// once they reach the same position: results are memoized per position
 /// (with path compression), and only the cap on units depends on the
 /// start.
+///
+/// A `>` that is the quote marker of a continued line ([`QuoteMarkers`]) is
+/// read like any other character.
 pub struct TagFinder<'a> {
     buf: &'a str,
+    markers: Option<&'a QuoteMarkers>,
+    /// The last `>`: no tag starts after it.
+    last_gt: Option<usize>,
     memo: std::collections::HashMap<usize, Walk>,
 }
 
@@ -380,14 +612,26 @@ impl<'a> TagFinder<'a> {
     pub fn new(buf: &'a str) -> Self {
         Self {
             buf,
+            markers: None,
+            last_gt: buf.rfind('>'),
             memo: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn with_markers(buf: &'a str, markers: &'a QuoteMarkers) -> Self {
+        Self {
+            markers: Some(markers),
+            ..Self::new(buf)
         }
     }
 
     /// The tag starting at byte `s`, if the regex matches there.
     pub fn at(&mut self, s: usize) -> Option<Tag> {
         let b = self.buf.as_bytes();
-        if b.get(s) != Some(&b'<') || !b.get(s + 1).is_some_and(u8::is_ascii_alphabetic) {
+        if b.get(s) != Some(&b'<')
+            || !b.get(s + 1).is_some_and(u8::is_ascii_alphabetic)
+            || self.last_gt.is_none_or(|g| g < s)
+        {
             return None;
         }
         let name_len = 1 + b[s + 2..]
@@ -409,7 +653,7 @@ impl<'a> TagFinder<'a> {
 
     /// The first tag starting at or after byte `pos`.
     pub fn next_from(&mut self, mut pos: usize) -> Option<Tag> {
-        while pos < self.buf.len() {
+        while self.last_gt.is_some_and(|g| pos < g) {
             let s = pos + self.buf.as_bytes()[pos..].iter().position(|&c| c == b'<')?;
             if let Some(t) = self.at(s) {
                 return Some(t);
@@ -445,7 +689,9 @@ impl<'a> TagFinder<'a> {
             path.push((i, used));
             match b.get(i) {
                 None => break Walk::Fail,
-                Some(b'>') => break Walk::End(i, used),
+                Some(b'>') if !self.markers.is_some_and(|m| m.may_have(i)) => {
+                    break Walk::End(i, used)
+                }
                 Some(&q @ (b'"' | b'\'')) => match b[i + 1..].iter().position(|&c| c == q) {
                     Some(k) => {
                         used += 1;
@@ -527,6 +773,10 @@ mod tests {
             "https://a/b/c&"
         );
         assert_eq!(decode_entities("&#45&#x2d;").unwrap(), "--");
+        assert_eq!(
+            decode_entities("&#00000000000104;&#x000000000074;").unwrap(),
+            "ht"
+        );
         assert_eq!(decode_entities("a & b &unknown; &#;"), None);
         assert_eq!(decode_entities("plain"), None);
     }
@@ -547,6 +797,34 @@ mod tests {
     fn ci_find() {
         assert_eq!(find_ci("xx</ScRiPt>", "</script", 0), Some(2));
         assert_eq!(find_ci("abc", "abcd", 0), None);
+    }
+
+    /// The quote markers of continued lines, and no other `>`.
+    #[test]
+    fn quote_markers() {
+        let at = |s: &str, last: bool| {
+            let m = QuoteMarkers::new(s, 0, QuoteLines::default(), last);
+            (m.at, m.open)
+        };
+        // the first line of a quote has none
+        assert_eq!(at("> a\n> b\n", false), (vec![4], None));
+        assert_eq!(at("> a\r\n  > b", false), (vec![7], None));
+        assert_eq!(at("> > a\n> > b > c", false), (vec![6, 8], None));
+        // more markers than the lines before: another quote starts
+        assert_eq!(at("> a\n> > b\n> > c", false), (vec![4, 10, 12], None));
+        assert_eq!(at("a\n> b", false), (vec![], None));
+        assert_eq!(at("a > b\n> c", false), (vec![], None));
+        // lines may leave the markers out; a blank line ends the paragraph
+        assert_eq!(at("> a\nb\n> c", false), (vec![6], None));
+        assert_eq!(at("> a\n\n> c", false), (vec![], None));
+        assert_eq!(at("> a\n>\n> c", false), (vec![], None));
+        // inside list items
+        assert_eq!(at("- > a\n  > b", false), (vec![8], None));
+        assert_eq!(at("12. > a\n  > b", false), (vec![10], None));
+        assert_eq!(at("-> a\n> b\n", false), (vec![], None));
+        // not known until the line has text
+        assert_eq!(at("> a\n> ", false), (vec![], Some(4)));
+        assert_eq!(at("> a\n> ", true), (vec![], None));
     }
 
     /// The tag finder gives the regex's matches, start by start.
