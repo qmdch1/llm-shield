@@ -222,8 +222,9 @@ response_dlp:
   enabled: true
   # Credentials and personal data are also found in base64, base32, hex, Ascii85 and percent-escaped form
   # (credentials also letter-spaced, reversed and in ROT13). In a stream each check that decodes holds a run of
-  # encoding characters until it ends, at most 4096 characters each: up to 13,312 with the credential,
-  # personal-data and leak checks together. Ordinary text is not held.
+  # encoding characters until it ends, at most 4096 characters each: up to about 13,400 with the credential,
+  # personal-data and leak checks together, and 4096 more for encoded text with a canary tokens file.
+  # Ordinary text is not held.
   holdback_chars: 64
   pii: { rrn: redact, phone: redact, card: block, account: redact, email: redact }   # built-in default: { rrn: redact, card: block }
   pii_mask: partial              # partial | full (mask every digit)
