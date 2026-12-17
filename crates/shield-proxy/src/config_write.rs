@@ -18280,6 +18280,9 @@ mod credential_tests {
     /// is compared in full is bounded.
     #[test]
     fn credential_scan_is_bounded() {
+        // As it runs: without the comparison of every path in full.
+        let named = |tool: &str, args: Value| names_credentials(tool, &args);
+        let sh = |cmd: &str| named("bash", json!({ "command": cmd }));
         let t = std::time::Instant::now();
         let words = "src/a/b/file.rs ".repeat(60_000);
         assert!(!sh(&format!("wc -l {words}")));
