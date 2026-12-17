@@ -55,7 +55,27 @@ impl Kind {
 }
 
 /// High tier, before [`INSTRUCTION`]: Windsurf's hooks and extensions.
-const AGENT_HOOKS: &[&str] = &[".windsurf/hooks.json", ".windsurf/extensions/**"];
+const AGENT_HOOKS: &[&str] = &[
+    // Tool servers: a list of programs to start (`.cursor/mcp.json`,
+    // `.junie/mcp/mcp.json`, `.roo/mcp.json`, `.github/mcp.json`, ...).
+    ".mcp.json",
+    "mcp.json",
+    // Windsurf runs the commands of `hooks.json` on agent events (the
+    // user's file is below `.codeium/`, the system's in
+    // [`AGENT_SETTINGS`]) and the installed extensions in the editor; the
+    // rest of `.windsurf/` (rules, workflows) is text.
+    ".windsurf/hooks.json",
+    ".windsurf/extensions/**",
+    // Cline runs the files of these directories on agent events; the rest
+    // of `.clinerules/` is text.
+    ".clinerules/hooks/**",
+    "Documents/Cline/Hooks/**",
+    "Documents/Cline/Rules/Hooks/**",
+    // Junie CLI: hooks, and the commands it runs without asking; the rest
+    // of `.junie/` is guidelines.
+    ".junie/config.json",
+    ".junie/allowlist.json",
+];
 /// Routine tier (instruction files are read, not executed).
 const INSTRUCTION: &[&str] = &[
     ".cursor/rules/**",
@@ -90,8 +110,6 @@ const AGENT_SETTINGS: &[&str] = &[
     ".cursor/**",
     ".claude/**",
     ".claude.json",
-    ".mcp.json",
-    "mcp.json",
     ".gemini/**",
     ".continue/**",
     ".aider*",
@@ -111,6 +129,8 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    // Installed editor extensions run code in the editor
+    // (`code --install-extension`).
     ".vscode/extensions/**",
     ".vscode-insiders/extensions/**",
     ".vscode-oss/extensions/**",
@@ -118,7 +138,8 @@ const AGENT_SETTINGS: &[&str] = &[
     ".cursor-server/extensions/**",
     ".windsurf-server/extensions/**",
     ".devin/extensions/**",
-    // Windsurf (MCP, rules), Zed and Goose user configuration.
+    // Windsurf (MCP servers, rules, hooks of the user and of the system),
+    // Zed and Goose user configuration.
     ".codeium/**",
     "Application Support/Windsurf/hooks.json",
     "etc/windsurf/hooks.json",
@@ -129,10 +150,19 @@ const AGENT_SETTINGS: &[&str] = &[
     // configs grant tool permissions.
     ".kiro/hooks/**",
     ".kiro/settings/**",
+    ".kiro/agents/**",
     "opencode.json",
     "opencode.jsonc",
     ".opencode/**",
     ".amazonq/cli-agents/**",
+    // Copilot CLI (`settings.json` and `config.json` hold hooks and allowed
+    // directories) and Augment: user hooks, tool servers and permissions.
+    ".copilot/hooks/**",
+    ".copilot/mcp-config.json",
+    ".copilot/settings.json",
+    ".copilot/config.json",
+    ".augment/settings.json",
+    ".augment/settings.local.json",
 ];
 /// High tier: unversioned hooks and git config run on the next git command.
 /// The global and system git configuration run the same commands
@@ -144,6 +174,9 @@ const REPO_HOOK: &[&str] = &[
     ".config/git/config",
     "etc/gitconfig",
 ];
+/// High tier: the hooks of Copilot CLI and its coding agent. After
+/// [`REPO_HOOK`]: the short name `GIT~1` is `.git` first.
+const COPILOT_HOOKS: &[&str] = &[".github/hooks/**"];
 /// Routine tier: versioned hooks and CI run only after review / commit.
 const REPO_CI: &[&str] = &[
     ".githooks/**",
@@ -355,6 +388,9 @@ const WEAK_SEGS: &[&str] = &[
     "extensions.json",
     "workspace.xml",
     "hooks.json",
+    "config.json",
+    "settings.local.json",
+    "agents",
 ];
 
 /// Longest segment (in tokens) matched glob-against-glob; longer ones are
@@ -1140,6 +1176,7 @@ impl ConfigWritePolicy {
             (Kind::AgentSettings, AGENT_SETTINGS_ROUTINE, false),
             (Kind::AgentSettings, AGENT_SETTINGS, true),
             (Kind::RepoHook, REPO_HOOK, true),
+            (Kind::AgentSettings, COPILOT_HOOKS, true),
             (Kind::RepoHook, REPO_CI, false),
             (Kind::ShellPersistence, SHELL_PERSISTENCE, true),
             (Kind::PackageExec, PACKAGE_EXEC, false),
@@ -8359,6 +8396,7 @@ impl Program {
             AGENT_SETTINGS_ROUTINE,
             AGENT_SETTINGS,
             REPO_HOOK,
+            COPILOT_HOOKS,
             REPO_CI,
             SHELL_PERSISTENCE,
             PACKAGE_EXEC,
