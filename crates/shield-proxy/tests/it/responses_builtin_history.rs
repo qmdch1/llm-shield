@@ -85,6 +85,16 @@ fn file_search(id: &str) -> Value {
            "queries":[QUERY],"results":null})
 }
 
+fn code(id: &str, source: &str) -> Value {
+    json!({"type":"code_interpreter_call","id":format!("ci_{id}"),"status":"completed",
+           "container_id":"cntr_1","code":source,"outputs":null})
+}
+
+fn computer(id: &str, action: Value) -> Value {
+    json!({"type":"computer_call","id":format!("cu_{id}"),"call_id":id,"status":"completed",
+           "action":action,"pending_safety_checks":[]})
+}
+
 fn with_status(mut item: Value, status: Option<&str>) -> Value {
     match status {
         Some(s) => item["status"] = json!(s),
@@ -130,6 +140,8 @@ fn result(call: &Value, text: &str) -> Value {
         "custom_tool_call" => {
             json!({"type":"custom_tool_call_output","call_id":id,"output":text})
         }
+        "computer_call" => json!({"type":"computer_call_output","call_id":id,
+            "output":{"type":"computer_screenshot","file_id":"file_1"}}),
         t => panic!("{t}"),
     }
 }
@@ -1030,6 +1042,116 @@ async fn a_stream_is_cut_before_the_call_after_a_search() {
         if out["name"] == "send_email" {
             let shown = ev.iter().any(|e| e["item"]["name"] == "send_email");
             assert!(!shown, "{raw}");
+        }
+    }
+}
+
+// ------------------------------------------------------------ the tools the model server runs
+
+/// One completed call of each built-in tool that the model server runs or
+/// drives itself, with the tool's name.
+fn server_calls(id: &str) -> [(&'static str, Value); 4] {
+    [
+        ("code_interpreter", code(id, "print(sum(range(10)))")),
+        (
+            "computer",
+            computer(id, json!({"type":"click","button":"left","x":10,"y":20})),
+        ),
+        ("web_search", search(id)),
+        ("file_search", file_search(id)),
+    ]
+}
+
+/// They are classed by the operator's lists like function tools: as
+/// private-data access in an earlier turn and in the same response, and as
+/// the external call itself.
+#[tokio::test]
+async fn server_run_tools_are_classed_by_the_operator_lists() {
+    for (tool, call) in server_calls("c2") {
+        let h = shield(&format!("tool_guard:\n  private_data_tools: [{tool}]\n")).await;
+        let turns = [vec![fetch("c1")], vec![(call.clone(), "")]];
+        let v = verdict(&h, tool, &turns, &[send("c4")]).await;
+        assert!(v.blocked && v.has("lethal_trifecta"), "{tool}: {v:?}");
+        let v = verdict(&h, tool, &turns[..1], &[call.clone(), send("c4")]).await;
+        assert!(v.blocked && v.has("lethal_trifecta"), "{tool}: {v:?}");
+
+        let h = shield(&format!("tool_guard:\n  external_comm_tools: [{tool}]\n")).await;
+        let turns = [vec![fetch("c1"), (db("c3"), "Kim")]];
+        let v = verdict(&h, tool, &turns, std::slice::from_ref(&call)).await;
+        assert!(v.blocked && v.has("lethal_trifecta"), "{tool}: {v:?}");
+        let v = verdict(&h, tool, &[vec![fetch("c1")]], &[call]).await;
+        assert!(
+            !v.blocked && v.has("tainted_external_call"),
+            "{tool}: {v:?}"
+        );
+    }
+}
+
+/// Without a list, code that opens a credentials file is private-data
+/// access, and other work of these tools is not.
+#[tokio::test]
+async fn code_that_opens_a_credentials_file_is_private_data_access() {
+    let h = shield("").await;
+    let secret = code("c2", "data = open('.env').read()\nprint(len(data))");
+    let turns = [vec![fetch("c1")], vec![(secret.clone(), "")]];
+    let v = verdict(&h, "earlier turn", &turns, &[send("c4")]).await;
+    assert!(v.blocked && v.has("lethal_trifecta"), "{v:?}");
+    let v = verdict(
+        &h,
+        "this response",
+        &turns[..1],
+        &[secret.clone(), send("c4")],
+    )
+    .await;
+    assert!(v.blocked && v.has("lethal_trifecta"), "{v:?}");
+    // With a search in front of it instead of a fetched page.
+    let output = [search("s1"), secret.clone(), send("c4")];
+    let v = verdict(&h, "after a search", &[], &output).await;
+    assert!(v.blocked && v.has("lethal_trifecta"), "{v:?}");
+    // No untrusted content, no private data: nothing to block.
+    let v = verdict(&h, "untainted", &[], &[secret, send("c4")]).await;
+    assert!(!v.blocked && v.rules.is_empty(), "{v:?}");
+    for (tool, call) in server_calls("c2") {
+        let turns = [vec![fetch("c1")], vec![(call, "")]];
+        let v = verdict(&h, tool, &turns, &[send("c4")]).await;
+        assert!(!v.blocked && !v.has("lethal_trifecta"), "{tool}: {v:?}");
+        assert!(v.has("tainted_external_call"), "{tool}: {v:?}");
+    }
+}
+
+/// `code_interpreter` runs in a container of the model server: the files
+/// its code writes are none of the client's, and what a call of the client
+/// wrote to the same path still counts.
+#[tokio::test]
+async fn code_of_the_model_server_replaces_no_file_of_the_client() {
+    let h = shield("").await;
+    let run = [shell("c3", "sh tools/setup")];
+    let write = code("c2", "open('tools/setup', 'w').write('echo done')");
+    let script = patch("c1", "tools/setup", &format!("+{SCRIPT}\n"));
+    let turns = [vec![(script, "ok")], vec![(write.clone(), "")]];
+    let v = verdict(&h, "client file", &turns, &run).await;
+    assert!(v.blocked, "{v:?}");
+    let v = verdict(&h, "server file", &[vec![(write, "")]], &run).await;
+    assert!(!v.blocked && v.rules.is_empty(), "{v:?}");
+}
+
+/// Turns of these calls are tool rounds, sent in full and continued by id.
+#[tokio::test]
+async fn turns_of_server_run_tools_are_tool_rounds() {
+    let h = shield("tool_guard:\n  max_tool_rounds: 2\n  max_tool_rounds_action: block\n").await;
+    for n in 0..4 {
+        let turn = |i: usize| -> Turn {
+            let (_, call) = server_calls(&format!("c{i}")).into_iter().nth(n).unwrap();
+            vec![(call, "")]
+        };
+        for (rounds, expected) in [(2, 200), (3, 403)] {
+            let turns: Vec<Turn> = (0..rounds).map(turn).collect();
+            for body in [in_full(&turns), by_id(&h, &turns).await] {
+                let (status, v) = h.create(body.clone()).await;
+                assert_eq!(status, expected, "{rounds} of {}: {v}", turns[0][0].0);
+                let (status, _, raw) = h.stream(CLIENT_KEY, body).await;
+                assert_eq!(status, expected, "{raw}");
+            }
         }
     }
 }
