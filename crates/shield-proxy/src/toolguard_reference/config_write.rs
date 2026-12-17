@@ -5869,7 +5869,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    for v in value() {
+                    if let Some(v) = value() {
                         add_renames(&mut renames, renamed_members(&v));
                     }
                 }
