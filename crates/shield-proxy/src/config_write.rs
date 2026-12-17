@@ -11968,8 +11968,9 @@ impl<'a> EnvCode<'a> {
             "keys(process.env",
             "entries(process.env",
             "in process.env",
-            "each",
-            "in env",
+            "keys %env",
+            "env.each_key",
+            "env.keys",
         ];
         let any_index = walks.iter().any(|w| lower.contains(w))
             || (0..c.t.len()).any(|i| c.literal(i).is_some_and(credential_variable));
@@ -11987,9 +11988,16 @@ impl<'a> EnvCode<'a> {
     fn read(&self, i: usize) -> Option<(usize, bool)> {
         let c = &self.c;
         let name = c.name(i)?;
-        let named = |at: usize| match c.literal(at) {
-            Some(l) => credential_variable(l),
-            None => self.any_index,
+        let named = |at: usize| {
+            // `environ[`, then the name on the next line.
+            let line = |i: usize| c.t.get(i).is_some_and(|t| t.kind == CodeKind::Line);
+            let at = at + usize::from(line(at));
+            match (c.literal(at), c.name(at)) {
+                (Some(l), _) => credential_variable(l),
+                // Perl: `$ENV{NAME}`.
+                (_, Some(n)) if name == "$env" && !n.starts_with('$') => credential_variable(n),
+                _ => self.any_index,
+            }
         };
         if matches!(name, "getenv" | "get_env" | "getenvironmentvariable") && c.sym(i + 1) == '(' {
             let end = c.mate[i + 1] as usize;
@@ -12010,7 +12018,12 @@ impl<'a> EnvCode<'a> {
             && !c.binds.contains_key("env")
             && before(1).is_none_or(|p| c.sym(p) != '.')
             && (matches!(c.sym(i + 1), '[' | '.' | '\0' | ')'));
-        if !(js || perl || ruby || matches!(name, "environ" | "environb" | "$_env")) {
+        // A WSGI application's `environ` is a request.
+        let python = matches!(name, "environ" | "environb")
+            && (c.s.contains("import environ")
+                || (before(1).is_some_and(|d| c.sym(d) == '.')
+                    && before(2).is_some_and(|o| c.name(o) == Some("os"))));
+        if !(js || perl || ruby || python || name == "$_env") {
             return None;
         }
         let next = i + 1;
@@ -12018,8 +12031,7 @@ impl<'a> EnvCode<'a> {
             '[' => (c.mate[next] as usize + 1, None),
             '{' if perl => {
                 // `$ENV{NAME}`
-                let one = c.name(next + 1).is_some_and(credential_variable) || named(next + 1);
-                return one.then_some((c.mate[next] as usize + 1, false));
+                return named(next + 1).then_some((c.mate[next] as usize + 1, false));
             }
             '.' => match c.name(next + 1) {
                 Some("get" | "fetch" | "pop" | "setdefault") if c.sym(next + 2) == '(' => {
@@ -12223,8 +12235,9 @@ impl<'a> EnvCode<'a> {
                     }
                     a = self.start(p - 1);
                 }
-                // The index of something.
+                // The index of something, a call of what a call returned.
                 ('[', Some(_)) => return Goes::Nowhere,
+                ('(', None) if p > 0 && matches!(c.sym(p - 1), ')' | ']') => return Goes::Nowhere,
                 _ => a = p,
             }
             keys = false;
@@ -17143,6 +17156,9 @@ mod credential_tests {
             "for (const [k, v] of Object.entries(process.env)) {\n  console.log(k, v);\n}",
             "Object.entries(process.env).forEach(([k, v]) => console.log(`${k}=${v}`))",
             "puts ENV.to_h",
+            "foreach (sort keys %ENV) { print \"$_=$ENV{$_}\\n\"; }",
+            "import os\nprint(os.environ[\n    'API_KEY'])",
+            "import os\nfor n in ['API_KEY', 'HOME']:\n    print(os.environ.get(n))",
             "ENV.each { |k, v| puts \"#{k}=#{v}\" }",
             "p ENV['API_KEY']",
             "import subprocess\nprint(subprocess.check_output(['gh', 'auth', 'token']))",
@@ -17161,6 +17177,10 @@ mod credential_tests {
             "import os\nenv = os.environ.copy()\nsubprocess.run(['make'], env=env)\nprint('built')",
             "import os\nprint(os.environ.get('HOME'))",
             "import os\nprint(sorted(k for k in os.environ if 'API' in k))",
+            "def app(environ, start):\n    print(environ)\n    for k in environ:\n        print(environ[k])",
+            "foreach (keys %h) { print $ENV{LANG}; }",
+            "const r = await (0, fetch.default)(u, { token: process.env.A_TOKEN });\nconsole.log(r)",
+            "import os\nname = 'HTTP_' + x\nprint(os.environ.get(name))",
             "print(set(x))",
             "env = load()\nprint(env)",
             "console.log(process.env.NODE_ENV)",
