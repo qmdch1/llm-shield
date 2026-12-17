@@ -706,12 +706,16 @@ fn joined_number(kind: Kind, number: &[Token], more: bool) -> bool {
         Kind::Phone => {
             let hyphens = joins.iter().all(|j| matches!(j, None | Some(Join::Hyphen)));
             let second = number.iter().skip_while(|t| !t.gap()).find(|t| !t.gap());
-            hyphens
-                || matches!(lens[..], [2..=3, 3..=4, 4])
-                    && (!comma
-                        || joins == [Some(Join::Comma); 2]
-                            && !more
-                            && second.is_some_and(|t| t.digits[0] != b'0'))
+            // (`02` is the only prefix of two digits: not `01, 1920, 1664`)
+            let mut digits = number.iter().filter(|t| !t.gap());
+            let seoul = digits.nth(1).is_some_and(|t| t.digits[0] == b'2');
+            let prefix = lens[0] != 2 || seoul;
+            prefix
+                && (hyphens || matches!(lens[..], [2..=3, 3..=4, 4]))
+                && (!comma
+                    || joins == [Some(Join::Comma); 2]
+                        && !more
+                        && second.is_some_and(|t| t.digits[0] != b'0'))
         }
         Kind::Rrn => !comma && lens == [6, 7],
         Kind::Card => {
