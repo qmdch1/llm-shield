@@ -5702,18 +5702,28 @@ fn unknown_into(fx: &mut Effects, env: &Env, dir: &str) {
     }
 }
 
+/// Members and directories one [`extract_into`] judges; more fail closed
+/// ([`Kind::Unscanned`]).
+const MAX_MEMBERS: usize = MAX_TARGETS;
+const MAX_EXTRACT_DIRS: usize = 8;
+
 /// Extraction into each of `dirs` (expanded later; none: the `cd`
 /// directory) of the named `members`, and of files of unknown names when
 /// no member is named or `unknown` (names rewritten, a list file).
 fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String], unknown: bool) {
     let here = [".".to_string()];
     let dirs = if dirs.is_empty() { &here[..] } else { dirs };
-    for d in dirs.iter().take(8) {
+    if members.len() > MAX_MEMBERS || dirs.len() > MAX_EXTRACT_DIRS {
+        fx.unscanned(format!(
+            "more than {MAX_MEMBERS} members or {MAX_EXTRACT_DIRS} directories of one extraction"
+        ));
+    }
+    for d in dirs.iter().take(MAX_EXTRACT_DIRS) {
         let d = expand(d, env);
         if unknown || members.is_empty() {
             unknown_into(fx, env, &d);
         }
-        for m in members.iter().take(256) {
+        for m in members.iter().take(MAX_MEMBERS) {
             let m = expand(m, env);
             let m = m.trim_start_matches(['/', '\\']);
             push_expanded(fx, env, &format!("{}/{m}", d.trim_end_matches(['/', '\\'])));
@@ -5831,7 +5841,9 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    renames.extend(value().iter().flat_map(|v| renamed_members(v)));
+                    for v in value() {
+                        add_renames(&mut renames, renamed_members(&v));
+                    }
                 }
                 "to-command" | "use-compress-program" | "rsh-command" => cmds.extend(value()),
                 "checkpoint-action" => {
@@ -5866,7 +5878,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                         let word = if in_word { glued } else { next };
                         let names = bsdtar_names(&expand(&word, env));
                         if let Some(names) = names {
-                            renames.extend(names);
+                            add_renames(&mut renames, names);
                             if in_word {
                                 break;
                             }
@@ -5915,7 +5927,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
         while !renames.is_empty() {
-            let rest = renames.split_off(renames.len().min(256));
+            let rest = renames.split_off(renames.len().min(MAX_MEMBERS));
             extract_into(fx, env, &dirs, &renames, false);
             renames = rest;
         }
@@ -6146,6 +6158,19 @@ fn renamed_members(expr: &str) -> Vec<String> {
     out
 }
 
+/// Adds names a rename rule gives; one without a `/` behind it may be a
+/// directory's, and is also judged with an unknown rest (of many only the
+/// ones with a hidden part).
+fn add_renames(renames: &mut Vec<String>, names: Vec<String>) {
+    for name in names {
+        let hidden = name.starts_with('.') || name.contains("/.");
+        if !name.ends_with('/') && !name.ends_with(UNKNOWN) && (hidden || renames.len() < 64) {
+            renames.push(format!("{name}/{UNKNOWN}"));
+        }
+        renames.push(name);
+    }
+}
+
 /// The names a bsdtar `-s` rule gives (like [`renamed_members`]); `None`
 /// when `w` is not a rule.
 fn bsdtar_names(w: &str) -> Option<Vec<String>> {
@@ -6322,7 +6347,7 @@ fn pax_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
                     };
                     match (c, v) {
                         ('f', v) => archive = v,
-                        ('s', Some(v)) => renames.extend(renamed_members(&v)),
+                        ('s', Some(v)) => add_renames(&mut renames, renamed_members(&v)),
                         ('o', Some(v)) => renames.extend(
                             v.split(',')
                                 .filter_map(|o| o.trim().strip_prefix("path"))

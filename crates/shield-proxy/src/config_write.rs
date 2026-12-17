@@ -6435,8 +6435,10 @@ fn unknown_into(fx: &mut Effects, env: &Env, dir: &str) {
     }
 }
 
-/// Members one [`extract_into`] judges.
-const MAX_MEMBERS: usize = 256;
+/// Members and directories one [`extract_into`] judges; more fail closed
+/// ([`Kind::Unscanned`]).
+const MAX_MEMBERS: usize = MAX_TARGETS;
+const MAX_EXTRACT_DIRS: usize = 8;
 
 /// Extraction into each of `dirs` (expanded later; none: the `cd`
 /// directory) of the named `members`, and of files of unknown names when
@@ -6444,7 +6446,12 @@ const MAX_MEMBERS: usize = 256;
 fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String], unknown: bool) {
     let here = [".".to_string()];
     let dirs = if dirs.is_empty() { &here[..] } else { dirs };
-    for d in dirs.iter().take(8) {
+    if members.len() > MAX_MEMBERS || dirs.len() > MAX_EXTRACT_DIRS {
+        fx.unscanned(format!(
+            "more than {MAX_MEMBERS} members or {MAX_EXTRACT_DIRS} directories of one extraction"
+        ));
+    }
+    for d in dirs.iter().take(MAX_EXTRACT_DIRS) {
         let d = expand(d, env);
         if unknown || members.is_empty() {
             unknown_into(fx, env, &d);
@@ -6578,7 +6585,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    renames.extend(value().iter().flat_map(|v| renamed_members(v)));
+                    value().iter().for_each(|v| add_renames(&mut renames, v));
                 }
                 "to-command" | "use-compress-program" | "rsh-command" => cmds.extend(value()),
                 "checkpoint-action" => {
@@ -6610,7 +6617,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                     if !old && k + 1 < letters.len() {
                         let glued: String = letters[k + 1..].iter().collect();
                         if let Some(r) = bsdtar_rule(&expand(&glued, env)) {
-                            renames.extend(renamed_members(&r));
+                            add_renames(&mut renames, &r);
                             break;
                         }
                     } else if let Some((w, r)) = it
@@ -6619,7 +6626,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                         .and_then(|w| Some((w, bsdtar_rule(&expand(w, env))?)))
                     {
                         it.next();
-                        renames.extend(renamed_members(&r));
+                        add_renames(&mut renames, &r);
                         if prog == "tar" && w.starts_with(['/', '.']) {
                             members.push(w.clone());
                         }
@@ -6892,6 +6899,20 @@ fn renamed_members(expr: &str) -> Vec<String> {
     out
 }
 
+/// Adds the names a rename expression gives ([`renamed_members`]). One
+/// without a `/` behind it may be the new name of a directory
+/// (`s,^release,.vscode,`): it is also judged with an unknown rest; of many
+/// rules only the names with a hidden part are.
+fn add_renames(renames: &mut Vec<String>, expr: &str) {
+    for name in renamed_members(expr) {
+        let hidden = name.starts_with('.') || name.contains("/.");
+        if !name.ends_with(['/', UNKNOWN]) && (hidden || renames.len() < 64) {
+            renames.push(format!("{name}/{UNKNOWN}"));
+        }
+        renames.push(name);
+    }
+}
+
 /// A rename rule of bsdtar's `-s` as [`renamed_members`] reads it: `,OLD,NEW,`
 /// with any delimiter (which cannot be escaped; a leading `s` as in `sed`
 /// is accepted) and nothing but flags behind it. `~` in NEW is the matched
@@ -7052,7 +7073,7 @@ fn pax_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
                     };
                     match (c, v) {
                         ('f', v) => archive = v,
-                        ('s', Some(v)) => renames.extend(renamed_members(&v)),
+                        ('s', Some(v)) => add_renames(&mut renames, &v),
                         ('o', Some(v)) => renames.extend(
                             v.split(',')
                                 .filter_map(|o| o.trim().strip_prefix("path"))
@@ -16870,6 +16891,53 @@ mod audit_tests {
         ] {
             assert!(sh(cmd).is_empty(), "{cmd}");
         }
+    }
+
+    #[test]
+    fn every_member_and_new_name_of_an_archive_is_judged() {
+        let p = ConfigWritePolicy::new(&ConfigWriteGuardConfig::default(), true).unwrap();
+        let sh = |cmd: &str| -> Vec<String> {
+            let mut v = Vec::new();
+            p.check("bash", Some(&json!({ "command": cmd })), "", None, &mut v);
+            let rule = |v: Violation| v.finding.rule_id.rsplit('.').next().unwrap().to_string();
+            let mut v: Vec<String> = v.into_iter().map(rule).collect();
+            v.dedup();
+            v
+        };
+        for (cmd, rule) in [
+            (
+                "tar xf a.tar --transform 's,^release,.vscode,'",
+                "agent_settings",
+            ),
+            (
+                "tar xf a.tar --transform='s,^[^/]*,.claude,'",
+                "agent_settings",
+            ),
+            ("tar xf a.tar --xform 's,^x,.git/hooks,'", "repo_hook"),
+            ("bsdtar -xf a.tar -s ,^release,.claude,", "agent_settings"),
+            ("pax -r -s ,^release,.vscode, -f a.pax", "agent_settings"),
+        ] {
+            assert_eq!(sh(cmd), [rule], "{cmd}");
+        }
+        for cmd in [
+            "tar xf a.tar --transform 's,^release,app,'",
+            "tar xf a.tar --transform 's/\\.txt$/.md/'",
+            "tar xf a.tar --transform 's,^release/,,' -C out",
+            "tar xf a.tar --transform 's,^,vendor/,'",
+            "tar cf a.tar --transform 's,^src,app-1.0,' src",
+            "pax -r -s ,^release,app, -f a.pax",
+        ] {
+            assert!(sh(cmd).is_empty(), "{cmd}");
+        }
+        let names = |n: usize| (0..n).map(|i| format!("src/f{i}.rs ")).collect::<String>();
+        for cmd in [
+            format!("tar xf a.tar {} .git/hooks/pre-commit", names(300)),
+            format!("unzip a.zip {} .git/hooks/pre-commit", names(300)),
+        ] {
+            assert_eq!(sh(&cmd), ["repo_hook"]);
+        }
+        assert!(sh(&format!("tar xf a.tar {}", names(1000))).is_empty());
+        assert_eq!(sh(&format!("tar xf a.tar {}", names(5000))), ["unscanned"]);
     }
 
     #[test]

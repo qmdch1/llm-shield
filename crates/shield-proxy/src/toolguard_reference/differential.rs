@@ -124,6 +124,8 @@ const SHELL_LINES: &[&str] = &[
     "X=$HOME; echo hi > $X/.zshrc",
     "echo 'alias ls=rm' >> ~/.bashrc",
     "echo x >> $(echo .bashrc)",
+    "tar xf a.tar --transform 's,^release,.vscode,'",
+    "tar xf a.tar --transform 's,^release,app,'",
     "cp x .clinerules/hooks/PreToolUse",
     "cp x .junie/mcp/mcp.json",
     "cp x $OUT/agents/a.json",
