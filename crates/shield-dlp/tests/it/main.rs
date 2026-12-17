@@ -19,5 +19,6 @@ mod proxy_tool_args;
 mod snapshot;
 mod stream_cost;
 mod support;
+mod tables_more;
 mod w4_exfil;
 mod wrapped;

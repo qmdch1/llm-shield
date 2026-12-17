@@ -1,0 +1,248 @@
+//! Names in table columns (`pii.name`): lists of names in a cell, full names
+//! in capitals, text behind a full name.
+
+use shield_core::ResponseInspectorFactory;
+use shield_dlp::DlpFactory;
+
+use crate::support::{ctx, factory, run, Run};
+
+fn names() -> DlpFactory {
+    factory(
+        "secrets: null\nmarkdown_exfil: null\nsanitize: null\nsystem_prompt_leak: null\n\
+         pii: { name: redact }",
+    )
+}
+
+fn found(r: &Run) -> usize {
+    r.kinds().iter().filter(|k| *k == "name").count()
+}
+
+/// The output of the whole text, asserted identical for chunks of 1, 5 and 64
+/// chars and, for a short text, for a split at every char.
+fn output(f: &DlpFactory, s: &str) -> Run {
+    let n = s.chars().count().max(1);
+    let whole = run(f, s, n);
+    for chunk in [1, 5, 64] {
+        assert_eq!(run(f, s, chunk).text, whole.text, "chunk {chunk}: {s:?}");
+    }
+    if n <= 120 {
+        for (at, _) in s.char_indices().skip(1) {
+            let mut insp = f.create(&ctx()).expect("inspector");
+            let mut text = insp.feed(&s[..at]).emit_text;
+            text.push_str(&insp.feed(&s[at..]).emit_text);
+            text.push_str(&insp.finish().emit_text);
+            assert_eq!(text, whole.text, "split at {at}: {s:?}");
+        }
+    }
+    whole
+}
+
+/// Cells and what comes out, each in a GFM and in an HTML table under
+/// `header`.
+fn assert_cells(header: &str, cases: &[(&str, &str, usize)]) {
+    let f = names();
+    let mut wrong = Vec::new();
+    for (cell, want, count) in cases {
+        for (front, back) in [
+            (format!("| {header} |\n|---|\n| "), " |\n"),
+            (
+                format!("<table><tr><th>{header}</th></tr><tr><td>"),
+                "</td></tr></table>",
+            ),
+        ] {
+            let r = output(&f, &format!("{front}{cell}{back}"));
+            if r.text != format!("{front}{want}{back}") || found(&r) != *count {
+                wrong.push(format!("{cell:?} -> {:?} ({})", r.text, found(&r)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn assert_cells_untouched(header: &str, cells: &[&str]) {
+    let cases: Vec<(&str, &str, usize)> = cells.iter().map(|c| (*c, *c, 0)).collect();
+    assert_cells(header, &cases);
+}
+
+#[test]
+fn every_name_of_a_list_in_a_cell_is_masked() {
+    let cases = [
+        ("홍길동, 김철수", "홍*동, 김*수", 2),
+        ("홍길동/김철수", "홍*동/김*수", 2),
+        ("홍길동·김철수", "홍*동·김*수", 2),
+        ("홍길동、김철수", "홍*동、김*수", 2),
+        ("홍길동; 김철수", "홍*동; 김*수", 2),
+        ("홍길동 및 김철수", "홍*동 및 김*수", 2),
+        ("홍길동과 김철수", "홍*동과 김*수", 2),
+        ("김민지와 김철수", "김*지와 김*수", 2),
+        ("홍길동 & 김철수", "홍*동 & 김*수", 2),
+        ("홍길동 과장, 김철수 대리", "홍*동 과장, 김*수 대리", 2),
+        ("홍길동(팀장), 김철수(대리)", "홍*동(팀장), 김*수(대리)", 2),
+        (
+            "홍길동/영업팀, 김철수/개발팀",
+            "홍*동/영업팀, 김*수/개발팀",
+            2,
+        ),
+        ("홍길동, 김철수 외 2명", "홍*동, 김*수 외 2명", 2),
+        ("**홍길동**, **김철수**", "**홍*동**, **김*수**", 2),
+        ("홍길동<br>김철수, 이영희", "홍*동<br>김*수, 이*희", 3),
+        // longer than the line one name is read in
+        (
+            "홍길동, 김철수, 이영희, 박민수, 최지우, 정다은, 강하늘, 윤서연",
+            "홍*동, 김*수, 이*희, 박*수, 최*우, 정*은, 강*늘, 윤*연",
+            8,
+        ),
+    ];
+    for header in ["성명", "담당자"] {
+        assert_cells(header, &cases);
+    }
+    assert_cells(
+        "Full Name",
+        &[
+            ("John Smith, Anna Lee", "J*** S****, A*** L**", 2),
+            ("John Smith and Anna Lee", "J*** S**** and A*** L**", 2),
+            ("John Smith & Anna Lee", "J*** S**** & A*** L**", 2),
+            (
+                "John Smith, Anna Lee, and Bob Ray",
+                "J*** S****, A*** L**, and B** R**",
+                3,
+            ),
+            (
+                "John Smith (manager); Anna Lee (sales)",
+                "J*** S**** (manager); A*** L** (sales)",
+                2,
+            ),
+            ("Smith, John; Lee, Anna", "S****, J***; L**, A***", 2),
+            ("홍길동, John Smith", "홍*동, J*** S****", 2),
+        ],
+    );
+}
+
+#[test]
+fn a_cell_that_is_no_list_of_names_gives_its_first_name_only() {
+    assert_cells(
+        "성명",
+        &[
+            ("홍길동 과장", "홍*동 과장", 1),
+            ("홍길동, 이상 징후 없음", "홍*동, 이상 징후 없음", 1),
+            ("홍길동, 영업팀", "홍*동, 영업팀", 1),
+            (
+                "홍길동과 협의 후 김철수 확인",
+                "홍*동과 협의 후 김철수 확인",
+                1,
+            ),
+            ("영업팀, 관리팀", "영업팀, 관리팀", 0),
+            ("서울, 부산, 강남", "서울, 부산, 강남", 0),
+        ],
+    );
+    // a role header reads Korean names only
+    assert_cells(
+        "담당자",
+        &[
+            ("홍길동, John Smith", "홍*동, John Smith", 1),
+            ("John Smith, Anna Lee", "John Smith, Anna Lee", 0),
+            ("JOHN SMITH", "JOHN SMITH", 0),
+        ],
+    );
+    assert_cells_untouched("recipient", &["John Smith (manager)", "HONG GILDONG"]);
+}
+
+#[test]
+fn full_names_in_capitals_are_masked() {
+    let cases = [
+        ("JOHN SMITH", "J*** S****", 1),
+        ("KIM, MINSU", "K**, M****", 1),
+        ("HONG GILDONG", "H*** G******", 1),
+        ("HONG GIL-DONG", "H*** G**-D***", 1),
+        ("JOHN F. SMITH", "J*** F. S****", 1),
+        ("JOHN F SMITH", "J*** F S****", 1),
+        ("DE LA CRUZ, JUAN", "D* L* C***, J***", 1),
+        ("DR. JOHN SMITH", "DR. J*** S****", 1),
+        ("HONG/GILDONG MR", "H***/G****** MR", 1),
+        ("KIM Minsu", "K** M****", 1),
+        ("John SMITH", "J*** S****", 1),
+        ("JOHN SMITH, ANNA LEE", "J*** S****, A*** L**", 2),
+        ("JOHN SMITH (SALES)", "J*** S**** (SALES)", 1),
+    ];
+    for header in ["Full Name", "성명", "customer_name"] {
+        assert_cells(header, &cases);
+    }
+}
+
+#[test]
+fn capitals_that_are_no_names_are_left_alone() {
+    assert_cells_untouched(
+        "Full Name",
+        &[
+            // states and sums
+            "N/A",
+            "TBD",
+            "NONE",
+            "UNKNOWN",
+            "TOTAL",
+            "GRAND TOTAL",
+            "NOT AVAILABLE",
+            "ON HOLD",
+            "SOLD OUT",
+            "DUPLICATE ENTRY",
+            "TBC XXX",
+            // companies, roles, goods and places
+            "ACME INC",
+            "ACME CORP",
+            "SMITH TRADING CO LTD",
+            "HANBIT CO",
+            "SMITH & SONS",
+            "SMITH BARNEY, INC.",
+            "SALES MANAGER",
+            "IT HR",
+            "GALAXY ULTRA",
+            "IPHONE 15 PRO",
+            "SEOUL KOREA",
+            "NEW YORK",
+            "HONG KONG",
+            "UNITED KINGDOM",
+            "AUSTIN, TEXAS",
+            // one word, and all lowercase
+            "MADONNA",
+            "john smith",
+        ],
+    );
+}
+
+#[test]
+fn text_behind_a_latin_full_name_stays() {
+    assert_cells(
+        "Full Name",
+        &[
+            ("John Smith (manager)", "J*** S**** (manager)", 1),
+            ("John Smith, PhD", "J*** S****, PhD", 1),
+            ("John Smith PhD", "J*** S**** PhD", 1),
+            ("Dr. John Smith, MD, MBA", "Dr. J*** S****, MD, MBA", 1),
+            ("John Smith - Sales", "J*** S**** - Sales", 1),
+            ("John Smith, Sales", "J*** S****, Sales", 1),
+            ("John Smith / Sales", "J*** S**** / Sales", 1),
+            ("John Smith: absent", "J*** S****: absent", 1),
+            ("Smith, John (manager)", "S****, J*** (manager)", 1),
+            ("**John Smith** (manager)", "**J*** S****** (manager)", 1),
+            (
+                "John Smith (Senior Vice President of Regional Business Development)",
+                "J*** S**** (Senior Vice President of Regional Business Development)",
+                1,
+            ),
+            // a name that goes on behind the comma
+            ("Smith, Anna Marie", "S****, A*** M****", 1),
+            ("Garcia Lopez, Maria", "G***** L****, M****", 1),
+        ],
+    );
+    assert_cells_untouched(
+        "Full Name",
+        &[
+            "John Smith & Sons",
+            "Smith Barney, Inc.",
+            "Red, Green, Blue",
+            "Sales (John)",
+            "Customer Service - Seoul",
+            "John Smith is on leave",
+        ],
+    );
+}

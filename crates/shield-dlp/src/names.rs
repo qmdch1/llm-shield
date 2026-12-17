@@ -13,10 +13,10 @@
 //!
 //! **Names in free text are not found, on purpose**: a bare three-syllable
 //! word cannot be told from an ordinary word. Also not found: a name written
-//! with spaces (`홍 길 동`), foreign and Latin-script names (except a full
-//! name in some table columns, [`parse_latin`]), very rare family names, the
-//! second and later names of a list, and a label whose value is on the next
-//! line. Quoted labels and values as in JSON
+//! with spaces (`홍 길 동`), foreign and Latin-script names (except full names
+//! in some table columns), very rare family names, the second and later names
+//! of a list (except in table columns, [`names_in`]), and a label whose value
+//! is on the next line. Quoted labels and values as in JSON
 //! (`"이름": "홍길동"`) are found: tool results and retrieved records look
 //! like that.
 //!
@@ -285,38 +285,63 @@ fn no_person(word: &str) -> bool {
 /// places and states.
 #[rustfmt::skip]
 const LATIN_STOP: &[&str] = &[
-    "above", "academy", "account", "accounting", "active", "address", "admin", "administration",
-    "agency", "air", "all", "analytics", "and", "anonymous", "app", "applicable", "apps", "as",
-    "assigned", "association", "assurance", "audit", "available", "average", "bank", "below",
-    "beverage", "blank", "board", "bureau", "business", "capital", "care", "center", "central",
-    "centre", "chemical", "city", "client", "clinic", "closed", "cloud", "club", "coffee",
-    "college", "commerce", "committee", "company", "confidential", "confirmed", "construction",
-    "consulting", "contact", "corp", "corporation", "council", "county", "customer", "data",
-    "database", "delivery", "demo", "department", "dept", "design", "desk", "developer",
-    "development", "device", "digital", "director", "district", "division", "education",
-    "electric", "electronics", "email", "employee", "empty", "energy", "engineer",
-    "engineering", "enterprise", "enterprises", "entertainment", "example", "executive",
-    "express", "factory", "finance", "financial", "first", "food", "foods", "for", "foundation",
-    "free", "full", "gateway", "general", "global", "gmbh", "government", "group", "guest",
-    "health", "heavy", "help", "helpdesk", "hold", "holding", "holdings", "home", "hospital",
-    "hotel", "human", "in", "inactive", "inc", "industrial", "industries", "industry",
-    "information", "institute", "insurance", "international", "investment", "island", "lab",
-    "laboratory", "labs", "last", "leader", "legal", "life", "limited", "llc", "llp",
-    "logistics", "ltd", "mail", "main", "management", "manager", "manufacturing", "marketing",
-    "media", "medical", "member", "middle", "ministry", "missing", "mobile", "motor", "motors",
-    "museum", "name", "national", "network", "new", "no", "none", "not", "of", "office",
-    "officer", "on", "online", "open", "operations", "order", "other", "others", "part",
-    "partner", "partners", "pay", "payment", "pending", "phone", "planning", "platform",
-    "plaza", "plc", "portal", "premium", "president", "private", "pro", "procurement",
-    "product", "production", "project", "province", "public", "quality", "queue", "read",
-    "ready", "redacted", "registry", "required", "research", "resources", "retail", "review",
-    "road", "sales", "same", "sample", "school", "science", "secretary", "security", "see",
-    "server", "service", "services", "shipping", "shop", "society", "software", "solution",
-    "solutions", "staff", "standard", "state", "station", "status", "store", "studio",
-    "supervisor", "supply", "support", "system", "systems", "tax", "tbd", "team", "tech",
-    "technologies", "technology", "telecom", "test", "the", "time", "title", "to", "total",
-    "tower", "trade", "trading", "training", "travel", "trust", "union", "unit", "university",
-    "unknown", "user", "vacant", "visual", "warehouse", "web", "withheld", "work", "works",
+    "above", "absent", "academy", "account", "accounting", "active", "address", "admin",
+    "administration", "agency", "air", "alaska", "all", "amount", "analyst", "analytics", "and",
+    "annual", "anonymous", "app", "applicable", "apps", "are", "argentina", "arizona", "as", "asap",
+    "assigned", "association", "assurance", "at", "attendee", "attendees", "audit", "available",
+    "average", "bangladesh", "bank", "banned", "base", "be", "beijing", "belgium", "below",
+    "beverage", "birth", "blank", "board", "brazil", "bureau", "busan", "business", "by",
+    "california", "canada", "canceled", "cancelled", "capital", "care", "category", "center",
+    "central", "centre", "ceo", "cfo", "chairman", "chemical", "chief", "city", "client", "clinic",
+    "closed", "cloud", "club", "co", "code", "coffee", "college", "colombia", "colorado", "comment",
+    "comments", "commerce", "committee", "company", "confidential", "confirmed", "construction",
+    "consultant", "consulting", "contact", "contractor", "coo", "corp", "corporation", "correct",
+    "council", "county", "created", "cto", "currency", "customer", "data", "database", "date",
+    "deceased", "deleted", "delivery", "demo", "denmark", "department", "dept", "description",
+    "design", "desk", "determined", "developer", "development", "device", "digital", "director",
+    "district", "division", "doctor", "draft", "duplicate", "edition", "education", "egypt",
+    "electric", "electronics", "email", "emirates", "employee", "employer", "employment", "empty",
+    "end", "energy", "engineer", "engineering", "enterprise", "enterprises", "entertainment",
+    "entry", "error", "europe", "example", "executive", "expired", "expiry", "express", "factory",
+    "false", "female", "finance", "financial", "finland", "first", "florida", "food", "foods",
+    "for", "foundation", "france", "free", "from", "full", "galaxy", "gateway", "gender", "general",
+    "germany", "global", "gmbh", "government", "grand", "greece", "group", "guest", "hawaii",
+    "health", "heavy", "help", "helpdesk", "hire", "hired", "hold", "holding", "holdings", "home",
+    "hospital", "hotel", "human", "id", "illinois", "in", "inactive", "inapplicable", "inc",
+    "incheon", "incorporated", "incorrect", "indonesia", "industrial", "industries", "industry",
+    "information", "institute", "insurance", "intern", "international", "invalid", "investment",
+    "iowa", "ipad", "iphone", "is", "island", "item", "japan", "job", "joined", "junior", "kansas",
+    "kentucky", "keyboard", "kingdom", "korea", "korean", "lab", "laboratory", "labs", "laptop",
+    "last", "leader", "left", "legal", "life", "limited", "list", "llc", "llp", "location",
+    "logistics", "louisiana", "ltd", "macbook", "mail", "main", "malaysia", "male", "management",
+    "manager", "manufacturing", "marital", "marketing", "massachusetts", "media", "medical",
+    "member", "mexico", "michigan", "middle", "mini", "ministry", "minnesota", "missing", "mobile",
+    "model", "monitor", "morocco", "motor", "motors", "multiple", "museum", "name", "national",
+    "nationality", "nebraska", "netherlands", "network", "nevada", "new", "nigeria", "no", "none",
+    "norway", "not", "notebook", "notes", "null", "number", "nurse", "occupation", "of", "office",
+    "officer", "ohio", "oklahoma", "on", "online", "open", "operations", "optional", "or", "order",
+    "oregon", "osaka", "other", "others", "out", "owner", "package", "pakistan", "part", "partner",
+    "partners", "passport", "pay", "payment", "pending", "pennsylvania", "person", "peru",
+    "philippines", "phone", "pieces", "pilot", "planning", "platform", "plaza", "plc", "poland",
+    "portal", "portugal", "position", "premium", "president", "printer", "private", "pro",
+    "processing", "procurement", "product", "production", "professor", "project", "province", "pte",
+    "pty", "public", "quality", "quantity", "queue", "rank", "read", "ready", "redacted", "ref",
+    "reference", "region", "registry", "rejected", "relation", "relationship", "remark", "remarks",
+    "removed", "republic", "required", "research", "reserved", "resigned", "resources", "result",
+    "results", "retail", "retired", "review", "road", "role", "russia", "salary", "sales", "same",
+    "sample", "school", "science", "score", "secretary", "security", "see", "self", "senior",
+    "seoul", "series", "server", "service", "services", "shanghai", "shipping", "shop", "signature",
+    "singapore", "society", "software", "sold", "solution", "solutions", "somebody", "someone",
+    "spain", "special", "staff", "standard", "start", "state", "states", "station", "status",
+    "store", "studio", "subtotal", "supervisor", "supply", "support", "surname", "sweden",
+    "switzerland", "system", "systems", "table", "tablet", "taiwan", "tax", "tbd", "team", "tech",
+    "technologies", "technology", "telecom", "temp", "temporary", "tennessee", "terminated", "test",
+    "texas", "thailand", "the", "time", "title", "to", "tokyo", "total", "tower", "trade",
+    "trading", "trainee", "training", "travel", "true", "trust", "turkey", "type", "uk", "ukraine",
+    "ultra", "unassigned", "undefined", "union", "unit", "united", "university", "unknown",
+    "unnamed", "unspecified", "usa", "user", "utah", "vacant", "valid", "value", "various",
+    "version", "vice", "vietnam", "view", "visa", "visitor", "visitors", "visual", "walk",
+    "warehouse", "web", "wisconsin", "with", "withheld", "without", "work", "works", "yes", "zip",
 ];
 
 /// Lowercase words inside a Latin name.
@@ -325,52 +350,89 @@ const PARTICLES: &[&str] = &[
     "van", "von", "y",
 ];
 
+/// Two-word places that consist of words names have too.
+#[rustfmt::skip]
+const LATIN_PLACES: &[&str] = &[
+    "abu dhabi", "buenos aires", "cape town", "costa rica", "el salvador", "hong kong",
+    "kuala lumpur", "las vegas", "los angeles", "mexico city", "puerto rico", "rio de janeiro",
+    "san diego", "san francisco", "san jose", "sao paulo", "saudi arabia", "south africa",
+    "south korea", "sri lanka", "tel aviv",
+];
+
+/// What stands behind a name and is no part of it: degrees, and the titles
+/// that tickets put there.
+#[rustfmt::skip]
+const LATIN_TAIL: &[&str] = &[
+    "PhD", "Ph.D", "Ph.D.", "MD", "M.D.", "DDS", "DVM", "RN", "JD", "J.D.", "LLM", "LL.M.", "MBA",
+    "M.B.A.", "MSc", "BSc", "M.Sc.", "B.Sc.", "MPH", "CPA", "CFA", "PMP", "Esq", "Esq.", "MR",
+    "MRS", "MS", "MISS", "MSTR", "DR",
+];
+
+/// Words behind `,`, `&` or `and` that make the words in front of them the
+/// name of a company.
+#[rustfmt::skip]
+const COMPANY_FORMS: &[&str] = &[
+    "ag", "associates", "bros", "brothers", "bv", "co", "company", "corp", "corporation",
+    "daughters", "gmbh", "group", "inc", "incorporated", "kg", "limited", "llc", "llp", "lp", "ltd",
+    "nv", "partners", "plc", "pte", "pty", "sa", "sarl", "sons",
+];
+
 fn latin_letter(c: char) -> bool {
     c.is_ascii_alphabetic()
         || (matches!(c, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}') && c.is_alphabetic())
 }
 
-/// A capitalised name word: `Maria`, `O'Brien`, `McDonald`, `Gil-dong`.
-/// All capitals and all lowercase are not.
-fn latin_word(word: &str) -> bool {
-    let mut parts = word.split('-');
-    let letters = |p: &str| {
-        !p.is_empty()
-            && p.chars()
-                .all(|c| latin_letter(c) || matches!(c, '\'' | '’'))
-            && p.chars().next_back().is_some_and(latin_letter)
-    };
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    letters(first)
-        && first.chars().next().is_some_and(char::is_uppercase)
-        && word.chars().any(char::is_lowercase)
-        && parts.all(letters)
+/// How a name word is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Written {
+    /// `Maria`, `O'Brien`, `McDonald`, `Gil-dong`.
+    Capitalised,
+    /// `MARIA`, `O'BRIEN`, `GIL-DONG`.
+    Capitals,
 }
 
-/// The full name in Latin script that is the whole of `value` (the text of a
-/// cell of a [`Column::KoreanOrLatin`] column): two to six words, each a
+/// A name word in Latin script. All lowercase is none.
+fn latin_word(word: &str) -> Option<Written> {
+    let letters = |p: &str| {
+        p.chars()
+            .all(|c| latin_letter(c) || matches!(c, '\'' | '’'))
+            && p.chars().next_back().is_some_and(latin_letter)
+    };
+    if !word.split('-').all(letters) || !word.chars().next().is_some_and(char::is_uppercase) {
+        None
+    } else if word.chars().any(char::is_lowercase) {
+        Some(Written::Capitalised)
+    } else {
+        (word.chars().filter(|&c| latin_letter(c)).count() > 1).then_some(Written::Capitals)
+    }
+}
+
+/// A word of [`LATIN_STOP`], or a hyphenated word with one of three letters or
+/// more (`In-sook` is a given name).
+fn latin_stop(word: &str) -> bool {
+    word.split('-')
+        .filter(|p| p.len() > 2 || p.len() == word.len())
+        .any(|p| LATIN_STOP.contains(&p.to_lowercase().as_str()))
+}
+
+/// Whether `name` is a full name in Latin script: two to six words, each a
 /// capitalised name word, an initial (`F.`), a particle between them or a
-/// suffix at the end, with at most one comma (`Smith, Anna`), and none a
-/// word of [`LATIN_STOP`]. An honorific in front is left as it is. Offsets
-/// are relative to `value`.
-pub(crate) fn parse_latin(value: &str) -> Option<Cand> {
-    let start = ["Mr", "Mrs", "Ms", "Dr", "Prof"]
-        .iter()
-        .find_map(|h| {
-            let rest = value.strip_prefix(h)?;
-            let rest = rest.strip_prefix('.').unwrap_or(rest).strip_prefix(' ')?;
-            Some(value.len() - rest.len())
-        })
-        .unwrap_or(0);
-    let name = &value[start..];
-    let words: Vec<&str> = name.split(' ').take(7).collect();
-    if !(2..=6).contains(&words.len()) {
-        return None;
+/// suffix at the end, with at most one comma (`Smith, Anna`), and none a word
+/// of [`LATIN_STOP`].
+///
+/// Words in capitals are read in a name that is all capitals (`HONG
+/// GILDONG`), or as its first or last word (`KIM Minsu`, `John SMITH`). At
+/// least one of them has three letters, and one that long has a vowel: `HR IT`
+/// and `TBC XXX` are no names.
+fn latin_full_name(name: &str) -> bool {
+    let words: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).take(7).collect();
+    if !(2..=6).contains(&words.len()) || name.chars().count() > crate::tables::MAX_LATIN {
+        return false;
     }
     let mut commas = 0;
-    let mut full = 0;
+    let mut capitalised = 0;
+    // position, and whether the word is long enough to tell
+    let mut capitals: Vec<(usize, bool)> = Vec::new();
     for (i, &word) in words.iter().enumerate() {
         let last = i + 1 == words.len();
         let word = match word.strip_suffix(',') {
@@ -378,36 +440,56 @@ pub(crate) fn parse_latin(value: &str) -> Option<Cand> {
                 commas += 1;
                 w
             }
-            Some(_) => return None,
+            Some(_) => return false,
             None => word,
         };
-        let initial = word
-            .strip_suffix('.')
-            .is_some_and(|w| w.chars().count() == 1 && w.chars().all(char::is_uppercase));
-        let suffix = last && ["Jr", "Jr.", "Sr", "Sr.", "II", "III", "IV"].contains(&word);
+        let letter = |w: &str| w.chars().count() == 1 && w.chars().all(char::is_uppercase);
+        // `John F Kennedy`, `SMITH, JOHN F`
+        let bare = letter(word) && i > 0 && (!last || commas == 1 && i > 1);
+        let initial = bare || word.strip_suffix('.').is_some_and(letter);
+        let suffix = last
+            && [
+                "Jr", "Jr.", "Sr", "Sr.", "JR", "JR.", "SR", "SR.", "II", "III", "IV",
+            ]
+            .contains(&word);
         let particle = i > 0 && !last && PARTICLES.contains(&word);
         if initial || suffix || particle {
             continue;
         }
-        if !latin_word(word)
-            || word
-                .split('-')
-                .any(|p| LATIN_STOP.contains(&p.to_lowercase().as_str()))
-        {
-            return None;
+        if latin_stop(word) {
+            return false;
         }
-        full += 1;
+        match latin_word(word) {
+            Some(Written::Capitalised) => capitalised += 1,
+            Some(Written::Capitals) => {
+                let long = word.chars().filter(|&c| latin_letter(c)).count() > 2;
+                let vowel = word.chars().any(|c| "AEIOUY".contains(c) || !c.is_ascii());
+                if long && !vowel {
+                    return false;
+                }
+                capitals.push((i, long));
+            }
+            None => return false,
+        }
     }
-    if commas > 1 || full == 0 {
-        return None;
-    }
-    // the first letter of every word stays
+    let shape = match capitals[..] {
+        [] => capitalised > 0,
+        [(i, long)] if capitalised > 0 => long && (i == 0 || i + 1 == words.len()),
+        _ => capitalised == 0 && capitals.iter().any(|&(_, long)| long),
+    };
+    shape && commas <= 1 && !LATIN_PLACES.contains(&name.replace(',', "").to_lowercase().as_str())
+}
+
+/// The name candidate `line[start..end]`, every letter but the first of each
+/// word masked.
+fn latin_cand(line: &str, start: usize, end: usize) -> Cand {
+    let name = &line[start..end];
     let mut first = true;
     let masked = name
         .chars()
         .map(|c| {
             let keep = first || !latin_letter(c);
-            first = matches!(c, ' ' | '-');
+            first = matches!(c, ' ' | '-' | '/');
             if keep {
                 c
             } else {
@@ -415,19 +497,380 @@ pub(crate) fn parse_latin(value: &str) -> Option<Cand> {
             }
         })
         .collect();
-    Some(Cand {
+    Cand {
         kind: Kind::Name,
         rule: RULE_NAME,
         start,
-        end: value.len(),
-        reach: value.len(),
+        end,
+        reach: end,
         score: 0.7,
         method: Method::Probabilistic,
         canon: name.to_string(),
         masked,
         prio: 45,
         low: false,
+    }
+}
+
+/// Emphasis, code marks, link brackets and blanks around the text of a cell.
+fn is_mark(c: char) -> bool {
+    c.is_whitespace() || "*_`~[]".contains(c)
+}
+
+/// Bytes of [`is_mark`] chars (and `&nbsp;`) at the start of `s`.
+fn marks(s: &str) -> usize {
+    let mut rest = s;
+    loop {
+        let t = rest.trim_start_matches(is_mark);
+        let t = t.strip_prefix("&nbsp;").unwrap_or(t);
+        if t.len() == rest.len() {
+            return s.len() - t.len();
+        }
+        rest = t;
+    }
+}
+
+/// Bytes of a parenthesis (`(팀장)`) at the start of `s`, marks in front of it
+/// included; 0 without one.
+fn parenthesis(s: &str) -> usize {
+    let at = marks(s);
+    if !s[at..].starts_with(['(', '（']) {
+        return 0;
+    }
+    s[at..].find([')', '）']).map_or(0, |i| {
+        at + i + s[at + i..].chars().next().map_or(0, char::len_utf8)
     })
+}
+
+/// Where the text of a full name (with a comma or not) must end: at a
+/// bracket, a separator of names other than `,`, a colon or a dash between
+/// blanks.
+fn latin_end(s: &str) -> usize {
+    s.char_indices()
+        .find(|&(i, c)| {
+            let behind = &s[i + c.len_utf8()..];
+            match c {
+                '(' | '（' | '[' | ';' | '；' | '/' | '／' | '&' | '＆' | '·' | 'ㆍ' | '・'
+                | '、' | '，' | ':' | '：' | '|' => true,
+                '-' | '–' | '—' => {
+                    s[..i].ends_with(char::is_whitespace)
+                        && (behind.is_empty() || behind.starts_with(char::is_whitespace))
+                }
+                ' ' => ["and ", "및 "].iter().any(|w| behind.starts_with(w)),
+                _ => false,
+            }
+        })
+        .map_or(s.len(), |(i, _)| i)
+}
+
+/// The full name in Latin script at byte `at` of `line` (the text of a cell
+/// of a [`Column::KoreanOrLatin`] column), and where what belongs to it ends:
+/// degrees (`, PhD`), a parenthesis (`(manager)`) and text behind a dash
+/// (` - Sales`). These stay as they are, like an honorific in front.
+fn latin_person(line: &str, at: usize) -> Option<(Cand, usize)> {
+    let at = at + marks(&line[at..]);
+    let at = [
+        "Mr", "Mrs", "Ms", "Miss", "Dr", "Prof", "MR", "MRS", "MS", "MISS", "DR", "PROF",
+    ]
+    .iter()
+    .find_map(|h| {
+        let rest = line[at..].strip_prefix(h)?;
+        let rest = rest.strip_prefix('.').unwrap_or(rest).strip_prefix(' ')?;
+        Some(line.len() - rest.len())
+    })
+    .unwrap_or(at);
+    if let Some(n) = ticket_name(&line[at..]) {
+        return Some((latin_cand(line, at, at + n), line.len()));
+    }
+    let core = &line[at..at + latin_end(&line[at..])];
+    let n = latin_len(core)?;
+    let mut end = at + n;
+    let company = separator_of_names(&line[end..]).is_some_and(|n| {
+        let rest = &line[end + n..];
+        let word = &rest[..rest
+            .find(|c: char| !latin_letter(c) && c != '-')
+            .unwrap_or(rest.len())];
+        COMPANY_FORMS.contains(&word.to_lowercase().as_str())
+    });
+    if company {
+        return None;
+    }
+    let name = latin_cand(line, at, end);
+    loop {
+        let rest = &line[end..];
+        let comma = marks(rest);
+        let comma = comma + usize::from(rest[comma..].starts_with(','));
+        let word = comma + marks(&rest[comma..]);
+        let len = rest[word..]
+            .find(|c: char| !latin_letter(c) && c != '.')
+            .unwrap_or(rest.len() - word);
+        if word == 0 || !LATIN_TAIL.contains(&&rest[word..word + len]) {
+            break;
+        }
+        end += word + len;
+    }
+    end += parenthesis(&line[end..]);
+    let dash = end + marks(&line[end..]);
+    if line[dash..].starts_with(['-', '–', '—']) {
+        end = line[dash..]
+            .find([',', ';', '/', '&', '、', '·'])
+            .map_or(line.len(), |i| dash + i);
+    }
+    Some((name, end))
+}
+
+/// Bytes of the name in `s`, written as tickets do: `HONG/GILDONG MR`.
+fn ticket_name(s: &str) -> Option<usize> {
+    let s = s.trim_end_matches(is_mark);
+    let (name, title) = s.rsplit_once(' ')?;
+    let (family, given) = name.split_once('/')?;
+    let capitals = |w: &str| latin_word(w) == Some(Written::Capitals) && !latin_stop(w);
+    (["MR", "MRS", "MS", "MISS", "MSTR", "DR"].contains(&title)
+        && s.len() <= crate::tables::MAX_LATIN
+        && [family, given].iter().all(|p| p.split(' ').all(capitals)))
+    .then_some(name.len())
+}
+
+/// Bytes of the full name at the start of `core`, text up to a
+/// [`latin_end`]: all of it, or the part in front of a comma.
+fn latin_len(core: &str) -> Option<usize> {
+    let trimmed = |s: &str| s.trim_end_matches(is_mark).len();
+    let mut parts = core.split(',');
+    let first = parts.next()?;
+    let Some(second) = parts.next() else {
+        // `John Smith PhD`
+        let mut n = trimmed(core);
+        while let Some((front, word)) = core[..n].rsplit_once(' ') {
+            if !LATIN_TAIL.contains(&word) || !front.trim_end().contains(' ') {
+                break;
+            }
+            n = trimmed(front);
+        }
+        return latin_full_name(&core[..n]).then_some(n);
+    };
+    let third = parts.next();
+    let one = trimmed(first);
+    let both = trimmed(&core[..first.len() + 1 + second.len()]);
+    let word = |p: &str| {
+        let p = p.trim_matches(is_mark);
+        !p.contains(' ') && !LATIN_TAIL.contains(&p) && latin_word(p).is_some() && !latin_stop(p)
+    };
+    if let Some(n) = latin_len(first) {
+        if n < one {
+            return Some(n);
+        }
+        // `Garcia Lopez, Maria` and `John Smith, Jr.`, but not
+        // `John Smith, Sales`
+        let more = third.is_none() && !latin_full_name(second.trim_matches(is_mark));
+        let tail = LATIN_TAIL.contains(&second.trim_matches(is_mark));
+        return Some(if more && !tail && latin_full_name(&core[..both]) {
+            both
+        } else {
+            one
+        });
+    }
+    // `Smith, Anna`; `Red, Green, Blue` is a list of single words
+    (latin_full_name(&core[..both]) && !third.is_some_and(word)).then_some(both)
+}
+
+/// Titles read in a list of names besides [`TITLES`].
+#[rustfmt::skip]
+const MORE_TITLES: &[&str] = &[
+    "박사", "주무관", "사무관", "조교", "위원", "위원장", "회장", "부회장", "강사", "학생", "인턴",
+    "센터장", "국장", "처장", "총장", "학장", "소장", "지점장", "기사", "간사", "총무", "팀원",
+];
+
+/// Ends of the words for a part of an organisation.
+const UNITS: &[&str] = &["팀", "부", "실", "과", "본부", "센터", "파트", "지점"];
+
+/// The Hangul word at the start of `s`.
+fn hangul_word(s: &str) -> &str {
+    &s[..s.find(|c: char| !is_hangul(c)).unwrap_or(s.len())]
+}
+
+/// `과장`, `선임연구원`, `팀장님`, `씨`.
+fn is_title(word: &str) -> bool {
+    let t = word.strip_suffix("님").unwrap_or(word);
+    matches!(t, "" | "씨" | "군" | "양")
+        || TITLES
+            .iter()
+            .chain(MORE_TITLES)
+            .any(|e| e.chars().count() > 1 && t.ends_with(e))
+}
+
+/// Bytes of the job title behind a name at the start of `s` (`과장`,
+/// ` 영업팀 과장님`): up to three words, the last a title and none a name or a
+/// word that joins names. 0 without one.
+fn title(s: &str) -> usize {
+    let (mut at, mut end) = (0, 0);
+    for _ in 0..3 {
+        at += marks(&s[at..]);
+        let word = hangul_word(&s[at..]);
+        if word.is_empty()
+            || word.chars().count() > MAX_WORD
+            || ["및", "와", "과", "그리고"].contains(&word)
+        {
+            break;
+        }
+        if is_title(word) {
+            end = at + word.len();
+        } else if parse_cell(word).is_some() {
+            break;
+        }
+        at += word.len();
+    }
+    end
+}
+
+/// The Korean or (if `latin`) Latin name at byte `at` of `line`, and where the
+/// title and the parenthesis behind it end.
+fn person(line: &str, at: usize, latin: bool) -> Option<(Cand, usize)> {
+    let at = at + marks(&line[at..]);
+    if !line[at..].starts_with(is_hangul) {
+        return latin.then(|| latin_person(line, at)).flatten();
+    }
+    let mut c = parse_cell(&line[at..])?;
+    c.start += at;
+    c.end += at;
+    let mut end = c.end;
+    end += title(&line[end..]);
+    end += parenthesis(&line[end..]);
+    end += title(&line[end..]);
+    Some((c, end))
+}
+
+/// Bytes of what separates two names at the start of `s`, marks included.
+fn separator_of_names(s: &str) -> Option<usize> {
+    let word = |s: &str| {
+        ["및", "그리고", "와", "과", "and"]
+            .iter()
+            .find(|w| {
+                s.strip_prefix(**w)
+                    .is_some_and(|r| r.starts_with(char::is_whitespace))
+            })
+            .map(|w| w.len())
+    };
+    let at = marks(s);
+    let rest = &s[at..];
+    let n = [
+        "&amp;", ",", "，", "、", ";", "；", "/", "／", "·", "ㆍ", "・", "&", "＆",
+    ]
+    .iter()
+    .find(|p| rest.starts_with(**p))
+    .map(|p| p.len())
+    .or_else(|| word(rest))?;
+    let mut end = at + n;
+    end += marks(&s[end..]);
+    // `A, B, and C`
+    if let Some(n) = word(&s[end..]) {
+        end += n;
+        end += marks(&s[end..]);
+    }
+    Some(end)
+}
+
+/// Bytes of a title, a role or a part of an organisation that stands between
+/// the separators of a list of names (`홍길동/영업팀, 김철수/개발팀`).
+fn role(s: &str) -> usize {
+    let word = hangul_word(s);
+    if !word.is_empty() {
+        let known = is_title(word) || UNITS.iter().any(|u| word.ends_with(u) && word != *u);
+        return if known && word.chars().count() <= MAX_WORD {
+            word.len()
+        } else {
+            0
+        };
+    }
+    let n = s.find(|c: char| !latin_letter(c)).unwrap_or(s.len());
+    if n > 0 && latin_stop(&s[..n]) {
+        n
+    } else {
+        0
+    }
+}
+
+/// Nothing is left behind a list of names, or how many more there are
+/// (`외 2명`, `등`).
+fn list_end(s: &str) -> bool {
+    let t = s.trim_matches(is_mark).trim_end_matches('.');
+    t.is_empty()
+        || ["외", "등"].iter().any(|w| {
+            t.strip_prefix(w).is_some_and(|n| {
+                let n = n.trim().trim_end_matches(['명', '인', '여']).trim_end();
+                n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+}
+
+/// The names of a line that is nothing but a list of two or more names, with
+/// their titles and parentheses.
+fn list_of_names(line: &str, latin: bool) -> Option<Vec<Cand>> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    loop {
+        if let Some((name, end)) = person(line, at, latin) {
+            names.push(name);
+            at = end;
+        } else {
+            let n = if names.is_empty() {
+                0
+            } else {
+                role(&line[at..])
+            };
+            if n == 0 {
+                return None;
+            }
+            at += n;
+        }
+        if list_end(&line[at..]) {
+            break;
+        }
+        at += separator_of_names(&line[at..])?;
+        if at == line.len() {
+            break;
+        }
+    }
+    (names.len() > 1).then_some(names)
+}
+
+/// What a line of a table is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// A line of a cell: text may follow the name.
+    Cell,
+    /// A row of one cell, which is often prose: nothing but Korean names.
+    Row,
+}
+
+/// The names in `line`, text of a cell under a header cell read as `column`:
+/// every one if the line is a list of names, otherwise the one it starts
+/// with. Offsets are relative to `line`.
+pub(crate) fn names_in(line: &str, column: Column, kind: Line) -> Vec<Cand> {
+    if column == Column::Other {
+        return Vec::new();
+    }
+    let latin = column == Column::KoreanOrLatin && kind != Line::Row;
+    if let Some(names) = list_of_names(line, latin) {
+        return names;
+    }
+    let at = marks(line);
+    let name = if line[at..].starts_with(is_hangul) {
+        let short = line.trim_end().chars().count() <= crate::tables::MAX_CELL;
+        short
+            .then(|| parse_cell(&line[at..]))
+            .flatten()
+            .filter(|c| kind == Line::Cell || name_alone(&line[at + c.end..]))
+            .map(|mut c| {
+                c.start += at;
+                c.end += at;
+                c
+            })
+    } else if latin {
+        latin_person(line, at).map(|(c, _)| c)
+    } else {
+        None
+    };
+    name.into_iter().collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

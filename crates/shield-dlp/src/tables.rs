@@ -10,7 +10,10 @@
 //! `<br>` and block tags start a new line, and each line is read like the
 //! value behind `성명:` (2 to 4 syllables from a common family name, not a
 //! stop word, ...). Under a header that says "name of a person" (`성명`,
-//! `Full name`, ...) a line that is a full name in Latin script is one too.
+//! `Full name`, ...) a full name in Latin script is one too, alone or in front
+//! of a degree, a parenthesis or a dash (`John Smith (manager)`). A line that
+//! is nothing but a list of names (`홍길동 과장, 김철수 및 이영희`) gives each of
+//! them, see [`crate::names::names_in`].
 //! Only the name is replaced, within one run of text, so the markup around it
 //! stays well formed.
 //!
@@ -26,7 +29,8 @@
 //! else is held: not a tag being read, since a name can only follow its `>`.
 //!
 //! Bounds: the work is linear in the text. A Korean name is read in a line of
-//! at most [`MAX_CELL`] chars, a Latin one of at most [`MAX_LATIN`], and
+//! at most [`MAX_CELL`] chars (a list of names in any line that is read), a
+//! Latin name has at most [`MAX_LATIN`], and
 //! [`MAX_COLS`] columns are tracked. A cell is held for at most
 //! [`MAX_CELL_SOURCE`] chars of the text: a Markdown cell of more than
 //! [`MAX_SOURCE`] is not read, and a cell that shows more than [`MAX_SHOWN`]
@@ -35,13 +39,12 @@
 //! shown nothing yet is read on, and held from there. A tag longer than
 //! [`MAX_TAG_BODY`] is text from there on.
 
-use crate::address::is_hangul;
-use crate::names::Column;
+use crate::names::{Column, Line};
 use crate::pii::Cand;
 
-/// Longest line of a cell (chars) read as a Korean name.
+/// Longest line of a cell (chars) read for one Korean name.
 pub(crate) const MAX_CELL: usize = 32;
-/// Longest line of a cell (chars) read as a Latin full name.
+/// Longest Latin full name (chars).
 pub(crate) const MAX_LATIN: usize = 64;
 /// Most chars a cell shows before it is given up.
 const MAX_SHOWN: usize = 128;
@@ -271,8 +274,8 @@ impl Source {
     }
 }
 
-/// Appends the names of a cell of a name column. `alone`: only a line that is
-/// nothing but the name counts. `reach`: set for a cell that is still open.
+/// Appends the names of a cell of a name column. `alone`: the cell is a row of
+/// its own, which is often prose. `reach`: set for a cell that is still open.
 fn judge(
     cell: &Cell,
     column: Column,
@@ -284,45 +287,23 @@ fn judge(
     if column == Column::Other || cell.spoiled || cell.done {
         return;
     }
-    let markup = |c: char| c.is_whitespace() || "*_`~[]".contains(c);
+    let kind = if alone { Line::Row } else { Line::Cell };
     let mut next = 0;
     for line in cell.text.split('\n') {
         let from = next;
         next += line.len() + 1;
-        let mut value = line;
-        loop {
-            let t = value.trim_start_matches(markup);
-            let t = t.strip_prefix("&nbsp;").unwrap_or(t);
-            if t.len() == value.len() {
-                break;
-            }
-            value = t;
+        for mut c in crate::names::names_in(line, column, kind) {
+            let Some(start) = cell
+                .source(from + c.start, from + c.end)
+                .and_then(|s| origin.local(s))
+            else {
+                continue;
+            };
+            c.end = start + (c.end - c.start);
+            c.start = start;
+            c.reach = reach.unwrap_or(c.end);
+            out.push(c);
         }
-        let lead = from + (line.len() - value.len());
-        let chars = line.trim_end().chars().count();
-        let found = if value.chars().next().is_some_and(is_hangul) {
-            (chars <= MAX_CELL)
-                .then(|| crate::names::parse_cell(value))
-                .flatten()
-                .filter(|c| !alone || crate::names::name_alone(&value[c.end..]))
-        } else if column == Column::KoreanOrLatin && !alone && chars <= MAX_LATIN {
-            crate::names::parse_latin(value.trim_end_matches(markup))
-        } else {
-            None
-        };
-        let Some(mut c) = found else {
-            continue;
-        };
-        let Some(start) = cell
-            .source(lead + c.start, lead + c.end)
-            .and_then(|s| origin.local(s))
-        else {
-            continue;
-        };
-        c.end = start + (c.end - c.start);
-        c.start = start;
-        c.reach = reach.unwrap_or(c.end);
-        out.push(c);
     }
 }
 
