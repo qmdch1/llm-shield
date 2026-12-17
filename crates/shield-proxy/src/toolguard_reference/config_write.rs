@@ -2849,6 +2849,8 @@ const MAX_SUBS: usize = 16;
 struct Env {
     vars: Vec<(String, String)>,
     cwd: Option<String>,
+    /// A working directory of more than [`MAX_CWD`] bytes was entered.
+    deep: bool,
 }
 
 fn var_key(name: &str) -> Option<String> {
@@ -2897,49 +2899,40 @@ impl Env {
     }
 
     /// `cd` to `dir` (expanded); a directory of more than [`MAX_CWD`]
-    /// bytes is kept shorter ([`short_directory`]).
+    /// bytes is normalized ([`short_directory`]), and one that is still
+    /// longer is not followed: unknown, and [`Env::deep`] is set.
     fn chdir(&mut self, dir: &str) {
         let to = match &self.cwd {
             Some(c) if is_relative(dir) => format!("{c}/{dir}"),
             _ => dir.to_string(),
         };
-        self.cwd = Some(if to.len() > MAX_CWD {
-            short_directory(&to)
-        } else {
-            to
-        });
+        if to.len() <= MAX_CWD {
+            self.cwd = Some(to);
+            return;
+        }
+        match short_directory(&to) {
+            Some(short) => self.cwd = Some(short),
+            None => {
+                self.deep = true;
+                self.cwd = Some(UNKNOWN.to_string());
+            }
+        }
     }
 }
 
 /// Longest working directory followed along a command line.
 const MAX_CWD: usize = 1024;
 
-/// A directory of more than [`MAX_CWD`] bytes: normalized, and if that is
-/// still longer, its last segments (less than half of the bound) below an
-/// unknown directory.
-fn short_directory(dir: &str) -> String {
+/// A directory of more than [`MAX_CWD`] bytes, normalized; `None`: it is
+/// still longer.
+fn short_directory(dir: &str) -> Option<String> {
     let Some(p) = normalize_path(dir) else {
-        return UNKNOWN.to_string();
+        return Some(UNKNOWN.to_string());
     };
     if p.raw().len() <= MAX_CWD {
-        return p.raw();
+        return Some(p.raw());
     }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut len = 0;
-    for s in p.segs.iter().rev() {
-        if len + s.len() >= MAX_CWD / 2 {
-            break;
-        }
-        len += s.len() + 1;
-        kept.push(s);
-    }
-    kept.reverse();
-    let mut out = UNKNOWN.to_string();
-    for s in kept {
-        out.push('/');
-        out.push_str(s);
-    }
-    out
+    None
 }
 
 /// Expands `$X`, `${X}`, `${X:-default}` (and other `${...}` forms),
@@ -3326,6 +3319,8 @@ fn shell_writes_in(cmd: &str, depth: u8, parent: &Env, fx: &mut Effects) {
                 }
                 if !assign(&words, &mut env) {
                     eval_cmd(&words, &bodies, depth, &env, &io, fx);
+                } else if env.deep {
+                    fx.unscanned(format!("a working directory of more than {MAX_CWD} bytes"));
                 }
                 if pipe {
                     piped = Io {
@@ -8471,6 +8466,7 @@ impl Program {
         let in_dir = |cwd: Option<String>| Env {
             vars: Vec::new(),
             cwd,
+            deep: false,
         };
         let here = in_dir(env.cwd.clone());
         let mut after: Vec<Env> = dirs.all.iter().cloned().map(|d| in_dir(Some(d))).collect();
