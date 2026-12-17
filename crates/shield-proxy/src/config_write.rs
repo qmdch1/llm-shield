@@ -11089,6 +11089,24 @@ const CONTAINERS: &[&str] = &[
     "oc",
 ];
 
+/// The words of a command whose first word is a variable with a known
+/// value (`E=env; $E`, `C='gh auth token'; $C`): the words of the value in
+/// its place. `None`: the first word is no such variable.
+fn command_from_variable(cmd: &[String], env: &Env) -> Option<Vec<String>> {
+    let first = cmd.first().filter(|w| w.starts_with('$'))?;
+    let value = expand(first, env);
+    // An unknown value and a credential are marked with other characters.
+    if !value.is_ascii() || value.contains('$') {
+        return None;
+    }
+    let mut words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    if words.is_empty() {
+        return None;
+    }
+    words.extend(cmd[1..].iter().cloned());
+    Some(words)
+}
+
 /// The command a simple command runs in the end: without keywords,
 /// assignments and wrappers (`sudo`, `env X=y`, `timeout 5`, `docker exec
 /// c`). The words that run it are kept when nothing follows (`env`).
@@ -11109,6 +11127,8 @@ fn innermost(mut w: &[String]) -> (&[String], bool) {
             "sudo" | "doas" => (&["-u", "-g", "-h", "-p", "-C", "-T", "-U", "-r", "-t"], 0),
             "env" => (&["-u", "--unset", "-C", "--chdir"], 0),
             "time" | "nohup" | "setsid" | "chronic" | "unbuffer" | "builtin" | "exec" => (&[], 0),
+            // `busybox env`: the applet is the command.
+            "busybox" | "toybox" => (&[], 0),
             "command" if !w.get(1).is_some_and(|x| x.starts_with('-')) => (&[], 0),
             "nice" | "ionice" | "watch" => (&["-n", "-c", "-p"], 0),
             "timeout" => (&["-s", "-k"], 1),
@@ -11747,6 +11767,14 @@ impl CredentialScan {
         input: Output,
     ) -> Option<Output> {
         let (cmd, from_input) = innermost(words);
+        let named = command_from_variable(cmd, env);
+        let (cmd, from_input) = match &named {
+            Some(words) => {
+                let (cmd, input) = innermost(words);
+                (cmd, input || from_input)
+            }
+            None => (cmd, from_input),
+        };
         let Some(first) = cmd.first() else {
             return Some(Output::default());
         };
@@ -17993,11 +18021,37 @@ mod credential_tests {
             "find ~/.aws -type f -exec sh -c 'cat \"$1\"' _ {} +",
             "grep -rh '' ~/.ssh/",
             "grep -R --include='*' key \"$HOME/.aws\"",
+            // The applet of a multi-call binary, and a command named by a
+            // variable of the command line.
+            "busybox env",
+            "busybox printenv GITHUB_TOKEN",
+            "toybox env | sort",
+            "E=env; $E",
+            "P=printenv; sudo $P",
+            "E=env; ${E} | sort",
+            "C='gh auth token'; $C",
+            "X=\"busybox env\"; $X",
+            "heroku config",
+            "heroku config --app web --shell",
         ]
         .iter()
         .filter(|c| access(c).is_none())
         .collect();
         assert!(missed.is_empty(), "{missed:#?}");
+        all(
+            None,
+            &[
+                "busybox ls -la",
+                "busybox sh -c 'make test'",
+                "E=ls; $E",
+                "CMD=make; $CMD test",
+                "PY=python3; $PY -c 'print(1)'",
+                "$RUNNER env",
+                "$EDITOR notes.md",
+                "heroku config:set NODE_ENV=production",
+                "heroku config:unset OLD",
+            ],
+        );
     }
 
     #[test]

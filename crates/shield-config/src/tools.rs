@@ -682,6 +682,7 @@ pub const HEURISTIC_CREDENTIAL_COMMANDS: &[CredentialCommand] = &[
     prints("doctl", &["auth", "token"]),
     prints("heroku", &["auth:token"]),
     prints("heroku", &["config:get", "{variable}"]),
+    prints("heroku", &["config"]),
     prints("fly|flyctl", &["auth", "token"]),
     prints("netlify", &["env:get", "{variable}"]),
     prints("databricks", &["auth", "token"]),
