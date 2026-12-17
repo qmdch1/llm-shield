@@ -264,9 +264,9 @@ pub fn ensure_dir(path: &Path, mode: u32) -> anyhow::Result<()> {
     imp::ensure_dir(path, mode, Trust::process())
 }
 
-/// Creates the directory `path` and missing parents (mode 0777 minus the
-/// umask, like `std::fs::create_dir_all`); an existing one is kept as it
-/// is. Links on the way are handled as in [`read_limited`].
+/// Creates the directory `path` and missing parents (mode 0755 minus the
+/// umask); an existing one is kept as it is. Links on the way are handled
+/// as in [`read_limited`].
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     imp::create_dir_all(path, Trust::process())
 }
@@ -289,6 +289,13 @@ mod imp {
 
     /// Most symbolic links followed in one path (Linux: 40).
     const MAX_LINKS: usize = 40;
+
+    /// Mode of a directory created on the way to a file of Shield's (the
+    /// umask can only remove bits): never writable by the group or by
+    /// others. With 0777, a command run with umask 000 (the `exec` of some
+    /// container engines) made directories every user can write to, which
+    /// the write that follows refuses.
+    const NEW_DIR_MODE: u32 = 0o755;
 
     /// `mode` as the platform's `mode_t` (16 bits on macOS).
     #[allow(clippy::unnecessary_cast)]
@@ -364,8 +371,7 @@ mod imp {
     /// Walks `path` (see the module docs). `follow_last`: a trusted link
     /// in the last position is followed too (reads); otherwise the last
     /// component is returned as it is. `create`: missing parent
-    /// directories are created (mode 0777 minus the umask, like
-    /// `create_dir_all`).
+    /// directories are created ([`NEW_DIR_MODE`] minus the umask).
     pub(super) fn resolve(
         path: &Path,
         trust: Trust,
@@ -413,7 +419,7 @@ mod imp {
                     });
                 }
                 None if create => {
-                    match rustix::fs::mkdirat(&cur, &*comp, Mode::from_raw_mode(0o777)) {
+                    match rustix::fs::mkdirat(&cur, &*comp, raw_mode(NEW_DIR_MODE)) {
                         Ok(()) => {}
                         Err(e) if e == rustix::io::Errno::EXIST => {}
                         Err(e) => {
@@ -824,7 +830,7 @@ mod imp {
         match lstat_at(&r.dir, &r.name) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match rustix::fs::mkdirat(&r.dir, &*r.name, raw_mode(0o777)) {
+                match rustix::fs::mkdirat(&r.dir, &*r.name, raw_mode(NEW_DIR_MODE)) {
                     Ok(()) => Ok(()),
                     Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
                     Err(e) => Err(e.into()),

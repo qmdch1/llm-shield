@@ -176,8 +176,11 @@ if [ "$MODE" = binary ]; then
 else
     init_unit=
 fi
+# A build before 2026-12-17 makes /etc/shield with the mode the umask leaves
+# and then refuses a directory every user can write to; the `exec` of some
+# container engines starts commands with umask 000.
 # shellcheck disable=SC2086
-$BIN init $init_unit --upstream http://127.0.0.1:11434 >"$WORK/init-old.txt" 2>&1 || {
+(umask 022 && $BIN init $init_unit --upstream http://127.0.0.1:11434) >"$WORK/init-old.txt" 2>&1 || {
     show "$WORK/init-old.txt"
     fail "shield init of the previous build"
 }

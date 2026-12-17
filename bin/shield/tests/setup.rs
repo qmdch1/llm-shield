@@ -628,6 +628,39 @@ fn refuses_symlinks_and_world_writable_dirs() {
     assert!(!t.cfg().exists());
 }
 
+/// The directories Shield creates for its files are not writable by the
+/// group or by others, whatever umask the command was started with (the
+/// `exec` of some container engines runs commands with umask 000).
+#[cfg(unix)]
+#[test]
+fn new_directories_are_private_under_any_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root("new_directories_are_private_under_any_umask") {
+        return;
+    }
+    let t = Tmp::new();
+    let cfg = t.0.join("etc/shield/shield.yaml");
+    let o = Command::new("sh")
+        .args(["-c", "umask 000 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_shield"))
+        .args(["start", "--upstream", "http://127.0.0.1:9", "--no-run"])
+        .current_dir(&t.0)
+        .env("SHIELD_CONFIG", &cfg)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&t.0.join("etc")), 0o755);
+    assert_eq!(mode(&t.0.join("etc/shield")), 0o755);
+    assert_eq!(mode(&t.0.join("etc/shield/secrets")), 0o700);
+    assert_eq!(mode(&cfg), 0o600);
+}
+
 #[test]
 fn rewrites_leave_no_temp_files() {
     let t = Tmp::new();
