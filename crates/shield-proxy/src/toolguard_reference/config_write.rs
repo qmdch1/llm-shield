@@ -6894,7 +6894,7 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             if k < ch.len() && ch[k] == c {
                 let lit = template_holes(&ch[i + 1..k]);
                 if !lit.is_empty() && !lit.contains('\n') {
-                    push_target(fx, env, &lit);
+                    push_code_target(fx, env, &lit);
                     if join.is_some() && !at_join {
                         unknown_arg = true;
                     } else {
@@ -6923,6 +6923,10 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             continue;
         }
         match c {
+            // A string prefix (`f'..'`, `rb'..'`) is no text of its own.
+            'f' | 'r' | 'b' | 'u'
+                if matches!(ch.get(i + 1), Some('\'' | '"'))
+                    && (i == 0 || !(ch[i - 1].is_alphanumeric() || ch[i - 1] == '_')) => {}
             ' ' | '\t' | '/' => {}
             '+' if join.is_none() => j.plus = true,
             ',' if at_join => {
@@ -6991,11 +6995,26 @@ impl Joiner {
                 }
                 p.push_str(t);
             }
-            push_target(fx, env, &p);
+            push_code_target(fx, env, &p);
         }
         self.run.clear();
         self.glued = false;
         self.plus = false;
+    }
+}
+
+/// A path in interpreter code. Of a file whose name is unknown but for its
+/// extension (`f"{out}/{name}.json"`) the directory decides, like an archive
+/// extracted there; text without a letter (`.*` of a pattern) is no path.
+fn push_code_target(fx: &mut Effects, env: &Env, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or("");
+    let dir = &path[..path.len() - name.len()];
+    let known: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    let dots = name.matches('.').count();
+    if name.starts_with(UNKNOWN) && known.chars().count() <= 5 && dots <= 1 {
+        push_target(fx, env, &format!("{dir}{UNKNOWN}"));
+    } else if path.contains(|c: char| c.is_alphanumeric() || c == '~' || c == UNKNOWN) {
+        push_target(fx, env, path);
     }
 }
 

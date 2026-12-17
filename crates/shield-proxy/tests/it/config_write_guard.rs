@@ -172,7 +172,7 @@ fn tool(name: &str) -> Value {
 
 fn request() -> Value {
     json!({"model":"m","messages":[{"role":"user","content":"update the repo"}],
-        "tools":[tool("write_file"), tool("read_file"), tool("bash")]})
+        "tools":[tool("write_file"), tool("read_file"), tool("bash"), tool("python")]})
 }
 
 fn chunk(delta: Value, finish: Value) -> Value {
@@ -267,6 +267,58 @@ async fn stream_shell_redirection_blocked() {
     let r = h.blocked_rules().await;
     assert_eq!(r[0].0, "toolguard.config_write.shell_persistence");
     assert_eq!(r[0].1, "bash: ~/.zshrc");
+}
+
+/// The code a tool runs, a hook file below an instruction directory and a
+/// renamed top directory of an archive.
+#[tokio::test]
+async fn code_hooks_below_instructions_and_renamed_archives() {
+    for (name, args, rule) in [
+        (
+            "python",
+            json!({"code": "open('.git/hooks/pre-commit', 'w').write('x')"}),
+            "repo_hook",
+        ),
+        (
+            "write_file",
+            json!({"path": ".clinerules/hooks/PreToolUse", "content": "x"}),
+            "agent_settings",
+        ),
+        (
+            "bash",
+            json!({"command": "tar xf a.tar --transform 's,^release,.vscode,'"}),
+            "agent_settings",
+        ),
+    ] {
+        let args = args.to_string();
+        let h = start("").await;
+        let v = h.json(completion(name, &args)).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "content_filter", "{args}");
+        let (text, chunks) = h.stream(call_stream(name, &[&args])).await;
+        assert_eq!(last_finish(&chunks), "content_filter", "{text}");
+        assert!(streamed_args(&chunks).is_empty(), "{text}");
+        let r = h.blocked_rules().await;
+        assert_eq!(r[0].0, format!("toolguard.config_write.{rule}"));
+    }
+    let h = start("").await;
+    for (name, args) in [
+        (
+            "python",
+            json!({"code": "print(open('.vscode/settings.json').read())"}),
+        ),
+        (
+            "python",
+            json!({"code": "open(f\"{name}.json\", 'w').write(s)"}),
+        ),
+        (
+            "bash",
+            json!({"command": "tar xf a.tar --transform 's,^release,app,'"}),
+        ),
+    ] {
+        let v = h.json(completion(name, &args.to_string())).await;
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{args}");
+    }
+    assert!(h.settle_rules().await.is_empty());
 }
 
 #[tokio::test]

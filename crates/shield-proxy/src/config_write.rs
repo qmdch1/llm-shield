@@ -44,6 +44,10 @@
 //!   `git -c core.hooksPath=`), or an interpreter one-liner that opens a
 //!   protected path for writing; `sh -c '...'`, `sudo`, `env`, `eval`, heredocs
 //!   fed to a shell and `{a,b}` brace lists are looked through;
+//! * the code a tool runs (its `code` argument, or the text argument of a
+//!   tool that is an interpreter by its name: [`CODE_KEYS`],
+//!   [`INTERPRETER_KEYS`]) does what the same script given to an
+//!   interpreter is judged for; opening a file to read it is no write;
 //! * `xargs` or `parallel` builds such a command from its input
 //!   ([`input_commands`]): the words of the text on its standard input are
 //!   judged where they are passed (appended in batches, at `-I R`, as a
@@ -2607,6 +2611,9 @@ struct Effects {
     /// Only whether the content has any effect is asked ([`has_effects`]):
     /// the scanners stop at the first one ([`Effects::found`]).
     stop_at_effect: bool,
+    /// Keep the names of interpreter code as they are
+    /// ([`push_code_target`]): the credential scan asks for them.
+    every_name: bool,
 }
 
 /// A patch file a command applies (see [`apply_patches`]).
@@ -7623,7 +7630,7 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             if k < ch.len() && ch[k] == c {
                 let lit = template_holes(&ch[i + 1..k]);
                 if !lit.is_empty() && !lit.contains('\n') {
-                    push_target(fx, env, &lit);
+                    push_code_target(fx, env, &lit);
                     if join.is_some() && !at_join {
                         unknown_arg = true;
                     } else {
@@ -7652,6 +7659,10 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             continue;
         }
         match c {
+            // A string prefix (`f'..'`, `rb'..'`) is no text of its own.
+            'f' | 'r' | 'b' | 'u'
+                if matches!(ch.get(i + 1), Some('\'' | '"'))
+                    && (i == 0 || !(ch[i - 1].is_alphanumeric() || ch[i - 1] == '_')) => {}
             ' ' | '\t' | '/' => {}
             '+' if join.is_none() => j.plus = true,
             ',' if at_join => {
@@ -7720,11 +7731,30 @@ impl Joiner {
                 }
                 p.push_str(t);
             }
-            push_target(fx, env, &p);
+            push_code_target(fx, env, &p);
         }
         self.run.clear();
         self.glued = false;
         self.plus = false;
+    }
+}
+
+/// A path in interpreter code. Of a file whose name is unknown but for its
+/// extension (`f"{out}/{name}.json"`) the directory decides, like an archive
+/// extracted there; text without a letter (`.*` of a pattern) is no path.
+fn push_code_target(fx: &mut Effects, env: &Env, path: &str) {
+    if fx.every_name {
+        push_target(fx, env, path);
+        return;
+    }
+    let name = path.rsplit('/').next().unwrap_or("");
+    let dir = &path[..path.len() - name.len()];
+    let known: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    let dots = name.matches('.').count();
+    if name.starts_with(UNKNOWN) && known.chars().count() <= 5 && dots <= 1 {
+        push_target(fx, env, &format!("{dir}{UNKNOWN}"));
+    } else if path.contains(|c: char| c.is_alphanumeric() || c == '~' || c == UNKNOWN) {
+        push_target(fx, env, path);
     }
 }
 
@@ -13103,7 +13133,10 @@ impl CredentialScan {
             if !line.contains(['\'', '"', '`']) {
                 continue;
             }
-            let mut fx = Effects::default();
+            let mut fx = Effects {
+                every_name: true,
+                ..Default::default()
+            };
             interpreter_code_in(line, &Env::default(), &mut fx);
             if fx.targets.iter().any(|t| self.path(t, env)) {
                 self.kind = CredentialAccess::File;
@@ -17033,6 +17066,16 @@ mod audit_tests {
                 "repo_hook",
             ),
             ("f = open('.git/config', mode)\nf.write(s)", "repo_hook"),
+            (
+                "open(f\".vscode/{name}.json\", 'w').write(s)",
+                "agent_settings",
+            ),
+            ("open(f\".git/hooks/{name}\", 'w').write(s)", "repo_hook"),
+            (
+                "open(f\"{home}/.{shell}rc\", 'w').write(s)",
+                "shell_persistence",
+            ),
+            ("open(f\"{root}/mcp.json\", 'w').write(s)", "agent_settings"),
         ] {
             for (tool, key) in [
                 ("run_code", "code"),
@@ -17057,6 +17100,12 @@ mod audit_tests {
             "const s = fs.readFileSync('.claude/settings.json', 'utf8')",
             "from pathlib import Path\nprint(Path('AGENTS.md').read_text())",
             "open('out/report.json', 'w').write(s)",
+            "open(f\"{name}.json\", 'w').write(s)",
+            "open(f\"out/{name}.{ext}\", 'w').write(s)",
+            "open(os.path.join(out, f\"{name}.json\"), 'w').write(s)",
+            "f.write(f\"{a}.{b}\")\nlines.append(f\"{a}-{b}\")",
+            "fs.writeFileSync(`${dir}/${name}.json`, s)",
+            "patterns.append('.*')",
             "df.to_csv('data.csv')\nprint('see .bashrc')",
             "if fs.existsSync('.git/hooks'): pass",
         ] {
