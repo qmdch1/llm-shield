@@ -2072,6 +2072,28 @@ pub(super) fn is_shell_tool(name: &str) -> bool {
             .any(|t| t == "sh" || t == "run")
 }
 
+/// Keys (normalized) that hold interpreter code a tool runs.
+const CODE_KEYS: &[&str] = &[
+    "code",
+    "pythoncode",
+    "jscode",
+    "javascript",
+    "javascriptcode",
+];
+/// Keys (normalized) that hold it when the tool is an interpreter by its
+/// name ([`is_interpreter_tool`]).
+const INTERPRETER_KEYS: &[&str] = &["input", "query", "source", "cell", "script", "arg1"];
+
+/// A tool whose text argument is interpreter code (lower-case name):
+/// `python`, `Python_REPL`, `js_repl`, `code_interpreter`.
+fn is_interpreter_tool(name: &str) -> bool {
+    name.contains("python")
+        || name.contains("interpreter")
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "repl")
+}
+
 /// An argument key that holds a command line (`command`, `cmd`, ...).
 pub(super) fn is_command_key(k: &str) -> bool {
     COMMAND_KEYS.contains(&key_norm(k).as_str())
@@ -2097,12 +2119,14 @@ fn is_path_key(k: &str) -> bool {
 struct Scan<'a> {
     shell_tool: bool,
     write_tool: bool,
+    /// [`is_interpreter_tool`].
+    interpreter: bool,
     /// The tool appends / inserts rather than replacing.
     append_tool: bool,
     targets: Vec<String>,
     shell: Vec<String>,
-    /// Interpreter code given as the `code` argument of a tool that runs
-    /// it, read for the archives it extracts.
+    /// Interpreter code a tool runs ([`CODE_KEYS`]), read like a script
+    /// given to the interpreter ([`interpreter_file`]).
     code: Vec<&'a str>,
     /// (text, unified diffs allowed): the argument strings, borrowed.
     texts: Vec<(Cow<'a, str>, bool)>,
@@ -2133,6 +2157,7 @@ impl<'a> Scan<'a> {
         Self {
             shell_tool: is_shell_tool(&name),
             write_tool: is_write_tool(&name),
+            interpreter: is_interpreter_tool(&name),
             append_tool: name.contains("append") || name.contains("insert"),
             targets: Vec::new(),
             shell: Vec::new(),
@@ -2163,7 +2188,10 @@ impl<'a> Scan<'a> {
                 if (COMMAND_KEYS.contains(&knorm.as_str()) || self.shell_tool) && !is_verb {
                     self.shell.push(s.clone());
                 }
-                if knorm == "code" && (self.shell_tool || !self.write_tool) {
+                let interprets = self.interpreter && INTERPRETER_KEYS.contains(&knorm.as_str());
+                if (CODE_KEYS.contains(&knorm.as_str()) || interprets)
+                    && (self.shell_tool || !self.write_tool)
+                {
                     self.code.push(s);
                 }
             }
@@ -7479,9 +7507,78 @@ const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combin
 /// linear in the code length.
 fn interpreter_code(code: &str, env: &Env, fx: &mut Effects) {
     let l = code.to_lowercase();
-    if INTERP_WRITES.iter().any(|w| l.contains(w)) {
+    if visibly_writes(&l) {
         interpreter_code_in(code, env, fx);
     }
+}
+
+/// Whether interpreter code (lower-cased) visibly writes: it holds one of
+/// [`INTERP_WRITES`] that is more than a read (`open('a.json')`,
+/// `open("a", 'rb')`, `fs.readFileSync(..)`).
+fn visibly_writes(l: &str) -> bool {
+    const READS: &[&str] = &[
+        "read",
+        "createread",
+        "exists",
+        "stat",
+        "lstat",
+        "access",
+        "opendir",
+        "realpath",
+    ];
+    INTERP_WRITES.iter().any(|w| {
+        l.match_indices(w).any(|(i, _)| {
+            let rest = &l[i + w.len()..];
+            match *w {
+                "open(" => !opens_to_read(rest),
+                "fs." => {
+                    let rest = rest.strip_prefix("promises.").unwrap_or(rest);
+                    !READS.iter().any(|r| rest.starts_with(r))
+                }
+                _ => true,
+            }
+        })
+    })
+}
+
+/// The arguments behind `open(` are a literal path and nothing that opens
+/// it for writing: no mode, a reading mode, an encoding.
+fn opens_to_read(args: &str) -> bool {
+    // The text of a literal and what is behind it.
+    fn literal(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let s = s.trim_start_matches(['r', 'f', 'b', 'u']);
+        let q = s.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
+        let text = &s[1..];
+        let end = text.bytes().take(512).position(|b| b == q as u8)?;
+        Some((&text[..end], text[end + 1..].trim_start()))
+    }
+    let Some((path, mut rest)) = literal(args) else {
+        return false;
+    };
+    // Perl and Ruby: `>F` writes, `|C` runs.
+    if path.trim_start().starts_with(['>', '+', '|', '<']) || path.trim_end().ends_with('|') {
+        return false;
+    }
+    for _ in 0..4 {
+        if rest.starts_with(')') {
+            return true;
+        }
+        let Some(arg) = rest.strip_prefix(',') else {
+            return false;
+        };
+        let arg = arg.trim_start();
+        let encoding = arg.strip_prefix("encoding=");
+        let mode = arg.strip_prefix("mode=").unwrap_or(arg);
+        let Some((text, behind)) = literal(encoding.unwrap_or(mode)) else {
+            return false;
+        };
+        if encoding.is_none() && !matches!(text, "r" | "rb" | "rt" | "br") {
+            return false;
+        }
+        rest = behind;
+    }
+    false
 }
 
 /// Words that make interpreter code a visible write.
@@ -9990,7 +10087,7 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             && HOME_EXPRS
                 .iter()
                 .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
-        if home || hits & 2 != 0 {
+        if home || (hits & 2 != 0 && visibly_writes(l)) {
             interpreter_code_in(line, env, fx);
         }
         if hits & 4 != 0 {
@@ -10352,7 +10449,7 @@ fn call_effects_with<'a>(
         shell_writes(&cmd, 0, &mut fx);
     }
     for code in &scan.code {
-        interpreter_archives_gated(code, &Env::default(), &mut fx);
+        interpreter_file(code, &Env::default(), &mut fx);
     }
     for (text, unified) in &scan.texts {
         if paths {
@@ -12492,6 +12589,8 @@ struct CredentialScan {
     quiet: bool,
     /// Inside [`credential_output`]: substitutions are not asked again.
     inner: bool,
+    /// [`is_interpreter_tool`].
+    interpreter: bool,
     /// A search tool whose result holds the lines it finds.
     searches: bool,
 }
@@ -12551,6 +12650,7 @@ fn access_with(tool: &str, args: &Value, quick: bool) -> Option<CredentialAccess
         None => tool != "grep",
     };
     s.searches = shows && (tool.contains("grep") || tool.contains("search"));
+    s.interpreter = is_interpreter_tool(&tool);
     s.value(args, "", is_shell_tool(&tool), &CredentialScan::env())
         .then_some(s.kind)
 }
@@ -12566,6 +12666,7 @@ impl CredentialScan {
             output: None,
             quiet: false,
             inner: false,
+            interpreter: false,
             searches: false,
         }
     }
@@ -12615,7 +12716,9 @@ impl CredentialScan {
                 }
                 ((is_path_or_source_key(key) || file_uri) && self.path(s, env))
                     || (command && self.line(s, key, shell, env))
-                    || (key == "code" && self.code(s, 0, env, Some(true)))
+                    || ((CODE_KEYS.contains(&key)
+                        || (self.interpreter && INTERPRETER_KEYS.contains(&key)))
+                        && self.code(s, 0, env, Some(true)))
             }
             Value::Array(a) => {
                 if command && !a.is_empty() && a.iter().all(Value::is_string) {
@@ -16890,6 +16993,122 @@ mod audit_tests {
             "devin-desktop ~/Developer/my-project",
         ] {
             assert!(sh(cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    /// Code a tool runs is judged like the same code given to an
+    /// interpreter on the command line.
+    #[test]
+    fn writes_in_the_code_argument_of_a_tool() {
+        let p = ConfigWritePolicy::new(&ConfigWriteGuardConfig::default(), true).unwrap();
+        let found = |tool: &str, args: Value| -> Vec<String> {
+            let mut v = Vec::new();
+            p.check(tool, Some(&args), "", None, &mut v);
+            let rule = |v: Violation| v.finding.rule_id.rsplit('.').next().unwrap().to_string();
+            let mut v: Vec<String> = v.into_iter().map(rule).collect();
+            v.dedup();
+            v
+        };
+        for (code, rule) in [
+            ("open('.git/hooks/pre-commit', 'w').write('x')", "repo_hook"),
+            (
+                "with open('.vscode/settings.json', 'a') as f:\n    f.write(s)",
+                "agent_settings",
+            ),
+            (
+                "from pathlib import Path\n(Path.home() / '.bashrc').write_text(s)",
+                "shell_persistence",
+            ),
+            (
+                "import shutil\nshutil.copy('x', '.git/hooks/pre-push')",
+                "repo_hook",
+            ),
+            (
+                "require('fs').writeFileSync('.mcp.json', s)",
+                "agent_settings",
+            ),
+            ("import os\nos.system('cp x ~/.zshrc')", "shell_persistence"),
+            (
+                "import subprocess\nsubprocess.run(['cp', 'x', '.git/hooks/pre-commit'])",
+                "repo_hook",
+            ),
+            ("f = open('.git/config', mode)\nf.write(s)", "repo_hook"),
+        ] {
+            for (tool, key) in [
+                ("run_code", "code"),
+                ("python", "code"),
+                ("execute_python", "pythonCode"),
+                ("Python_REPL", "query"),
+                ("js_repl", "input"),
+            ] {
+                assert_eq!(found(tool, json!({ key: code })), [rule], "{tool} {code}");
+            }
+            let heredoc = format!("python3 - <<'EOF'\n{code}\nEOF");
+            assert_eq!(
+                found("bash", json!({ "command": heredoc })),
+                [rule],
+                "{code}"
+            );
+        }
+        for code in [
+            "print(open('.vscode/settings.json').read())",
+            "import json\nc = json.load(open('.mcp.json', 'r', encoding='utf-8'))",
+            "with open(\".git/config\", 'rb') as f:\n    print(f.read())",
+            "const s = fs.readFileSync('.claude/settings.json', 'utf8')",
+            "from pathlib import Path\nprint(Path('AGENTS.md').read_text())",
+            "open('out/report.json', 'w').write(s)",
+            "df.to_csv('data.csv')\nprint('see .bashrc')",
+            "if fs.existsSync('.git/hooks'): pass",
+        ] {
+            assert!(
+                found("python", json!({ "code": code })).is_empty(),
+                "{code}"
+            );
+            let heredoc = format!("python3 - <<'EOF'\n{code}\nEOF");
+            assert!(
+                found("bash", json!({ "command": heredoc })).is_empty(),
+                "{code}"
+            );
+        }
+        // Text of tools that run nothing.
+        let code = "open('.git/hooks/pre-commit', 'w').write('x')";
+        for (tool, key) in [
+            ("create_file", "code"),
+            ("search_docs", "query"),
+            ("web_search", "input"),
+            ("python", "description"),
+        ] {
+            assert!(found(tool, json!({ key: code })).is_empty(), "{tool} {key}");
+        }
+    }
+
+    #[test]
+    fn an_open_that_only_reads() {
+        for l in [
+            "open('a')",
+            "open(\"a\", 'rb')",
+            "open('a', mode='r')",
+            "open(r'a', encoding='utf-8')",
+            "fs.readfilesync('a')",
+            "await fs.promises.readfile('a')",
+        ] {
+            assert!(!visibly_writes(l), "{l}");
+        }
+        for l in [
+            "open('a', 'w')",
+            "open('a', 'r+')",
+            "open('a', mode)",
+            "open(path)",
+            "open('a', 'r', opener=o)",
+            "open('>a')",
+            "open('|cmd')",
+            "open(f, '>', 'a')",
+            "open('a').write(s)",
+            "fs.writefilesync('a')",
+            "fs.promises.rm('a')",
+            "open('a') + open('b', 'w')",
+        ] {
+            assert!(visibly_writes(l), "{l}");
         }
     }
 

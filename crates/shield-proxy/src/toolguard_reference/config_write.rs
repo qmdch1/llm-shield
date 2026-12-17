@@ -1816,6 +1816,28 @@ pub(super) fn is_command_key(k: &str) -> bool {
     COMMAND_KEYS.contains(&key_norm(k).as_str())
 }
 
+/// Keys (normalized) that hold interpreter code a tool runs.
+const CODE_KEYS: &[&str] = &[
+    "code",
+    "pythoncode",
+    "jscode",
+    "javascript",
+    "javascriptcode",
+];
+/// Keys (normalized) that hold it when the tool is an interpreter by its
+/// name ([`is_interpreter_tool`]).
+const INTERPRETER_KEYS: &[&str] = &["input", "query", "source", "cell", "script", "arg1"];
+
+/// A tool whose text argument is interpreter code (lower-case name):
+/// `python`, `Python_REPL`, `js_repl`, `code_interpreter`.
+fn is_interpreter_tool(name: &str) -> bool {
+    name.contains("python")
+        || name.contains("interpreter")
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "repl")
+}
+
 fn key_norm(k: &str) -> String {
     k.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1836,6 +1858,8 @@ fn is_path_key(k: &str) -> bool {
 struct Scan {
     shell_tool: bool,
     write_tool: bool,
+    /// [`is_interpreter_tool`].
+    interpreter: bool,
     /// The tool appends / inserts rather than replacing.
     append_tool: bool,
     targets: Vec<String>,
@@ -1871,6 +1895,7 @@ impl Scan {
         Self {
             shell_tool: is_shell_tool(&name),
             write_tool: is_write_tool(&name),
+            interpreter: is_interpreter_tool(&name),
             append_tool: name.contains("append") || name.contains("insert"),
             targets: Vec::new(),
             shell: Vec::new(),
@@ -1899,7 +1924,10 @@ impl Scan {
                 if (COMMAND_KEYS.contains(&knorm.as_str()) || self.shell_tool) && !is_verb {
                     self.shell.push(s.clone());
                 }
-                if knorm == "code" && (self.shell_tool || !self.write_tool) {
+                let interprets = self.interpreter && INTERPRETER_KEYS.contains(&knorm.as_str());
+                if (CODE_KEYS.contains(&knorm.as_str()) || interprets)
+                    && (self.shell_tool || !self.write_tool)
+                {
                     self.code.push(s.clone());
                 }
             }
@@ -6752,9 +6780,78 @@ const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combin
 /// linear in the code length.
 fn interpreter_code(code: &str, env: &Env, fx: &mut Effects) {
     let l = code.to_lowercase();
-    if INTERP_WRITES.iter().any(|w| l.contains(w)) {
+    if visibly_writes(&l) {
         interpreter_code_in(code, env, fx);
     }
+}
+
+/// Whether interpreter code (lower-cased) visibly writes: it holds one of
+/// [`INTERP_WRITES`] that is more than a read (`open('a.json')`,
+/// `open("a", 'rb')`, `fs.readFileSync(..)`).
+fn visibly_writes(l: &str) -> bool {
+    const READS: &[&str] = &[
+        "read",
+        "createread",
+        "exists",
+        "stat",
+        "lstat",
+        "access",
+        "opendir",
+        "realpath",
+    ];
+    INTERP_WRITES.iter().any(|w| {
+        l.match_indices(w).any(|(i, _)| {
+            let rest = &l[i + w.len()..];
+            match *w {
+                "open(" => !opens_to_read(rest),
+                "fs." => {
+                    let rest = rest.strip_prefix("promises.").unwrap_or(rest);
+                    !READS.iter().any(|r| rest.starts_with(r))
+                }
+                _ => true,
+            }
+        })
+    })
+}
+
+/// The arguments behind `open(` are a literal path and nothing that opens
+/// it for writing: no mode, a reading mode, an encoding.
+fn opens_to_read(args: &str) -> bool {
+    // The text of a literal and what is behind it.
+    fn literal(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let s = s.trim_start_matches(['r', 'f', 'b', 'u']);
+        let q = s.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
+        let text = &s[1..];
+        let end = text.bytes().take(512).position(|b| b == q as u8)?;
+        Some((&text[..end], text[end + 1..].trim_start()))
+    }
+    let Some((path, mut rest)) = literal(args) else {
+        return false;
+    };
+    // Perl and Ruby: `>F` writes, `|C` runs.
+    if path.trim_start().starts_with(['>', '+', '|', '<']) || path.trim_end().ends_with('|') {
+        return false;
+    }
+    for _ in 0..4 {
+        if rest.starts_with(')') {
+            return true;
+        }
+        let Some(arg) = rest.strip_prefix(',') else {
+            return false;
+        };
+        let arg = arg.trim_start();
+        let encoding = arg.strip_prefix("encoding=");
+        let mode = arg.strip_prefix("mode=").unwrap_or(arg);
+        let Some((text, behind)) = literal(encoding.unwrap_or(mode)) else {
+            return false;
+        };
+        if encoding.is_none() && !matches!(text, "r" | "rb" | "rt" | "br") {
+            return false;
+        }
+        rest = behind;
+    }
+    false
 }
 
 /// Words that make interpreter code a visible write.
@@ -9086,7 +9183,7 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             && HOME_EXPRS
                 .iter()
                 .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
-        if home || INTERP_WRITES.iter().any(|w| l.contains(w)) {
+        if home || visibly_writes(&l) {
             interpreter_code_in(line, env, fx);
         }
         if SHELL_CALLS.iter().any(|c| l.contains(c)) {
@@ -9306,7 +9403,7 @@ fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(S
         shell_writes(&cmd, 0, &mut fx);
     }
     for code in &scan.code {
-        interpreter_archives(code, &Env::default(), &mut fx);
+        interpreter_file(code, &Env::default(), &mut fx);
     }
     for (text, unified) in &scan.texts {
         diff_paths(text, *unified, &mut fx.targets);
