@@ -3,7 +3,7 @@
 //!
 //! A Markdown table as GFM reads it (a header row, a delimiter row of
 //! `---` / `:--:` cells, rows with or without the outer pipes, `\|` inside a
-//! cell, quoted with `>`) or an HTML table (`<tr>` rows of `<th>` and `<td>`
+//! cell, quoted with `>`, in a list item) or an HTML table (`<tr>` rows of `<th>` and `<td>`
 //! cells) whose header cell is one of [`crate::names::column_of`] makes the
 //! cells of that column names. The first row of an HTML table (a title over it
 //! aside) and the rows inside `<thead>` are header rows also when their cells
@@ -26,6 +26,12 @@
 //! cell, as GFM has it; since that is often prose, only a cell that is
 //! nothing but a name (with a title) counts there.
 //!
+//! Consecutive lines with as many comma- or tab-separated fields (quoted as
+//! RFC 4180 has it, but not across lines) as the line of short labels in
+//! front of them are a table too ([`Delimited`]). Lines of prose hold commas
+//! as well, so a Korean name stands alone in its field, a line with another
+//! number of fields ends the table, and a line gives its names when it ends.
+//!
 //! [`Tables`] reads text in order and keeps its state between pieces, so a
 //! streamed table is followed after its header has been released; a cell
 //! of a name column is held until it ends ([`Tables::open_cell`]). A cell
@@ -41,7 +47,11 @@
 //! chars is not read. An HTML cell that goes on past [`MAX_CELL_SOURCE`] is
 //! judged on what it showed up to there and not looked at again; one that has
 //! shown nothing yet is read on, and held from there. A tag longer than
-//! [`MAX_TAG_BODY`] is text from there on.
+//! [`MAX_TAG_BODY`] is text from there on. A line of delimited text is held
+//! from its first name on, at most [`MAX_LINE`] chars; a longer one ends the
+//! table.
+
+use std::ops::Range;
 
 use crate::names::{Column, Line};
 use crate::pii::Cand;
@@ -65,6 +75,10 @@ const TABLE_TAGS: &[&str] = &[
     "table", "/table", "thead", "/thead", "tbody", "/tbody", "tfoot", "/tfoot", "tr", "/tr", "td",
     "/td", "th", "/th",
 ];
+/// Longest line of delimited text (chars), the most held back for it, and
+/// longest header line.
+const MAX_LINE: usize = 1024;
+const MAX_HEADER_LINE: usize = 256;
 /// Columns tracked per row.
 pub(crate) const MAX_COLS: usize = 64;
 /// Longest tag name read (`<tr`, `</td`, ...).
@@ -264,6 +278,14 @@ impl Source {
         !core.is_empty() && core.chars().all(|c| c == '-')
     }
 
+    /// `-`, `*`, `+`, `1.` or `1)`.
+    fn is_list_marker(&self) -> bool {
+        let t = self.raw.trim();
+        let number = t.strip_suffix(['.', ')']).unwrap_or_default();
+        ["-", "*", "+"].contains(&t)
+            || (1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+    }
+
     /// A line that starts another block and so ends a table.
     fn starts_block(&self) -> bool {
         let t = self.raw.trim();
@@ -329,6 +351,202 @@ struct Header {
     columns: Vec<Column>,
     /// The row started with `|`.
     leading: bool,
+    /// Only a list marker stood in front of its first `|`.
+    marker: bool,
+}
+
+/// A header line of delimited text.
+#[derive(Debug, Clone)]
+struct FieldHeader {
+    separator: char,
+    columns: Vec<Column>,
+    /// A line with as many fields followed.
+    confirmed: bool,
+}
+
+/// The field of `line` at byte `at`, without its quotes (RFC 4180), and where
+/// the next one starts.
+fn field(line: &str, at: usize, separator: char) -> (Range<usize>, Option<usize>) {
+    let rest = &line[at..];
+    let behind = |from: usize| line[from..].find(separator).map(|i| from + i);
+    let blanks = rest.len() - rest.trim_start_matches(' ').len();
+    if !rest[blanks..].starts_with('"') {
+        let end = behind(at);
+        return (at..end.unwrap_or(line.len()), end.map(|e| e + 1));
+    }
+    let open = at + blanks + 1;
+    let mut close = open;
+    while let Some(i) = line[close..].find('"') {
+        close += i;
+        if line[close + 1..].starts_with('"') {
+            // `""` is a quote inside the field
+            close += 2;
+        } else {
+            return (open..close, behind(close + 1).map(|e| e + 1));
+        }
+    }
+    // the quotes are still open
+    (open..line.len(), None)
+}
+
+/// The fields of a line, one more than `most` at most.
+fn fields(line: &str, separator: char, most: usize) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut next = Some(0);
+    while let Some(at) = next.filter(|_| out.len() <= most) {
+        let (range, n) = field(line, at, separator);
+        out.push(range);
+        next = n;
+    }
+    out
+}
+
+/// Delimited text: lines of as many fields as the line of labels that heads
+/// them.
+#[derive(Debug, Clone, Default)]
+struct Delimited {
+    /// The line being read, its length in chars and its stream offset.
+    line: String,
+    chars: usize,
+    start: usize,
+    /// Longer than [`MAX_LINE`] (a header: [`MAX_HEADER_LINE`]): not read.
+    long: bool,
+    header: Option<FieldHeader>,
+}
+
+impl Delimited {
+    fn feed(&mut self, text: &str, origin: Origin, out: &mut Option<&mut Vec<Cand>>) {
+        let mut at = 0;
+        while let Some(i) = text[at..].find('\n') {
+            self.push(&text[at..at + i]);
+            self.end_line(origin, out);
+            at += i + 1;
+            self.start = origin.stream + at;
+        }
+        self.push(&text[at..]);
+        // the text may end here
+        if let Some(out) = out {
+            self.judge(Some(origin.base + text.len()), origin, out);
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        if self.long {
+            return;
+        }
+        let most = if self.header.is_some() {
+            MAX_LINE
+        } else {
+            MAX_HEADER_LINE
+        };
+        self.chars += text.chars().count();
+        if self.chars > most {
+            self.long = true;
+            self.line.clear();
+        } else {
+            self.line.push_str(text);
+        }
+    }
+
+    fn end_line(&mut self, origin: Origin, out: &mut Option<&mut Vec<Cand>>) {
+        let data = self
+            .row()
+            .is_some_and(|(h, row)| row.len() == h.columns.len());
+        if data {
+            if let Some(out) = out.as_deref_mut() {
+                self.judge(None, origin, out);
+            }
+            if let Some(h) = &mut self.header {
+                h.confirmed = true;
+            }
+        } else {
+            self.header = (!self.long && self.chars <= MAX_HEADER_LINE)
+                .then(|| header_line(&self.line))
+                .flatten();
+        }
+        self.line.clear();
+        self.chars = 0;
+        self.long = false;
+    }
+
+    /// The header and the fields of the line being read, if it can be data.
+    fn row(&self) -> Option<(&FieldHeader, Vec<Range<usize>>)> {
+        let h = self.header.as_ref()?;
+        if self.long || self.line.trim().is_empty() {
+            return None;
+        }
+        let row = fields(&self.line, h.separator, h.columns.len());
+        (row.len() <= h.columns.len()).then_some((h, row))
+    }
+
+    /// The names of the line. `reach`: set for a line that is still open; the
+    /// last line of a text that breaks off may lack fields.
+    fn judge(&self, reach: Option<usize>, origin: Origin, out: &mut Vec<Cand>) {
+        let Some((h, row)) = self.row() else {
+            return;
+        };
+        if row.len() < h.columns.len() && !h.confirmed {
+            return;
+        }
+        for (range, &column) in row.into_iter().zip(&h.columns) {
+            for mut c in field_names(&self.line[range.clone()], column) {
+                let Some(start) = origin.local(self.start + range.start + c.start) else {
+                    continue;
+                };
+                c.end = start + (c.end - c.start);
+                c.start = start;
+                c.reach = reach.unwrap_or(c.end);
+                out.push(c);
+            }
+        }
+    }
+
+    /// Stream offset of the first field of the open line that is a name or
+    /// may become one: whether it is one shows when the line ends.
+    fn open(&self) -> Option<usize> {
+        let (h, row) = self.row()?;
+        let last = row.len() - 1;
+        row.into_iter()
+            .zip(&h.columns)
+            .enumerate()
+            .filter(|(_, (_, &column))| column != Column::Other)
+            .find(|(i, (range, &column))| {
+                *i == last || !field_names(&self.line[range.clone()], column).is_empty()
+            })
+            .map(|(_, (range, _))| self.start + range.start)
+    }
+}
+
+fn field_names(text: &str, column: Column) -> Vec<Cand> {
+    if column == Column::Other || text.chars().count() > MAX_SHOWN {
+        return Vec::new();
+    }
+    crate::names::names_in(text, column, Line::Field)
+}
+
+/// `line` as the header of delimited text: two or more short labels, one of
+/// them a label of a column of names.
+fn header_line(line: &str) -> Option<FieldHeader> {
+    let separator = ['\t', ','].into_iter().find(|&c| line.contains(c))?;
+    let mut columns = Vec::new();
+    let mut cells = Vec::new();
+    let mut next = Some(0);
+    while let Some(at) = next {
+        let (range, n) = field(line, at, separator);
+        let text = &line[range];
+        if !crate::names::is_label(text) || columns.len() == MAX_COLS {
+            return None;
+        }
+        let column = crate::names::column_of(text);
+        columns.push(column);
+        cells.push((column, crate::names::is_value(text)));
+        next = n;
+    }
+    (columns.len() > 1 && crate::names::heads(&cells)).then_some(FieldHeader {
+        separator,
+        columns,
+        confirmed: false,
+    })
 }
 
 /// A cell of an HTML row, as the header cell it may be.
@@ -357,6 +575,7 @@ pub(crate) struct Tables {
     /// The current line holds a `|`; it started with one.
     md_pipes: bool,
     md_leading: bool,
+    md_marker: bool,
     md_escape: bool,
     /// `>` in front of the current line, and of the table's lines.
     md_quote: u8,
@@ -378,6 +597,8 @@ pub(crate) struct Tables {
     html_first: bool,
     html_thead: bool,
     html_names: Option<Vec<Column>>,
+    // --- comma- and tab-separated lines
+    delimited: Delimited,
 }
 
 fn column_at(names: &Option<Vec<Column>>, col: usize) -> Column {
@@ -427,7 +648,7 @@ impl Tables {
                     && column_at(&self.html_names, self.html_col) != Column::Other
             })
             .and_then(|(_, c)| c.opened);
-        [md, html]
+        [md, html, self.delimited.open()]
             .into_iter()
             .flatten()
             .min()
@@ -441,6 +662,7 @@ impl Tables {
         let stream = self.read;
         self.read += text.len();
         self.origin = Origin { base, stream };
+        self.delimited.feed(text, self.origin, &mut out);
         let mut skip = 0;
         if !self.busy() && !text.contains(['|', '<']) {
             // only the last line matters: it may become a row
@@ -496,6 +718,7 @@ impl Tables {
             self.md_delimiters = true;
             self.md_pipes = false;
             self.md_leading = ch == '|';
+            self.md_marker = false;
             self.md_escape = false;
             self.md_cell = Source::at(at);
         }
@@ -531,6 +754,9 @@ impl Tables {
         // `- item | more` is a list, not a row
         if self.md_col == 0 && !self.md_leading && !cell.is_delimiter() && cell.starts_block() {
             self.md_end_table();
+        }
+        if self.md_col == 0 && !self.md_leading {
+            self.md_marker = cell.is_list_marker();
         }
         let column = column_at(&self.md_names, self.md_col);
         // only a row that may be a header needs its cells' text
@@ -574,7 +800,12 @@ impl Tables {
         if self.md_delimiters {
             // the row before it is the header, if the cell counts agree (a
             // table written with leading pipes is read even if they do not)
-            if let Some(h) = self.md_header.take() {
+            if let Some(mut h) = self.md_header.take() {
+                if h.marker && self.md_leading {
+                    // `- | a | b |`: the table starts behind the marker
+                    h.columns.remove(0);
+                    h.leading = true;
+                }
                 if (h.leading && self.md_leading) || h.columns.len() == self.md_columns.len() {
                     self.md_names = any_named(&h.columns).then_some(h.columns);
                     self.md_prose = false;
@@ -584,6 +815,7 @@ impl Tables {
             self.md_header = Some(Header {
                 columns: std::mem::take(&mut self.md_columns),
                 leading: self.md_leading,
+                marker: self.md_marker,
             });
             self.md_table_quote = self.md_quote;
         } else {

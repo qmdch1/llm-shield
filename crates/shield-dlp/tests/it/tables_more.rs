@@ -341,3 +341,105 @@ fn td_cells_that_head_nothing_are_data() {
         "<table><tr><td>담당자</td></tr><tr><td>John Smith</td></tr><tr><td>JOHN SMITH</td></tr></table>",
     ]);
 }
+
+#[test]
+fn names_in_delimited_text_are_masked() {
+    assert_texts(&[
+        (
+            "성명,부서\n홍길동,영업\n김철수,개발\n",
+            "성명,부서\n홍*동,영업\n김*수,개발\n",
+            2,
+        ),
+        (
+            "성명\t부서\n홍길동\t영업\n김철수\t개발",
+            "성명\t부서\n홍*동\t영업\n김*수\t개발",
+            2,
+        ),
+        // blanks and CRLF; text in front and behind
+        (
+            "명단입니다.\r\n\r\n부서, 성명\r\n영업, 홍길동 과장\r\n\r\n이상입니다.",
+            "명단입니다.\r\n\r\n부서, 성명\r\n영업, 홍*동 과장\r\n\r\n이상입니다.",
+            1,
+        ),
+        // quoted fields
+        (
+            "No,\"Full Name\",City\n1,\"Smith, John\",\"a, \"\"b\"\"\"\n2,JOHN SMITH,Seoul\n",
+            "No,\"Full Name\",City\n1,\"S****, J***\",\"a, \"\"b\"\"\"\n2,J*** S****,Seoul\n",
+            2,
+        ),
+        (
+            "부서,담당자\n영업,\"홍길동, 김철수\"\n",
+            "부서,담당자\n영업,\"홍*동, 김*수\"\n",
+            2,
+        ),
+        // the last line of an output that breaks off
+        (
+            "성명,부서,비고\n홍길동,영업,-\n김철수,개",
+            "성명,부서,비고\n홍*동,영업,-\n김*수,개",
+            2,
+        ),
+        // a line with another number of fields ends the table
+        (
+            "성명,부서\n홍길동,영업\n이상, 끝, -\n김철수,개발\n",
+            "성명,부서\n홍*동,영업\n이상, 끝, -\n김철수,개발\n",
+            1,
+        ),
+    ]);
+    // in a code block: reported, not rewritten
+    assert_texts(&[(
+        "```csv\n성명,부서\n홍길동,영업\n```\n",
+        "```csv\n성명,부서\n홍길동,영업\n```\n",
+        1,
+    )]);
+}
+
+#[test]
+fn lines_with_commas_that_are_no_table_are_left_alone() {
+    assert_texts_untouched(&[
+        // no line of data, or not as many fields
+        "성명,부서\n",
+        "성명,부서\n\n홍길동,영업\n",
+        "성명,부서\n홍길동,영업,과장\n",
+        "성명,부서\n홍길동\n",
+        // no label of a name column
+        "지역,담당\n서울,홍길동\n",
+        "Name,City\nJohn Smith,Seoul\n",
+        // a header of sentences, or of a label and its value
+        "성명, 부서, 연락처를 모두 적어 주세요.\n홍길동, 김철수, 이영희\n",
+        "회의에는 담당자, 팀장이 참석했습니다.\n홍길동, 영업\n",
+        "성명,홍길동\n지원분야,영업\n",
+        // prose, addresses, numbers, source code and log lines
+        "홍길동, 김철수, 이영희가 참석했습니다.\n사과, 배, 감\n",
+        "서울시 중구 세종대로 110, 5층\n부산시 해운대구, 3층\n",
+        "1,200,300\n4,500,600\n",
+        "fn send(sender, recipient) {\n    홍길동, 김철수\n",
+        "SELECT customer_name, amount FROM t\nJohn Smith, 30\n",
+        "  sender,\n  recipient,\n  홍길동,\n",
+        "2026-12-16 12:00:00, INFO, recipient\n2026-12-16 12:00:01, INFO, 홍길동\n",
+        // what is no name in a name column, and a name with text behind it
+        "성명,부서\n영업팀,서울\n합계,3\n2026-12-16,1\n홍길동 이름이 적힌 건,-\n",
+        "담당자,부서\nJohn Smith,Sales\n",
+    ]);
+}
+
+#[test]
+fn a_table_on_the_line_of_a_list_marker_is_read() {
+    assert_texts(&[
+        (
+            "- | 성명 | 부서 |\n  |---|---|\n  | 홍길동 | 영업 |\n",
+            "- | 성명 | 부서 |\n  |---|---|\n  | 홍*동 | 영업 |\n",
+            1,
+        ),
+        (
+            "1. | 부서 | 성명 |\n   |---|---|\n   | 영업 | 홍길동 |\n",
+            "1. | 부서 | 성명 |\n   |---|---|\n   | 영업 | 홍*동 |\n",
+            1,
+        ),
+        // the same cell in a table without outer pipes is a cell
+        (
+            "* | 성명\n---|---\n1 | 홍길동\n",
+            "* | 성명\n---|---\n1 | 홍*동\n",
+            1,
+        ),
+    ]);
+}

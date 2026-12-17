@@ -271,6 +271,19 @@ pub(crate) fn is_value(text: &str) -> bool {
 /// Longest header cell (chars) that is not taken for a sentence.
 const MAX_HEADER: usize = 24;
 
+/// Whether `text`, a field of delimited text, can be a column label: at most
+/// [`MAX_HEADER`] chars in up to three words, without the punctuation of
+/// sentences and source code.
+pub(crate) fn is_label(text: &str) -> bool {
+    let t = text.trim_matches(is_mark);
+    t.contains(|c: char| c.is_alphabetic() || c == '#')
+        && t.chars().count() <= MAX_HEADER
+        && t.split_whitespace().count() <= 3
+        && t.chars()
+            .all(|c| c.is_alphanumeric() || " _-/()%#&".contains(c))
+        || t.eq_ignore_ascii_case("no.")
+}
+
 /// Whether a row that only its place shows to be a header is one: a cell is a
 /// label of a column of names, and what stands right of such a cell is not
 /// its value ([`is_value`], the second part of each pair).
@@ -887,6 +900,8 @@ pub(crate) enum Line {
     Cell,
     /// A row of one cell, which is often prose: nothing but Korean names.
     Row,
+    /// A field of delimited text: a Korean name stands alone in it.
+    Field,
 }
 
 /// The names in `line`, text of a cell under a header cell read as `column`:
