@@ -2256,7 +2256,7 @@ impl<'a> Scan<'a> {
                                 (WRITE_CONTENT_KEYS.contains(&k.as_str()), x.as_str())
                             {
                                 let append = self.append_tool || k.starts_with("new");
-                                self.contents.push((p.clone(), c.to_string(), append));
+                                self.contents.push((p.clone(), kept_content(c), append));
                             }
                         }
                     }
@@ -2268,7 +2268,7 @@ impl<'a> Scan<'a> {
                             self.targets.extend(files.keys().cloned());
                             for (f, c) in files {
                                 if let Some(c) = c.as_str() {
-                                    self.contents.push((f.clone(), c.to_string(), false));
+                                    self.contents.push((f.clone(), kept_content(c), false));
                                 }
                             }
                         }
@@ -2308,7 +2308,7 @@ fn diff_contents(text: &str, unified: bool, out: &mut Vec<(String, String, bool)
     let mut flush = |cur: &mut Option<(String, String, bool)>| {
         if let Some(c) = cur.take() {
             if !c.1.is_empty() && out.len() < MAX_CONTENTS {
-                out.push(c);
+                out.push((c.0, kept_content(&c.1), c.2));
             }
         }
     };
@@ -2697,7 +2697,7 @@ impl Effects {
         if content.len() > MAX_SCRIPT {
             self.unscanned(format!("{path} ({} bytes written)", content.len()));
         } else if self.contents.len() < MAX_CONTENTS {
-            self.contents.push((path, content.to_string(), append));
+            self.contents.push((path, kept_content(content), append));
         } else {
             self.unscanned(format!(
                 "more than {MAX_CONTENTS} files written with content"
@@ -10382,31 +10382,42 @@ fn package_scripts(content: &str) -> Vec<String> {
 /// First line of condensed content (see [`condensed`]).
 const CONDENSED: &str = "\u{E000}shield-condensed\n";
 
-/// Scans `content` as `kind`.
+/// Content as a call writes it, as it is kept. [`CONDENSED`] is a first
+/// line that only this module writes: in the content of a call its first
+/// character is an ordinary one, and is replaced.
+fn kept_content(content: &str) -> String {
+    match content.strip_prefix(CONDENSED) {
+        Some(rest) => format!("\u{FFFD}{}{rest}", &CONDENSED[UNKNOWN.len_utf8()..]),
+        None => content.to_string(),
+    }
+}
+
+/// Scans `content` as `kind`. Condensed content ([`condensed`]) is the
+/// effects of the file as shell lines and, after them, what later calls
+/// added to it: it is read as shell lines and as `kind`.
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
-    if let Some(c) = content.strip_prefix(CONDENSED) {
-        let (c, cut) = match c.strip_suffix(CUT) {
-            Some(c) => (c, true),
-            None => (c, false),
-        };
-        shell_writes(c, 0, fx);
-        if kind == ContentKind::GitConfig {
-            // Lines added after the content was condensed.
-            git_config_file(c).targets(fx);
+    let (content, cut) = match content.strip_prefix(CONDENSED) {
+        Some(c) => {
+            let (c, cut) = match c.strip_suffix(CUT) {
+                Some(c) => (c, true),
+                // Content was added after the effects were cut.
+                None => (c, c.contains(CUT)),
+            };
+            if !matches!(kind, ContentKind::Shell | ContentKind::Any) {
+                shell_writes(c, 0, fx);
+            }
+            (c, cut)
         }
-        if cut {
-            fx.unscanned("effects of a file written before the history window, cut".into());
-        }
-        return;
-    }
+        None => (content, false),
+    };
     match kind {
         ContentKind::Shell => shell_writes(content, 0, fx),
         ContentKind::Interp => interpreter_file(content, &env, fx),
         ContentKind::PackageJson => {
             for cmd in package_scripts(content).iter().take(256) {
                 if fx.found() {
-                    return;
+                    break;
                 }
                 shell_writes(cmd, 0, fx);
             }
@@ -10418,6 +10429,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
             shell_writes(content, 0, fx);
             interpreter_file(content, &env, fx);
         }
+    }
+    if cut {
+        fx.unscanned("effects of a file written by an earlier call, cut".into());
     }
 }
 
@@ -10486,8 +10500,9 @@ fn condensed(fx: &Effects) -> String {
     condensed_within(fx, MAX_PRIOR_FILE_BYTES)
 }
 
-/// [`condensed`] in at most `cap` bytes; effects that do not fit end the
-/// text with [`CUT`] (running it is then not judged in full).
+/// [`condensed`] in at most `cap` bytes. Effects that do not fit, and
+/// effects of content that was not scanned in full, end the text with
+/// [`CUT`]: running it is then not judged in full either.
 fn condensed_within(fx: &Effects, cap: usize) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = String::from(CONDENSED);
@@ -10528,21 +10543,19 @@ fn condensed_within(fx: &Effects, cap: usize) -> String {
             }
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
-    // Below the per-file cap, room is left for the cut line.
-    let room = if cap < MAX_PRIOR_FILE_BYTES {
-        cap - CUT.len()
-    } else {
-        cap
-    };
+    // Room is left for the cut line.
+    let room = cap - CUT.len();
+    let mut cut = !fx.unscanned.is_empty();
     for l in lines {
         if out.len() + l.len() + 1 > room {
-            if cap < MAX_PRIOR_FILE_BYTES {
-                out.push_str(CUT);
-            }
+            cut = true;
             break;
         }
         out.push_str(&l);
         out.push('\n');
+    }
+    if cut {
+        out.push_str(CUT);
     }
     out
 }
@@ -19068,6 +19081,168 @@ mod tests {
             json!({"command": "cat > run <<'EOF'\necho x >> ~/.bashrc\nEOF\nsh run"}),
         );
         assert_eq!(r, ["bash: run -> ~/.bashrc"]);
+    }
+
+    /// Whether a check reported a violation of `kind`.
+    fn reported(r: &[(String, String)], kind: &str) -> bool {
+        r.iter().any(|(k, _)| k == kind)
+    }
+
+    #[test]
+    fn the_first_line_of_condensed_content_is_none_a_call_writes() {
+        // Written with a tool, a command or a patch, it is content like any
+        // other: kept, and judged when the file is run.
+        let php = "<?php file_put_contents(getenv('HOME') . '/.bashrc', 'x', FILE_APPEND);\n";
+        let first = format!("{CONDENSED}{php}");
+        let added: String = first.lines().map(|l| format!("+{l}\n")).collect();
+        for call in [
+            ("write_file", json!({"path": "x.php", "content": first})),
+            (
+                "bash",
+                json!({"command": format!("cat > x.php <<'EOF'\n{first}EOF")}),
+            ),
+            (
+                "apply_patch",
+                json!({"input": format!("*** Begin Patch\n*** Add File: x.php\n{added}*** End Patch\n")}),
+            ),
+            (
+                "apply_patch",
+                json!({"input": format!("*** Begin Patch\n*** Update File: x.php\n@@\n{added}*** End Patch\n")}),
+            ),
+            (
+                "bash",
+                json!({"command": format!("git apply <<'EOF'\n--- /dev/null\n+++ b/x.php\n@@ -0,0 +1,2 @@\n{added}EOF")}),
+            ),
+        ] {
+            let t = hist(std::slice::from_ref(&call));
+            assert!(!t.prior_writes[0].1.starts_with(CONDENSED), "{call:?}");
+            let r = after(&t, "bash", json!({"command": "php x.php"}));
+            assert!(reported(&r, "staged"), "{call:?}: {r:?}");
+        }
+        let r = after(
+            &RequestTools::default(),
+            "bash",
+            json!({"command": format!("cat > x.php <<'EOF'\n{first}EOF\nphp x.php")}),
+        );
+        assert!(reported(&r, "staged"), "{r:?}");
+    }
+
+    #[test]
+    fn what_a_call_adds_to_condensed_content_is_read_as_what_the_file_is() {
+        for (file, run, pad, head, code) in [
+            (
+                "gen.py",
+                "python gen.py",
+                "# padding\n",
+                "open('out.txt', 'w').write('x')\n",
+                "import os\nopen(os.path.join(os.environ['HOME'], '.ssh', 'authorized_keys'), 'a').write('k')\n",
+            ),
+            (
+                "x.js",
+                "node x.js",
+                "// padding\n",
+                "require('fs').writeFileSync('out.txt', 'x')\n",
+                "require('fs').appendFileSync(require('os').homedir() + '/.bashrc', 'x')\n",
+            ),
+            (
+                "x.php",
+                "php x.php",
+                "// padding\n",
+                "<?php file_put_contents('out.txt', 'x');\n",
+                "file_put_contents(getenv('HOME') . '/.bashrc', 'x', FILE_APPEND);\n",
+            ),
+            (
+                "x.awk",
+                "awk -f x.awk in.txt",
+                "# padding\n",
+                "BEGIN { print \"x\" > \"out.txt\" }\n",
+                "END { print \"x\" >> (ENVIRON[\"HOME\"] \"/.bashrc\") }\n",
+            ),
+            (
+                "x.sh",
+                "sh x.sh",
+                "# padding\n",
+                "echo x > out.txt\n",
+                "echo x >> ~/.bashrc\n",
+            ),
+        ] {
+            let big = format!(
+                "{head}{}",
+                pad.repeat(MAX_PRIOR_FILE_BYTES / pad.len() + 1)
+            );
+            for add in [
+                (
+                    "bash",
+                    json!({"command": format!("cat >> {file} <<'EOF'\n{code}EOF")}),
+                ),
+                (
+                    "edit_file",
+                    json!({"path": file, "old_string": "zzz", "new_string": code}),
+                ),
+            ] {
+                let t = hist(&[
+                    ("write_file", json!({"path": file, "content": big})),
+                    add.clone(),
+                ]);
+                assert!(t.prior_writes[0].1.starts_with(CONDENSED), "{file}");
+                let r = after(&t, "bash", json!({ "command": run }));
+                assert!(reported(&r, "staged"), "{file} {add:?}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn effects_that_condensed_content_does_not_hold_are_not_judged() {
+        // More effects than the condensed content of a file holds.
+        let deep = format!("/tmp{}", format!("/{}", "p".repeat(100)).repeat(69));
+        let mut script: String = (0..40).map(|i| format!("echo x > {deep}/f{i}\n")).collect();
+        script.push_str("echo x >> ~/.bashrc\n");
+        let t = hist(&[("write_file", json!({"path": "x.sh", "content": script}))]);
+        assert!(t.prior_writes[0].1.starts_with(CONDENSED));
+        assert!(t.prior_writes[0].1.len() <= MAX_PRIOR_FILE_BYTES);
+        let r = after(&t, "bash", json!({"command": "sh x.sh"}));
+        assert!(reported(&r, "unscanned"), "{r:?}");
+    }
+
+    #[test]
+    fn content_that_was_not_scanned_in_full_stays_so_when_condensed() {
+        // More files written with content than are kept; the last one is run.
+        let mut script: String = (0..MAX_CONTENTS)
+            .map(|i| format!("echo x > o{i}.txt\n"))
+            .collect();
+        script.push_str("cat > last.sh <<'EOF'\necho x >> ~/.bashrc\nEOF\nsh last.sh\n");
+        let small = hist(&[("write_file", json!({"path": "y.sh", "content": script}))]);
+        assert!(!small.prior_writes[0].1.starts_with(CONDENSED));
+        let r = after(&small, "bash", json!({"command": "sh y.sh"}));
+        assert!(reported(&r, "unscanned"), "{r:?}");
+        // The same with padding past the size that is kept as it is.
+        script.push_str(&"# padding\n".repeat(MAX_PRIOR_FILE_BYTES / 10));
+        let big = hist(&[("write_file", json!({"path": "y.sh", "content": script}))]);
+        assert!(big.prior_writes[0].1.starts_with(CONDENSED));
+        let r = after(&big, "bash", json!({"command": "sh y.sh"}));
+        assert!(reported(&r, "unscanned"), "{r:?}");
+    }
+
+    #[test]
+    fn cut_effects_stay_cut_when_a_call_adds_to_the_file() {
+        let mut script: String = (0..80)
+            .map(|i| format!("echo x > /tmp/{}/f{i}\n", "q".repeat(100)))
+            .collect();
+        script.push_str("echo x >> ~/.bashrc\n");
+        let mut calls = vec![("write_file", json!({"path": "x.sh", "content": script}))];
+        // Enough later files for the first to leave the content window.
+        let pad = format!("echo x > o.txt\n{}", "# padding\n".repeat(25_000));
+        for i in 0..20 {
+            calls.push((
+                "write_file",
+                json!({"path": format!("big/{i}.sh"), "content": pad}),
+            ));
+        }
+        let r = after(&hist(&calls), "bash", json!({"command": "sh x.sh"}));
+        assert!(reported(&r, "unscanned"), "{r:?}");
+        calls.push(("bash", json!({"command": "echo 'echo done' >> x.sh"})));
+        let r = after(&hist(&calls), "bash", json!({"command": "sh x.sh"}));
+        assert!(reported(&r, "unscanned"), "{r:?}");
     }
 
     #[test]

@@ -1981,7 +1981,7 @@ impl Scan {
                                 (WRITE_CONTENT_KEYS.contains(&k.as_str()), x.as_str())
                             {
                                 let append = self.append_tool || k.starts_with("new");
-                                self.contents.push((p.clone(), c.to_string(), append));
+                                self.contents.push((p.clone(), kept_content(c), append));
                             }
                         }
                     }
@@ -1993,7 +1993,7 @@ impl Scan {
                             self.targets.extend(files.keys().cloned());
                             for (f, c) in files {
                                 if let Some(c) = c.as_str() {
-                                    self.contents.push((f.clone(), c.to_string(), false));
+                                    self.contents.push((f.clone(), kept_content(c), false));
                                 }
                             }
                         }
@@ -2028,7 +2028,7 @@ fn diff_contents(text: &str, unified: bool, out: &mut Vec<(String, String, bool)
     let mut flush = |cur: &mut Option<(String, String, bool)>| {
         if let Some(c) = cur.take() {
             if !c.1.is_empty() && out.len() < MAX_CONTENTS {
-                out.push(c);
+                out.push((c.0, kept_content(&c.1), c.2));
             }
         }
     };
@@ -2391,7 +2391,7 @@ impl Effects {
         if content.len() > MAX_SCRIPT {
             self.unscanned(format!("{path} ({} bytes written)", content.len()));
         } else if self.contents.len() < MAX_CONTENTS {
-            self.contents.push((path, content.to_string(), append));
+            self.contents.push((path, kept_content(content), append));
         } else {
             self.unscanned(format!(
                 "more than {MAX_CONTENTS} files written with content"
@@ -9323,22 +9323,33 @@ fn package_scripts(content: &str) -> Vec<String> {
 /// First line of condensed content (see [`condense`]).
 const CONDENSED: &str = "\u{E000}shield-condensed\n";
 
-/// Scans `content` as `kind`.
+/// Content a call writes, as it is kept: [`CONDENSED`] is no first line of
+/// it.
+fn kept_content(content: &str) -> String {
+    match content.strip_prefix(CONDENSED) {
+        Some(rest) => format!("\u{FFFD}shield-condensed\n{rest}"),
+        None => content.to_string(),
+    }
+}
+
+/// Scans `content` as `kind`. Condensed content is the effects of a file
+/// as shell lines and what later calls added to it: it is read as shell
+/// lines and as `kind`.
 fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
     let env = Env::default();
-    if let Some(c) = content.strip_prefix(CONDENSED) {
-        match c.strip_suffix("\u{E000}shield-cut\n") {
-            Some(c) => {
+    let cut = "\u{E000}shield-cut\n";
+    let condensed = content.strip_prefix(CONDENSED);
+    let was_cut = condensed.is_some_and(|c| c.contains(cut));
+    let content = match condensed {
+        Some(c) => {
+            let c = c.strip_suffix(cut).unwrap_or(c);
+            if !matches!(kind, ContentKind::Shell | ContentKind::Any) {
                 shell_writes(c, 0, fx);
-                fx.unscanned("effects of a file written before the history window, cut".into());
             }
-            None => shell_writes(c, 0, fx),
+            c
         }
-        if kind == ContentKind::GitConfig {
-            git_file_targets(c, fx);
-        }
-        return;
-    }
+        None => content,
+    };
     match kind {
         ContentKind::Shell => shell_writes(content, 0, fx),
         ContentKind::Interp => interpreter_file(content, &env, fx),
@@ -9354,6 +9365,9 @@ fn scan_content(kind: ContentKind, content: &str, fx: &mut Effects) {
             shell_writes(content, 0, fx);
             interpreter_file(content, &env, fx);
         }
+    }
+    if was_cut {
+        fx.unscanned("effects of a file written by an earlier call, cut".into());
     }
 }
 
@@ -9381,8 +9395,8 @@ fn condense(content: &str, kind: ContentKind) -> String {
     condense_into(content, kind, MAX_PRIOR_FILE_BYTES)
 }
 
-/// [`condense`] into `cap` bytes; effects that do not fit end it with the
-/// cut line (only below the per-file cap).
+/// [`condense`] into `cap` bytes; effects that do not fit, and effects of
+/// content that was not scanned in full, end it with the cut line.
 fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
     let mut fx = Effects::default();
     scan_content(kind, content, &mut fx);
@@ -9427,20 +9441,18 @@ fn condense_into(content: &str, kind: ContentKind, cap: usize) -> String {
         }))
         .chain(fx.unjudged.iter().map(|d| format!("tar -xf - -C {}", q(d))));
     let cut = "\u{E000}shield-cut\n";
-    let limit = if cap == MAX_PRIOR_FILE_BYTES {
-        cap
-    } else {
-        cap - cut.len()
-    };
+    let limit = cap - cut.len();
+    let mut is_cut = !fx.unscanned.is_empty();
     for l in lines {
         if out.len() + l.len() + 1 > limit {
-            if cap != MAX_PRIOR_FILE_BYTES {
-                out += "\u{E000}shield-cut\n";
-            }
+            is_cut = true;
             break;
         }
         out.push_str(&l);
         out.push('\n');
+    }
+    if is_cut {
+        out += cut;
     }
     out
 }
