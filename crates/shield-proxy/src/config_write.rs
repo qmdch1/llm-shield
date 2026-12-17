@@ -3091,8 +3091,39 @@ fn close_brace(c: &[char], start: usize) -> usize {
     c.len()
 }
 
+/// The one word a constant `echo` / `printf` prints (`echo .env`, `printf
+/// '.%s' env`).
+fn constant_text(body: &str) -> Option<String> {
+    let body = body.trim();
+    if body.len() > 256 || body.contains(|c: char| "$`\\()<>|&;*?[{#".contains(c) || c == '\n') {
+        return None;
+    }
+    let mut words = body.split_whitespace().map(|w| {
+        let quoted = ['\'', '"']
+            .iter()
+            .find_map(|q| w.strip_prefix(*q)?.strip_suffix(*q));
+        quoted.unwrap_or(w)
+    });
+    let program = words.next()?;
+    let text = words.next().filter(|w| !w.is_empty())?;
+    let (text, arg) = match program {
+        "echo" if text == "-n" => (words.next()?, None),
+        "echo" => (text, None),
+        "printf" => (text, words.next()),
+        _ => return None,
+    };
+    let text = match arg {
+        Some(a) if text.matches("%s").count() == 1 => text.replacen("%s", a, 1),
+        Some(_) => return None,
+        None => text.to_string(),
+    };
+    let whole = words.next().is_none() && !text.contains(['\'', '"', '%']);
+    whole.then_some(text)
+}
+
 /// Value of a command substitution: the working directory / repository
-/// paths for the few commands that print them, else [`UNKNOWN`].
+/// paths for the few commands that print them, the text of a constant `echo`
+/// or `printf` ([`constant_text`]), else [`UNKNOWN`].
 fn subst_value(body: &str) -> String {
     let b = body.trim().to_ascii_lowercase();
     let w: Vec<&str> = b.split_whitespace().collect();
@@ -3107,7 +3138,7 @@ fn subst_value(body: &str) -> String {
         // make `$(HOME)` / `$(CURDIR)`.
         ["home" | "userprofile"] => "~".into(),
         ["curdir"] => ".".into(),
-        _ => UNKNOWN.to_string(),
+        _ => constant_text(body).unwrap_or_else(|| UNKNOWN.to_string()),
     }
 }
 
@@ -15298,6 +15329,28 @@ mod tests {
         assert_eq!(subst_value(" pwd "), ".");
         assert_eq!(subst_value("git rev-parse --git-dir"), ".git");
         assert_eq!(subst_value("id -un"), UNKNOWN.to_string());
+        assert_eq!(sh("echo x >> $(echo .bashrc)"), ["shell_persistence"]);
+        assert!(sh("echo x >> $(echo notes.txt)").is_empty());
+        for (body, want) in [
+            ("echo .env", ".env"),
+            ("echo -n '.env'", ".env"),
+            ("printf '.%s' env", ".env"),
+            ("printf %s .bashrc", ".bashrc"),
+            ("echo ~/.ssh/id_rsa", "~/.ssh/id_rsa"),
+        ] {
+            assert_eq!(subst_value(body), want, "{body}");
+        }
+        for body in [
+            "echo a b",
+            "echo $x",
+            "echo *.rs",
+            "echo a | tr a b",
+            "printf '%d' 3",
+            "printf '%s%s' a b",
+            "echo",
+        ] {
+            assert_eq!(subst_value(body), UNKNOWN.to_string(), "{body}");
+        }
         // Deeply nested / unclosed substitutions stay cheap.
         let deep = "$(".repeat(5000) + "x";
         let start = std::time::Instant::now();
@@ -17472,6 +17525,22 @@ mod credential_tests {
         .filter(|c| access(c).is_none())
         .collect();
         assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    #[test]
+    fn a_path_from_a_constant_substitution() {
+        for cmd in [
+            "cat $(echo .env)",
+            "cat \"$(printf '.%s' env)\"",
+            "cat `echo .env`",
+            "cat ~/.ssh/$(echo id_rsa)",
+            "F=$(echo .env); cat $F",
+        ] {
+            assert_eq!(access(cmd), Some(CredentialAccess::File), "{cmd}");
+        }
+        for cmd in ["cat $(echo README.md)", "cat $(git ls-files | head -1)"] {
+            assert_eq!(access(cmd), None, "{cmd}");
+        }
     }
 
     #[test]

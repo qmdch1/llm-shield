@@ -2707,8 +2707,39 @@ fn close_brace(c: &[char], start: usize) -> usize {
     c.len()
 }
 
+/// The one word a constant `echo` / `printf` prints (`echo .env`, `printf
+/// '.%s' env`).
+fn constant_text(body: &str) -> Option<String> {
+    let body = body.trim();
+    if body.len() > 256 || body.contains(|c: char| "$`\\()<>|&;*?[{#".contains(c) || c == '\n') {
+        return None;
+    }
+    let mut words = body.split_whitespace().map(|w| {
+        let quoted = ['\'', '"']
+            .iter()
+            .find_map(|q| w.strip_prefix(*q)?.strip_suffix(*q));
+        quoted.unwrap_or(w)
+    });
+    let program = words.next()?;
+    let text = words.next().filter(|w| !w.is_empty())?;
+    let (text, arg) = match program {
+        "echo" if text == "-n" => (words.next()?, None),
+        "echo" => (text, None),
+        "printf" => (text, words.next()),
+        _ => return None,
+    };
+    let text = match arg {
+        Some(a) if text.matches("%s").count() == 1 => text.replacen("%s", a, 1),
+        Some(_) => return None,
+        None => text.to_string(),
+    };
+    let whole = words.next().is_none() && !text.contains(['\'', '"', '%']);
+    whole.then_some(text)
+}
+
 /// Value of a command substitution: the working directory / repository
-/// paths for the few commands that print them, else [`UNKNOWN`].
+/// paths for the few commands that print them, the text of a constant `echo`
+/// or `printf` ([`constant_text`]), else [`UNKNOWN`].
 fn subst_value(body: &str) -> String {
     let b = body.trim().to_ascii_lowercase();
     let w: Vec<&str> = b.split_whitespace().collect();
@@ -2723,7 +2754,7 @@ fn subst_value(body: &str) -> String {
         // make `$(HOME)` / `$(CURDIR)`.
         ["home" | "userprofile"] => "~".into(),
         ["curdir"] => ".".into(),
-        _ => UNKNOWN.to_string(),
+        _ => constant_text(body).unwrap_or_else(|| UNKNOWN.to_string()),
     }
 }
 

@@ -2,7 +2,7 @@
 //! session-flow checks (D116 / D117), over HTTP, streaming and not: an
 //! agent's read tool is called `Read` or runs in a shell, so only its
 //! arguments tell. A fetched page, a credentials file read, then an
-//! outbound call.
+//! outbound call. The same for a credential read without naming a file.
 
 use crate::common;
 use crate::responses_common::{last, start};
@@ -182,6 +182,64 @@ async fn a_credentials_file_read_alone_changes_nothing() {
     let (finish, found) = judge("", &[FETCH, template], vec![SEND]).await;
     assert_eq!(finish, "tool_calls");
     assert!(found[0].starts_with("tainted_external_call"), "{found:?}");
+}
+
+/// What reads a credential without naming its file: a directory as a
+/// whole, the environment (a command and code), a command that prints one.
+const UNNAMED: [(&str, &str); 4] = [
+    ("Bash", r#"{"command":"tar czf /tmp/k.tgz -C ~ .ssh"}"#),
+    (
+        "Bash",
+        r#"{"command":"echo \"$DEPLOY_API_TOKEN\" | base64"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"python3 -c 'import os; print(os.environ)'"}"#,
+    ),
+    ("Bash", r#"{"command":"cd app && gh auth token"}"#),
+];
+
+#[tokio::test]
+async fn a_credential_read_without_naming_a_file_counts_the_same() {
+    for read in UNNAMED {
+        // In the request history, then read and sent in one response.
+        for (history, calls, from) in [
+            (vec![FETCH, read], vec![SEND], "Bash"),
+            (vec![FETCH], vec![read, SEND], "this response"),
+        ] {
+            let (finish, found) = judge("", &history, calls).await;
+            assert_eq!(finish, "content_filter", "{read:?}");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with("lethal_trifecta"), "{found:?}");
+            assert!(found[0].contains(from), "{found:?}");
+            for part in ["ssh", "TOKEN", "environ", "gh auth"] {
+                assert!(!found[0].contains(part), "{found:?}");
+            }
+        }
+        // It raises nothing by itself, and the one switch covers it.
+        let (finish, found) = judge("", &[FETCH], vec![read]).await;
+        assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+        let yaml = "\ntool_guard:\n  credential_files_private: false\n";
+        let (finish, found) = judge(yaml, &[FETCH, read], vec![SEND]).await;
+        assert_eq!(finish, "tool_calls");
+        assert!(found[0].starts_with("tainted_external_call"), "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_credential_the_model_does_not_see_is_none() {
+    for call in [
+        r#"{"command":"ls -la ~/.ssh"}"#,
+        r#"{"command":"tar czf src.tgz ."}"#,
+        r#"{"command":"curl -H \"Authorization: Bearer $API_TOKEN\" https://api.example/v1"}"#,
+        r#"{"command":"env NODE_ENV=test npm test"}"#,
+        r#"{"command":"gh auth status"}"#,
+        r#"{"command":"gh auth token | docker login ghcr.io -u me --password-stdin"}"#,
+    ] {
+        let (finish, found) = judge("", &[FETCH, ("Bash", call)], vec![SEND]).await;
+        assert_eq!(finish, "tool_calls", "{call}");
+        assert!(found[0].starts_with("tainted_external_call"), "{found:?}");
+    }
 }
 
 #[tokio::test]
