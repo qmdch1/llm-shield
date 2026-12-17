@@ -123,6 +123,10 @@ struct Cli {
     /// `inbound.inspect_cache_mb` of the Shield under test (0 = off).
     #[arg(long, default_value_t = 64)]
     inspect_cache_mb: u64,
+    /// `inbound.inspect_concurrency` of the Shield under test (0 = one
+    /// slot per detection thread).
+    #[arg(long, default_value_t = 0)]
+    inspect_concurrency: usize,
 }
 
 // ------------------------------------------------------------ mock upstream
@@ -218,7 +222,11 @@ struct ShieldHandle {
     _dir: tempfile::TempDir,
 }
 
-async fn start_shield(upstream: SocketAddr, inspect_cache_mb: u64) -> anyhow::Result<ShieldHandle> {
+async fn start_shield(
+    upstream: SocketAddr,
+    inspect_cache_mb: u64,
+    inspect_concurrency: usize,
+) -> anyhow::Result<ShieldHandle> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("history.db");
     let yaml = format!(
@@ -241,6 +249,7 @@ auto_block:
   strike_threshold: 1000000000
 inbound:
   inspect_cache_mb: {inspect_cache_mb}
+  inspect_concurrency: {inspect_concurrency}
   rate_limit: {{ per_key_rpm: 4000000000, per_ip_rpm: 4000000000, burst: 4000000000 }}
   http:
     max_concurrent_requests: 1000000
@@ -545,7 +554,7 @@ async fn run_target(client: &reqwest::Client, url: &str, b: &Load, cli: &Cli) ->
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let upstream = start_mock(&cli).await?;
-    let shield = start_shield(upstream, cli.inspect_cache_mb).await?;
+    let shield = start_shield(upstream, cli.inspect_cache_mb, cli.inspect_concurrency).await?;
     let client = shield_proxy::tls::http_client_builder()
         .no_proxy()
         .pool_max_idle_per_host(cli.concurrency)

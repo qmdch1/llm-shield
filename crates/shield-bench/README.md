@@ -29,6 +29,11 @@ test for every scenario (default 64, the shipped default; 0 = off). The
 cache counters (hits, misses, stores, evictions, bytes in use) are printed
 after the run.
 
+`--inspect-concurrency` sets `inbound.inspect_concurrency` (default 0: one
+request per detection thread is inspected at a time, the shipped default).
+With more clients than slots (`--concurrency` above the number of CPUs) the
+further requests wait for a slot, so latency then includes that wait.
+
 Numbers on a shared machine are noisy: run the two sides of an A/B back to
 back several times and compare medians.
 
