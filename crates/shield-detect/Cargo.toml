@@ -18,6 +18,7 @@ tracing.workspace = true
 thiserror.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
+regex-automata.workspace = true
 aho-corasick.workspace = true
 unicode-normalization.workspace = true
 

@@ -18,6 +18,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::pace::steps;
+
 /// English keywords (lowercase, >= 6 letters: shorter words have too many
 /// real-word neighbours).
 const EN_VOCAB: &[&str] = &[
@@ -154,42 +156,47 @@ pub fn correct_en(text: &str) -> Option<String> {
     let mut last = 0;
     let b = text.as_bytes();
     let mut i = 0;
-    while i < b.len() {
-        if !b[i].is_ascii_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && b[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        // a word glued to other letters (non-ASCII) is not a plain word
-        let glued = text[i..]
-            .chars()
-            .next()
-            .is_some_and(crate::uniclass::is_alphanumeric)
-            || text[..s]
-                .chars()
-                .next_back()
-                .is_some_and(crate::uniclass::is_alphanumeric);
-        let n = i - s;
-        if glued || !(5..=14).contains(&n) {
-            continue;
-        }
-        let w = &text[s..i];
-        let k = *cache.entry(w).or_insert_with(|| {
-            if w.bytes().all(|c| c.is_ascii_lowercase()) {
-                en_keyword(w)
-            } else {
-                en_keyword(&w.to_ascii_lowercase())
+    for stop in steps(b.len()) {
+        while i < stop {
+            if !b[i].is_ascii_alphabetic() {
+                i += 1;
+                continue;
             }
-        });
-        if let Some(k) = k {
-            out.push_str(&text[last..s]);
-            out.push_str(k);
-            last = i;
-            changed = true;
+            let s = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            // a word glued to other letters (non-ASCII) is not a plain word
+            let glued = text[i..]
+                .chars()
+                .next()
+                .is_some_and(crate::uniclass::is_alphanumeric)
+                || text[..s]
+                    .chars()
+                    .next_back()
+                    .is_some_and(crate::uniclass::is_alphanumeric);
+            let n = i - s;
+            if glued || !(5..=14).contains(&n) {
+                continue;
+            }
+            let w = &text[s..i];
+            let k = *cache.entry(w).or_insert_with(|| {
+                if w.bytes().all(|c| c.is_ascii_lowercase()) {
+                    en_keyword(w)
+                } else {
+                    en_keyword(&w.to_ascii_lowercase())
+                }
+            });
+            if let Some(k) = k {
+                out.push_str(&text[last..s]);
+                out.push_str(k);
+                last = i;
+                changed = true;
+            }
         }
+    }
+    if i < b.len() {
+        return None;
     }
     if !changed {
         return None;
@@ -368,50 +375,60 @@ pub fn correct_ko(text: &str) -> Option<String> {
     //    Chinese / Japanese passage is left alone.
     let n = chars.len();
     let mut i = 0;
-    while i < n {
-        if hanja(chars[i]).is_none() {
-            i += 1;
-            continue;
-        }
-        let a = i;
-        while i < n && hanja(chars[i]).is_some() {
-            i += 1;
-        }
-        let touches = (a > 0 && is_syllable(chars[a - 1])) || (i < n && is_syllable(chars[i]));
-        if touches || i - a >= 2 {
-            for c in &mut chars[a..i] {
-                *c = hanja(*c).unwrap_or(*c);
+    for stop in steps(n) {
+        while i < stop {
+            if hanja(chars[i]).is_none() {
+                i += 1;
+                continue;
             }
-            changed = true;
+            let a = i;
+            while i < n && hanja(chars[i]).is_some() {
+                i += 1;
+            }
+            let touches = (a > 0 && is_syllable(chars[a - 1])) || (i < n && is_syllable(chars[i]));
+            if touches || i - a >= 2 {
+                for c in &mut chars[a..i] {
+                    *c = hanja(*c).unwrap_or(*c);
+                }
+                changed = true;
+            }
         }
+    }
+    if i < n {
+        return None;
     }
     // 2. Keyword typos within Hangul runs, longest keyword first.
     let index = ko_index();
     let mut key = Vec::with_capacity(4);
     let mut i = 0;
-    while i < n {
-        if !is_syllable(chars[i]) || !may_start_keyword(ko_key(chars[i])) {
-            i += 1;
-            continue;
-        }
-        let mut step = 1;
-        for len in (2..=4).rev() {
-            if i + len > n || !chars[i..i + len].iter().all(|&c| is_syllable(c)) {
+    for stop in steps(n) {
+        while i < stop {
+            if !is_syllable(chars[i]) || !may_start_keyword(ko_key(chars[i])) {
+                i += 1;
                 continue;
             }
-            key.clear();
-            key.extend(chars[i..i + len].iter().map(|&c| ko_key(c)));
-            if let Some(w) = index.get(&key) {
-                let wc: Vec<char> = w.chars().collect();
-                if chars[i..i + len] != wc[..] {
-                    chars[i..i + len].copy_from_slice(&wc);
-                    changed = true;
+            let mut step = 1;
+            for len in (2..=4).rev() {
+                if i + len > n || !chars[i..i + len].iter().all(|&c| is_syllable(c)) {
+                    continue;
                 }
-                step = len;
-                break;
+                key.clear();
+                key.extend(chars[i..i + len].iter().map(|&c| ko_key(c)));
+                if let Some(w) = index.get(&key) {
+                    let wc: Vec<char> = w.chars().collect();
+                    if chars[i..i + len] != wc[..] {
+                        chars[i..i + len].copy_from_slice(&wc);
+                        changed = true;
+                    }
+                    step = len;
+                    break;
+                }
             }
+            i += step;
         }
-        i += step;
+    }
+    if i < n {
+        return None;
     }
     changed.then(|| chars.into_iter().collect())
 }

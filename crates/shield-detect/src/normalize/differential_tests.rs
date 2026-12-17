@@ -23,13 +23,13 @@ use super::reference;
 use super::{NormalizerSettings, ShieldNormalizer};
 
 /// xorshift64* (deterministic test data; no dependency).
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.max(1))
     }
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -37,10 +37,10 @@ impl Rng {
         self.0 = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
-    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
         &v[self.below(v.len())]
     }
 }
@@ -55,7 +55,7 @@ fn json_strings(v: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-fn yaml_strings(v: &serde_yaml::Value, out: &mut Vec<String>) {
+pub(crate) fn yaml_strings(v: &serde_yaml::Value, out: &mut Vec<String>) {
     match v {
         serde_yaml::Value::String(s) => out.push(s.clone()),
         serde_yaml::Value::Sequence(a) => a.iter().for_each(|x| yaml_strings(x, out)),
@@ -66,7 +66,7 @@ fn yaml_strings(v: &serde_yaml::Value, out: &mut Vec<String>) {
 }
 
 /// (a) Every string field of every entry of the attack catalog.
-fn catalog() -> Vec<String> {
+pub(crate) fn catalog() -> Vec<String> {
     let mut out = Vec::new();
     for line in include_str!("../../../../catalog/attacks.jsonl").lines() {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
@@ -78,7 +78,7 @@ fn catalog() -> Vec<String> {
 }
 
 /// (b) Detection corpora, rule files and the bench / budget inputs.
-fn corpora() -> Vec<String> {
+pub(crate) fn corpora() -> Vec<String> {
     let mut out = Vec::new();
     for text in [
         include_str!("../../tests/it/corpus.yaml"),
@@ -202,7 +202,7 @@ const PIECES: &[&str] = &[
 ];
 
 /// (c) Generated texts mixing the pieces with random separators.
-fn generated(rng: &mut Rng, n: usize) -> Vec<String> {
+pub(crate) fn generated(rng: &mut Rng, n: usize) -> Vec<String> {
     const SEPS: &[&str] = &[
         " ", "\n", "  ", "\t", ", ", ". ", "\u{200B}", "\u{3000}", "-", "#", "", "\r\n", " | ",
     ];
@@ -392,7 +392,7 @@ fn soup(rng: &mut Rng, n: usize) -> Vec<String> {
 }
 
 /// Every input of the differential tests.
-fn inputs() -> Vec<String> {
+pub(crate) fn inputs() -> Vec<String> {
     let mut rng = Rng::new(0x5EED_CAFE);
     let mut v = catalog();
     v.extend(corpora());

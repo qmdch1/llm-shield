@@ -42,12 +42,69 @@ pub struct TemplateHit {
     pub blocking: bool,
 }
 
-fn image_re() -> &'static Regex {
+/// The target of a Markdown image, after its `](` and blanks.
+fn target_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"(?i)!\[[^\]\n]{0,200}\]\(\s*<?(https?://[^\s)>]{1,2048})")
-            .expect("static regex")
-    })
+    R.get_or_init(|| Regex::new(r"(?i)\A<?(https?://[^\s)>]{1,2048})").expect("static regex"))
+}
+
+/// Longest alternative text of an image.
+const MAX_ALT_CHARS: usize = 200;
+
+/// The images of a text with a web address (`![alt](https://...`), in text
+/// order: `(image up to the end of the address, address)`. Each `](` looks
+/// back for the first `![` it can close.
+struct Images<'a> {
+    text: &'a str,
+    /// End of the image found last.
+    from: usize,
+    /// Where the next `](` is looked for.
+    at: usize,
+}
+
+impl<'a> Images<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            from: 0,
+            at: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for Images<'a> {
+    type Item = (Range<usize>, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut tick = shield_core::budget::Ticker::new(IMAGES_PER_CHECK);
+        loop {
+            // An exhausted budget is sticky: the pipeline fails closed.
+            if tick.tick().is_err() {
+                return None;
+            }
+            let close = self.at + self.text[self.at..].find("](")?;
+            let target = close + "](".len();
+            self.at = target;
+            let before = &self.text[self.from..close];
+            let Some(open) = std::iter::once(before.len())
+                .chain(before.char_indices().rev().map(|(i, _)| i))
+                .take(MAX_ALT_CHARS + 1)
+                .take_while(|&i| !before[i..].starts_with([']', '\n']))
+                .filter(|&i| before[..i].ends_with("!["))
+                .last()
+            else {
+                continue;
+            };
+            let rest = self.text[target..].trim_start();
+            let Some(url) = target_re().captures(rest).and_then(|c| c.get(1)) else {
+                continue;
+            };
+            let start = self.from + open - "![".len();
+            let end = self.text.len() - rest.len() + url.end();
+            (self.from, self.at) = (end, end);
+            return Some((start..end, url.as_str()));
+        }
+    }
 }
 
 /// `{x}`, `{{x}}`, `${X}`, `$X`, `<x>`, `%7Bx%7D`, `[X]`: the placeholder's
@@ -256,21 +313,17 @@ pub fn markdown_image_template(text: &str) -> Option<TemplateHit> {
     let mut fence_at: Option<Vec<usize>> = None;
     let mut alert: Option<TemplateHit> = None;
     let mut tick = shield_core::budget::Ticker::new(IMAGES_PER_CHECK);
-    for c in image_re().captures_iter(text) {
-        // An exhausted budget is sticky: the pipeline fails closed.
+    for (span, url) in Images::new(text) {
         if tick.tick().is_err() {
             break;
         }
-        let (Some(m), Some(u)) = (c.get(0), c.get(1)) else {
-            continue;
-        };
-        let Some(blocking) = judge(u.as_str()) else {
+        let Some(blocking) = judge(url) else {
             continue;
         };
         let fences = fence_at.get_or_insert_with(|| fences(text));
-        let in_fence = fences.partition_point(|&f| f < m.start()) % 2 == 1;
+        let in_fence = fences.partition_point(|&f| f < span.start) % 2 == 1;
         let hit = TemplateHit {
-            span: m.range(),
+            span,
             blocking: blocking && !in_fence,
         };
         if hit.blocking {
@@ -284,6 +337,58 @@ pub fn markdown_image_template(text: &str) -> Option<TemplateHit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::normalize::differential_tests::Rng;
+
+    /// [`Images`] finds what one regex for the whole image finds.
+    #[test]
+    fn images_match_the_regex() {
+        let re = Regex::new(r"(?i)!\[[^\]\n]{0,200}\]\(\s*<?(https?://[^\s)>]{1,2048})").unwrap();
+        const PIECES: &[&str] = &[
+            "![",
+            "![",
+            "!",
+            "[",
+            "]",
+            "](",
+            "](",
+            "](",
+            ")",
+            "(",
+            "\n",
+            " ",
+            "\u{3000}",
+            "<",
+            ">",
+            "https://a.b/c",
+            "HTTP://x",
+            "https://",
+            "alt",
+            "그림",
+            "![a](https://e.x/?q={d})",
+            "a",
+        ];
+        let mut rng = Rng::new(0x1333_7AB5);
+        let mut found = 0;
+        for round in 0..30_000 {
+            let mut t = String::new();
+            for _ in 0..1 + rng.below(14) {
+                t.push_str(rng.pick::<&str>(PIECES));
+                if round % 5 == 0 {
+                    // Around the longest alternative text.
+                    let unit = *rng.pick(&["x", "가", "!["]);
+                    t.push_str(&unit.repeat(*rng.pick(&[0, 0, 99, 100, 197, 198, 199, 200, 201])));
+                }
+            }
+            let old: Vec<(Range<usize>, &str)> = re
+                .captures_iter(&t)
+                .map(|c| (c.get(0).unwrap().range(), c.get(1).unwrap().as_str()))
+                .collect();
+            let new: Vec<(Range<usize>, &str)> = Images::new(&t).collect();
+            assert_eq!(new, old, "{t:?}");
+            found += old.len();
+        }
+        assert!(found > 5000, "{found}");
+    }
 
     fn verdict(t: &str) -> Option<bool> {
         markdown_image_template(t).map(|h| h.blocking)

@@ -18,6 +18,8 @@
 
 use std::sync::OnceLock;
 
+use crate::pace::pieces;
+
 const ALPHABETIC: u8 = 1 << 0;
 const NUMERIC: u8 = 1 << 1;
 const WHITESPACE: u8 = 1 << 2;
@@ -171,17 +173,19 @@ pub fn lowercase_is_self(c: char) -> bool {
 /// copied without a case-table search.
 pub fn lowercase(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            out.push(c.to_ascii_lowercase());
-        } else if lowercase_is_self(c) {
-            out.push(c);
-        } else if c == '\u{03A3}' {
-            // Capital sigma depends on its context (final form); leave the
-            // whole text to the standard library.
-            return s.to_lowercase();
-        } else {
-            out.extend(c.to_lowercase());
+    for piece in pieces(s) {
+        for c in piece.chars() {
+            if c.is_ascii() {
+                out.push(c.to_ascii_lowercase());
+            } else if lowercase_is_self(c) {
+                out.push(c);
+            } else if c == '\u{03A3}' {
+                // Capital sigma depends on its context (final form); leave the
+                // whole text to the standard library.
+                return s.to_lowercase();
+            } else {
+                out.extend(c.to_lowercase());
+            }
         }
     }
     out

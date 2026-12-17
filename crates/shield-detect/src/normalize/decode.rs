@@ -1559,7 +1559,7 @@ fn wrapped_blocks(text: &str) -> Wrapped {
     let breaks = Breaks::of(text);
     if u32::try_from(text.len()).is_ok() && breaks.any() {
         read_blocks(text, breaks, &mut out);
-        if text.contains('%') {
+        if budget::check().is_ok() && text.contains('%') {
             read_percent_blocks(text, breaks, &mut out);
         }
     }
@@ -2068,6 +2068,9 @@ impl Block {
         for enc in [IN_B64, IN_B32, IN_HEX, IN_BIN, IN_DEC] {
             let mut rest = &self.pieces[..];
             while !rest.is_empty() {
+                if budget::check().is_err() {
+                    return;
+                }
                 let n = rest
                     .iter()
                     .position(|p| p.encodings & enc == 0)
@@ -2301,8 +2304,12 @@ fn read_run(text: &str, enc: u8, pieces: &[Piece], padded: bool, out: &mut Wrapp
         return;
     }
     let mut run = Bits::default();
+    let mut tick = budget::Ticker::new(WRAP_BYTES_PER_CHECK);
     for p in pieces {
         run.feed(text, enc, p);
+        if tick.tick_by(p.len()).is_err() {
+            return;
+        }
     }
     if !eligible(enc, pieces, &run.out) {
         return;
@@ -2314,6 +2321,9 @@ fn read_run(text: &str, enc: u8, pieces: &[Piece], padded: bool, out: &mut Wrapp
     let mut i = 0;
     run.clear();
     while i < pieces.len() {
+        if tick.tick_by(pieces[i].len()).is_err() {
+            return;
+        }
         run.feed(text, enc, &pieces[i]);
         if run.last_is_text() {
             i += 1;
@@ -2483,6 +2493,9 @@ fn read_ascii85(text: &str, out: &mut Wrapped) {
     }
     let mut from = 0;
     while let Some(n) = text[from..].find("~>") {
+        if budget::check().is_err() {
+            return;
+        }
         let part = &text[from..from + n];
         from += n + 2;
         let Some(start) = part.rfind("<~") else {

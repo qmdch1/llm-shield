@@ -27,9 +27,15 @@ pub fn is_evasive(kind: Option<&str>) -> bool {
     kind.is_some_and(variant::is_decoded)
 }
 
+/// Part of a match that [`excerpt`] looks at: far more than it returns.
+const MAX_SHOWN_BYTES: usize = 16 * 1024;
+
 /// Short single-line excerpt around `span` (at most ~80 chars), with
 /// personal data and secrets masked (see [`mask_evidence`]).
 pub fn excerpt(text: &str, span: Range<usize>) -> String {
+    // However long the match, the excerpt shows its beginning.
+    let shown = span.end.min(span.start.saturating_add(MAX_SHOWN_BYTES));
+    let span = span.start..shown;
     let mut start = floor_char(text, span.start.saturating_sub(20));
     let mut end = ceil_char(text, (span.end + 20).min(text.len()));
     // Widen to whole tokens so a cut-off secret / number is still
