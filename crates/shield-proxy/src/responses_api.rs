@@ -465,7 +465,23 @@ pub(crate) struct Native {
     /// message, which is what the request side inspects and counts; the
     /// calls join the view for the tool guard once that text was taken
     /// ([`Native::complete`]).
-    builtin_calls: Vec<(usize, Vec<(usize, Value)>)>,
+    builtin_calls: Vec<(usize, BuiltinCalls)>,
+}
+
+/// The built-in tool items of one assistant message of the view.
+#[derive(Debug, Clone, Default)]
+struct BuiltinCalls {
+    /// The calls, each with the number of function calls in front of it.
+    calls: Vec<(usize, Value)>,
+    /// The tools with which the model server fetched content
+    /// ([`crate::toolguard::server_fetch`]), each once.
+    fetched: Vec<&'static str>,
+}
+
+impl BuiltinCalls {
+    fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.fetched.is_empty()
+    }
 }
 
 /// What the forward step needs about a created response.
@@ -791,9 +807,8 @@ struct Msg {
     reasoning: String,
     refusal: String,
     calls: Vec<Value>,
-    /// Built-in tool calls among `calls` (the number of function calls in
-    /// front of each): see [`Native::builtin_calls`].
-    builtin_calls: Vec<(usize, Value)>,
+    /// Built-in tool items among `calls`: see [`Native::builtin_calls`].
+    builtin: BuiltinCalls,
     tool_call_id: Option<String>,
 }
 
@@ -1448,8 +1463,8 @@ pub(crate) fn translate(
         .iter_mut()
         .filter(|m| m.role == "assistant")
         .enumerate()
-        .filter(|(_, m)| !m.builtin_calls.is_empty())
-        .map(|(n, m)| (n, std::mem::take(&mut m.builtin_calls)))
+        .filter(|(_, m)| !m.builtin.is_empty())
+        .map(|(n, m)| (n, std::mem::take(&mut m.builtin)))
         .collect();
     view.insert(
         "messages".into(),
@@ -1664,7 +1679,12 @@ fn input_item(tx: &mut Tx<'_>, item: &mut Value, msgs: &mut Messages) -> Result<
                     let call = crate::toolguard::builtin_view_call(o);
                     let m = msgs.assistant();
                     push_line(&mut m.text, &text);
-                    m.builtin_calls.extend(call.map(|c| (m.calls.len(), c)));
+                    m.builtin.calls.extend(call.map(|c| (m.calls.len(), c)));
+                    if let Some(tool) = crate::toolguard::server_fetch(o) {
+                        if !m.builtin.fetched.contains(&tool) {
+                            m.builtin.fetched.push(tool);
+                        }
+                    }
                 }
                 Ok(true)
             }
@@ -2173,7 +2193,8 @@ impl Native {
     }
 
     /// Puts [`Native::builtin_calls`] into the `tool_calls` of their
-    /// assistant messages. The chat validation may have removed or added
+    /// assistant messages, and what the model server fetched under
+    /// [`crate::toolguard::SERVER_RESULTS`]. The chat validation may have removed or added
     /// system messages, never an assistant message or one of its calls.
     fn add_builtin_calls(&mut self, view: &mut Map<String, Value>) {
         let mut add = std::mem::take(&mut self.builtin_calls)
@@ -2190,6 +2211,16 @@ impl Native {
             let Some((_, builtin)) = add.next_if(|(at, _)| *at == n) else {
                 continue;
             };
+            let BuiltinCalls {
+                calls: builtin,
+                fetched,
+            } = builtin;
+            if !fetched.is_empty() {
+                m.insert(crate::toolguard::SERVER_RESULTS.into(), fetched.into());
+            }
+            if builtin.is_empty() {
+                continue;
+            }
             let calls = match m.remove("tool_calls") {
                 Some(Value::Array(c)) => c,
                 _ => Vec::new(),

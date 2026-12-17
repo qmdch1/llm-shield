@@ -82,6 +82,10 @@ struct Shared {
     /// themselves, from the moment the model server completed them; one
     /// the client does not get is taken out again.
     private_builtins: BTreeSet<u64>,
+    /// Items with which the model server fetched content (output index ->
+    /// tool: [`toolguard::server_fetch`]), from the moment it completed
+    /// them; also those the client does not get.
+    fetched: BTreeMap<u64, &'static str>,
     /// Output index of each function call, by call index.
     call_items: BTreeMap<u64, u64>,
     /// `namespace` of function calls, by call index.
@@ -116,6 +120,9 @@ struct Track {
     /// A function call: whether it is private-data access for the
     /// session-flow check, once decided ([`Forward::private_call_before`]).
     private: Option<bool>,
+    /// The tool of an item opened as one that fetches content
+    /// ([`toolguard::server_fetch`]).
+    fetch: Option<&'static str>,
     finished: bool,
 }
 
@@ -133,6 +140,7 @@ impl Track {
             name: String::new(),
             args: String::new(),
             private: None,
+            fetch: None,
             finished: false,
         }
     }
@@ -178,6 +186,30 @@ struct Forward {
     /// The tool guard of the response, for
     /// [`Forward::private_call_before`].
     policy: Option<ToolPolicy>,
+    /// Built-in tool items (output index) the model server has opened and
+    /// not completed that can change how the calls after them are judged.
+    open_builtins: BTreeSet<u64>,
+    /// Events of calls after such an item ([`Forward::waits`]), in the
+    /// order they came, and their size, which counts toward
+    /// [`Self::limit`].
+    held: Vec<Held>,
+    held_bytes: usize,
+}
+
+/// An event that waits for an earlier item.
+struct Held {
+    /// Its output index.
+    at: u64,
+    bytes: usize,
+    event: Map<String, Value>,
+}
+
+/// Whether an item of this type can change how the calls after it are
+/// judged once it is complete: a built-in call
+/// ([`toolguard::builtin_call`]), fetched content
+/// ([`toolguard::server_fetch`]) included.
+fn decides_later_calls(item_type: &str) -> bool {
+    item_type.ends_with("_call") && !matches!(item_type, "function_call" | "image_generation_call")
 }
 
 impl Stream for Forward {
@@ -244,7 +276,7 @@ impl Forward {
     /// Ends the stream once it keeps more than [`Self::limit`] (the items
     /// are held until the response ends, unlike a chat stream's text).
     fn check_size(&mut self) {
-        if self.written > self.limit && !self.ended {
+        if self.written.saturating_add(self.held_bytes) > self.limit && !self.ended {
             tracing::warn!(
                 limit = self.limit,
                 "upstream Responses stream exceeds upstream.max_response_mb"
@@ -279,6 +311,67 @@ impl Forward {
             tracing::debug!("dropping non-JSON SSE event from upstream");
             return;
         };
+        if let Some(at) = self.waits(&ev) {
+            self.held_bytes = self.held_bytes.saturating_add(data.len());
+            self.held.push(Held {
+                at,
+                bytes: data.len(),
+                event: ev,
+            });
+            return;
+        }
+        let first = self.open_builtins.first().copied();
+        self.take(&ev);
+        if first.is_some() && self.open_builtins.first().copied() != first {
+            self.release();
+        }
+    }
+
+    /// The output index of an event that belongs to a call (a function call
+    /// or a built-in one) behind a built-in item that is still open: it
+    /// waits until that item is complete, which decides how the call is
+    /// judged, so that nothing of the call is sent before. Model servers
+    /// that send one item after the other never have such an event; text
+    /// and reasoning never wait.
+    fn waits(&self, ev: &Map<String, Value>) -> Option<u64> {
+        let at = ev.get("output_index").and_then(Value::as_u64)?;
+        if self.open_builtins.first().is_none_or(|open| *open >= at) {
+            return None;
+        }
+        let call = match ev.get("type").and_then(Value::as_str)? {
+            "response.output_item.added" | "response.output_item.done" => {
+                let ty = ev.get("item")?.get("type")?.as_str()?;
+                ty == "function_call" || decides_later_calls(ty)
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                true
+            }
+            _ => false,
+        };
+        call.then_some(at)
+    }
+
+    /// Takes the events that no longer wait, in the order they came: called
+    /// when a built-in item is complete.
+    fn release(&mut self) {
+        let free = |f: &Self, at: u64| f.open_builtins.first().is_none_or(|open| *open >= at);
+        while self.held.iter().any(|h| free(self, h.at)) {
+            self.held_bytes = 0;
+            for h in std::mem::take(&mut self.held) {
+                if free(self, h.at) {
+                    self.take(&h.event);
+                } else {
+                    self.held_bytes += h.bytes;
+                    self.held.push(h);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, ev: &Map<String, Value>) {
+        if self.ended {
+            return;
+        }
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or_default();
         let idx = ev.get("output_index").and_then(Value::as_u64);
         let delta = ev.get("delta").and_then(Value::as_str).unwrap_or_default();
@@ -507,6 +600,16 @@ impl Forward {
         }
         *opened += 1;
         let mut track = Track::new(kind);
+        track.fetch = toolguard::server_fetch(item);
+        let decides = track.fetch.is_some()
+            || (kind == Kind::Other
+                && item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(decides_later_calls));
+        if decides && self.policy.as_ref().is_some_and(ToolPolicy::follows_flow) {
+            self.open_builtins.insert(idx);
+        }
         match kind {
             Kind::Message | Kind::Reasoning => {
                 lock(&self.shared).kinds.insert(idx, kind);
@@ -609,6 +712,16 @@ impl Forward {
             return;
         }
         t.finished = true;
+        self.open_builtins.remove(&idx);
+        // An item the response ended without keeps what it was opened as.
+        let fetch = if item.contains_key("type") {
+            toolguard::server_fetch(item)
+        } else {
+            t.fetch
+        };
+        if let Some(tool) = fetch {
+            lock(&self.shared).fetched.insert(idx, tool);
+        }
         match t.kind {
             Kind::Message | Kind::Reasoning => self.chunk(idx, json!({}), Some(finish)),
             Kind::Other => {
@@ -674,6 +787,14 @@ impl Forward {
                     .collect()
             })
             .unwrap_or_default();
+        // Built-in items the response ended without completing, and the
+        // calls that waited for them.
+        while let Some(idx) = self.open_builtins.first().copied() {
+            let item = output.get(idx as usize).unwrap_or(&empty).clone();
+            self.finish_item(idx, &item, t.finish_reason(false));
+            self.open_builtins.remove(&idx);
+            self.release();
+        }
         for (i, item) in output.iter().enumerate() {
             self.ensure(i as u64, item);
             self.reconcile(i as u64, item);
@@ -864,9 +985,8 @@ struct Back {
     policy: Option<ToolPolicy>,
     /// A built-in tool item of this response was classed private-data.
     builtin_private: bool,
-    /// Function calls (call index) judged after a private built-in call
-    /// ([`Back::blocks_call_after_builtin`]).
-    judged_after_builtin: BTreeSet<u64>,
+    /// Function calls (call index) judged by [`Back::blocks_call`].
+    judged_calls: BTreeSet<u64>,
     /// Cross-item judging (`None`: no built-in tool is allowlisted or no
     /// response inspector runs).
     seams: Option<Seams>,
@@ -936,15 +1056,19 @@ impl Back {
         let Some((store, fwd)) = self.record.take() else {
             return;
         };
-        let Some(up) = lock(&self.shared).bound.clone() else {
-            return;
+        let (up, fetched) = {
+            let sh = lock(&self.shared);
+            let Some(up) = sh.bound.clone() else {
+                return;
+            };
+            (up, sh.fetched.values().copied().collect::<Vec<_>>())
         };
         let items: Vec<Value> = self.items.iter().map(|i| i.json(i.status)).collect();
         store.set_turn(
             &fwd.shield_id,
             &up,
             &output_text(&items),
-            turn_tools(&fwd, &items),
+            turn_tools(&fwd, &items, &fetched),
         );
     }
 
@@ -1084,10 +1208,7 @@ impl Back {
         }
         match kind {
             Kind::Calls => {
-                let open: Vec<usize> = self.calls.values().copied().collect();
-                for p in open {
-                    self.close(p);
-                }
+                self.close_calls();
             }
             Kind::Message | Kind::Reasoning => {
                 if let Some(&p) = self.by_choice.get(&idx) {
@@ -1239,9 +1360,8 @@ impl Back {
                     return;
                 }
                 // A new call: the earlier ones are complete.
-                let open: Vec<usize> = self.calls.values().copied().collect();
-                for p in open {
-                    self.close(p);
+                if self.close_calls() {
+                    return;
                 }
                 let pos = self.items.len();
                 let mut item = OutItem::new(Kind::Calls, choice, self.shell.item_id("fc", pos));
@@ -1252,7 +1372,7 @@ impl Back {
                     .to_string();
                 item.name = name.unwrap_or_default().to_string();
                 item.namespace = namespace;
-                if self.blocks_call_after_builtin(k, &item.name, "") {
+                if self.blocks_call(k, &item.name, None) {
                     return;
                 }
                 self.items.push(item);
@@ -1275,7 +1395,7 @@ impl Back {
                 return;
             }
             let name = self.items[pos].name.clone();
-            if self.blocks_call_after_builtin(k, &name, a) {
+            if self.blocks_call(k, &name, Some(a)) {
                 return;
             }
             self.items[pos].args.push_str(a);
@@ -1309,6 +1429,27 @@ impl Back {
             self.eof = true;
         }
         blocked
+    }
+
+    /// Closes the function calls shown so far, which are complete. One
+    /// whose arguments never came is judged now, like the empty arguments
+    /// it has in a complete response ([`Back::blocks_call`]). `true`: a
+    /// block ended the response.
+    fn close_calls(&mut self) -> bool {
+        let open: Vec<(u64, usize)> = self.calls.iter().map(|(k, p)| (*k, *p)).collect();
+        for (k, p) in open {
+            if self.items[p].done {
+                continue;
+            }
+            if !self.filter {
+                let (name, args) = (self.items[p].name.clone(), self.items[p].args.clone());
+                if self.blocks_call(k, &name, Some(&args)) {
+                    return true;
+                }
+            }
+            self.close(p);
+        }
+        false
     }
 
     /// Emits the `done` events of an item.
@@ -1434,15 +1575,17 @@ impl Back {
                 return;
             }
         }
-        if self.blocks_builtin_call(&item, after_private) {
+        if self.blocks_builtin_call(&item, choice, after_private) {
             return;
         }
         // Function calls after it in the output that the model server
         // started, and Shield showed, before it was complete.
         let shown: Vec<(u64, usize)> = self.calls.iter().map(|(k, p)| (*k, *p)).collect();
         for (k, p) in shown {
-            let (name, args) = (self.items[p].name.clone(), self.items[p].args.clone());
-            if self.blocks_call_after_builtin(k, &name, &args) {
+            let i = &self.items[p];
+            let (name, args) = (i.name.clone(), i.args.clone());
+            let known = i.done || !args.is_empty();
+            if self.blocks_call(k, &name, known.then_some(args.as_str())) {
                 return;
             }
         }
@@ -1566,11 +1709,12 @@ impl Back {
     /// front of it count for the session-flow check: those shown so far by
     /// the tool's class, and `after_private`, which the upstream side
     /// found from their arguments as well
-    /// ([`Forward::private_call_before`]). A block ends the
-    /// response like a block of the inspector (`content_filter`), and
-    /// nothing more is read from the upstream.
-    fn blocks_builtin_call(&mut self, item: &Value, after_private: bool) -> bool {
-        let Some(policy) = self.policy.clone() else {
+    /// ([`Forward::private_call_before`]); `at`: its output index, for what
+    /// the model server fetched before it ([`Back::policy_at`]). A block
+    /// ends the response like a block of the inspector (`content_filter`),
+    /// and nothing more is read from the upstream.
+    fn blocks_builtin_call(&mut self, item: &Value, at: u64, after_private: bool) -> bool {
+        let Some(policy) = self.policy_at(at) else {
             return false;
         };
         let Some((name, args)) = item.as_object().and_then(toolguard::builtin_call) else {
@@ -1603,36 +1747,65 @@ impl Back {
         blocked
     }
 
-    /// The session-flow check of function call `k`, when it follows a
-    /// built-in call which is private-data access in the output
-    /// ([`ToolPolicy::check_flow_after_builtin`]): the inspector judged it
-    /// in the chat view, without the built-in calls. Decided once: on the
-    /// name before the call is shown, or, when the arguments decide
-    /// ([`ToolPolicy::flow_needs_args`]), on them before any is sent
-    /// (`args`, which the inspector releases whole). A block ends the
-    /// response.
-    fn blocks_call_after_builtin(&mut self, k: u64, name: &str, args: &str) -> bool {
-        let Some(policy) = self.policy.clone() else {
+    /// The tool guard's policy for the item at output index `at`: in a
+    /// session tainted by what the model server fetched with an item in
+    /// front of it, when it was not tainted already
+    /// ([`ToolPolicy::tainted_by`]).
+    fn policy_at(&self, at: u64) -> Option<ToolPolicy> {
+        let policy = self.policy.as_ref()?;
+        let fetched = lock(&self.shared)
+            .fetched
+            .range(..at)
+            .map(|(_, tool)| *tool)
+            .find(|tool| policy.taints(tool));
+        fetched
+            .and_then(|tool| policy.tainted_by(tool))
+            .or_else(|| Some(policy.clone()))
+    }
+
+    /// The session-flow check of function call `k` for what the inspector,
+    /// which judged it in the chat view, did not know: content the model
+    /// server fetched in front of it (the whole decision is made here:
+    /// [`Back::policy_at`]), else a built-in call in front of it which is
+    /// private-data access ([`ToolPolicy::check_flow_after_builtin`]).
+    ///
+    /// Decided once: on the name before the call is shown, when that is
+    /// enough to block it, else on the arguments before any is sent
+    /// (`args`, which the inspector releases whole; `None`: not known yet).
+    /// A block ends the response.
+    fn blocks_call(&mut self, k: u64, name: &str, args: Option<&str>) -> bool {
+        if self.judged_calls.contains(&k) {
+            return false;
+        }
+        let (at, after_private) = {
+            let sh = lock(&self.shared);
+            let Some(at) = sh.call_items.get(&k).copied() else {
+                return false;
+            };
+            (at, sh.private_builtins.range(..at).next().is_some())
+        };
+        let Some(policy) = self.policy_at(at) else {
             return false;
         };
-        if self.judged_after_builtin.contains(&k)
-            || (args.is_empty() && policy.flow_needs_args(name))
+        let known = self.policy.as_ref().is_some_and(ToolPolicy::tainted);
+        if !policy.tainted()
+            || (known && !after_private)
+            || (args.is_none() && policy.flow_needs_args(name))
         {
             return false;
         }
-        let follows = {
-            let sh = lock(&self.shared);
-            sh.call_items
-                .get(&k)
-                .is_some_and(|at| sh.private_builtins.range(..at).next().is_some())
-        };
-        if !follows {
-            return false;
-        }
-        self.judged_after_builtin.insert(k);
         let before = self.private_call_shown(k, &policy);
         let mut v = Vec::new();
-        policy.check_flow_after_builtin(name, args, before, &mut v);
+        if known {
+            policy.check_flow_after_builtin(name, args.unwrap_or_default(), before, &mut v);
+        } else {
+            policy.check_flow(name, args, before || after_private, &mut v);
+            // The arguments may still make it private-data access itself.
+            if args.is_none() && !v.iter().any(|v| v.block) {
+                return false;
+            }
+        }
+        self.judged_calls.insert(k);
         self.blocks(v)
     }
 
@@ -1753,7 +1926,8 @@ pub(crate) fn stream_body<H: Send + 'static>(
         &state.config().tool_guard,
         &ctx.with_stage(Stage::ResponseChunk),
         &state.inner.tool_policy,
-    );
+    )
+    .map(|p| p.tracking_fetches(&state.config().tool_guard));
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),
@@ -1773,6 +1947,9 @@ pub(crate) fn stream_body<H: Send + 'static>(
         opened_items: 0,
         opened_calls: 0,
         policy: policy.clone(),
+        open_builtins: BTreeSet::new(),
+        held: Vec::new(),
+        held_bytes: 0,
     };
     let request_id = ctx.request_id;
     let inspector = StreamInspector::new(
@@ -1813,7 +1990,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         record,
         policy,
         builtin_private: false,
-        judged_after_builtin: BTreeSet::new(),
+        judged_calls: BTreeSet::new(),
         seams: (!state
             .config()
             .inbound
@@ -1909,4 +2086,141 @@ where
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_config::{BuiltinToolType, ToolGuardConfig};
+
+    fn forward(limit: usize) -> Forward {
+        let cfg = ToolGuardConfig::default();
+        let source = shield_core::Source::from_peer("127.0.0.1".parse().unwrap());
+        let ctx = InspectCtx::new(uuid::Uuid::nil(), source, Stage::ResponseChunk, "/");
+        Forward {
+            inner: Box::pin(futures::stream::empty()),
+            parser: SseParser::default(),
+            shared: SharedRef::default(),
+            items: BTreeMap::new(),
+            next_call: 0,
+            finishes: 0,
+            ended: false,
+            eof: false,
+            rcfg: ResponsesApiConfig {
+                allow_builtin_tools: vec![BuiltinToolType::Shell, BuiltinToolType::WebSearch],
+                ..Default::default()
+            },
+            bind: None,
+            out: Vec::new(),
+            written: 0,
+            limit,
+            opened_items: 0,
+            opened_calls: 0,
+            policy: ToolPolicy::new(&cfg, &ctx).map(|p| p.tracking_fetches(&cfg)),
+            open_builtins: BTreeSet::new(),
+            held: Vec::new(),
+            held_bytes: 0,
+        }
+    }
+
+    /// Takes one event; what went on to the inspection.
+    fn push(f: &mut Forward, ev: Value) -> String {
+        f.on_event(&ev.to_string());
+        f.check_size();
+        String::from_utf8(std::mem::take(&mut f.out)).unwrap()
+    }
+
+    fn item(ty: &str, at: u64, item: Value) -> Value {
+        json!({"type": format!("response.output_item.{ty}"), "output_index": at, "item": item})
+    }
+
+    fn args(at: u64, delta: &str) -> Value {
+        json!({"type": "response.function_call_arguments.delta", "output_index": at,
+            "delta": delta})
+    }
+
+    fn call(name: &str) -> Value {
+        json!({"type": "function_call", "call_id": name, "name": name, "arguments": ""})
+    }
+
+    fn search(status: &str) -> Value {
+        json!({"type": "web_search_call", "status": status})
+    }
+
+    fn shell() -> Value {
+        json!({"type": "shell_call", "call_id": "s", "action": {"commands": ["ls"]}})
+    }
+
+    /// Items that arrive one after the other go on at once.
+    #[test]
+    fn nothing_waits_when_items_come_in_order() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        assert!(push(&mut f, item("done", 0, search("completed"))).contains("stop"));
+        assert!(push(&mut f, item("added", 1, call("f"))).contains("\"f\""));
+        assert!(push(&mut f, args(1, "{}")).contains("{}"));
+        push(&mut f, item("done", 1, call("f")));
+        push(&mut f, item("added", 2, shell()));
+        assert!(push(&mut f, item("done", 2, shell())).contains("stop"));
+        assert!(push(&mut f, item("added", 3, call("g"))).contains("\"g\""));
+        assert!(f.held.is_empty() && f.open_builtins.is_empty());
+    }
+
+    /// Calls wait for the built-in items in front of them, in their order;
+    /// text does not.
+    #[test]
+    fn calls_wait_for_the_open_item_in_front_of_them() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        for ev in [
+            item("added", 1, shell()),
+            item("added", 2, call("f")),
+            args(2, "{\"a\":"),
+            args(2, "1}"),
+            item("done", 2, call("f")),
+        ] {
+            assert_eq!(push(&mut f, ev), "");
+        }
+        let text = json!({"type": "response.output_text.delta", "output_index": 3,
+            "delta": "still here"});
+        assert!(push(&mut f, text).contains("still here"));
+        // The search is complete: the shell call opens, the function call
+        // waits for it now.
+        assert!(!push(&mut f, item("done", 0, search("completed"))).contains("\"f\""));
+        assert_eq!(f.held.len(), 4);
+        let out = push(&mut f, item("done", 1, shell()));
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s}: {out}"));
+        assert!(at("\"f\"") < at("{\\\"a\\\":") && at("{\\\"a\\\":") < at(":\"1}\""));
+        assert!(f.held.is_empty() && f.held_bytes == 0);
+        assert_eq!(lock(&f.shared).fetched.get(&0), Some(&"web_search"));
+    }
+
+    /// The end of the response completes what is open; what waits counts
+    /// toward the size limit.
+    #[test]
+    fn what_waits_is_bounded_and_ends_with_the_response() {
+        let mut f = forward(1 << 20);
+        push(&mut f, item("added", 0, search("in_progress")));
+        push(&mut f, item("added", 1, call("f")));
+        push(&mut f, args(1, "{}"));
+        let out = push(
+            &mut f,
+            json!({"type": "response.completed", "response": {"output": [
+                search("completed"), call("f")]}}),
+        );
+        assert!(out.contains("\"f\"") && out.contains("{}") && out.contains("[DONE]"));
+        assert!(f.held.is_empty());
+
+        let mut f = forward(4096);
+        push(&mut f, item("added", 0, search("in_progress")));
+        push(&mut f, item("added", 1, call("f")));
+        let out: String = (0..100)
+            .map(|_| push(&mut f, args(1, &"x".repeat(100))))
+            .collect();
+        assert!(
+            f.ended && out.contains("upstream_response_too_large"),
+            "{out}"
+        );
+        assert!(f.held.len() < 40 && !out.contains("xxx"));
+    }
 }
