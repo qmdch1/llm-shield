@@ -14,6 +14,19 @@
 //! after a leading word such as `CANARY`): the random part itself, every
 //! copy of it with one character dropped, and its prefix and suffix of
 //! three quarters of its length (at least [`MIN_PARTIAL`] chars).
+//!
+//! Both views are also made of the decoded text of every encoded run that
+//! [`crate::decoded`] lists for the other checks (nested ones included), so
+//! that a form the decoder learns is read here too. The precomputed
+//! encodings above remain for a token whose surroundings are no text, or
+//! are broken into pieces shorter than the runs of the decoder.
+//!
+//! A token in decoded text is reported as [`RULE_ENCODED`] on its run, as
+//! the other checks do; in a run longer than
+//! [`crate::decoded::HOLD_CHARS`], and in percent-escapes, on the chars that
+//! encode it. There, and only there, a match of the two views above comes
+//! first. A stream is held while a run that is text may go on
+//! ([`TextHold`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -24,6 +37,7 @@ use base64::Engine;
 use shield_config::DlpAction;
 use shield_core::{Category, Finding, InspectCtx, Method};
 
+use crate::decoded::{Forms, Marks, Spread, TextHold, MAX_DEPTH};
 use crate::engine::{Act, Hit, Scan, ScanFactory, Scanner};
 use crate::util::Taken;
 
@@ -305,18 +319,72 @@ impl CanarySet {
 pub struct CanaryScanner {
     set: Arc<CanarySet>,
     action: DlpAction,
+    hold: TextHold,
 }
 
-impl Scanner for CanaryScanner {
-    fn holdback(&self) -> usize {
-        32
+impl CanaryScanner {
+    fn hit(&self, s: usize, e: usize, rule: &'static str, evidence: &str) -> Hit {
+        let act = match self.action {
+            DlpAction::Block => Act::Block,
+            DlpAction::Alert => Act::Alert,
+            DlpAction::Redact => Act::Replace("[REDACTED:canary]".into()),
+        };
+        let f = Finding::new(DETECTOR, rule, Category::Canary, Method::Deterministic, 1.0)
+            .with_evidence(evidence);
+        Hit::always(s, e, 100, act, f)
     }
 
-    fn context(&self) -> usize {
-        0
+    /// Tokens in the decoded runs of `buf[from..]` (nested ones included).
+    fn decoded_hits(&self, buf: &str, from: usize, final_: bool, depth: u8, hits: &mut Vec<Hit>) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let forms = Forms {
+            encoded: true,
+            spaced: false,
+            reversed: false,
+            depth,
+        };
+        let found = crate::decoded::find(buf, from, final_, forms, &Marks::default());
+        if found.list.is_empty() {
+            return;
+        }
+        let mut taken = Taken::new(hits.iter().map(|h| (h.start, h.end)));
+        let mut spread = Spread::new(hits.iter().map(|h| (h.start, h.end)));
+        let plain = hits.len();
+        for d in found.list {
+            let mut inner = self.plain_scan(&d.text, 0, true).hits;
+            self.decoded_hits(&d.text, 0, true, depth + 1, &mut inner);
+            let run = d.on_run();
+            if run {
+                // one hit on the run, whatever it holds
+                inner.truncate(1);
+            }
+            for h in inner {
+                let (mut s, mut e) = d.source(h.start, h.end);
+                if s < from {
+                    continue;
+                }
+                if run {
+                    match spread.claim(s, e, true) {
+                        Some(part) => (s, e) = part,
+                        None => continue,
+                    }
+                    taken.add(s, e);
+                } else if !taken.claim(s, e) {
+                    continue;
+                }
+                let evidence = format!("canary token observed in output ({} form)", d.form.label());
+                let reach = d.reach(e, h.reach, buf.len());
+                hits.push(self.hit(s, e, RULE_ENCODED, &evidence).with_reach(reach));
+            }
+        }
+        // (the part of a run that a precomputed encoding matched)
+        spread.drop_covered(hits, plain, |h| (h.start, h.end));
     }
 
-    fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
+    /// The two views of `buf[from..]` (see the module docs).
+    fn plain_scan(&self, buf: &str, from: usize, final_: bool) -> Scan {
         // normalised view with a map back to byte offsets
         let mut norm = String::new();
         let mut map: Vec<(usize, usize)> = Vec::new(); // per norm byte: (orig start, orig end)
@@ -346,17 +414,11 @@ impl Scanner for CanaryScanner {
             } else {
                 RULE_ENCODED
             };
-            let act = match self.action {
-                DlpAction::Block => Act::Block,
-                DlpAction::Alert => Act::Alert,
-                DlpAction::Redact => Act::Replace("[REDACTED:canary]".into()),
-            };
-            let f = Finding::new(DETECTOR, rule, Category::Canary, Method::Deterministic, 1.0)
-                .with_evidence("canary token observed in output");
             // decision depends on every normalised char up to the end of the match;
             // a match ending at the end of the normalised text could still grow
             let reach = if m.end() == norm.len() { buf.len() } else { e };
-            hits.push(Hit::always(s, e, 100, act, f).with_reach(reach));
+            let evidence = "canary token observed in output";
+            hits.push(self.hit(s, e, rule, evidence).with_reach(reach));
         }
 
         // skeleton view: alphanumerics only, escapes decoded, look-alikes folded
@@ -411,15 +473,9 @@ impl Scanner for CanaryScanner {
                     SkelForm::Rot13 => RULE_ROT13,
                     SkelForm::Partial => RULE_PARTIAL,
                 };
-                let act = match self.action {
-                    DlpAction::Block => Act::Block,
-                    DlpAction::Alert => Act::Alert,
-                    DlpAction::Redact => Act::Replace("[REDACTED:canary]".into()),
-                };
-                let f = Finding::new(DETECTOR, rule, Category::Canary, Method::Deterministic, 1.0)
-                    .with_evidence("canary token observed in output (transformed)");
                 let reach = if m.end() == skel.len() { buf.len() } else { e };
-                hits.push(Hit::always(s, e, 100, act, f).with_reach(reach));
+                let evidence = "canary token observed in output (transformed)";
+                hits.push(self.hit(s, e, rule, evidence).with_reach(reach));
             }
         }
 
@@ -474,6 +530,28 @@ impl Scanner for CanaryScanner {
     }
 }
 
+impl Scanner for CanaryScanner {
+    fn holdback(&self) -> usize {
+        32
+    }
+
+    fn context(&self) -> usize {
+        // shows the decoder that a run was cut (see [`crate::decoded`])
+        64
+    }
+
+    fn scan(&mut self, buf: &str, from: usize, final_: bool) -> Scan {
+        let mut scan = self.plain_scan(buf, from, final_);
+        self.decoded_hits(buf, from, final_, 0, &mut scan.hits);
+        if !final_ {
+            // an encoded run may still be written
+            let run = self.hold.hold_from(buf, from);
+            scan.open_from = [scan.open_from, run].into_iter().flatten().min();
+        }
+        scan
+    }
+}
+
 pub fn factory(
     set: Arc<CanarySet>,
     action: DlpAction,
@@ -483,6 +561,7 @@ pub fn factory(
         Some(Box::new(CanaryScanner {
             set: set.clone(),
             action,
+            hold: TextHold::default(),
         }))
     })
 }

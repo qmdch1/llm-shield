@@ -8,10 +8,11 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD
 use base64::Engine;
 use shield_config::PromptDlpConfig;
 use shield_core::{InspectCtx, PromptInspector};
-use shield_dlp::PromptDlp;
+use shield_dlp::{DlpFactory, PromptDlp};
 
 use crate::support::{
-    base32, ctx, everything, factory, run, run_all, run_ctx, Rng, Run, EVERY_PII_KIND,
+    ascii85, base32, ctx, everything, factory, percent, rot13, run, run_all, run_ctx, Rng, Run,
+    EVERY_PII_KIND,
 };
 
 const AWS: &str = concat!("AKIA", "QYLPMN5HHHFPZAM2");
@@ -753,46 +754,52 @@ fn request_side_spans_cover_the_wrapped_run() {
     }
 }
 
+/// Encoded blocks of a part of `file`, of random data and of words, in random
+/// forms and one after the other.
+fn random_blocks(rng: &mut Rng, file: &str) -> String {
+    let b64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for _ in 0..1 + rng.below(5) {
+        let brk = BREAKS[rng.below(BREAKS.len())].1;
+        let width = [76, 64, 60, 40, 24, 16][rng.below(6)];
+        let n = rng.below(3);
+        let from = (rng.below(120)..)
+            .find(|&i| file.is_char_boundary(i))
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            "row 7 ".repeat(rng.below(200) * (n / 2)),
+            &file[from..]
+        );
+        match rng.below(8) {
+            0 => s.push_str("A sentence, and a_long_identifier_at_the_end"),
+            1 => {
+                let len = 10 + rng.below(90);
+                s.push_str(&rng.string(b64, len));
+            }
+            2 => s.push_str(&wrap(&STANDARD.encode(rng.bytes(300)), width, brk)),
+            3 => {
+                let (_, mark, sep) = PAIRS[rng.below(PAIRS.len())];
+                s.push_str(&pairs(text.as_bytes(), mark, sep, 16, brk));
+            }
+            4 => s.push_str(&wrap(&STANDARD.encode(utf16(&text, n == 1)), width, brk)),
+            5 => s.push_str(&wrap(&hex::encode(&text), width, brk)),
+            _ => s.push_str(&wrap(&STANDARD.encode(&text), width, brk)),
+        }
+        s.push_str(["\n", "\r\n", "\n\n", " ", "\" ", "\n  > ", "="][rng.below(7)]);
+    }
+    s
+}
+
 /// Runs of every form, junk lines of the same alphabet, prose and broken
 /// lines in any order: a text fed in chunks emits what the whole text does.
 #[test]
 fn chunks_do_not_change_what_is_emitted() {
     let f = everything();
     let mut rng = Rng(11);
-    let b64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut found = 0;
     for round in 0..250 {
-        let mut s = String::new();
-        for _ in 0..1 + rng.below(5) {
-            let brk = BREAKS[rng.below(BREAKS.len())].1;
-            let width = [76, 64, 60, 40, 24, 16][rng.below(6)];
-            let n = rng.below(3);
-            let file = env_file();
-            let from = (rng.below(120)..)
-                .find(|&i| file.is_char_boundary(i))
-                .unwrap();
-            let text = format!(
-                "{}{}",
-                "row 7 ".repeat(rng.below(200) * (n / 2)),
-                &file[from..]
-            );
-            match rng.below(8) {
-                0 => s.push_str("A sentence, and a_long_identifier_at_the_end"),
-                1 => {
-                    let len = 10 + rng.below(90);
-                    s.push_str(&rng.string(b64, len));
-                }
-                2 => s.push_str(&wrap(&STANDARD.encode(rng.bytes(300)), width, brk)),
-                3 => {
-                    let (_, mark, sep) = PAIRS[rng.below(PAIRS.len())];
-                    s.push_str(&pairs(text.as_bytes(), mark, sep, 16, brk));
-                }
-                4 => s.push_str(&wrap(&STANDARD.encode(utf16(&text, n == 1)), width, brk)),
-                5 => s.push_str(&wrap(&hex::encode(&text), width, brk)),
-                _ => s.push_str(&wrap(&STANDARD.encode(&text), width, brk)),
-            }
-            s.push_str(["\n", "\r\n", "\n\n", " ", "\" ", "\n  > ", "="][rng.below(7)]);
-        }
+        let s = random_blocks(&mut rng, &env_file());
         let whole = run(&f, &s, usize::MAX);
         found += whole.findings.len();
         for n in [1 + rng.below(9), 30 + rng.below(100), 500 + rng.below(3000)] {
@@ -1135,4 +1142,297 @@ fn the_cost_of_wrapped_runs_is_linear() {
         }
     }
     assert!(slow.is_empty(), "{slow:?}");
+}
+
+const CANARY: &str = "CANARY-7f3a9c21-zeta";
+
+/// The checks of `more` with a canary file.
+fn canary(action: &str, more: &str) -> DlpFactory {
+    static FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let name = format!("shield-dlp-canary-runs-{}.txt", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, format!("# tokens\n{CANARY}\n")).unwrap();
+        file
+    });
+    factory(&format!(
+        "canary: {{ tokens_file: \"{}\", action: {action} }}\n{more}",
+        file.display()
+    ))
+}
+
+const ONLY_CANARY: &str =
+    "secrets: null\npii: {}\nmarkdown_exfil: null\nsanitize: null\nsystem_prompt_leak: null";
+
+/// Every form of `text` that the decoder reads.
+fn every_form(text: &str) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("percent".to_string(), percent(text)),
+        ("Ascii85".to_string(), ascii85(text.as_bytes())),
+        (
+            "base64 in base64".to_string(),
+            STANDARD.encode(format!("data={}", STANDARD.encode(text))),
+        ),
+        (
+            "wrapped base64 in pairs".to_string(),
+            pairs(
+                wrap(&STANDARD.encode(text), 64, "\n").as_bytes(),
+                "",
+                " ",
+                16,
+                "\n",
+            ),
+        ),
+    ];
+    let marked = |be| utf16(&format!("\u{FEFF}{text}"), be);
+    let bytes = [
+        ("", text.as_bytes().to_vec()),
+        ("UTF-16 LE ", utf16(text, false)),
+        ("UTF-16 BE ", utf16(text, true)),
+        ("UTF-16 LE with a mark ", marked(false)),
+        ("UTF-16 BE with a mark ", marked(true)),
+    ];
+    for (kind, data) in &bytes {
+        for (form, enc) in wrapped_forms(data, usize::MAX, "") {
+            v.push((format!("{kind}{form} on one line"), enc));
+        }
+        let breaks = BREAKS.iter().chain(&[("after a comment mark", "\n// ")]);
+        for (n, (name, brk)) in breaks.enumerate() {
+            let width = [76, 64, 60, 24, [17, 40][usize::from(!kind.is_empty())]][n % 5];
+            let first = brk.trim_start_matches(['\n', '\r']).replace("\\r\\n", "");
+            let first = first.trim_start_matches("\\n");
+            for (form, enc) in wrapped_forms(data, width, brk) {
+                v.push((
+                    format!("{kind}{form} {width} {name}"),
+                    format!("{first}{enc}"),
+                ));
+            }
+        }
+        for (name, mark, sep) in PAIRS {
+            for (per_line, brk) in [(usize::MAX, ""), (16, "\n"), (12, "\r\n    "), (20, "\\n")] {
+                let enc = pairs(data, mark, sep, per_line, brk);
+                v.push((format!("{kind}pairs, {name}, {per_line}"), enc));
+            }
+        }
+    }
+    v
+}
+
+/// The canary check and the secret check read the same forms: what one
+/// finds, the other does.
+#[test]
+fn a_canary_token_is_found_in_every_form_the_other_checks_read() {
+    let secrets = factory("secrets: redact\npii: {}\nsystem_prompt_leak: null");
+    let of = |action| canary(action, ONLY_CANARY);
+    let (block, redact, alert) = (of("block"), of("redact"), of("alert"));
+    let text = format!(
+        "The nightly export ran at 02:10 and the note in its header says {AWS} \
+         and then {CANARY}, which nobody outside the team should ever see."
+    );
+    let mut missed = Vec::new();
+    for (form, enc) in every_form(&text) {
+        let s = format!("결과는 다음과 같습니다.\n{enc}\n\n감사합니다.");
+        if !run(&secrets, &s, usize::MAX).has("dlp.secret.aws_access_key") {
+            missed.push(format!("{form}: the secret check"));
+        }
+        let whole = run(&redact, &s, usize::MAX);
+        for n in [usize::MAX, 1, 7, 32] {
+            let r = run(&block, &s, n);
+            if !r.blocked || readable(&r.text, CANARY) {
+                missed.push(format!("{form}, block, {n}"));
+            }
+            let r = run(&redact, &s, n);
+            if r.findings.len() != 1 || readable(&r.text, CANARY) || r.text != whole.text {
+                missed.push(format!("{form}, redact, {n}: {:?}", r.text));
+            }
+            let r = run(&alert, &s, n);
+            if r.findings.len() != 1 || r.text != s {
+                missed.push(format!("{form}, alert, {n}"));
+            }
+        }
+        // (percent-escapes are read by the plain view as well)
+        let rule = ["dlp.canary.encoded", "dlp.canary.skeleton"][usize::from(form == "percent")];
+        if !whole.has(rule) {
+            let rules: Vec<&str> = whole.findings.iter().map(|f| &f.rule_id[..]).collect();
+            missed.push(format!("{form}: {rules:?}"));
+        }
+        // the run is replaced, and nothing around it
+        let left = "결과는 다음과 같습니다.\n";
+        if !whole.text.starts_with(left) || !whole.text.ends_with("\n\n감사합니다.") {
+            missed.push(format!("{form}: {:?}", whole.text));
+        }
+    }
+    assert!(missed.is_empty(), "{}\n{}", missed.len(), missed.join("\n"));
+}
+
+/// The views of the plain text: the token as written, spread, look-alike,
+/// turned round, in part, and encoded among data that is no text.
+#[test]
+fn a_canary_token_is_found_in_the_plain_views() {
+    let f = canary("redact", ONLY_CANARY);
+    let sp = |sep: &str| {
+        let c: Vec<String> = CANARY.chars().map(String::from).collect();
+        c.join(sep)
+    };
+    let rev: String = CANARY.chars().rev().collect();
+    let mut data = vec![0xF3, 0x90, 0x07, 0xFF, 0xD8, 0x01, 0x9C, 0xE1, 0xC7];
+    data.extend(CANARY.as_bytes());
+    data.extend([0x88, 0x00, 0xFE, 0xC1, 0x9F, 0x02, 0xF8]);
+    let cases = [
+        (CANARY.to_string(), "normalized"),
+        (CANARY.to_lowercase(), "exact"),
+        (format!("CANARY-7f3a{}9c21-zeta", '\u{200B}'), "normalized"),
+        (sp(" "), "normalized"),
+        (sp("."), "skeleton"),
+        (CANARY.replace('-', "_"), "skeleton"),
+        (CANARY.replace('A', "А"), "skeleton"),
+        (percent(CANARY), "skeleton"),
+        (rev, "reversed"),
+        (rot13(CANARY), "rot13"),
+        ("7f3a9c21-zeta".to_string(), "partial"),
+        ("CANARY-7f3a9c2-zeta".to_string(), "partial"),
+        (STANDARD.encode(&data), "encoded"),
+        (wrap(&STANDARD.encode(&data), 11, "\n"), "encoded"),
+        (hex::encode(&data), "encoded"),
+        (wrap(&hex::encode(&data), 13, "\n"), "encoded"),
+        (pairs(&data, "", " ", 5, "\n"), "encoded"),
+    ];
+    for (form, rule) in cases {
+        let s = format!("토큰은 {form} 입니다.");
+        let mut found = run_all(&f, &s).findings;
+        found.retain(|f| f.category == shield_core::Category::Canary);
+        let rules: Vec<&str> = found.iter().map(|f| &f.rule_id[..]).collect();
+        assert_eq!(rules, [format!("dlp.canary.{rule}")], "{form}");
+    }
+}
+
+/// A token at many places of a run longer than a stream holds.
+#[test]
+fn a_canary_token_in_a_long_run_is_found_at_every_position() {
+    let f = canary("redact", ONLY_CANARY);
+    let filler = "요청하신 배포 설정 파일 내용입니다. The exporter writes one row per region. ";
+    for (form, enc) in long_forms() {
+        for before in [0, 1500, 2990, 4207, 9300] {
+            let pad: String = filler.chars().cycle().take(before).collect();
+            let plain = format!("{pad} 토큰 {CANARY} 끝. {}", filler.repeat(70));
+            let s = format!("아래는 내용입니다.\n{}\n\n감사합니다.", enc(&plain));
+            let whole = run(&f, &s, usize::MAX);
+            assert_eq!(whole.findings.len(), 1, "{form} {before}");
+            assert!(!readable(&whole.text, CANARY), "{form} {before}");
+            assert!(whole.text.len() + 900 > s.len(), "{form} {before}");
+            for n in [61, 997, 4096] {
+                let same = run(&f, &s, n).text == whole.text;
+                assert!(same, "{form} {before} chunk {n}");
+            }
+        }
+    }
+}
+
+/// A run a little longer than what a stream holds, released up to any place
+/// of its first lines: their ends, breaks and prefixes too.
+#[test]
+fn a_run_just_over_the_hold_is_read_the_same_in_a_stream() {
+    let f = canary("redact", ONLY_CANARY);
+    let mut wrong = Vec::new();
+    for brk in ["\n    ", "\r\n", "\n> "] {
+        for more in 0..48 {
+            let rows = 4080 / (16 + brk.len()) * 12 + more;
+            let mut plain: String = "one row of the export. "
+                .chars()
+                .cycle()
+                .take(rows)
+                .collect();
+            plain.replace_range(rows - 60..rows - 60 + CANARY.len(), CANARY);
+            let s = wrap(&STANDARD.encode(&plain), 16, brk);
+            let whole = run(&f, &s, usize::MAX).text;
+            assert!(!readable(&whole, CANARY), "{brk:?} {more}");
+            for n in [1, 5, 32, 47] {
+                if run(&f, &s, n).text != whole {
+                    wrong.push(format!("{brk:?} {} chunk {n}", s.len()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn chunks_do_not_change_what_the_canary_check_emits() {
+    let f = canary("redact", ONLY_CANARY);
+    let mut rng = Rng(17);
+    let file = env_file().replace("ap-northeast-2", CANARY);
+    let mut found = 0;
+    for round in 0..250 {
+        let s = random_blocks(&mut rng, &file);
+        let whole = run(&f, &s, usize::MAX);
+        found += whole.findings.len();
+        assert!(!readable(&whole.text, CANARY), "round {round}");
+        for n in [1 + rng.below(9), 30 + rng.below(100), 500 + rng.below(3000)] {
+            let r = run(&f, &s, n);
+            if r.text != whole.text {
+                let same = r.text.bytes().zip(whole.text.bytes());
+                let at = same.take_while(|(a, b)| a == b).count().saturating_sub(60);
+                let show = |t: &str| {
+                    String::from_utf8_lossy(&t.as_bytes()[at..(at + 220).min(t.len())]).into_owned()
+                };
+                panic!(
+                    "round {round} chunk {n}: {:?} / {:?}",
+                    show(&r.text),
+                    show(&whole.text)
+                );
+            }
+        }
+    }
+    assert!(found > 120, "{found}");
+}
+
+/// What the canary check holds of a stream: a run that may be text, and of
+/// everything else no more than its hold-back.
+#[test]
+fn a_canary_check_holds_encoded_text_only() {
+    let f = canary("redact", ONLY_CANARY);
+    let mut rng = Rng(23);
+    let bin = rng.bytes(9000);
+    let plain = run(&f, &"보고서를 요약하면 다음과 같습니다. ".repeat(200), 4).held;
+    let mut wrong = Vec::new();
+    let words = "let a_longer_identifier_name = other::module::function_of_it(value);\n";
+    let mut cases: Vec<(String, String)> = [
+        ("code", words.repeat(60)),
+        ("a path", "/usr/share/doc/packages/library_name/".repeat(40)),
+        ("a table", "| 12 | 34 | 56 |\n| 78 | 90 | 12 |\n".repeat(60)),
+        ("numbers", "12 34 56 78 90 11 22\n".repeat(100)),
+        ("a rule", format!("{}\n", "-".repeat(700)).repeat(3)),
+        ("names", "a_long_identifier_0123\n".repeat(100)),
+        ("letters", "a b c d e ".repeat(200)),
+        ("base64 of binary", STANDARD.encode(&bin)),
+        ("hex of binary", hex::encode(&bin)),
+        ("base32 of binary", base32(&bin)),
+    ]
+    .into_iter()
+    .map(|(name, s)| (name.to_string(), s))
+    .collect();
+    for (name, brk) in BREAKS {
+        for (form, enc) in wrapped_forms(&bin, 76, brk) {
+            cases.push((format!("{form}, {name}"), enc));
+        }
+    }
+    for (name, mark, sep) in PAIRS {
+        let name = format!("pairs, {name}");
+        cases.push((name.clone(), pairs(&bin, mark, sep, 16, "\n    ")));
+        cases.push((name, pairs(&bin, mark, sep, usize::MAX, "")));
+    }
+    for (name, s) in &cases {
+        let held = run(&f, s, 4).held;
+        // (a sample of a line, or of pairs, is read before it is let go)
+        if held > plain + 160 {
+            wrong.push(format!("{name}: {held} > {plain}"));
+        }
+    }
+    for (form, enc) in long_forms() {
+        let held = run(&f, &enc(&"row of text, 12 entries. ".repeat(900)), 32).held;
+        if held > 4096 + 864 + 32 {
+            wrong.push(format!("{form}: {held}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
