@@ -7,7 +7,7 @@ use shield_config::PromptDlpConfig;
 use shield_core::{PromptInspector, ResponseInspectorFactory};
 use shield_dlp::{validators, PromptDlp};
 
-use crate::support::{ctx, everything, run, run_all, Rng, EVERY_PII_KIND};
+use crate::support::{ctx, everything, factory, run, run_all, Rng, EVERY_PII_KIND};
 
 const SINO: [&str; 10] = ["공", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"];
 const NATIVE: [&str; 10] = [
@@ -167,7 +167,7 @@ fn rate(name: &str, n: usize, mut line: impl FnMut(&mut Rng) -> String) -> f64 {
         let s = line(&mut r);
         let k = run(&f, &s, usize::MAX).kinds();
         if k.iter()
-            .any(|k| matches!(k.as_str(), "phone" | "rrn" | "card"))
+            .any(|k| matches!(k.as_str(), "phone" | "rrn" | "card" | "account" | "brn"))
         {
             found += 1;
             if shown.len() < 3 {
@@ -333,6 +333,19 @@ fn hostile_numerals_cost_linear_time() {
         "가구구구구구구구구구이이 ",
         "가이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이이 ",
         "구구구구 구구구구 구구구구 구구구구 ",
+        // groups joined by words
+        "이에 ",
+        "1의",
+        "1234에 5678 다시 ",
+        "가구구구구 다시 구구구구이이에 ",
+        "공일공에 공일공의 ",
+        "010 다시 1234 다시 5679 다시 ",
+        "하이픈 이 하이픈",
+        "9,",
+        "0.25, 0.015, -1.5, 10, ",
+        "010,",
+        "공일공, 일이삼사, ",
+        "dash 9 ",
         "하나둘셋넷다섯여섯일곱여덟아홉",
         "구천구백구십구",
         "천",
@@ -472,6 +485,16 @@ const JOINED: &[(&str, &str, &str)] = &[
         "dlp.pii.phone_mobile",
         "***-****-5678 로 연락 주세요",
     ),
+    (
+        "공 일 공, 일 이 삼 사, 오 육 칠 팔",
+        "dlp.pii.phone_mobile",
+        "* * *-* * * *-5 6 7 8",
+    ),
+    (
+        "번호는공일공, 일이삼사, 오육칠팔, 맞나요",
+        "dlp.pii.phone_mobile",
+        "번호는***-****-5678, 맞나요",
+    ),
     // the other kinds
     (
         "주민번호 900101에 1234568",
@@ -577,6 +600,8 @@ const JOINED_BENIGN: &[&str] = &[
     "010에 다시 1234번, 02에 다시 5678번을 눌렀다",
     "2024년 12월 15일에 1200원, 12월 16일에 3400원",
     "사과 3개에 2000원, 5개에 3000원, 10개에 5000원",
+    "010, 1234, 5678, 9012",
+    "9, 010, 1234, 5678",
     "버전 1.2.3에 12.0.1의 2배, 10.15에 11.2",
     "12의 345의 6789는 없는 말이다",
     "1200의 3400의 5600의 7800",
@@ -599,6 +624,8 @@ const JOINED_BENIGN: &[&str] = &[
     "900101에 1234567개를 팔았다",
     "입금 1200에 3400, 출금 5600의 7800",
     "은행에 110에 123에 400",
+    "입금 1200에 3400에 5600",
+    "값 36087에 76119에 59779에 2",
     "range 010 to 1234, dash 5678, and 02 hyphens",
     "사업자 124에 81의 00997",
 ];
@@ -614,4 +641,207 @@ fn ordinary_text_with_joining_words_is_left_alone() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How often numbers joined by the words and the comma for their ordinary
+/// meaning pass for a personal number.
+#[test]
+fn collisions_of_joining_words_on_made_up_text() {
+    let n = 4_000;
+    let pick = |r: &mut Rng, of: &[&str]| of[r.below(of.len())].to_string();
+    let number = |r: &mut Rng| {
+        let len = 1 + r.below(5);
+        (1 + r.below(9)).to_string() + &r.string(b"0123456789", len - 1)
+    };
+    // sentences: an amount with or without a counter, a word, the next one
+    let counters = [
+        "", "", "", "원", "개", "명", "년", "월", "일", "번", "시", "호",
+    ];
+    let words = [
+        "에 ",
+        "에 ",
+        "의 ",
+        "에서 ",
+        " 다시 ",
+        "에 다시 ",
+        ", ",
+        ", ",
+        "을 ",
+        "로 ",
+        " 대시 ",
+        " ",
+        "-",
+    ];
+    let sentence = |r: &mut Rng, numeral: bool| {
+        let mut s = pick(r, &["값은 ", "입금 ", "은행 ", "번호 ", "주민번호 ", "총 "]);
+        for _ in 0..8 {
+            let d = number(r);
+            s += &if numeral && d.len() == 4 && r.below(2) == 0 {
+                places(&d.bytes().map(|b| b - b'0').collect::<Vec<_>>())
+            } else if numeral {
+                d.bytes().map(|b| SINO[usize::from(b - b'0')]).collect()
+            } else {
+                d
+            };
+            s += &pick(r, &counters);
+            s += &pick(r, &words);
+        }
+        s
+    };
+    let r = rate("amounts and joining words", n, |r| sentence(r, false));
+    assert!(r < 1.0, "{r}");
+    let r = rate("the same in numerals", n, |r| sentence(r, true));
+    assert!(r < 1.0, "{r}");
+    // the same word throughout, as no sentence has it
+    for w in ["에 ", "의 ", " 다시 ", " dash ", ", "] {
+        let row = |r: &mut Rng, label: &str, k: usize| {
+            let row: Vec<String> = (0..k).map(|_| number(r)).collect();
+            format!("{label} {} 이다", row.join(w))
+        };
+        let r = rate(&format!("rows joined by {w:?}"), n, |r| {
+            let k = 2 + r.below(4);
+            row(r, "값", k)
+        });
+        assert!(r < 1.0, "{w}: {r}");
+        let r = rate(&format!("  after a bank, {w:?}"), n, |r| row(r, "은행", 3));
+        assert!(
+            r < if w.trim().chars().count() == 1 {
+                2.0
+            } else {
+                15.0
+            },
+            "{w}: {r}"
+        );
+    }
+    // numbers padded with zeros
+    let padded = |r: &mut Rng, w: &str| {
+        let row: Vec<String> = (0..3 + r.below(3))
+            .map(|_| {
+                let len = 2 + r.below(3);
+                r.string(b"0123456789", len)
+            })
+            .collect();
+        format!("값 {} 이다", row.join(w))
+    };
+    for w in [", ", ",", "에 ", " 다시 ", "-", " "] {
+        let r = rate(&format!("padded rows joined by {w:?}"), n, |r| padded(r, w));
+        assert!(r < 20.0, "{w}: {r}");
+    }
+    // four groups of four digits: the comma is not read in cards, the
+    // words pass as often as a hyphen does
+    for (w, limit) in [(", ", 0.1), ("에 ", 45.0), (" 다시 ", 45.0), ("-", 45.0)] {
+        let r = rate(&format!("4-4-4-4 digits joined by {w:?}"), n, |r| {
+            let row: Vec<String> = (0..4).map(|_| r.string(b"0123456789", 4)).collect();
+            format!("값 {} 이다", row.join(w))
+        });
+        assert!(r < limit, "{w}: {r}");
+    }
+}
+
+/// Any chunking of text made of numerals, digits and joining words gives
+/// the output of the whole text.
+#[test]
+fn joined_groups_are_read_alike_in_every_chunking() {
+    let f = factory(EVERY_PII_KIND);
+    let pieces = [
+        "010",
+        "공일공",
+        "02",
+        "공이",
+        "1234",
+        "일이삼사",
+        "5678",
+        "오육칠팔",
+        "345국",
+        "삼사오",
+        "900101",
+        "1234568",
+        "구공공일공일",
+        "일이삼사오육팔",
+        "4532",
+        "0151",
+        "1283",
+        "0366",
+        "110",
+        "123",
+        "456789",
+        "계좌 ",
+        "주민번호 ",
+        "124",
+        "81",
+        "00998",
+        "이",
+        "일",
+        "사이",
+        "천이백",
+        "번호는",
+        "입니다 ",
+        "3",
+    ];
+    let words = [
+        " ",
+        " ",
+        "-",
+        " 다시 ",
+        " 다시 ",
+        "다시",
+        "에 ",
+        "에 ",
+        "의 ",
+        ", ",
+        ", ",
+        " 하이픈 ",
+        " dash ",
+        "",
+        "   ",
+        "  에   ",
+        "    ",
+        "\n",
+    ];
+    let mut r = Rng(11);
+    let (mut found, mut wrong) = (0, Vec::new());
+    for _ in 0..1500 {
+        let mut s = String::new();
+        for _ in 0..3 + r.below(40) {
+            s += pieces[r.below(pieces.len())];
+            s += words[r.below(words.len())];
+        }
+        let whole = run(&f, &s, usize::MAX);
+        found += whole.findings.len();
+        for n in [1, 5, 32] {
+            let out = run(&f, &s, n).text;
+            if out != whole.text {
+                wrong.push(format!("{n}: {s:?}\n   {:?}\n   {out:?}", whole.text));
+                break;
+            }
+        }
+    }
+    println!("{found} findings, {} texts differ", wrong.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A number at the start of a long run is not held until the run ends.
+#[test]
+fn what_is_held_of_a_long_run_is_bounded() {
+    let f = factory(EVERY_PII_KIND);
+    let (mut base, mut worst) = (None, 0);
+    for (name, head, more) in [
+        // (what the other checks hold of any text)
+        ("prose", "번호 ", "그리고 다시 이야기에 "),
+        ("numerals", "공일공 일이삼사 오육칠팔 ", "일이 "),
+        (
+            "native numerals",
+            "공일공 일이삼사 오육칠팔 ",
+            "하나 - 둘 - ",
+        ),
+        ("words", "공일공 다시 일이삼사 다시 오육칠팔 ", "일이 다시 "),
+        ("digits and words", "010 다시 1234 다시 5678 ", "12에 "),
+        ("digits", "010-1234-5678 ", "12 "),
+    ] {
+        let r = run(&f, &format!("{head}{}", more.repeat(4000)), 32);
+        println!("{name:<20} at most {} chars held, {:?}", r.held, r.kinds());
+        base = base.or(Some(r.held));
+        worst = worst.max(r.held);
+    }
+    assert!(worst <= base.unwrap_or(0) + 200, "{base:?} {worst}");
 }

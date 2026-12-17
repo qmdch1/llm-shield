@@ -79,10 +79,26 @@ const JOINS: [(&str, Join); 12] = [
     (",", Join::Comma),
 ];
 
-/// The word between two groups at the start of `s`, and its length.
-fn join(s: &str) -> Option<(Join, usize)> {
+/// What a run is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// Numerals, with signs and blanks between the groups.
+    Numerals,
+    /// Groups joined by words.
+    Words,
+    /// Groups joined by commas.
+    Commas,
+}
+
+/// The word or comma between two groups at the start of `s`, and its
+/// length.
+fn join(s: &str, read: Read) -> Option<(Join, usize)> {
+    if read == Read::Numerals {
+        return None;
+    }
     let b = s.as_bytes();
-    JOINS.iter().find_map(|&(w, j)| {
+    let wanted = |j| (j == Join::Comma) == (read == Read::Commas);
+    JOINS.iter().filter(|w| wanted(w.1)).find_map(|&(w, j)| {
         let same = b.get(..w.len())?.eq_ignore_ascii_case(w.as_bytes());
         same.then_some((j, w.len()))
     })
@@ -275,8 +291,8 @@ pub(crate) fn find(kinds: &HashSet<Kind>, buf: &str, from: usize, out: &mut Vec<
             .copied()
             .collect();
         let mut taken = Taken::new(out.iter().map(|o| (o.start, o.end)));
-        for (s, e) in parts.into_iter().filter(|p| p.1 > from) {
-            for run in runs(buf, s, e, joined) {
+        for (s, e, read) in parts.into_iter().filter(|p| p.1 > from) {
+            for run in runs(buf, s, e, read) {
                 read_run(&want, buf, from, &run, e, &mut taken, out);
             }
         }
@@ -286,29 +302,35 @@ pub(crate) fn find(kinds: &HashSet<Kind>, buf: &str, from: usize, out: &mut Vec<
 /// Parts of `buf` made of numeral syllables, digits, separators and
 /// [`JOINS`] that may hold [`MIN_RUN_DIGITS`] digits, such a word between
 /// two digits among them. The words are looked for first: one between two
-/// digits is far rarer than either.
-fn joined_stretches(buf: &str) -> Vec<(usize, usize)> {
+/// digits is far rarer than either. Not so the comma, so it counts only
+/// after a first group that can start a phone number, and a fourth group is
+/// enough to see that the row is longer than one.
+fn joined_stretches(buf: &str) -> Vec<(usize, usize, Read)> {
     let b = buf.as_bytes();
     let member = |c: char| digit_val(c).is_some() || is_numeral_syllable(c);
     let mut out = Vec::new();
     let mut i = 0;
+    // end of the stretch with words before: none is read by two of them
     let mut done = 0;
     while i < b.len() {
-        let word = match b[i] {
-            b',' | b'd' | b'D' | b'h' | b'H' => join(&buf[i..]),
-            0xEA..=0xED => join(&buf[i..]),
+        let read = match b[i] {
+            b',' => Read::Commas,
+            b'd' | b'D' | b'h' | b'H' | 0xEA..=0xED => Read::Words,
             _ => {
                 i += 1;
                 continue;
             }
         };
-        let Some((_, len)) = word else {
+        let Some((_, len)) = join(&buf[i..], read) else {
             i += if b[i] < 0x80 { 1 } else { 3 };
             continue;
         };
         let mut before = buf[done..i].chars().rev().skip_while(|c| c.is_whitespace());
         let mut after = buf[i + len..].chars().skip_while(|c| c.is_whitespace());
-        if !before.next().is_some_and(member) || !after.next().is_some_and(member) {
+        if !before.next().is_some_and(member)
+            || !after.next().is_some_and(member)
+            || read == Read::Commas && !starts_with_zero(&buf[..i])
+        {
             i += len;
             continue;
         }
@@ -322,10 +344,14 @@ fn joined_stretches(buf: &str) -> Vec<(usize, usize)> {
             }
             start = done + j;
         }
-        let mut end = i;
+        let (mut end, mut joins) = (i, 0);
         while let Some(c) = buf[end..].chars().next() {
             // (the words first: `다` and `하` also start numerals)
-            end += if let Some((_, len)) = join(&buf[end..]) {
+            end += if let Some((_, len)) = join(&buf[end..], read) {
+                joins += 1;
+                if read == Read::Commas && joins > 3 {
+                    break;
+                }
                 len
             } else if member(c) {
                 most += if matches!(c, '천' | '백') { 4 } else { 1 };
@@ -337,18 +363,36 @@ fn joined_stretches(buf: &str) -> Vec<(usize, usize)> {
             };
         }
         if most >= MIN_RUN_DIGITS {
-            out.push((start, end));
+            out.push((start, end, read));
         }
         i = end;
-        done = end;
+        if read == Read::Words {
+            done = end;
+        }
     }
     out
+}
+
+/// Whether `s` ends with a group of digits that can start a phone number:
+/// it starts with a zero, perhaps after the end of a word in numeral
+/// syllables, and has no comma before it.
+fn starts_with_zero(s: &str) -> bool {
+    let zero = |c: char| digit_val(c).or_else(|| sino(c)) == Some(0);
+    let mut cs = s.chars().rev().take(LOOK_BEHIND).peekable();
+    while cs.next_if(|c| c.is_whitespace()).is_some() {}
+    let (mut first, mut any) = (None, false);
+    while let Some(c) = cs.next_if(|&c| digit_val(c).is_some() || is_numeral_syllable(c)) {
+        first = Some(c);
+        any |= zero(c);
+    }
+    first.is_some_and(|c| zero(c) || any && digit_val(c).is_none())
+        && cs.find(|c| !c.is_whitespace()) != Some(',')
 }
 
 /// Parts of `buf` made of numeral syllables, digits and separators alone
 /// that may hold [`MIN_RUN_DIGITS`] digits, a numeral among them: one loop
 /// over the bytes, as the syllables are too common for anything costlier.
-fn stretches(buf: &str) -> Vec<(usize, usize)> {
+fn stretches(buf: &str) -> Vec<(usize, usize, Read)> {
     let b = buf.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -392,7 +436,7 @@ fn stretches(buf: &str) -> Vec<(usize, usize)> {
             };
         }
         if most >= MIN_RUN_DIGITS {
-            out.push((start, end));
+            out.push((start, end, Read::Numerals));
         }
         i = end;
         done = end;
@@ -408,9 +452,8 @@ struct NumeralRun {
     followed: bool,
 }
 
-/// The runs in `buf[from..to]`; with `joined` those with groups joined by
-/// words.
-fn runs(buf: &str, from: usize, to: usize, joined: bool) -> Vec<NumeralRun> {
+/// The runs in `buf[from..to]` that hold what they are read for.
+fn runs(buf: &str, from: usize, to: usize, read: Read) -> Vec<NumeralRun> {
     let hangul = |c: Option<char>| c.is_some_and(is_hangul_syllable);
     let mut out = Vec::new();
     let mut cur: Vec<Token> = Vec::new();
@@ -420,12 +463,9 @@ fn runs(buf: &str, from: usize, to: usize, joined: bool) -> Vec<NumeralRun> {
         *seps = 0;
         let tokens = std::mem::take(cur);
         let digits: usize = tokens.iter().filter(|t| !t.gap()).map(|t| t.len).sum();
-        let wanted = |t: &Token| {
-            if joined {
-                matches!(t.written, Written::Joined(_))
-            } else {
-                t.korean()
-            }
+        let wanted = |t: &Token| match read {
+            Read::Numerals => t.korean(),
+            _ => matches!(t.written, Written::Joined(_)),
         };
         if digits < MIN_RUN_DIGITS || !tokens.iter().any(wanted) {
             return;
@@ -438,8 +478,7 @@ fn runs(buf: &str, from: usize, to: usize, joined: bool) -> Vec<NumeralRun> {
     };
     let mut at = from;
     while at < to {
-        let word = if joined { join(&buf[at..to]) } else { None };
-        if let Some((j, len)) = word {
+        if let Some((j, len)) = join(&buf[at..to], read) {
             // one separator with the blanks around it, after a digit
             let blank = |t: &Token| t.written == Written::Sep && t.digits[0] == b' ';
             while cur.last().is_some_and(blank) {
@@ -647,8 +686,10 @@ fn groups(number: &[Token]) -> (Vec<usize>, Vec<Option<Join>>) {
 /// its `kind`; `more`: the group before or after it is joined to it too.
 /// The words and the comma are common, so besides the check of the kind:
 ///
-/// * a card, account or business number is joined by them throughout and
-///   not part of a longer row; an account number has a known layout;
+/// * a card, account or business number is joined by them throughout, in
+///   its own layout and not part of a longer row; three groups of four
+///   digits after a word like `입금` may be amounts, so particles do not
+///   make an account number of them;
 /// * a particle or a comma joins the three groups of a phone number, or
 ///   the two of a registration number whose check digit passes. A row of
 ///   numbers with commas is common, so a comma is read in a phone number
@@ -673,9 +714,18 @@ fn joined_number(kind: Kind, number: &[Token], more: bool) -> bool {
                             && second.is_some_and(|t| t.digits[0] != b'0'))
         }
         Kind::Rrn => !comma && lens == [6, 7],
-        Kind::Card => !comma && throughout && !more,
+        Kind::Card => {
+            let layout = matches!(
+                lens[..],
+                [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5] | [4, 6, 4]
+            );
+            !comma && throughout && !more && layout
+        }
         Kind::Brn => !comma && throughout && !more && lens == [3, 2, 5],
-        Kind::Account => !comma && throughout && !more && account_layout(&lens),
+        Kind::Account => {
+            let amounts = lens == [4, 4, 4] && joins.contains(&Some(Join::Particle));
+            !comma && throughout && !more && account_layout(&lens) && !amounts
+        }
         _ => false,
     }
 }
