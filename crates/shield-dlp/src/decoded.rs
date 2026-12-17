@@ -2702,8 +2702,11 @@ fn tail_window(buf: &str, pred: impl Fn(char) -> bool) -> Option<usize> {
 /// module docs).
 pub(crate) fn hold_from(buf: &str) -> Option<usize> {
     let run = tail_window(buf, is_run_char).filter(|&s| buf.len() - s >= MIN_B64);
-    let spaced = spaced_tail(buf);
-    [run, spaced, hold_encoded(buf)].into_iter().flatten().min()
+    let wrapped = wrapped_tail(buf.as_bytes(), None);
+    [run, wrapped, spaced_tail(buf), hold_encoded(buf)]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// What a check that reads the encoded forms only ([`Forms::encoded`])
@@ -2713,9 +2716,9 @@ pub(crate) fn hold_from(buf: &str) -> Option<usize> {
 /// and binary data are not held.
 #[derive(Debug, Default)]
 pub(crate) struct TextHold {
-    /// The run at the end of the last text was held: of one that has been
-    /// released in part the start is no longer seen.
-    held: bool,
+    /// The run at the end of the last text was held, and is longer than
+    /// what is: of its released part the start is no longer seen.
+    cut: bool,
 }
 
 impl TextHold {
@@ -2728,6 +2731,7 @@ impl TextHold {
         let e = b.len() - pad;
         let line = &b[line_back(b, e, 0)..e];
         let mut run: Option<usize> = None;
+        let mut cut = false;
         let mut scratch = Vec::new();
         if line.len() >= MIN_B64_DIGITS {
             for (decode, group, part) in line_codecs(line) {
@@ -2737,7 +2741,7 @@ impl TextHold {
                 let text = if part.is_empty() {
                     false
                 } else if s < from {
-                    self.held
+                    self.cut
                 } else {
                     (0..group.min(part.len())).any(|k| {
                         let sample = &part[k..part.len().min(k + SAMPLE)];
@@ -2747,13 +2751,17 @@ impl TextHold {
                     })
                 };
                 if text {
-                    run = Some(run.map_or(s, |r| r.min(s)));
+                    run = Some(run.map_or(s, |r| r.min(s)).max(lo));
+                    cut |= s < from.max(lo);
                 }
             }
         }
-        self.held = run.is_some();
-        let run = run.map(|s| s.max(lo));
-        [run, hold_encoded(buf)].into_iter().flatten().min()
+        let wrapped = wrapped_tail(b, Some((from, self.cut)));
+        self.cut = cut || lo > 0 && wrapped == Some(lo) || wrapped == Some(from) && self.cut;
+        [run, wrapped, hold_encoded(buf)]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -2774,8 +2782,8 @@ fn may_be_text(bytes: &[u8]) -> bool {
 }
 
 /// The part of [`hold_from`] that does not depend on the run of encoding
-/// chars at the very end: wrapped runs, separated pairs, percent-escapes
-/// and Ascii85.
+/// chars at the very end, on one line or wrapped: separated pairs,
+/// percent-escapes and Ascii85.
 fn hold_encoded(buf: &str) -> Option<usize> {
     let percent = || {
         let s = tail_window(buf, |c| !c.is_whitespace())?;
@@ -2801,7 +2809,7 @@ fn hold_encoded(buf: &str) -> Option<usize> {
             .then_some(s)
     };
     let b = buf.as_bytes();
-    [wrapped_tail(b), pairs_tail(b), percent(), ascii85()]
+    [pairs_tail(b), percent(), ascii85()]
         .into_iter()
         .flatten()
         .min()
@@ -2893,8 +2901,10 @@ fn line_text(line: &[u8], scratch: &mut Vec<u8>) -> LineText {
 /// still be written. Held is the text that may go on in the last line, from
 /// the line it started at (so a block of binary data, or a list of names,
 /// is not held); of a longer one the last [`HOLD_CHARS`] chars (all of them
-/// ASCII), breaks and prefixes included.
-fn wrapped_tail(b: &[u8]) -> Option<usize> {
+/// ASCII), breaks and prefixes included. `released`: the chars before this
+/// place were released, and whether a run that began there was held: if not,
+/// no text had started in it.
+fn wrapped_tail(b: &[u8], released: Option<(usize, bool)>) -> Option<usize> {
     let lo = b.len().saturating_sub(HOLD_CHARS);
     let mut e = b.len();
     for _ in 0..6 {
@@ -2921,6 +2931,12 @@ fn wrapped_tail(b: &[u8]) -> Option<usize> {
     let (mut open, mut n) = (None, 0);
     while let Some(&(s, e)) = lines.get(n) {
         let oldest = n + 1 == lines.len();
+        if let Some((from, held)) = released.filter(|r| s < r.0) {
+            if held {
+                open = Some(first.max(from));
+            }
+            break;
+        }
         // (a few chars of a line that began before do not tell)
         if !(oldest && cut && e - s < SAMPLE) {
             let line = line_text(&b[s..e], &mut scratch);
@@ -2935,7 +2951,9 @@ fn wrapped_tail(b: &[u8]) -> Option<usize> {
         open = Some(if oldest { first } else { s });
         n += 1;
     }
-    for (k, &(s, e)) in lines.iter().enumerate().skip(n).rev() {
+    let from = released.map_or(0, |r| r.0);
+    let older = lines.iter().enumerate().skip(n).rev();
+    for (k, &(s, e)) in older.filter(|(_, l)| l.0 >= from) {
         if marked_line(&b[s..e], &mut scratch) {
             return Some(if k + 1 == lines.len() { first } else { s });
         }
