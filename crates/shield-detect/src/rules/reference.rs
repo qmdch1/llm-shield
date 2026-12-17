@@ -347,8 +347,8 @@ fn vocabulary_texts(
                 match rng.below(40) {
                     0 => sample(rng.pick(hirs), rng, &mut t),
                     1 => t.push_str(&generated(rng, 1).pop().unwrap()),
-                    _ if i % 3 == 0 => t.push_str(rng.pick(&few)),
-                    _ => t.push_str(rng.pick(words)),
+                    _ if i % 3 == 0 => t.push_str(rng.pick::<&String>(&few)),
+                    _ => t.push_str(rng.pick::<String>(words)),
                 }
                 t.push_str(rng.pick::<&str>(SEPS));
             }
