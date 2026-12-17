@@ -5,7 +5,11 @@
 //! `---` / `:--:` cells, rows with or without the outer pipes, `\|` inside a
 //! cell, quoted with `>`) or an HTML table (`<tr>` rows of `<th>` and `<td>`
 //! cells) whose header cell is one of [`crate::names::column_of`] makes the
-//! cells of that column names. A cell is judged on the text a reader sees:
+//! cells of that column names. The first row of an HTML table (a title over it
+//! aside) and the rows inside `<thead>` are header rows also when their cells
+//! are `<td>`, unless a value stands right of the label, as in a form
+//! (`성명 | 홍길동`); every other row of `<td>` cells is data, also one that
+//! repeats the header. A cell is judged on the text a reader sees:
 //! emphasis, code marks, link targets and inline tags are not part of it,
 //! `<br>` and block tags start a new line, and each line is read like the
 //! value behind `성명:` (2 to 4 syllables from a common family name, not a
@@ -57,7 +61,10 @@ const MAX_CELL_SOURCE: usize = 2048;
 /// write them.
 const MAX_TAG_BODY: usize = 1024;
 /// The tags read outside a cell. Inside a cell every tag is markup.
-const TABLE_TAGS: &[&str] = &["table", "/table", "tr", "/tr", "td", "/td", "th", "/th"];
+const TABLE_TAGS: &[&str] = &[
+    "table", "/table", "thead", "/thead", "tbody", "/tbody", "tfoot", "/tfoot", "tr", "/tr", "td",
+    "/td", "th", "/th",
+];
 /// Columns tracked per row.
 pub(crate) const MAX_COLS: usize = 64;
 /// Longest tag name read (`<tr`, `</td`, ...).
@@ -324,6 +331,15 @@ struct Header {
     leading: bool,
 }
 
+/// A cell of an HTML row, as the header cell it may be.
+#[derive(Debug, Clone, Copy)]
+struct HeadCell {
+    th: bool,
+    column: Column,
+    /// See [`crate::names::is_value`].
+    value: bool,
+}
+
 /// Table state (see the module docs).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Tables {
@@ -357,8 +373,10 @@ pub(crate) struct Tables {
     in_tag_body: bool,
     html_col: usize,
     html_cell: Option<(bool, Cell)>,
-    html_columns: Vec<Column>,
-    html_row_th: bool,
+    html_row: Vec<HeadCell>,
+    /// No row of the table was read yet, but for a title; inside `<thead>`.
+    html_first: bool,
+    html_thead: bool,
     html_names: Option<Vec<Column>>,
 }
 
@@ -678,39 +696,67 @@ impl Tables {
         let Some((th, cell)) = self.html_cell.take() else {
             return;
         };
-        if th {
-            self.html_row_th = true;
-            if self.html_columns.len() < MAX_COLS {
-                self.html_columns.push(cell.column());
-            }
-        } else {
-            if self.html_columns.len() < MAX_COLS {
-                self.html_columns.push(Column::Other);
-            }
-            if let Some(out) = out.as_deref_mut() {
-                let column = column_at(&self.html_names, self.html_col);
-                judge(&cell, column, false, None, self.origin, out);
-            }
+        if self.html_row.len() < MAX_COLS {
+            // the cells of other rows head nothing
+            let may_head = self.html_first || self.html_thead;
+            self.html_row.push(HeadCell {
+                th,
+                column: if th || may_head {
+                    cell.column()
+                } else {
+                    Column::Other
+                },
+                value: may_head && (cell.spoiled || crate::names::is_value(&cell.text)),
+            });
+        }
+        if let (false, Some(out)) = (th, out.as_deref_mut()) {
+            let column = column_at(&self.html_names, self.html_col);
+            judge(&cell, column, false, None, self.origin, out);
         }
         self.html_col += 1;
+    }
+
+    /// A row of `<th>` cells is a header, and one of `<td>` cells where the
+    /// header stands: the first of a table or inside `<thead>`.
+    fn html_end_row(&mut self, out: &mut Option<&mut Vec<Cand>>) {
+        self.html_close_cell(out);
+        self.html_col = 0;
+        let row = std::mem::take(&mut self.html_row);
+        if row.is_empty() {
+            return;
+        }
+        let cells: Vec<(Column, bool)> = row.iter().map(|c| (c.column, c.value)).collect();
+        let placed = (self.html_first || self.html_thead) && crate::names::heads(&cells);
+        let columns: Vec<Column> = row
+            .iter()
+            .map(|c| {
+                if c.th || placed {
+                    c.column
+                } else {
+                    Column::Other
+                }
+            })
+            .collect();
+        // a title over the whole table is no header
+        self.html_first &= row.len() == 1 && !any_named(&columns);
+        if any_named(&columns) {
+            self.html_names = Some(columns);
+        }
     }
 
     fn html_tag(&mut self, name: &str, out: &mut Option<&mut Vec<Cand>>) {
         match name {
             "tr" | "/tr" | "/table" | "table" => {
-                self.html_close_cell(out);
-                if self.html_row_th {
-                    let columns = std::mem::take(&mut self.html_columns);
-                    if any_named(&columns) {
-                        self.html_names = Some(columns);
-                    }
-                }
-                self.html_columns.clear();
-                self.html_row_th = false;
-                self.html_col = 0;
+                self.html_end_row(out);
                 if name.ends_with("table") {
                     self.html_names = None;
+                    self.html_first = name == "table";
+                    self.html_thead = false;
                 }
+            }
+            "thead" | "/thead" | "tbody" | "/tbody" | "tfoot" | "/tfoot" => {
+                self.html_end_row(out);
+                self.html_thead = name == "thead";
             }
             "td" | "th" => {
                 self.html_close_cell(out);

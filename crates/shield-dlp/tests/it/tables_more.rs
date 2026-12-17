@@ -246,3 +246,98 @@ fn text_behind_a_latin_full_name_stays() {
         ],
     );
 }
+
+/// Whole texts and what comes out, with the number of names.
+fn assert_texts(cases: &[(&str, &str, usize)]) {
+    let f = names();
+    let mut wrong = Vec::new();
+    for (text, want, count) in cases {
+        let r = output(&f, text);
+        if r.text != *want || found(&r) != *count {
+            wrong.push(format!("{text:?} -> {:?} ({})", r.text, found(&r)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn assert_texts_untouched(texts: &[&str]) {
+    let cases: Vec<(&str, &str, usize)> = texts.iter().map(|t| (*t, *t, 0)).collect();
+    assert_texts(&cases);
+}
+
+#[test]
+fn a_header_row_of_td_cells_heads_the_table() {
+    assert_texts(&[
+        (
+            "<table><tr><td>성명</td><td>부서</td></tr><tr><td>홍길동</td><td>영업</td></tr></table>",
+            "<table><tr><td>성명</td><td>부서</td></tr><tr><td>홍*동</td><td>영업</td></tr></table>",
+            1,
+        ),
+        (
+            "<table><tr><td><b>성 명</b></td></tr><tr><td><p>홍길동</p></td></tr></table>",
+            "<table><tr><td><b>성 명</b></td></tr><tr><td><p>홍*동</p></td></tr></table>",
+            1,
+        ),
+        (
+            "<table><thead><tr><td>성명</td></tr></thead><tbody><tr><td>홍길동</td></tr></tbody></table>",
+            "<table><thead><tr><td>성명</td></tr></thead><tbody><tr><td>홍*동</td></tr></tbody></table>",
+            1,
+        ),
+        // every row of <thead>
+        (
+            "<table><thead><tr><td>인적사항</td><td>비고</td></tr><tr><td>부서</td><td>성명</td></tr></thead>\
+             <tr><td>영업</td><td>홍길동</td></tr></table>",
+            "<table><thead><tr><td>인적사항</td><td>비고</td></tr><tr><td>부서</td><td>성명</td></tr></thead>\
+             <tr><td>영업</td><td>홍*동</td></tr></table>",
+            1,
+        ),
+        // a title over the table, and end tags left out
+        (
+            "<table><tr><td colspan=\"2\">고객 명단<tr><td>No<td>성명<tr><td>1<td>홍길동</table>",
+            "<table><tr><td colspan=\"2\">고객 명단<tr><td>No<td>성명<tr><td>1<td>홍*동</table>",
+            1,
+        ),
+        // the header repeated further down is data and changes nothing
+        (
+            "<table><tr><td>성명</td><td>지급일</td></tr><tr><td>홍길동</td><td>1</td></tr>\
+             <tr><td>성명</td><td>지급일</td></tr><tr><td>김철수</td><td>2</td></tr></table>",
+            "<table><tr><td>성명</td><td>지급일</td></tr><tr><td>홍*동</td><td>1</td></tr>\
+             <tr><td>성명</td><td>지급일</td></tr><tr><td>김*수</td><td>2</td></tr></table>",
+            2,
+        ),
+        (
+            "<table><tr><td>Full Name</td><td>Start Date</td></tr><tr><td>JOHN SMITH</td><td>-</td></tr>\
+             <tr><td>FULL NAME</td><td>START DATE</td></tr></table>",
+            "<table><tr><td>Full Name</td><td>Start Date</td></tr><tr><td>J*** S****</td><td>-</td></tr>\
+             <tr><td>FULL NAME</td><td>START DATE</td></tr></table>",
+            1,
+        ),
+    ]);
+}
+
+#[test]
+fn td_cells_that_head_nothing_are_data() {
+    assert_texts_untouched(&[
+        // the first row is data
+        "<table><tr><td>영업</td><td>1</td></tr><tr><td>홍길동</td><td>2</td></tr></table>",
+        // and so is every later row
+        "<table><tr><td>영업</td><td>1</td></tr><tr><td>성명</td><td>2</td></tr><tr><td>홍길동</td><td>3</td></tr></table>",
+        // a label inside a sentence
+        "<table><tr><td>성명을 적어 주세요</td><td>-</td></tr><tr><td>홍길동</td><td>-</td></tr></table>",
+        "<table><tr><td>고객 성명 및 연락처</td></tr><tr><td>홍길동</td></tr></table>",
+        // a form: the value stands right of the label, or is still to come
+        "<table><tr><td>성명</td><td>홍길동</td></tr><tr><td>지원분야</td><td>영업</td></tr></table>",
+        "<table><tr><td>성명</td><td></td></tr><tr><td>지원분야</td><td></td></tr></table>",
+        "<table><tr><td>담당자</td><td>010-0000-0000</td></tr><tr><td>고객사</td><td>-</td></tr></table>",
+        "<table><tr><td>Full Name</td><td>John Smith</td></tr><tr><td>Home Town</td><td>-</td></tr></table>",
+        // a column that ended with its table
+        "<table><tr><td>성명</td></tr></table><table><tr><td>지역</td></tr><tr><td>홍길동</td></tr></table>",
+        // no table at all
+        "<tr><td>성명</td></tr><tr><td>홍길동</td></tr>",
+        // what a name column holds besides names
+        "<table><tr><td>성명</td></tr><tr><td>영업팀</td></tr><tr><td>서울</td></tr><tr><td>팀장</td></tr>\
+         <tr><td>합계</td></tr><tr><td>1,200</td></tr><tr><td>2026-12-16</td></tr></table>",
+        // a role header reads no Latin names
+        "<table><tr><td>담당자</td></tr><tr><td>John Smith</td></tr><tr><td>JOHN SMITH</td></tr></table>",
+    ]);
+}

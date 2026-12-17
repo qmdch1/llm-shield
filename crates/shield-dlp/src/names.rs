@@ -232,6 +232,53 @@ pub(crate) fn column_of(header: &str) -> Column {
     }
 }
 
+/// Words of column labels that names have too (`Unit Price`, `Last Day`).
+const LABEL_WORDS: &[&str] = &["class", "day", "grade", "no", "page", "price"];
+
+/// A cell right of a label (`성명`, `Full Name`) that holds its value, so that
+/// the two are a field of a form and not two header cells: nothing but a
+/// placeholder, a person's name, an address, a number or a sentence.
+pub(crate) fn is_value(text: &str) -> bool {
+    let t = text.trim_matches(is_mark);
+    if t.chars().count() > MAX_HEADER || t.contains('@') {
+        return true;
+    }
+    if !t.chars().any(char::is_alphabetic) {
+        let digits = t.chars().filter(char::is_ascii_digit).count();
+        return digits > 4 || digits == 0 && !t.contains(['#', '%', '₩', '$', '№', '€']);
+    }
+    if t.chars().all(|c| matches!(c, 'O' | 'X' | 'ㅇ')) {
+        return true;
+    }
+    if t.starts_with(is_hangul) {
+        // (`전공`, `지급일` and `최종학력` are labels)
+        let person = |c: &Cand| {
+            let two = c
+                .canon
+                .char_indices()
+                .nth(2)
+                .map_or("", |(i, _)| &c.canon[..i]);
+            let derived = STOP.contains(&two) && !WHOLE_ONLY.contains(&two);
+            let double = DOUBLE_SURNAMES.contains(&two);
+            c.canon.chars().count() == if double { 4 } else { 3 } && !derived
+        };
+        return parse_cell(t).as_ref().is_some_and(person);
+    }
+    let label = |w: &str| LABEL_WORDS.contains(&w.to_lowercase().as_str());
+    !t.split(' ').any(label) && latin_person(t, 0).is_some()
+}
+
+/// Longest header cell (chars) that is not taken for a sentence.
+const MAX_HEADER: usize = 24;
+
+/// Whether a row that only its place shows to be a header is one: a cell is a
+/// label of a column of names, and what stands right of such a cell is not
+/// its value ([`is_value`], the second part of each pair).
+pub(crate) fn heads(row: &[(Column, bool)]) -> bool {
+    row.iter().any(|c| c.0 != Column::Other)
+        && !row.windows(2).any(|w| w[0].0 != Column::Other && w[1].1)
+}
+
 /// Words that stand in a column of names without being one: places, states,
 /// roles, sums. Whole words only, and only in table cells.
 #[rustfmt::skip]
