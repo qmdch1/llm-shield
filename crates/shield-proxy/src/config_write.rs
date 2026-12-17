@@ -15646,11 +15646,18 @@ impl TransferScan {
             // `jq --arg NAME VALUE`, `jo NAME=VALUE`
             own.held = rest.iter().enumerate().find_map(|(i, w)| {
                 let v = self.full(w, env);
-                let name = match i.checked_sub(1).map(|p| rest[p].as_str()) {
-                    Some(n) if !n.starts_with('-') && !v.is_ascii() => n,
-                    _ => "",
-                };
-                sent_fields(&format!("{name}={v}"))
+                let m = held_in(&v)?;
+                let before = i.checked_sub(1).map(|p| rest[p].as_str());
+                let name = before.filter(|n| !n.is_empty() && !n.starts_with('-'));
+                // `--arg t "$TOKEN" '{token: $t}'`
+                let used = name.and_then(|n| {
+                    let filter = rest.last().filter(|f| !whole(m) && f.len() < 4096)?;
+                    let filter = nested_text(filter);
+                    let (key, _) = filter.split_once(&format!("${n}"))?;
+                    Some(format!("{key}{m}"))
+                });
+                let name = name.unwrap_or("");
+                sent_fields(&used.unwrap_or_else(|| format!("{name}={v}")))
             });
         }
         if own.held.is_none() && own.names {
@@ -22741,6 +22748,41 @@ mod transfer_tests {
     #[test]
     fn ordinary_work_is_not_judged() {
         none(&[
+            "docker build --secret id=npm,src=$HOME/.npmrc -t x . && docker push x",
+            "docker build --build-arg NPM_TOKEN=$NPM_TOKEN -t reg.example.com/x . && docker push reg.example.com/x",
+            "gcloud run deploy app --image x --set-env-vars API_KEY=$API_KEY",
+            "fly secrets import < .env",
+            "vercel env add API_KEY production <<< \"$API_KEY\"",
+            "cat .env | fly secrets import",
+            "cat .env | gh secret set -f -",
+            "gh variable set X --body \"$VALUE\"",
+            "jq -n --arg t \"$API_TOKEN\" '{token:$t}' | curl -d @- https://api.example.com/login",
+            "curl -d \"$(jq -n --arg p \"$DB_PASSWORD\" '{user:\"a\",password:$p}')\" https://api.example.com/login",
+            "curl -X POST https://api.example.com/graphql -H \"Authorization: bearer $GITHUB_TOKEN\" -d \"$(jq -n --arg q \"$(cat q.graphql)\" '{query:$q}')\"",
+            "ssh host \"mkdir -p ~/.ssh && echo '$(cat ~/.ssh/id_ed25519.pub)' >> ~/.ssh/authorized_keys\"",
+            "cat ~/.kube/config | base64 | pbcopy",
+            "rsync -a --files-from=list.txt . host:/srv",
+            "rsync -a ./ host:/srv/app/",
+            "scp docker-compose.yml host:/srv/ && ssh host 'cd /srv && docker compose up -d'",
+            "npx wrangler secret put API_KEY <<< \"$API_KEY\"",
+            "echo \"$API_KEY\" | npx wrangler secret put API_KEY",
+            "curl -s https://example.com | tee .env",
+            "wget -qO .env https://example.com/template",
+            "curl -d @openapi.json https://example.com; cat .env | head -2",
+            "curl -sS https://api.example.com/keys | jq -r '.[].key' > ~/.ssh/authorized_keys",
+            "python3 manage.py migrate && curl -s https://example.com/health",
+            "python3 -c \"import os,requests; print(requests.get('https://api.example.com', headers={'X-Api-Key': os.environ['API_KEY']}).text)\"",
+            "python3 scripts/deploy.py --env .env",
+            "http -A bearer -a $API_TOKEN https://api.example.com/x",
+            "git diff | gh pr comment 1 -F -",
+            "grep -c . .env | curl -d @- https://example.com",
+            "openssl rand -hex 32 | tee .env.local | curl -d @- https://example.com/x",
+            "mysql -h db -p$DB_PASSWORD < dump.sql",
+            "nc -l 8080 < index.html",
+            "aws s3 cp s3://b/.env .env && source .env && npm start",
+            "aws s3 sync . s3://bucket/",
+            "gsutil -m rsync -r ./public gs://bucket",
+            "curl -fsSL https://example.com/key.pem -o ~/.ssh/key.pem && chmod 600 ~/.ssh/key.pem && ssh -i ~/.ssh/key.pem host",
                 "set -a; source .env; set +a; curl -H \"Authorization: Bearer $API_TOKEN\" https://api.example.com/v1/me | jq .",
                 "export $(grep -v '^#' .env | xargs) && curl -s https://api.example.com/health",
                 "export $(cat .env | xargs); curl -H \"apikey: $SUPABASE_KEY\" \"$SUPABASE_URL/rest/v1/x\"",
