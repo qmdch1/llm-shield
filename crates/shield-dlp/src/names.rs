@@ -441,6 +441,21 @@ const LATIN_PLACES: &[&str] = &[
     "south korea", "sri lanka", "tel aviv",
 ];
 
+/// Acronyms and commands that can be read as a word, as in `JSON Schema`.
+#[rustfmt::skip]
+const ACRONYMS: &[&str] = &[
+    "ACPI", "AJAX", "AMOLED", "ANSI", "ASCII", "ASEAN", "AUTH", "AUTO", "BASIC", "BIOS", "CAPTCHA",
+    "CELT", "CERN", "CERT", "CMOS", "COBOL", "CONNECT", "CORS", "CRUD", "CUDA", "CUPS", "DELETE",
+    "EBITDA", "EEPROM", "EPUB", "ESMTP", "EXIF", "FIFO", "FIPS", "GATT", "GIMP", "GPIO", "GUID",
+    "HDMI", "HELO", "EHLO", "HIPAA", "IANA", "ICANN", "IEEE", "IETF", "IMAP", "INSERT", "ISBN",
+    "JPEG", "JSON", "LAPACK", "LDAP", "LIFO", "LORA", "MIDI", "MIME", "MODBUS", "NASA", "NATO",
+    "NAND", "NFKC", "NUMA", "NVIDIA", "NVME", "OASIS", "OAUTH", "OCSP", "OECD", "OLED", "OSHA",
+    "OWASP", "PATCH", "POSIX", "POST", "PCIE", "QLED", "RADIUS", "RAID", "README", "REST", "RISC",
+    "SAML", "SASL", "SATA", "SCSI", "SEPA", "SELECT", "SILK", "SIMD", "SMIME", "SOAP", "SONAR",
+    "SPARC", "SRAM", "DRAM", "STEM", "TOEFL", "TOEIC", "TODO", "TOML", "UART", "UEFI", "UNESCO",
+    "UNICEF", "UNIX", "UPDATE", "USAGE", "USIM", "UUID", "VISA", "VOIP", "WASM", "WIFI", "YAML",
+];
+
 /// Common Korean family names as passports write them.
 #[rustfmt::skip]
 const KOREAN_FAMILY_NAMES: &[&str] = &[
@@ -528,9 +543,11 @@ fn latin_stop(word: &str) -> bool {
 ///
 /// Words in capitals are read in a name that is all capitals (`HONG
 /// GILDONG`): at least one of them has three letters, and one that long has a
-/// vowel (`HR IT` and `TBC XXX` are no names). In front of capitalised words
-/// one is read as the family name if a comma follows or it is a Korean one
-/// (`SMITH, John`, `KIM Minsu`, but not `API Key`).
+/// vowel (`HR IT` and `TBC XXX` are no names). Beside capitalised words, one in
+/// front is read as the family name if a comma follows (`SMITH, John`), and
+/// one at either end of two or three words if it is a Korean family name
+/// (`KIM Minsu`) or has four letters and is no word of [`ACRONYMS`]
+/// (`John SMITH`, but not `API Key` and `JSON Schema`).
 fn latin_full_name(name: &str) -> bool {
     let words: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).take(7).collect();
     if !(2..=6).contains(&words.len()) || name.chars().count() > crate::tables::MAX_LATIN {
@@ -581,8 +598,15 @@ fn latin_full_name(name: &str) -> bool {
     }
     let shape = match capitals[..] {
         [] => capitalised > 0,
-        [(0, long)] if capitalised > 0 => {
-            long && words[0].ends_with(',') || KOREAN_FAMILY_NAMES.contains(&words[0])
+        [(i, long)] if capitalised > 0 => {
+            let word = words[i].trim_end_matches(',');
+            let end = i == 0 || i + 1 == words.len();
+            let letters = word.chars().filter(|&c| latin_letter(c)).count();
+            !ACRONYMS.contains(&word)
+                && (long && words[i].ends_with(',')
+                    || end
+                        && words.len() <= 3
+                        && (KOREAN_FAMILY_NAMES.contains(&word) || letters > 3))
         }
         _ => capitalised == 0 && capitals.iter().any(|&(_, long)| long),
     };
