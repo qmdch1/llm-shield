@@ -315,7 +315,13 @@ fn joined_stretches(buf: &str) -> Vec<(usize, usize, Read)> {
     while i < b.len() {
         let read = match b[i] {
             b',' => Read::Commas,
-            b'd' | b'D' | b'h' | b'H' | 0xEA..=0xED => Read::Words,
+            // (a word stands after a digit, a blank or a syllable)
+            b'd' | b'D' | b'h' | b'H' if i > 0 && !b[i - 1].is_ascii_alphabetic() => Read::Words,
+            0xEA..=0xED if starts_a_word(&b[i..]) => Read::Words,
+            0xEA..=0xED => {
+                i += 3;
+                continue;
+            }
             _ => {
                 i += 1;
                 continue;
@@ -371,6 +377,23 @@ fn joined_stretches(buf: &str) -> Vec<(usize, usize, Read)> {
         }
     }
     out
+}
+
+/// Whether the syllable at the start of `b` starts one of [`JOINS`]: nearly
+/// every syllable of a text stops here.
+#[inline]
+fn starts_a_word(b: &[u8]) -> bool {
+    const FIRST: [[u8; 3]; 7] = {
+        let s = "에의다대하작국".as_bytes();
+        let mut t = [[0; 3]; 7];
+        let mut i = 0;
+        while i < s.len() {
+            t[i / 3][i % 3] = s[i];
+            i += 1;
+        }
+        t
+    };
+    b.first_chunk::<3>().is_some_and(|c| FIRST.contains(c))
 }
 
 /// Whether `s` ends with a group of digits that can start a phone number:
@@ -800,4 +823,17 @@ fn ends_like_a_word(number: &[Token]) -> bool {
     let group = number.iter().rev().take_while(|t| !t.gap());
     let korean = group.filter(|t| t.korean()).map(|t| t.len);
     korean.sum::<usize>() < 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_hangul_word_passes_the_first_look() {
+        for (w, _) in JOINS.iter().filter(|(w, _)| !w.is_ascii()) {
+            assert!(starts_a_word(w.as_bytes()), "{w}");
+        }
+        assert!(!starts_a_word("가".as_bytes()) && !starts_a_word(b"a"));
+    }
 }
