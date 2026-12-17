@@ -2314,6 +2314,8 @@ fn dedup(v: &mut Vec<String>) {
 struct Effects {
     /// Written paths.
     targets: Vec<String>,
+    /// Their length in all, as [`push_expanded`] recorded them.
+    target_bytes: usize,
     /// Links created: (link path, existing target path).
     links: Vec<(String, String)>,
     /// Content written to a file: (path, content, appended).
@@ -2358,6 +2360,8 @@ const MAX_CONTENTS: usize = 1024;
 const MAX_EXECS: usize = 64;
 /// Written paths checked per call (after de-duplication).
 const MAX_TARGETS: usize = 4096;
+/// Bytes of written paths recorded per call.
+const MAX_TARGET_BYTES: usize = 8 * 1024 * 1024;
 /// Longest command line / script scanned (the held-arguments cap).
 const MAX_SCRIPT: usize = 1024 * 1024;
 
@@ -2892,13 +2896,50 @@ impl Env {
         }
     }
 
-    /// `cd` to `dir` (expanded).
+    /// `cd` to `dir` (expanded); a directory of more than [`MAX_CWD`]
+    /// bytes is kept shorter ([`short_directory`]).
     fn chdir(&mut self, dir: &str) {
-        self.cwd = Some(match &self.cwd {
+        let to = match &self.cwd {
             Some(c) if is_relative(dir) => format!("{c}/{dir}"),
             _ => dir.to_string(),
+        };
+        self.cwd = Some(if to.len() > MAX_CWD {
+            short_directory(&to)
+        } else {
+            to
         });
     }
+}
+
+/// Longest working directory followed along a command line.
+const MAX_CWD: usize = 1024;
+
+/// A directory of more than [`MAX_CWD`] bytes: normalized, and if that is
+/// still longer, its last segments (less than half of the bound) below an
+/// unknown directory.
+fn short_directory(dir: &str) -> String {
+    let Some(p) = normalize_path(dir) else {
+        return UNKNOWN.to_string();
+    };
+    if p.raw().len() <= MAX_CWD {
+        return p.raw();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut len = 0;
+    for s in p.segs.iter().rev() {
+        if len + s.len() >= MAX_CWD / 2 {
+            break;
+        }
+        len += s.len() + 1;
+        kept.push(s);
+    }
+    kept.reverse();
+    let mut out = UNKNOWN.to_string();
+    for s in kept {
+        out.push('/');
+        out.push_str(s);
+    }
+    out
 }
 
 /// Expands `$X`, `${X}`, `${X:-default}` (and other `${...}` forms),
@@ -3211,15 +3252,30 @@ fn expand_braces(w: &str) -> Vec<String> {
 
 /// Expands a target word with `env` and records it.
 fn push_target(fx: &mut Effects, env: &Env, t: &str) {
-    push_expanded(fx, env, &expand(t, env));
+    if fx.target_bytes <= MAX_TARGET_BYTES {
+        push_expanded(fx, env, &expand(t, env));
+    }
 }
 
 /// Records an expanded target (relative to the `cd` directory, braces
-/// expanded).
+/// expanded). Past [`MAX_TARGET_BYTES`] of them no more are recorded and
+/// the call is not scanned.
 fn push_expanded(fx: &mut Effects, env: &Env, t: &str) {
-    match &env.cwd {
-        Some(c) if is_relative(t) => fx.targets.extend(expand_braces(&format!("{c}/{t}"))),
-        _ => fx.targets.extend(expand_braces(t)),
+    if fx.target_bytes > MAX_TARGET_BYTES {
+        return;
+    }
+    let new = match &env.cwd {
+        Some(c) if is_relative(t) => expand_braces(&format!("{c}/{t}")),
+        _ => expand_braces(t),
+    };
+    for n in new {
+        fx.target_bytes += n.len();
+        fx.targets.push(n);
+    }
+    if fx.target_bytes > MAX_TARGET_BYTES {
+        fx.unscanned(format!(
+            "more than {MAX_TARGET_BYTES} bytes of written paths"
+        ));
     }
 }
 
