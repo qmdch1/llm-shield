@@ -182,6 +182,21 @@ impl ApiError {
         )
     }
 
+    /// No inspection slot came free within `inbound.inspect_queue_wait_ms`
+    /// (`inbound.inspect_concurrency`): the request was not inspected, so
+    /// it is never forwarded.
+    pub fn inspection_busy() -> Self {
+        let mut e = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "inspection_busy",
+            "The security inspection is busy with other requests, so the request was not \
+             forwarded. Retry shortly.",
+        );
+        e.retry_after_s = Some(1);
+        e
+    }
+
     /// The model failed the refusal-integrity probe (`on_failure: block`).
     pub fn model_integrity() -> Self {
         Self::new(

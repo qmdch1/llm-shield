@@ -20,6 +20,7 @@ pub mod error;
 mod event_gate;
 mod handler;
 mod inspect_cache;
+mod inspect_gate;
 pub mod integrity;
 pub mod jwt;
 mod media;
@@ -57,6 +58,7 @@ mod toolguard;
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
 pub use handler::{ConnInfo, HEALTH_PATH, RULE_KEY_IP_NOT_ALLOWED};
+pub use inspect_gate::InspectSlotStats;
 pub use media_inspect::{
     inspect_config, media_degraded_reason, MediaReady, FETCH_COMMAND, MEDIA_INSPECTION,
 };

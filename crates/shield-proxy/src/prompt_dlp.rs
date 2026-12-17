@@ -38,6 +38,7 @@ use serde_json::{Map, Value};
 use shield_config::{PromptDlpConfig, PromptDlpRole, PromptDlpScope};
 use shield_core::{Finding, PromptAction, PromptInspector, PromptMatch, Stage};
 
+use crate::inspect_gate::Slot;
 use crate::request::Segment;
 
 /// Most findings in one event; the rest are counted in its reason.
@@ -119,6 +120,12 @@ impl Job {
         self.seg_texts.is_empty() && self.body_texts.is_empty()
     }
 
+    /// The scan leaves the async runtime: it needs an inspection slot
+    /// (`inbound.inspect_concurrency`).
+    pub(crate) fn needs_slot(&self) -> bool {
+        self.bytes() > INLINE_BYTES
+    }
+
     fn bytes(&self) -> usize {
         self.seg_texts
             .iter()
@@ -163,19 +170,24 @@ fn scan_all(inspectors: &[Arc<dyn PromptInspector>], job: Job) -> Scanned {
 }
 
 /// Runs the inspectors over `job`: inline when small, else off the async
-/// runtime ([`crate::pipeline::offload::run`]) under `deadline`.
+/// runtime ([`crate::pipeline::offload::run`]) under `deadline`, holding
+/// `slot` until the scan ends.
 pub(crate) async fn scan(
     inspectors: &[Arc<dyn PromptInspector>],
     job: Job,
+    slot: Option<Slot>,
     deadline: Duration,
 ) -> Result<Scanned, Failure> {
-    if job.bytes() <= INLINE_BYTES {
+    if !job.needs_slot() {
         let r =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_all(inspectors, job)));
         return r.map_err(|_| Failure::Panicked);
     }
     let inspectors: Vec<Arc<dyn PromptInspector>> = inspectors.to_vec();
-    let run = crate::pipeline::offload::run(move || scan_all(&inspectors, job));
+    let run = crate::pipeline::offload::run(move || {
+        let _slot = slot;
+        scan_all(&inspectors, job)
+    });
     match tokio::time::timeout(deadline, run).await {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(())) => Err(Failure::Panicked),
