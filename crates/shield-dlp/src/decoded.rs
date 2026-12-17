@@ -2702,6 +2702,81 @@ fn tail_window(buf: &str, pred: impl Fn(char) -> bool) -> Option<usize> {
 /// module docs).
 pub(crate) fn hold_from(buf: &str) -> Option<usize> {
     let run = tail_window(buf, is_run_char).filter(|&s| buf.len() - s >= MIN_B64);
+    let spaced = spaced_tail(buf);
+    [run, spaced, hold_encoded(buf)].into_iter().flatten().min()
+}
+
+/// What a check that reads the encoded forms only ([`Forms::encoded`])
+/// holds of a stream: what [`hold_from`] does without the one-character
+/// tokens, and of a run on one line only one that is text at its start (or
+/// may be, while it is shorter than a sample). Identifiers, paths, digests
+/// and binary data are not held.
+#[derive(Debug, Default)]
+pub(crate) struct TextHold {
+    /// The run at the end of the last text was held: of one that has been
+    /// released in part the start is no longer seen.
+    held: bool,
+}
+
+impl TextHold {
+    /// Where the stream is held from. `from`: start of the part of `buf`
+    /// that is scanned.
+    pub(crate) fn hold_from(&mut self, buf: &str, from: usize) -> Option<usize> {
+        let b = buf.as_bytes();
+        let lo = b.len().saturating_sub(HOLD_CHARS);
+        let pad = b.iter().rev().take(6).take_while(|&&c| c == b'=').count();
+        let e = b.len() - pad;
+        let line = &b[line_back(b, e, 0)..e];
+        let mut run: Option<usize> = None;
+        let mut scratch = Vec::new();
+        if line.len() >= MIN_B64_DIGITS {
+            for (decode, group, part) in line_codecs(line) {
+                // (a mark before hex digits is part of the run)
+                let s = e - part.len();
+                let s = s - 2 * usize::from(s >= 2 && matches!(&b[s - 2..s], b"0x" | b"0X"));
+                let text = if part.is_empty() {
+                    false
+                } else if s < from {
+                    self.held
+                } else {
+                    (0..group.min(part.len())).any(|k| {
+                        let sample = &part[k..part.len().min(k + SAMPLE)];
+                        decode(sample, &mut scratch);
+                        coding_of(&scratch).is_some()
+                            || sample.len() < SAMPLE && may_be_text(&scratch)
+                    })
+                };
+                if text {
+                    run = Some(run.map_or(s, |r| r.min(s)));
+                }
+            }
+        }
+        self.held = run.is_some();
+        let run = run.map(|s| s.max(lo));
+        [run, hold_encoded(buf)].into_iter().flatten().min()
+    }
+}
+
+/// Whether more bytes may make a sample of these text ([`coding_of`]).
+fn may_be_text(bytes: &[u8]) -> bool {
+    let whole = &bytes[cut_prefix(bytes)..];
+    let valid = match std::str::from_utf8(whole) {
+        Ok(s) => Some(s),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&whole[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    };
+    valid.is_some_and(|s| !s.chars().any(control))
+        || matches!(bytes, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])
+        || UTF16_ORDERS.into_iter().any(|(odd, be)| {
+            let part = bytes.get(odd..).unwrap_or_default();
+            units(part, be).all(plain_unit)
+        })
+}
+
+/// The part of [`hold_from`] that does not depend on the run of encoding
+/// chars at the very end: wrapped runs, separated pairs, percent-escapes
+/// and Ascii85.
+fn hold_encoded(buf: &str) -> Option<usize> {
     let percent = || {
         let s = tail_window(buf, |c| !c.is_whitespace())?;
         let b = buf.as_bytes();
@@ -2726,17 +2801,10 @@ pub(crate) fn hold_from(buf: &str) -> Option<usize> {
             .then_some(s)
     };
     let b = buf.as_bytes();
-    [
-        run,
-        wrapped_tail(b),
-        pairs_tail(b),
-        spaced_tail(buf),
-        percent(),
-        ascii85(),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
+    [wrapped_tail(b), pairs_tail(b), percent(), ascii85()]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// The start of a window for a run held from `s`: `lo` when the window
@@ -2877,6 +2945,8 @@ fn wrapped_tail(b: &[u8]) -> Option<usize> {
 
 /// Start of a trailing run of at least [`HOLD_PAIRS`] separated pairs of hex
 /// digits, the last one perhaps still written; its last [`HOLD_CHARS`] chars.
+/// As of a wrapped run, only the text that may go on at its end is held: a
+/// dump of binary data is not ([`pairs_text`]).
 fn pairs_tail(b: &[u8]) -> Option<usize> {
     let lo = b.len().saturating_sub(HOLD_CHARS);
     let sep = |c: u8| {
@@ -2901,9 +2971,20 @@ fn pairs_tail(b: &[u8]) -> Option<usize> {
         _ => false,
     };
     let mut i = if whole { b.len() } else { b.len() - n };
-    let (mut n, mut start, mut mark) = (0, None, None);
+    let (mut n, mut mark) = (0, None);
     let mut glued = true;
-    let (mut numbers, mut odd, mut before) = (0, false, (0, None));
+    let (mut numbers, mut odd, mut before) = (0, false, 0);
+    // the pairs read, the last one first, and what stands after each
+    let mut pairs: Vec<TailPair> = Vec::new();
+    let mut kind = None;
+    let finish = |pairs: &mut Vec<TailPair>, n: usize| {
+        pairs.truncate(n);
+        pairs.reverse();
+        let first = pairs.first().filter(|_| n >= HOLD_PAIRS)?.at;
+        let s = window_start(b, first, lo);
+        let k = pairs_text(pairs, s == lo && lo > 0)?;
+        Some(if k == 0 { s } else { pairs[k].at })
+    };
     loop {
         let mut e = i;
         while e > lo {
@@ -2915,7 +2996,7 @@ fn pairs_tail(b: &[u8]) -> Option<usize> {
                 break;
             }
             if i - e > MAX_GAP {
-                return start.filter(|_| n >= HOLD_PAIRS);
+                return finish(&mut pairs, n);
             }
         }
         if e == i && !glued || e < lo + 2 {
@@ -2947,25 +3028,82 @@ fn pairs_tail(b: &[u8]) -> Option<usize> {
         }
         // numbers of two digits: no text has so many bytes without a hex
         // letter and some that are no text
-        let v = |c: u8| (c as char).to_digit(16).unwrap_or(0);
+        let v = |c: u8| HEX_VALS[c as usize] & 0x0F;
         let byte = v(b[e - 2]) * 16 + v(b[e - 1]);
         if b[e - 2].is_ascii_digit() && b[e - 1].is_ascii_digit() {
             numbers += 1;
             odd |= matches!(byte, 0x01..=0x08 | 0x10..=0x19 | 0x80..);
         } else {
             (numbers, odd) = (0, false);
-            before = (n, start);
+            before = n + 1;
         }
         if odd && numbers >= HOLD_NUMBERS {
-            (n, start) = before;
+            n = before;
             break;
         }
+        // another separator: another run begins with this pair or the next
+        let gap = &b[e..i];
+        let breaks = gap.iter().any(|c| matches!(c, b'\n' | b'\r' | b'n' | b'r'));
+        let sep = gap.iter().find(|c| matches!(c, b',' | b':' | b'-'));
+        let other = !breaks && kind.replace(sep).is_some_and(|k| k != sep);
+        if let Some(next) = pairs.last_mut() {
+            next.begins |= breaks || other;
+        }
+        pairs.push(TailPair {
+            at: d,
+            byte,
+            begins: other,
+        });
         n += 1;
-        (start, i) = (Some(d), d);
+        i = d;
     }
-    start
-        .filter(|_| n >= HOLD_PAIRS)
-        .map(|s| window_start(b, s, lo))
+    finish(&mut pairs, n)
+}
+
+/// A pair of [`pairs_tail`].
+struct TailPair {
+    at: usize,
+    byte: u8,
+    /// A line, or a run with another separator, may begin with it.
+    begins: bool,
+}
+
+/// The first pair of the text that may go on at the end of `pairs`, as
+/// [`Run::parts`] reads them: text starts where a line does. `cut`: one may
+/// have started before them.
+fn pairs_text(pairs: &[TailPair], cut: bool) -> Option<usize> {
+    let bytes: Vec<u8> = pairs.iter().map(|p| p.byte).collect();
+    let begins = |k: &usize| *k == 0 || pairs[*k].begins;
+    let mut open = cut.then_some(0);
+    let mut marked = false;
+    let mut bad = Vec::new();
+    for k in (0..pairs.len()).filter(begins) {
+        let sample = &bytes[k..bytes.len().min(k + SAMPLE / 2)];
+        let short = sample.len() < SAMPLE / 2;
+        if coding_of(sample).is_some() || short && may_be_text(sample) {
+            marked |= matches!(sample, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]);
+            open = open.or(Some(k));
+            continue;
+        }
+        let next = (k + 1..k + sample.len()).find(begins);
+        // (a few pairs of a line that began before do not tell)
+        if cut && k == 0 && next.is_some() {
+            continue;
+        }
+        bad.clear();
+        let row = &bytes[k..next.unwrap_or(k + sample.len())];
+        text_of(row, &mut bad);
+        let goes_on = marked
+            || bad.len() * 3 <= row.len()
+            || UTF16_ORDERS.into_iter().any(|(odd, be)| {
+                let part = row.get(odd..).unwrap_or_default();
+                units(part, be).filter(|&u| plain_unit(u)).count() * 4 >= part.len()
+            });
+        if !goes_on {
+            open = None;
+        }
+    }
+    open
 }
 
 /// Start of a trailing run of at least four one-character tokens.
@@ -3138,6 +3276,11 @@ mod tests {
                 lines += usize::from(d.spread);
                 let held = hold_from(s);
                 assert!(held.is_some_and(|h| h <= d.start), "{s:?}: {d:?} {held:?}");
+                let held = TextHold::default().hold_from(s, 0);
+                assert!(
+                    held.is_some_and(|h| h <= d.start),
+                    "{s:?}: {d:?} text {held:?}"
+                );
             }
         }
         assert!(open > 5_000 && lines > 2_000, "{open} {lines}");
