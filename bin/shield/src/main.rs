@@ -499,6 +499,20 @@ fn inspect_cache_status(state: &shield_proxy::AppState) -> serde_json::Value {
     })
 }
 
+/// `inspect_slots` of `/admin/status` and `/admin/metrics`
+/// (`inbound.inspect_concurrency`).
+fn inspect_slots_status(state: &shield_proxy::AppState) -> serde_json::Value {
+    let s = state.inspect_slots();
+    serde_json::json!({
+        "slots": s.slots,
+        "in_use": s.in_use,
+        "waiting": s.waiting,
+        "busy": s.busy,
+        "waits": s.waits,
+        "wait_seconds": s.wait.as_secs_f64(),
+    })
+}
+
 /// `siem` of `/admin/status` and `/admin/metrics`: one object per target.
 fn siem_status(stats: &[shield_siem::SiemTargetStats]) -> serde_json::Value {
     serde_json::Value::Array(
@@ -1112,6 +1126,10 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                     "inspect_cache",
                     Arc::new(move || inspect_cache_status(&cache_of.state())),
                 )
+                .with_status_source("inspect_slots", {
+                    let live = live.clone();
+                    Arc::new(move || inspect_slots_status(&live.state()))
+                })
                 .with_status_source("access_records", {
                     let live = live.clone();
                     Arc::new(move || {

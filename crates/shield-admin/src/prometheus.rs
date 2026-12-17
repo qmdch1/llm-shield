@@ -248,6 +248,42 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/inspect_cache/capacity_bytes"),
     },
     Family {
+        name: "shield_inspect_slots",
+        kind: "gauge",
+        help: "Requests that may be inspected at the same time (inbound.inspect_concurrency).",
+        sample: Sample::Number("/inspect_slots/slots"),
+    },
+    Family {
+        name: "shield_inspect_slots_in_use",
+        kind: "gauge",
+        help: "Inspection slots in use.",
+        sample: Sample::Number("/inspect_slots/in_use"),
+    },
+    Family {
+        name: "shield_inspect_waiting",
+        kind: "gauge",
+        help: "Requests waiting for an inspection slot.",
+        sample: Sample::Number("/inspect_slots/waiting"),
+    },
+    Family {
+        name: "shield_inspect_busy_total",
+        kind: "counter",
+        help: "Requests that got no inspection slot within inbound.inspect_queue_wait_ms (503 inspection_busy; in shadow mode forwarded without inspection).",
+        sample: Sample::Number("/inspect_slots/busy"),
+    },
+    Family {
+        name: "shield_inspect_waits_total",
+        kind: "counter",
+        help: "Waits for an inspection slot that ended (with a slot, refused, or the client went away).",
+        sample: Sample::Number("/inspect_slots/waits"),
+    },
+    Family {
+        name: "shield_inspect_wait_seconds_total",
+        kind: "counter",
+        help: "Time spent waiting for inspection slots, in seconds.",
+        sample: Sample::Number("/inspect_slots/wait_seconds"),
+    },
+    Family {
         name: "shield_access_records_suppressed_total",
         kind: "counter",
         help: "Access records not written: refusals before a model was named (wrong key, rate limit, unknown path, blocked client) beyond the per-client allowance.",
@@ -690,6 +726,8 @@ mod tests {
                           "open_until": "2026-01-01T00:00:00Z"}],
             "notify": {"backlog_dropped": 0, "given_up": 0, "rate_limited": 0,
                        "bookkeeping_failures": 0, "backoff_remaining_s": 0},
+            "inspect_slots": {"slots": 8, "in_use": 3, "waiting": 2, "busy": 5, "waits": 9,
+                              "wait_seconds": 1.25},
             "config_reload": {"applied_total": 1, "rejected_total": 2, "last_successful": false,
                               "last_success_unix_s": 1700000000},
         });
@@ -708,6 +746,16 @@ mod tests {
         assert!(text.contains("shield_config_reloads_total{result=\"rejected\"} 2\n"));
         assert!(text.contains("shield_config_last_reload_successful 0\n"));
         assert!(text.contains("shield_degraded 0\n"));
+        for line in [
+            "shield_inspect_slots 8",
+            "shield_inspect_slots_in_use 3",
+            "shield_inspect_waiting 2",
+            "shield_inspect_busy_total 5",
+            "shield_inspect_waits_total 9",
+            "shield_inspect_wait_seconds_total 1.25",
+        ] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
+        }
         for f in FAMILIES {
             assert!(text.contains(&format!("# TYPE {} {}\n", f.name, f.kind)));
             if f.kind == "counter" {
