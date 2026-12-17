@@ -12027,6 +12027,9 @@ fn tar_sources<'a>(rest: &'a [String], env: &Env) -> Vec<(&'a String, Env)> {
         if o == 'C' {
             let d = without_marks(expand(&value, &env));
             env.chdir(&d);
+            if env.cwd.as_ref().is_some_and(|c| c.len() > MAX_EXPANDED) {
+                env.cwd = Some(UNKNOWN.to_string());
+            }
         }
     }
     out
@@ -12129,6 +12132,8 @@ struct EnvCode<'a> {
     /// An index that is no literal may be a credential's name: the code
     /// holds one, or walks over the environment.
     any_index: bool,
+    /// Python's `from os import environ`: the name alone is it.
+    imported: bool,
     /// Where the last statement starts.
     last: usize,
 }
@@ -12190,6 +12195,7 @@ impl<'a> EnvCode<'a> {
             raw,
             parent,
             any_index,
+            imported: lower.contains("import environ"),
             last,
         }
     }
@@ -12231,7 +12237,7 @@ impl<'a> EnvCode<'a> {
             && (matches!(c.sym(i + 1), '[' | '.' | '\0' | ')'));
         // A WSGI application's `environ` is a request.
         let python = matches!(name, "environ" | "environb")
-            && (c.s.contains("import environ")
+            && (self.imported
                 || (before(1).is_some_and(|d| c.sym(d) == '.')
                     && before(2).is_some_and(|o| c.name(o) == Some("os"))));
         if !(js || perl || ruby || python || name == "$_env") {
@@ -18324,6 +18330,7 @@ mod credential_tests {
             ),
             format!("print(1)\nx = f\"env{}\"", fill("{")),
             format!("print(1)\n{}", fill("a.environ.b().c()")),
+            format!("print(1)\n{}", fill("environ[x]\n")),
         ] {
             assert!(!named("python", json!({ "code": code })), "{}", &code[..40]);
         }
