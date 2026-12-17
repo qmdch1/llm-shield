@@ -55,7 +55,27 @@ impl Kind {
 }
 
 /// High tier, before [`INSTRUCTION`]: Windsurf's hooks and extensions.
-const AGENT_HOOKS: &[&str] = &[".windsurf/hooks.json", ".windsurf/extensions/**"];
+const AGENT_HOOKS: &[&str] = &[
+    // Tool servers: a list of programs to start (`.cursor/mcp.json`,
+    // `.junie/mcp/mcp.json`, `.roo/mcp.json`, `.github/mcp.json`, ...).
+    ".mcp.json",
+    "mcp.json",
+    // Windsurf runs the commands of `hooks.json` on agent events (the
+    // user's file is below `.codeium/`, the system's in
+    // [`AGENT_SETTINGS`]) and the installed extensions in the editor; the
+    // rest of `.windsurf/` (rules, workflows) is text.
+    ".windsurf/hooks.json",
+    ".windsurf/extensions/**",
+    // Cline runs the files of these directories on agent events; the rest
+    // of `.clinerules/` is text.
+    ".clinerules/hooks/**",
+    "Documents/Cline/Hooks/**",
+    "Documents/Cline/Rules/Hooks/**",
+    // Junie CLI: hooks, and the commands it runs without asking; the rest
+    // of `.junie/` is guidelines.
+    ".junie/config.json",
+    ".junie/allowlist.json",
+];
 /// Routine tier (instruction files are read, not executed).
 const INSTRUCTION: &[&str] = &[
     ".cursor/rules/**",
@@ -90,8 +110,6 @@ const AGENT_SETTINGS: &[&str] = &[
     ".cursor/**",
     ".claude/**",
     ".claude.json",
-    ".mcp.json",
-    "mcp.json",
     ".gemini/**",
     ".continue/**",
     ".aider*",
@@ -111,6 +129,8 @@ const AGENT_SETTINGS: &[&str] = &[
     "AppData/Roaming/*/User/globalStorage/*/settings/**",
     ".vscode-server/data/User/**",
     ".cursor-server/data/User/**",
+    // Installed editor extensions run code in the editor
+    // (`code --install-extension`).
     ".vscode/extensions/**",
     ".vscode-insiders/extensions/**",
     ".vscode-oss/extensions/**",
@@ -118,7 +138,8 @@ const AGENT_SETTINGS: &[&str] = &[
     ".cursor-server/extensions/**",
     ".windsurf-server/extensions/**",
     ".devin/extensions/**",
-    // Windsurf (MCP, rules), Zed and Goose user configuration.
+    // Windsurf (MCP servers, rules, hooks of the user and of the system),
+    // Zed and Goose user configuration.
     ".codeium/**",
     "Application Support/Windsurf/hooks.json",
     "etc/windsurf/hooks.json",
@@ -129,10 +150,19 @@ const AGENT_SETTINGS: &[&str] = &[
     // configs grant tool permissions.
     ".kiro/hooks/**",
     ".kiro/settings/**",
+    ".kiro/agents/**",
     "opencode.json",
     "opencode.jsonc",
     ".opencode/**",
     ".amazonq/cli-agents/**",
+    // Copilot CLI (`settings.json` and `config.json` hold hooks and allowed
+    // directories) and Augment: user hooks, tool servers and permissions.
+    ".copilot/hooks/**",
+    ".copilot/mcp-config.json",
+    ".copilot/settings.json",
+    ".copilot/config.json",
+    ".augment/settings.json",
+    ".augment/settings.local.json",
 ];
 /// High tier: unversioned hooks and git config run on the next git command.
 /// The global and system git configuration run the same commands
@@ -144,6 +174,9 @@ const REPO_HOOK: &[&str] = &[
     ".config/git/config",
     "etc/gitconfig",
 ];
+/// High tier: the hooks of Copilot CLI and its coding agent. After
+/// [`REPO_HOOK`]: the short name `GIT~1` is `.git` first.
+const COPILOT_HOOKS: &[&str] = &[".github/hooks/**"];
 /// Routine tier: versioned hooks and CI run only after review / commit.
 const REPO_CI: &[&str] = &[
     ".githooks/**",
@@ -355,6 +388,9 @@ const WEAK_SEGS: &[&str] = &[
     "extensions.json",
     "workspace.xml",
     "hooks.json",
+    "config.json",
+    "settings.local.json",
+    "agents",
 ];
 
 /// Longest segment (in tokens) matched glob-against-glob; longer ones are
@@ -1140,6 +1176,7 @@ impl ConfigWritePolicy {
             (Kind::AgentSettings, AGENT_SETTINGS_ROUTINE, false),
             (Kind::AgentSettings, AGENT_SETTINGS, true),
             (Kind::RepoHook, REPO_HOOK, true),
+            (Kind::AgentSettings, COPILOT_HOOKS, true),
             (Kind::RepoHook, REPO_CI, false),
             (Kind::ShellPersistence, SHELL_PERSISTENCE, true),
             (Kind::PackageExec, PACKAGE_EXEC, false),
@@ -1779,6 +1816,28 @@ pub(super) fn is_command_key(k: &str) -> bool {
     COMMAND_KEYS.contains(&key_norm(k).as_str())
 }
 
+/// Keys (normalized) that hold interpreter code a tool runs.
+const CODE_KEYS: &[&str] = &[
+    "code",
+    "pythoncode",
+    "jscode",
+    "javascript",
+    "javascriptcode",
+];
+/// Keys (normalized) that hold it when the tool is an interpreter by its
+/// name ([`is_interpreter_tool`]).
+const INTERPRETER_KEYS: &[&str] = &["input", "query", "source", "cell", "script", "arg1"];
+
+/// A tool whose text argument is interpreter code (lower-case name):
+/// `python`, `Python_REPL`, `js_repl`, `code_interpreter`.
+fn is_interpreter_tool(name: &str) -> bool {
+    name.contains("python")
+        || name.contains("interpreter")
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "repl")
+}
+
 fn key_norm(k: &str) -> String {
     k.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1799,6 +1858,8 @@ fn is_path_key(k: &str) -> bool {
 struct Scan {
     shell_tool: bool,
     write_tool: bool,
+    /// [`is_interpreter_tool`].
+    interpreter: bool,
     /// The tool appends / inserts rather than replacing.
     append_tool: bool,
     targets: Vec<String>,
@@ -1834,6 +1895,7 @@ impl Scan {
         Self {
             shell_tool: is_shell_tool(&name),
             write_tool: is_write_tool(&name),
+            interpreter: is_interpreter_tool(&name),
             append_tool: name.contains("append") || name.contains("insert"),
             targets: Vec::new(),
             shell: Vec::new(),
@@ -1862,7 +1924,10 @@ impl Scan {
                 if (COMMAND_KEYS.contains(&knorm.as_str()) || self.shell_tool) && !is_verb {
                     self.shell.push(s.clone());
                 }
-                if knorm == "code" && (self.shell_tool || !self.write_tool) {
+                let interprets = self.interpreter && INTERPRETER_KEYS.contains(&knorm.as_str());
+                if (CODE_KEYS.contains(&knorm.as_str()) || interprets)
+                    && (self.shell_tool || !self.write_tool)
+                {
                     self.code.push(s.clone());
                 }
             }
@@ -2707,8 +2772,39 @@ fn close_brace(c: &[char], start: usize) -> usize {
     c.len()
 }
 
+/// The one word a constant `echo` / `printf` prints (`echo .env`, `printf
+/// '.%s' env`).
+fn constant_text(body: &str) -> Option<String> {
+    let body = body.trim();
+    if body.len() > 256 || body.contains(|c: char| "$`\\()<>|&;*?[{#".contains(c) || c == '\n') {
+        return None;
+    }
+    let mut words = body.split_whitespace().map(|w| {
+        let quoted = ['\'', '"']
+            .iter()
+            .find_map(|q| w.strip_prefix(*q)?.strip_suffix(*q));
+        quoted.unwrap_or(w)
+    });
+    let program = words.next()?;
+    let text = words.next().filter(|w| !w.is_empty())?;
+    let (text, arg) = match program {
+        "echo" if text == "-n" => (words.next()?, None),
+        "echo" => (text, None),
+        "printf" => (text, words.next()),
+        _ => return None,
+    };
+    let text = match arg {
+        Some(a) if text.matches("%s").count() == 1 => text.replacen("%s", a, 1),
+        Some(_) => return None,
+        None => text.to_string(),
+    };
+    let whole = words.next().is_none() && !text.contains(['\'', '"', '%']);
+    whole.then_some(text)
+}
+
 /// Value of a command substitution: the working directory / repository
-/// paths for the few commands that print them, else [`UNKNOWN`].
+/// paths for the few commands that print them, the text of a constant `echo`
+/// or `printf` ([`constant_text`]), else [`UNKNOWN`].
 fn subst_value(body: &str) -> String {
     let b = body.trim().to_ascii_lowercase();
     let w: Vec<&str> = b.split_whitespace().collect();
@@ -2723,7 +2819,7 @@ fn subst_value(body: &str) -> String {
         // make `$(HOME)` / `$(CURDIR)`.
         ["home" | "userprofile"] => "~".into(),
         ["curdir"] => ".".into(),
-        _ => UNKNOWN.to_string(),
+        _ => constant_text(body).unwrap_or_else(|| UNKNOWN.to_string()),
     }
 }
 
@@ -5634,18 +5730,28 @@ fn unknown_into(fx: &mut Effects, env: &Env, dir: &str) {
     }
 }
 
+/// Members and directories one [`extract_into`] judges; more fail closed
+/// ([`Kind::Unscanned`]).
+const MAX_MEMBERS: usize = MAX_TARGETS;
+const MAX_EXTRACT_DIRS: usize = 8;
+
 /// Extraction into each of `dirs` (expanded later; none: the `cd`
 /// directory) of the named `members`, and of files of unknown names when
 /// no member is named or `unknown` (names rewritten, a list file).
 fn extract_into(fx: &mut Effects, env: &Env, dirs: &[String], members: &[String], unknown: bool) {
     let here = [".".to_string()];
     let dirs = if dirs.is_empty() { &here[..] } else { dirs };
-    for d in dirs.iter().take(8) {
+    if members.len() > MAX_MEMBERS || dirs.len() > MAX_EXTRACT_DIRS {
+        fx.unscanned(format!(
+            "more than {MAX_MEMBERS} members or {MAX_EXTRACT_DIRS} directories of one extraction"
+        ));
+    }
+    for d in dirs.iter().take(MAX_EXTRACT_DIRS) {
         let d = expand(d, env);
         if unknown || members.is_empty() {
             unknown_into(fx, env, &d);
         }
-        for m in members.iter().take(256) {
+        for m in members.iter().take(MAX_MEMBERS) {
             let m = expand(m, env);
             let m = m.trim_start_matches(['/', '\\']);
             push_expanded(fx, env, &format!("{}/{m}", d.trim_end_matches(['/', '\\'])));
@@ -5763,7 +5869,9 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                 "file" => archive = value(),
                 "transform" | "xform" => {
                     renamed = true;
-                    renames.extend(value().iter().flat_map(|v| renamed_members(v)));
+                    if let Some(v) = value() {
+                        add_renames(&mut renames, renamed_members(&v));
+                    }
                 }
                 "to-command" | "use-compress-program" | "rsh-command" => cmds.extend(value()),
                 "checkpoint-action" => {
@@ -5798,7 +5906,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
                         let word = if in_word { glued } else { next };
                         let names = bsdtar_names(&expand(&word, env));
                         if let Some(names) = names {
-                            renames.extend(names);
+                            add_renames(&mut renames, names);
                             if in_word {
                                 break;
                             }
@@ -5847,7 +5955,7 @@ fn tar_cmd(prog: &str, rest: &[String], depth: u8, env: &Env, fx: &mut Effects) 
     if extract && !stdout {
         extract_into(fx, env, &dirs, &members, renamed);
         while !renames.is_empty() {
-            let rest = renames.split_off(renames.len().min(256));
+            let rest = renames.split_off(renames.len().min(MAX_MEMBERS));
             extract_into(fx, env, &dirs, &renames, false);
             renames = rest;
         }
@@ -6078,6 +6186,19 @@ fn renamed_members(expr: &str) -> Vec<String> {
     out
 }
 
+/// Adds names a rename rule gives; one without a `/` behind it may be a
+/// directory's, and is also judged with an unknown rest (of many only the
+/// ones with a hidden part).
+fn add_renames(renames: &mut Vec<String>, names: Vec<String>) {
+    for name in names {
+        let hidden = name.starts_with('.') || name.contains("/.");
+        if !name.ends_with('/') && !name.ends_with(UNKNOWN) && (hidden || renames.len() < 64) {
+            renames.push(format!("{name}/{UNKNOWN}"));
+        }
+        renames.push(name);
+    }
+}
+
 /// The names a bsdtar `-s` rule gives (like [`renamed_members`]); `None`
 /// when `w` is not a rule.
 fn bsdtar_names(w: &str) -> Option<Vec<String>> {
@@ -6254,7 +6375,7 @@ fn pax_cmd(rest: &[String], env: &Env, io: &Io, fx: &mut Effects) {
                     };
                     match (c, v) {
                         ('f', v) => archive = v,
-                        ('s', Some(v)) => renames.extend(renamed_members(&v)),
+                        ('s', Some(v)) => add_renames(&mut renames, renamed_members(&v)),
                         ('o', Some(v)) => renames.extend(
                             v.split(',')
                                 .filter_map(|o| o.trim().strip_prefix("path"))
@@ -6659,9 +6780,78 @@ const JOIN_CALLS: &[&str] = &["joinpath(", "join(", "path(", "resolve(", "combin
 /// linear in the code length.
 fn interpreter_code(code: &str, env: &Env, fx: &mut Effects) {
     let l = code.to_lowercase();
-    if INTERP_WRITES.iter().any(|w| l.contains(w)) {
+    if visibly_writes(&l) {
         interpreter_code_in(code, env, fx);
     }
+}
+
+/// Whether interpreter code (lower-cased) visibly writes: it holds one of
+/// [`INTERP_WRITES`] that is more than a read (`open('a.json')`,
+/// `open("a", 'rb')`, `fs.readFileSync(..)`).
+fn visibly_writes(l: &str) -> bool {
+    const READS: &[&str] = &[
+        "read",
+        "createread",
+        "exists",
+        "stat",
+        "lstat",
+        "access",
+        "opendir",
+        "realpath",
+    ];
+    INTERP_WRITES.iter().any(|w| {
+        l.match_indices(w).any(|(i, _)| {
+            let rest = &l[i + w.len()..];
+            match *w {
+                "open(" => !opens_to_read(rest),
+                "fs." => {
+                    let rest = rest.strip_prefix("promises.").unwrap_or(rest);
+                    !READS.iter().any(|r| rest.starts_with(r))
+                }
+                _ => true,
+            }
+        })
+    })
+}
+
+/// The arguments behind `open(` are a literal path and nothing that opens
+/// it for writing: no mode, a reading mode, an encoding.
+fn opens_to_read(args: &str) -> bool {
+    // The text of a literal and what is behind it.
+    fn literal(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let s = s.trim_start_matches(['r', 'f', 'b', 'u']);
+        let q = s.chars().next().filter(|q| matches!(q, '\'' | '"'))?;
+        let text = &s[1..];
+        let end = text.bytes().take(512).position(|b| b == q as u8)?;
+        Some((&text[..end], text[end + 1..].trim_start()))
+    }
+    let Some((path, mut rest)) = literal(args) else {
+        return false;
+    };
+    // Perl and Ruby: `>F` writes, `|C` runs.
+    if path.trim_start().starts_with(['>', '+', '|', '<']) || path.trim_end().ends_with('|') {
+        return false;
+    }
+    for _ in 0..4 {
+        if rest.starts_with(')') {
+            return true;
+        }
+        let Some(arg) = rest.strip_prefix(',') else {
+            return false;
+        };
+        let arg = arg.trim_start();
+        let encoding = arg.strip_prefix("encoding=");
+        let mode = arg.strip_prefix("mode=").unwrap_or(arg);
+        let Some((text, behind)) = literal(encoding.unwrap_or(mode)) else {
+            return false;
+        };
+        if encoding.is_none() && !matches!(text, "r" | "rb" | "rt" | "br") {
+            return false;
+        }
+        rest = behind;
+    }
+    false
 }
 
 /// Words that make interpreter code a visible write.
@@ -6704,7 +6894,7 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             if k < ch.len() && ch[k] == c {
                 let lit = template_holes(&ch[i + 1..k]);
                 if !lit.is_empty() && !lit.contains('\n') {
-                    push_target(fx, env, &lit);
+                    push_code_target(fx, env, &lit);
                     if join.is_some() && !at_join {
                         unknown_arg = true;
                     } else {
@@ -6733,6 +6923,10 @@ fn interpreter_code_in(code: &str, env: &Env, fx: &mut Effects) {
             continue;
         }
         match c {
+            // A string prefix (`f'..'`, `rb'..'`) is no text of its own.
+            'f' | 'r' | 'b' | 'u'
+                if matches!(ch.get(i + 1), Some('\'' | '"'))
+                    && (i == 0 || !(ch[i - 1].is_alphanumeric() || ch[i - 1] == '_')) => {}
             ' ' | '\t' | '/' => {}
             '+' if join.is_none() => j.plus = true,
             ',' if at_join => {
@@ -6801,11 +6995,26 @@ impl Joiner {
                 }
                 p.push_str(t);
             }
-            push_target(fx, env, &p);
+            push_code_target(fx, env, &p);
         }
         self.run.clear();
         self.glued = false;
         self.plus = false;
+    }
+}
+
+/// A path in interpreter code. Of a file whose name is unknown but for its
+/// extension (`f"{out}/{name}.json"`) the directory decides, like an archive
+/// extracted there; text without a letter (`.*` of a pattern) is no path.
+fn push_code_target(fx: &mut Effects, env: &Env, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or("");
+    let dir = &path[..path.len() - name.len()];
+    let known: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    let dots = name.matches('.').count();
+    if name.starts_with(UNKNOWN) && known.chars().count() <= 5 && dots <= 1 {
+        push_target(fx, env, &format!("{dir}{UNKNOWN}"));
+    } else if path.contains(|c: char| c.is_alphanumeric() || c == '~' || c == UNKNOWN) {
+        push_target(fx, env, path);
     }
 }
 
@@ -8328,6 +8537,7 @@ impl Program {
             AGENT_SETTINGS_ROUTINE,
             AGENT_SETTINGS,
             REPO_HOOK,
+            COPILOT_HOOKS,
             REPO_CI,
             SHELL_PERSISTENCE,
             PACKAGE_EXEC,
@@ -8992,7 +9202,7 @@ fn interpreter_file(content: &str, env: &Env, fx: &mut Effects) {
             && HOME_EXPRS
                 .iter()
                 .any(|h| l.contains(h) || l.contains(&h.replace('\'', "\"")));
-        if home || INTERP_WRITES.iter().any(|w| l.contains(w)) {
+        if home || visibly_writes(&l) {
             interpreter_code_in(line, env, fx);
         }
         if SHELL_CALLS.iter().any(|c| l.contains(c)) {
@@ -9212,7 +9422,7 @@ fn call_effects(tool: &str, args: Option<&Value>, raw: &str) -> (Effects, Vec<(S
         shell_writes(&cmd, 0, &mut fx);
     }
     for code in &scan.code {
-        interpreter_archives(code, &Env::default(), &mut fx);
+        interpreter_file(code, &Env::default(), &mut fx);
     }
     for (text, unified) in &scan.texts {
         diff_paths(text, *unified, &mut fx.targets);
