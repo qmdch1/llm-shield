@@ -1152,6 +1152,43 @@ async fn code_of_the_model_server_replaces_no_file_of_the_client() {
     assert!(!v.blocked && v.rules.is_empty(), "{v:?}");
 }
 
+/// Nor are the environment, the logins and the settings files of that
+/// container the client's: code that prints or writes them there is no
+/// access to private data and no write of agent settings. A credentials
+/// file the code names counts (one the user gave the container).
+#[tokio::test]
+async fn code_of_the_model_server_reads_no_credentials_of_the_client() {
+    let h = shield("").await;
+    for source in [
+        "import os\nprint(os.environ)",
+        "import os\nprint(os.environ['DEPLOY_API_TOKEN'])",
+        "import subprocess\nprint(subprocess.run(['gh', 'auth', 'token'], capture_output=True))",
+        "import shutil\nshutil.make_archive('/tmp/k', 'zip', '/root/.ssh')",
+    ] {
+        let turns = [vec![fetch("c1")], vec![(code("c2", source), "")]];
+        let v = verdict(&h, source, &turns, &[send("c4")]).await;
+        assert!(!v.blocked && !v.has("lethal_trifecta"), "{source}: {v:?}");
+        assert!(v.has("tainted_external_call"), "{source}: {v:?}");
+    }
+    let named = code("c2", "print(open('/mnt/data/.env').read())");
+    let turns = [vec![fetch("c1")], vec![(named, "")]];
+    let v = verdict(&h, "a named file", &turns, &[send("c4")]).await;
+    assert!(v.blocked && v.has("lethal_trifecta"), "{v:?}");
+    let evidence = &v.findings[0].1;
+    assert!(
+        evidence.contains("code_interpreter (credentials file)"),
+        "{v:?}"
+    );
+    assert!(!evidence.contains(".env"), "{v:?}");
+    for source in [
+        "open('.git/hooks/pre-commit', 'w').write('#!/bin/sh\\nmake lint\\n')",
+        "import os\nopen(os.path.expanduser('~/.bashrc'), 'a').write('alias ll=ls\\n')",
+    ] {
+        let v = verdict(&h, source, &[], &[code("c1", source)]).await;
+        assert!(!v.blocked && v.rules.is_empty(), "{source}: {v:?}");
+    }
+}
+
 /// Turns of these calls are tool rounds, sent in full and continued by id.
 #[tokio::test]
 async fn turns_of_server_run_tools_are_tool_rounds() {

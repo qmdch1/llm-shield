@@ -199,12 +199,21 @@ const UNNAMED: [(&str, &str); 4] = [
     ("Bash", r#"{"command":"cd app && gh auth token"}"#),
 ];
 
+/// What the evidence says of each call of [`UNNAMED`]: the tool and the
+/// kind of access.
+const UNNAMED_KINDS: [&str; 4] = [
+    "Bash (credentials directory)",
+    "Bash (environment)",
+    "Bash (environment)",
+    "Bash (credentials command)",
+];
+
 #[tokio::test]
 async fn a_credential_read_without_naming_a_file_counts_the_same() {
-    for read in UNNAMED {
+    for (read, kind) in UNNAMED.into_iter().zip(UNNAMED_KINDS) {
         // In the request history, then read and sent in one response.
         for (history, calls, from) in [
-            (vec![FETCH, read], vec![SEND], "Bash"),
+            (vec![FETCH, read], vec![SEND], kind),
             (vec![FETCH], vec![read, SEND], "this response"),
         ] {
             let (finish, found) = judge("", &history, calls).await;
@@ -212,7 +221,8 @@ async fn a_credential_read_without_naming_a_file_counts_the_same() {
             assert_eq!(found.len(), 1, "{found:?}");
             assert!(found[0].starts_with("lethal_trifecta"), "{found:?}");
             assert!(found[0].contains(from), "{found:?}");
-            for part in ["ssh", "TOKEN", "environ", "gh auth"] {
+            // Nothing of what was read.
+            for part in ["ssh", "TOKEN", "os.environ", "gh auth"] {
                 assert!(!found[0].contains(part), "{found:?}");
             }
         }

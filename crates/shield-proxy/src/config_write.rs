@@ -2087,6 +2087,13 @@ const CODE_KEYS: &[&str] = &[
 /// Keys (normalized) that hold it when the tool is an interpreter by its
 /// name ([`is_interpreter_tool`]).
 const INTERPRETER_KEYS: &[&str] = &["input", "query", "source", "cell", "script", "arg1"];
+/// Key (it is its own normalized form) of interpreter code that the model
+/// server runs in a container of its own: the `code` of a Responses API
+/// `code_interpreter_call` (`toolguard::builtin_call`). The client's files,
+/// environment and logins are not there, so the write guard does not read
+/// it ([`Scan::value`]), and of credentials only the files it names count
+/// ([`CredentialScan::value`]): one the user gave the container.
+pub(super) const SERVER_CODE_KEY: &str = "containercode";
 
 /// A tool whose text argument is interpreter code (lower-case name):
 /// `python`, `Python_REPL`, `js_repl`, `code_interpreter`.
@@ -12638,14 +12645,26 @@ const MAX_MARKED_SUBS: usize = 1024;
 
 /// Whether a call of `tool` with the arguments `args` reads a credential:
 /// see [`credential_access`].
-pub(super) fn names_credentials(tool: &str, args: &Value) -> bool {
+#[cfg(test)]
+fn names_credentials(tool: &str, args: &Value) -> bool {
     credential_access(tool, args).is_some()
 }
 
 /// [`names_credentials`], with every path compared in full unless `quick`.
 #[cfg(test)]
-pub(super) fn names_credentials_with(tool: &str, args: &Value, quick: bool) -> bool {
+fn names_credentials_with(tool: &str, args: &Value, quick: bool) -> bool {
     access_with(tool, args, quick).is_some()
+}
+
+/// [`credential_access`], with every path compared in full unless `quick`
+/// (the differential reference).
+#[cfg(test)]
+pub(super) fn credential_access_with(
+    tool: &str,
+    args: &Value,
+    quick: bool,
+) -> Option<CredentialAccess> {
+    access_with(tool, args, quick)
 }
 
 /// What a call of `tool` with the arguments `args` reads that is a
@@ -12755,6 +12774,7 @@ impl CredentialScan {
                     || ((CODE_KEYS.contains(&key)
                         || (self.interpreter && INTERPRETER_KEYS.contains(&key)))
                         && self.code(s, 0, env, Some(true)))
+                    || (key == SERVER_CODE_KEY && self.code(s, 0, env, None))
             }
             Value::Array(a) => {
                 if command && !a.is_empty() && a.iter().all(Value::is_string) {
