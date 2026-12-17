@@ -626,6 +626,9 @@ fn streamed_output_equals_the_output_of_the_whole_text() {
         "&",
         " and ",
         "John Smith",
+        "(Hong Gildong)",
+        "(洪吉童)",
+        "John SMITH",
         "ANNA LEE",
         "PhD",
         "| ",
@@ -891,4 +894,70 @@ fn values_of_forms_that_are_no_names_are_left_alone() {
         "<table><tr><th>성명</th></tr></table><td>홍길동</td>",
     ]);
     assert_texts_untouched(&texts);
+}
+
+#[test]
+fn the_same_name_in_a_second_script_is_masked() {
+    let both = [
+        ("홍길동(Hong Gildong)", "홍*동(H*** G******)", 2),
+        ("홍길동 (HONG GILDONG)", "홍*동 (H*** G******)", 2),
+        ("홍길동 / Hong Gildong", "홍*동 / H*** G******", 2),
+        ("홍길동(洪吉童)", "홍*동(洪*童)", 2),
+        (
+            "홍길동 과장(Hong Gildong), 김철수(KIM, CHULSOO)",
+            "홍*동 과장(H*** G******), 김*수(K**, C******)",
+            4,
+        ),
+        (
+            "**홍길동** (**Hong Gildong**)",
+            "**홍*동** (**H*** G********)",
+            2,
+        ),
+        // a role or a remark stays
+        ("홍길동(팀장)", "홍*동(팀장)", 1),
+        ("홍길동(Sales Team)", "홍*동(Sales Team)", 1),
+        ("홍길동(營業)", "홍*동(營業)", 1),
+    ];
+    for header in ["성명", "담당자"] {
+        assert_cells(header, &both);
+    }
+    assert_cells(
+        "Full Name",
+        &[
+            ("Hong Gildong (홍길동)", "H*** G****** (홍*동)", 2),
+            ("Hong Gildong / 홍길동", "H*** G****** / 홍*동", 2),
+            ("홍길동<br>(Hong Gildong)", "홍*동<br>(H*** G******)", 2),
+            ("John Smith (manager)", "J*** S**** (manager)", 1),
+            ("John Smith (팀장)", "J*** S**** (팀장)", 1),
+            ("John Smith (신입생)", "J*** S**** (신입생)", 1),
+            ("John Smith (조교수)", "J*** S**** (조교수)", 1),
+            ("John Smith (영업)", "J*** S**** (영업)", 1),
+        ],
+    );
+    // under a role header the family names have to agree
+    assert_cells(
+        "담당자",
+        &[
+            ("홍길동(Samsung Securities)", "홍*동(Samsung Securities)", 1),
+            ("홍길동 / Galaxy Securities", "홍*동 / Galaxy Securities", 1),
+            ("Hong Gildong (홍길동)", "Hong Gildong (홍길동)", 0),
+        ],
+    );
+    assert_texts(&[
+        (
+            "| 부서 | 영업 |\n| 성명 | 홍길동(Hong Gildong) |\n",
+            "| 부서 | 영업 |\n| 성명 | 홍*동(H*** G******) |\n",
+            2,
+        ),
+        (
+            "<table><tr><th>담당자</th><td>홍길동 (HONG GILDONG)</td></tr></table>",
+            "<table><tr><th>담당자</th><td>홍*동 (H*** G******)</td></tr></table>",
+            2,
+        ),
+        (
+            "성명,부서\n홍길동(Hong Gildong),영업\n",
+            "성명,부서\n홍*동(H*** G******),영업\n",
+            2,
+        ),
+    ]);
 }
