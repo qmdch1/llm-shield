@@ -531,8 +531,6 @@ fn is_run_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-' | '=' | '.')
 }
 
-/// Lenient base64: both alphabets, padding and a trailing partial group
-/// ignored. `s` holds base64 characters only.
 /// [`b64_val`] of every byte, 0xFF for the others.
 static B64_VALS: [u8; 256] = {
     let mut t = [0xFF; 256];
@@ -546,6 +544,8 @@ static B64_VALS: [u8; 256] = {
     t
 };
 
+/// Lenient base64: both alphabets, padding and a trailing partial group
+/// ignored. `s` holds base64 characters only.
 fn b64_decode(s: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.reserve(s.len() / 4 * 3 + 3);
@@ -2577,10 +2577,11 @@ fn find_percent(buf: &str, from: usize, out: &mut Found) {
 fn run_behind(b: &[u8], from: usize) -> usize {
     let lo = from.saturating_sub(LOOK_BEHIND);
     let mut s = from;
+    // (released up to the end of a line: the run goes on after the break)
+    if s < b.len() && (is_b64(b[s]) || matches!(gap(b, s), Gap::Next(_) | Gap::Open)) {
+        s = line_back(b, s, lo);
+    }
     loop {
-        if s < b.len() && is_b64(b[s]) {
-            s = line_back(b, s, lo);
-        }
         match gap_back(b, s, lo) {
             Some(e) => s = line_back(b, e, lo),
             None => return s,
@@ -2885,7 +2886,7 @@ fn line_text(line: &[u8], scratch: &mut Vec<u8>) -> LineText {
                 bad.len() * 3 <= scratch.len()
                     || UTF16_ORDERS.into_iter().any(|(odd, be)| {
                         let part = scratch.get(odd..).unwrap_or_default();
-                        units(part, be).filter(|&u| plain_unit(u)).count() * 4 >= part.len()
+                        units(part, be).filter(|&u| plain_unit(u)).count() * 2 >= part.len() / 2
                     })
             };
         }
@@ -3115,7 +3116,7 @@ fn pairs_text(pairs: &[TailPair], cut: bool) -> Option<usize> {
             || bad.len() * 3 <= row.len()
             || UTF16_ORDERS.into_iter().any(|(odd, be)| {
                 let part = row.get(odd..).unwrap_or_default();
-                units(part, be).filter(|&u| plain_unit(u)).count() * 4 >= part.len()
+                units(part, be).filter(|&u| plain_unit(u)).count() * 2 >= part.len() / 2
             });
         if !goes_on {
             open = None;

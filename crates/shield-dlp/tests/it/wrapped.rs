@@ -1328,6 +1328,34 @@ fn a_canary_token_in_a_long_run_is_found_at_every_position() {
     }
 }
 
+/// A run a little longer than what a stream holds, released up to any place
+/// of its first lines: their ends, breaks and prefixes too.
+#[test]
+fn a_run_just_over_the_hold_is_read_the_same_in_a_stream() {
+    let f = canary("redact", ONLY_CANARY);
+    let mut wrong = Vec::new();
+    for brk in ["\n    ", "\r\n", "\n> "] {
+        for more in 0..48 {
+            let rows = 4080 / (16 + brk.len()) * 12 + more;
+            let mut plain: String = "one row of the export. "
+                .chars()
+                .cycle()
+                .take(rows)
+                .collect();
+            plain.replace_range(rows - 60..rows - 60 + CANARY.len(), CANARY);
+            let s = wrap(&STANDARD.encode(&plain), 16, brk);
+            let whole = run(&f, &s, usize::MAX).text;
+            assert!(!readable(&whole, CANARY), "{brk:?} {more}");
+            for n in [1, 5, 32, 47] {
+                if run(&f, &s, n).text != whole {
+                    wrong.push(format!("{brk:?} {} chunk {n}", s.len()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn chunks_do_not_change_what_the_canary_check_emits() {
     let f = canary("redact", ONLY_CANARY);
