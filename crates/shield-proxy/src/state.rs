@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 
 use crate::auth::Authenticator;
 use crate::event_gate::EventGate;
+use crate::inspect_gate::{InspectGate, InspectSlotStats};
 use crate::integrity::{parse_prompts, IntegrityShared, ProbeDeps, DEFAULT_PROMPTS};
 use crate::jwt::JwtVerifier;
 use crate::quota::QuotaTracker;
@@ -91,6 +92,10 @@ pub(crate) struct Inner {
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
     pub media: Arc<crate::media_inspect::MediaService>,
+    /// Slots of the requests inspected at the same time
+    /// (`inbound.inspect_concurrency`), shared by every snapshot; see
+    /// [`AppState::apply_inspect_concurrency`].
+    pub inspect_gate: Arc<InspectGate>,
     /// Requests being handled, for their access records (shared by every
     /// snapshot: a request that started before a reload finishes after it).
     pub access: Arc<crate::access::AccessTable>,
@@ -219,6 +224,7 @@ impl AppState {
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: Arc::new(crate::media_inspect::MediaService::new(&config)),
+                inspect_gate: Arc::new(InspectGate::new(inspect_slots(&config))),
                 client,
                 registry,
                 config,
@@ -245,8 +251,9 @@ impl AppState {
     /// when the rates changed, see [`Limits`]), quotas, cumulative risk
     /// scores, trips and oracle fingerprints, connection / in-flight
     /// counters, the concurrency semaphore, tool definition pins, the
-    /// Responses API store, the integrity probe state, media inspection and
-    /// the event gate. Fails, leaving this state untouched, when the new
+    /// Responses API store, the integrity probe state, media inspection, the
+    /// event gate and the inspection slots (their number changes when the
+    /// snapshot is installed, see [`crate::LiveState`]). Fails, leaving this state untouched, when the new
     /// configuration cannot be served.
     pub fn reconfigured(
         &self,
@@ -325,6 +332,7 @@ impl AppState {
                 responses: old.responses.clone(),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: old.media.clone(),
+                inspect_gate: old.inspect_gate.clone(),
                 access: old.access.clone(),
                 registry,
                 config,
@@ -345,6 +353,7 @@ impl AppState {
             && Arc::ptr_eq(&a.event_gate, &b.event_gate)
             && Arc::ptr_eq(&a.integrity, &b.integrity)
             && Arc::ptr_eq(&a.media, &b.media)
+            && Arc::ptr_eq(&a.inspect_gate, &b.inspect_gate)
             && Arc::ptr_eq(&a.registry.blocklist, &b.registry.blocklist)
             && a.registry.sinks.len() == b.registry.sinks.len()
             && a.registry
@@ -440,6 +449,20 @@ impl AppState {
         self.inner
             .media
             .hold_all_slots(shield_media::MediaKind::Audio)
+    }
+
+    /// The inspection slots now: how many, in use, waiting requests, and
+    /// the counters since start (`inbound.inspect_concurrency`).
+    pub fn inspect_slots(&self) -> InspectSlotStats {
+        self.inner.inspect_gate.stats()
+    }
+
+    /// Sets the running gate to this snapshot's
+    /// `inbound.inspect_concurrency` (when a reload commits).
+    pub(crate) fn apply_inspect_concurrency(&self) {
+        self.inner
+            .inspect_gate
+            .set_limit(inspect_slots(&self.inner.config));
     }
 
     pub(crate) fn integrity_probe_runs(&self) -> bool {
@@ -620,6 +643,14 @@ fn upstream_client(config: &Config) -> Result<reqwest::Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
+}
+
+/// `inbound.inspect_concurrency` (`0`: one slot per detection thread).
+fn inspect_slots(config: &Config) -> usize {
+    match config.inbound.inspect_concurrency {
+        0 => crate::pipeline::offload::threads(),
+        n => n,
+    }
 }
 
 /// `upstream.max_buffered_response_mb` in KiB permits (`None`: unlimited).

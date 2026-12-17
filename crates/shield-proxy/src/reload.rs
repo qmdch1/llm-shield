@@ -24,7 +24,8 @@
 //! and escalation levels), cumulative risk scores, rate-limit buckets,
 //! token quotas, connection and in-flight counters, the concurrency
 //! semaphore, tool definition pins, the Responses API store, the integrity
-//! probe state, media inspection and the event gate live behind `Arc`s that
+//! probe state, media inspection, the event gate and the inspection slots
+//! live behind `Arc`s that
 //! every snapshot shares, as do the history sink (and its outbox) and the
 //! active request table of the registry ([`carry_registry`]). A reload
 //! therefore never unblocks a client, forgets a strike, refills a bucket or
@@ -123,8 +124,11 @@ impl LiveState {
         PreparedSnapshot(Arc::new(Snapshot::new(state)))
     }
 
-    /// Publishes a prepared snapshot (one atomic swap; cannot fail).
+    /// Publishes a prepared snapshot (one atomic swap; cannot fail). The
+    /// number of inspection slots, shared by the snapshots, changes here,
+    /// so a reload that is given up before leaves it alone.
     pub fn install_prepared(&self, snapshot: PreparedSnapshot) {
+        snapshot.0.state.apply_inspect_concurrency();
         self.current.store(snapshot.0);
     }
 }

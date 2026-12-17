@@ -347,6 +347,13 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
     if ib.detect_budget_bytes < 1024 * 1024 {
         e.push("inbound.detect_budget_bytes must be >= 1048576 (1 MiB)".into());
     }
+    // 0 is meaningful in both: one slot per detection thread, no waiting.
+    if ib.inspect_concurrency > 1024 {
+        e.push("inbound.inspect_concurrency must be in 0..=1024".into());
+    }
+    if ib.inspect_queue_wait_ms > 60_000 {
+        e.push("inbound.inspect_queue_wait_ms must be in 0..=60000".into());
+    }
     if ib.rate_limit.burst == Some(0) {
         e.push("inbound.rate_limit.burst must be > 0".into());
     }
@@ -1281,6 +1288,14 @@ mod tests {
                 "inbound: { http: { max_inflight_per_client_authenticated: 0 } }",
                 "max_inflight_per_client_authenticated",
             ),
+            (
+                "inbound: { inspect_concurrency: 1025 }",
+                "inspect_concurrency",
+            ),
+            (
+                "inbound: { inspect_queue_wait_ms: 60001 }",
+                "inspect_queue_wait_ms",
+            ),
         ] {
             let err = load(&format!("{bad}\n")).map(|_| ()).unwrap_err();
             assert!(err.to_string().contains(key), "{bad}: {err}");
@@ -1289,6 +1304,17 @@ mod tests {
         let c =
             load("inbound: { detector_timeout_per_mib_ms: 0, detect_budget_scale: 0 }\n").unwrap();
         assert_eq!(c.inbound.detect_budget_scale, 0);
+        let c = load("").unwrap();
+        assert_eq!(c.inbound.inspect_concurrency, 0);
+        assert_eq!(c.inbound.inspect_queue_wait_ms, 2000);
+        for (slots, wait) in [(0, 0), (1024, 60_000)] {
+            let c = load(&format!(
+                "inbound: {{ inspect_concurrency: {slots}, inspect_queue_wait_ms: {wait} }}\n"
+            ))
+            .unwrap();
+            assert_eq!(c.inbound.inspect_concurrency, slots);
+            assert_eq!(c.inbound.inspect_queue_wait_ms, wait);
+        }
     }
 
     #[test]

@@ -56,7 +56,10 @@
 //!    inbound detectors, oracle-probing check (D75) -> policy. A fail-closed block caused by
 //!    detector failures alone is 503 `inspection_unavailable` with
 //!    `Retry-After` (413 `inspection_budget_exceeded` for the byte
-//!    allowance), never a block-list violation.
+//!    allowance), never a block-list violation. A request that gets no
+//!    inspection slot in time (`inbound.inspect_concurrency`) is answered
+//!    503 `inspection_busy` whatever `failure_policy` says (see
+//!    [`inspection_busy`]).
 //!    Then (9b) request-side DLP (`inbound.dlp`, see `crate::prompt_dlp`):
 //!    judged `block` matches answer 403 `sensitive_data_blocked` naming the
 //!    kinds found, `redact` rewrites the forwarded body, `alert` records.
@@ -93,7 +96,8 @@ use crate::client_ip::{in_nets, resolve_source_checked};
 use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
-use crate::pipeline::{inbound_text_only, run_inbound};
+use crate::inspect_gate::{Admission, Busy};
+use crate::pipeline::{inbound_raw_text, inbound_text_only, run_inbound_gated};
 use crate::quota::{Reservation, StreamMeter};
 use crate::ratelimit::CounterGuard;
 use crate::request::{prepare_with, Endpoint, Limits};
@@ -130,6 +134,9 @@ pub(crate) const RULE_METHOD_NOT_ALLOWED: &str = "method_not_allowed";
 /// `source.key_id`) and the access record carry the real reason.
 pub const RULE_KEY_IP_NOT_ALLOWED: &str = "key_ip_not_allowed";
 
+/// No inspection slot came free in time (`inbound.inspect_concurrency`).
+pub(crate) const RULE_INSPECTION_BUSY: &str = "inspection_busy";
+
 /// Transport rejections that unauthenticated or flooding clients can
 /// trigger once per request or connection (404, probes, 401, 405, 429, IP
 /// deny, connection caps, slow bodies). Their events are aggregated per
@@ -159,6 +166,7 @@ const AGGREGATED_RULES: &[&str] = &[
     "media_inspection_unavailable",
     "media_inspection_busy",
     "media_inspection_timeout",
+    RULE_INSPECTION_BUSY,
 ];
 
 /// Grace period before `inbound.http.min_body_rate_bps` is enforced.
@@ -706,6 +714,25 @@ impl Ctx<'_> {
         self.state.registry().publish(&ev).await;
     }
 
+    /// Inspection slots for this request, taken for the identity the
+    /// per-user / per-key / per-IP limits use (authenticated user, else
+    /// key, else client address with the IPv6 prefix of the limits).
+    fn inspection_slots(&self) -> Admission<'_> {
+        let ib = &self.state.config().inbound;
+        let s = &self.source;
+        let who = if s.key_id.is_none() && s.user_id.is_none() {
+            let ip = crate::ratelimit::ip_key(&s.client_ip, ib.rate_limit.ipv6_prefix);
+            format!("ip:{ip}")
+        } else {
+            crate::tenant::principal(s)
+        };
+        Admission {
+            gate: &self.state.inner.inspect_gate,
+            who: who.into(),
+            wait: Duration::from_millis(ib.inspect_queue_wait_ms),
+        }
+    }
+
     async fn record_violation(
         &self,
         stage: Stage,
@@ -941,6 +968,56 @@ fn inspection_error(failures: &[(&'static str, shield_core::DetectorError)]) -> 
     );
     e.retry_after_s = Some(INSPECTION_RETRY_AFTER_S);
     e
+}
+
+/// No inspection slot came free within `inbound.inspect_queue_wait_ms`, so
+/// the request was not inspected. Flow control, not a detector failure: it
+/// is refused whatever `failure_policy` says, without a strike or a risk
+/// score. With `shadow` nothing is refused: `Ok`, and a `system.degraded`
+/// event says that the inspection was skipped. Both events are aggregated
+/// per client address like the other load refusals ([`AGGREGATED_RULES`]).
+async fn inspection_busy(
+    cx: &Ctx<'_>,
+    model: Option<String>,
+    shadow: bool,
+) -> Result<(), ApiError> {
+    let category = Category::Other(RULE_INSPECTION_BUSY.into());
+    if !shadow {
+        cx.transport_event(
+            category,
+            RULE_INSPECTION_BUSY,
+            Severity::Low,
+            RULE_INSPECTION_BUSY,
+            false,
+        )
+        .await;
+        return Err(ApiError::inspection_busy());
+    }
+    let Some(suppressed) = cx.gate(RULE_INSPECTION_BUSY) else {
+        return Ok(());
+    };
+    let mut reason = "inspection skipped: no inspection slot came free in time \
+                      (inbound.inspect_concurrency, inbound.inspect_queue_wait_ms)"
+        .to_string();
+    if suppressed > 0 {
+        reason.push_str(&format!(" (+{suppressed} similar suppressed)"));
+    }
+    let finding = Finding::deterministic(DETECTOR, RULE_INSPECTION_BUSY, category)
+        .with_stage(Stage::RequestPrompt)
+        .with_evidence(reason.clone());
+    let ev = cx
+        .event(
+            EventKind::SystemDegraded,
+            Stage::RequestPrompt,
+            Action::Allow,
+        )
+        .with_severity(Severity::High)
+        .with_model(model)
+        .with_findings(vec![finding])
+        .with_shadow(true)
+        .with_reason(reason);
+    cx.state.registry().publish(&ev).await;
+    Ok(())
 }
 
 /// A blocking verdict that rests on fail-closed detector failures only:
@@ -1900,10 +1977,12 @@ async fn handle_inner(
             .unwrap_or(usize::MAX)
             .saturating_mul(ib.detect_budget_scale),
     );
+    // Shadow mode only: forwarded without inspection (no free slot).
+    let mut uninspected = false;
     let result = if skip_detectors {
         Default::default()
     } else if inbound_on {
-        run_inbound(
+        let inspected = run_inbound_gated(
             state.registry(),
             &ictx,
             &prepared.segments,
@@ -1913,8 +1992,17 @@ async fn handle_inner(
                 budget_bytes,
                 cfg.guard.failure_policy,
             ),
+            Some(&cx.inspection_slots()),
         )
-        .await
+        .await;
+        match inspected {
+            Ok(r) => r,
+            Err(Busy) => {
+                inspection_busy(&cx, prepared.model.clone(), shadow).await?;
+                uninspected = true;
+                inbound_raw_text(&prepared.segments)
+            }
+        }
     } else {
         inbound_text_only(state.registry(), &prepared.segments)
     };
@@ -2109,16 +2197,18 @@ async fn handle_inner(
     // block above takes precedence. Its own switch: it applies under
     // `inbound.action: off` too, while shadow mode and `inbound.action:
     // alert` only record.
-    prompt_dlp(
-        &cx,
-        &mut prepared,
-        resp_native.as_mut(),
-        &media.opaque,
-        timeout,
-        shadow,
-        (trusted_messages, system_replaced),
-    )
-    .await?;
+    if !uninspected {
+        prompt_dlp(
+            &cx,
+            &mut prepared,
+            resp_native.as_mut(),
+            &media.opaque,
+            timeout,
+            shadow,
+            (trusted_messages, system_replaced),
+        )
+        .await?;
+    }
 
     // 10. Token quota (D68/D69): input estimate + max_tokens x n must fit
     // in the key's daily/monthly quota (per-key overrides first) and, when
@@ -2326,7 +2416,8 @@ fn dlp_bodies<'a>(
 /// per request; never records a block-list violation or a risk verdict.
 /// `shadow`: record only. An inspection failure follows `failure_policy`
 /// like a detector failure (closed: 503 `inspection_unavailable`, no
-/// strike; open: forwarded unchanged).
+/// strike; open: forwarded unchanged); a large request that gets no
+/// inspection slot in time is refused under either ([`inspection_busy`]).
 async fn prompt_dlp(
     cx: &Ctx<'_>,
     prepared: &mut crate::request::Prepared,
@@ -2358,7 +2449,15 @@ async fn prompt_dlp(
     if job.is_empty() {
         return Ok(());
     }
-    let scanned = match dlp::scan(inspectors, job, deadline).await {
+    let slot = if job.needs_slot() {
+        match cx.inspection_slots().slot().await {
+            Ok(s) => Some(s),
+            Err(Busy) => return inspection_busy(cx, prepared.model.clone(), shadow).await,
+        }
+    } else {
+        None
+    };
+    let scanned = match dlp::scan(inspectors, job, slot, deadline).await {
         Ok(s) => s,
         Err(failure) => {
             let closed = state.fail_closed();

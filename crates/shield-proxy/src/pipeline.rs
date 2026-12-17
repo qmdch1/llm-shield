@@ -57,6 +57,13 @@
 //! stored. The joined jobs are not cached (they change with every turn).
 //! Without a cache (`inspect_cache_mb: 0`, or a registry built by hand)
 //! nothing changes. Details: [`crate::inspect_cache`].
+//!
+//! At most `inbound.inspect_concurrency` requests are inspected at the same
+//! time: each hop of the cheap pass (normalization with the detectors, the
+//! raw-text fallback) takes a slot of the [`crate::inspect_gate`] before
+//! its deadlines start and holds it until the job ends. A request that gets
+//! none within its wait limit is not inspected at all ([`Busy`]). The
+//! expensive pass waits for the network and takes no slot.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,6 +78,7 @@ use shield_core::{
 };
 
 use crate::inspect_cache::{joined_reported, JobCache, JobKind, Recorder, RequestCache};
+use crate::inspect_gate::{Admission, Busy, Slot};
 use crate::request::{Segment, RESPONSE_FORMAT_ROLE, TOOL_DEFINITION_ROLE};
 
 /// Extra time past the per-detector timeout before the pass deadline fires
@@ -315,6 +323,36 @@ pub fn inbound_text_only(registry: &Registry, segments: &[Segment]) -> InboundRe
         }
     }
     result
+}
+
+/// Prompt / system text for response correlation of a request that was not
+/// inspected (shadow mode without an inspection slot): the text as sent.
+pub(crate) fn inbound_raw_text(segments: &[Segment]) -> InboundResult {
+    let mut result = InboundResult {
+        system_text: system_text(segments),
+        ..Default::default()
+    };
+    for seg in segments.iter().filter(|s| s.stage == Stage::RequestPrompt) {
+        if !result.prompt_text.is_empty() {
+            result.prompt_text.push('\n');
+        }
+        result.prompt_text.push_str(&seg.text);
+    }
+    result
+}
+
+/// See [`InboundResult::system_text`].
+fn system_text(segments: &[Segment]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        if is_system_role(seg.role.as_deref()) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&seg.text);
+        }
+    }
+    out
 }
 
 /// Normalized jobs and side outputs, built on the blocking pool.
@@ -619,10 +657,7 @@ pub(crate) mod offload {
 
     impl Pool {
         fn start() -> Self {
-            let n = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .clamp(2, 64);
-            let workers = (0..n)
+            let workers = (0..threads())
                 .filter_map(|i| {
                     let (tx, rx) = mpsc::channel::<Job>();
                     let busy = Arc::new(AtomicBool::new(false));
@@ -662,6 +697,13 @@ pub(crate) mod offload {
             }
             Err(job)
         }
+    }
+
+    /// Dedicated inspection threads: one per CPU, 2 to 64.
+    pub(crate) fn threads() -> usize {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 64)
     }
 
     fn pool() -> &'static Pool {
@@ -822,13 +864,15 @@ type PrepMsg = Option<(Prepared, Arc<Vec<Job>>)>;
 /// channel and skips the detector pass. The pass gets its own deadline and
 /// the bytes left.
 ///
-/// Cheap-pass findings and failures go to `cheap`.
+/// Cheap-pass findings and failures go to `cheap`. `slot` is held until the
+/// job ends.
 async fn prepare_and_cheap_pass(
     registry: &Registry,
     base: &InspectCtx,
     segments: &[Segment],
     timeout: Duration,
     budget_bytes: usize,
+    slot: Option<Slot>,
     cheap: &mut InboundResult,
 ) -> Result<(Prepared, Arc<Vec<Job>>), (DetectorError, Vec<Finding>)> {
     let normalizer = registry.normalizer.clone();
@@ -850,6 +894,7 @@ async fn prepare_and_cheap_pass(
         let handle = tokio::runtime::Handle::current();
         let handed_off = Instant::now();
         offload::run(move || {
+            let slot = slot;
             let scope = budget::Scope::enter(deadline(handed_off, timeout), budget_bytes);
             // Contained here so a normalizer panic is told apart from a
             // detector panic (which fails the task, see `await_pass`).
@@ -857,14 +902,20 @@ async fn prepare_and_cheap_pass(
                 prepare(normalizer.as_ref(), &base, &segments, cache.as_ref())
             }));
             let Ok(mut p) = prepared else {
+                drop(slot);
                 let _ = tx.send(None);
                 return;
             };
-            let exhausted = p.exhausted.is_some();
             let jobs = Arc::new(std::mem::take(&mut p.jobs));
-            if tx.send(Some((p, jobs.clone()))).is_err() || exhausted {
-                // The request task gave up waiting for normalization, or
-                // falls back to the raw text.
+            if p.exhausted.is_some() {
+                // The request falls back to the raw text and takes a slot
+                // for that: this one is free before it asks.
+                drop(slot);
+                let _ = tx.send(Some((p, jobs)));
+                return;
+            }
+            if tx.send(Some((p, jobs.clone()))).is_err() {
+                // The request task gave up waiting for normalization.
                 return;
             }
             let recorder = Recorder::default();
@@ -915,24 +966,47 @@ async fn prepare_and_cheap_pass(
     Ok((prepared, jobs))
 }
 
-/// Runs the inbound pipeline. `timeouts` is either one [`Duration`] for
-/// every pass or `(cheap, expensive)`, see [`PassTimeouts`].
+/// [`run_inbound_gated`] without a bound on the inspections at the same
+/// time (tests of the pipeline itself).
+#[cfg(test)]
 pub async fn run_inbound(
     registry: &Registry,
     base: &InspectCtx,
     segments: &[Segment],
     timeouts: impl Into<PassTimeouts>,
 ) -> InboundResult {
-    let timeouts = timeouts.into();
-    let mut result = InboundResult::default();
-    for seg in segments {
-        if is_system_role(seg.role.as_deref()) {
-            if !result.system_text.is_empty() {
-                result.system_text.push('\n');
-            }
-            result.system_text.push_str(&seg.text);
-        }
+    run_inbound_gated(registry, base, segments, timeouts, None)
+        .await
+        .expect("no gate, never busy")
+}
+
+/// A slot for one CPU-bound hop (`None`: not gated).
+async fn take_slot(slots: Option<&Admission<'_>>) -> Result<Option<Slot>, Busy> {
+    match slots {
+        Some(a) => a.slot().await.map(Some),
+        None => Ok(None),
     }
+}
+
+/// Runs the inbound pipeline. `timeouts` is either one [`Duration`] for
+/// every pass or `(cheap, expensive)`, see [`PassTimeouts`]. With `slots`,
+/// each hop of the cheap pass first takes an inspection slot; [`Busy`]: one
+/// did not come free in time, nothing more was run and the request must not
+/// count as inspected.
+pub(crate) async fn run_inbound_gated(
+    registry: &Registry,
+    base: &InspectCtx,
+    segments: &[Segment],
+    timeouts: impl Into<PassTimeouts>,
+    slots: Option<&Admission<'_>>,
+) -> Result<InboundResult, Busy> {
+    let timeouts = timeouts.into();
+    // Before the deadlines start and the texts are copied for the job.
+    let slot = take_slot(slots).await?;
+    let mut result = InboundResult {
+        system_text: system_text(segments),
+        ..Default::default()
+    };
 
     // The cheap pass reports into a side result, merged after the
     // normalizer outputs so findings / failures keep their order.
@@ -943,6 +1017,7 @@ pub async fn run_inbound(
         segments,
         timeouts.cheap,
         timeouts.budget_bytes,
+        slot,
         &mut cheap,
     )
     .await;
@@ -950,10 +1025,21 @@ pub async fn run_inbound(
         Ok(p) => p,
         Err((e, findings)) => {
             push_failure(&mut result, NORMALIZER_ID, e);
+            // A slot of its own: a first job that missed its deadline keeps
+            // the one it has until it ends.
+            let slot = take_slot(slots).await?;
             let mut p = prepare_raw(base, segments);
             p.findings = findings;
             let jobs = Arc::new(std::mem::take(&mut p.jobs));
-            run_pass(registry, &jobs, Cost::Cheap, timeouts.cheap, &mut cheap).await;
+            run_pass(
+                registry,
+                &jobs,
+                Cost::Cheap,
+                timeouts.cheap,
+                slot,
+                &mut cheap,
+            )
+            .await;
             (p, jobs)
         }
     };
@@ -980,6 +1066,7 @@ pub async fn run_inbound(
                 &jobs,
                 Cost::Expensive,
                 timeouts.expensive,
+                None,
                 &mut expensive,
             )
             .await;
@@ -1005,7 +1092,7 @@ pub async fn run_inbound(
     }
     result.finding_segments = finding_segments(&jobs, &segment_findings, &result.job_findings);
     result.fresh = fresh_content(segments, &jobs, segment_findings, &mut result.job_findings);
-    result
+    Ok(result)
 }
 
 /// See [`InboundResult::finding_segments`].
@@ -1208,12 +1295,14 @@ impl Outcome {
 /// One detector pass on the blocking pool under `timeout` (+ grace), in a
 /// detection budget with the same deadline. The texts were charged when
 /// they were normalized (raw fallback texts are not variants and are not
-/// charged). Returns the detectors whose guard circuit breaker opened.
+/// charged). `slot` is held until the job ends. Returns the detectors whose
+/// guard circuit breaker opened.
 async fn run_pass(
     registry: &Registry,
     jobs: &Arc<Vec<Job>>,
     cost: Cost,
     timeout: Duration,
+    slot: Option<Slot>,
     result: &mut InboundResult,
 ) -> Vec<&'static str> {
     let dets = detectors_of(registry, cost);
@@ -1228,6 +1317,7 @@ async fn run_pass(
         let handle = tokio::runtime::Handle::current();
         let handed_off = Instant::now();
         offload::run(move || {
+            let _slot = slot;
             let _scope = budget::Scope::enter(deadline(handed_off, timeout), usize::MAX);
             detect_blocking(&handle, &jobs, &dets, timeout, &collected, None);
         })

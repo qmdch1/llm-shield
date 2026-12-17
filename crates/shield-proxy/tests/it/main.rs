@@ -14,6 +14,7 @@ mod health;
 mod inbound_action;
 mod inbound_audit;
 mod ingress_security;
+mod inspect_slots;
 mod integrity;
 mod jwt;
 mod key_networks;
