@@ -515,9 +515,12 @@ tool_guard:
   external_comm_tools: []        # e.g. ["send_email", "http_*"]
   untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
   capability_heuristics: true
-  # A call of any tool whose arguments name a credentials file (.env, ~/.ssh/id_*, ~/.aws/credentials,
-  # *.pem, .npmrc, ...; not .env.example, public keys or certificates) counts as private-data access.
-  # It goes by the file, not by the lists above. Nothing fires for the read itself.
+  # A call of any tool that reads credentials counts as private-data access: its arguments name a
+  # credentials file (.env, ~/.ssh/id_*, ~/.aws/credentials, *.pem, .npmrc, ...; not .env.example,
+  # public keys or certificates), it archives or copies a directory of such files (~/.ssh, ~/.aws,
+  # the home directory), it prints the environment or a variable that holds a credential by its
+  # name (env, printenv, echo $GITHUB_TOKEN), or it runs a command that prints one (gh auth token).
+  # It goes by what is read, not by the lists above. Nothing fires for the call itself.
   credential_files_private: true
   lethal_trifecta: block         # untrusted input + private data + external call in one session (fetch tools are judged on their arguments)
   tainted_external_calls: alert
