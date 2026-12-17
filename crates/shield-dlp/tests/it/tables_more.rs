@@ -1,10 +1,13 @@
 //! Names in table columns (`pii.name`): lists of names in a cell, full names
-//! in capitals, text behind a full name.
+//! in capitals, text behind a full name, header rows of `<td>` cells, tables
+//! behind a list marker and delimited text.
+
+use std::time::{Duration, Instant};
 
 use shield_core::ResponseInspectorFactory;
 use shield_dlp::DlpFactory;
 
-use crate::support::{ctx, factory, run, Run};
+use crate::support::{ctx, factory, run, Rng, Run};
 
 fn names() -> DlpFactory {
     factory(
@@ -160,7 +163,7 @@ fn full_names_in_capitals_are_masked() {
         ("DR. JOHN SMITH", "DR. J*** S****", 1),
         ("HONG/GILDONG MR", "H***/G****** MR", 1),
         ("KIM Minsu", "K** M****", 1),
-        ("John SMITH", "J*** S****", 1),
+        ("SMITH, John", "S****, J***", 1),
         ("JOHN SMITH, ANNA LEE", "J*** S****, A*** L**", 2),
         ("JOHN SMITH (SALES)", "J*** S**** (SALES)", 1),
     ];
@@ -191,6 +194,8 @@ fn capitals_that_are_no_names_are_left_alone() {
             "ACME CORP",
             "SMITH TRADING CO LTD",
             "HANBIT CO",
+            "API Key",
+            "Galaxy TAB",
             "SMITH & SONS",
             "SMITH BARNEY, INC.",
             "SALES MANAGER",
@@ -442,4 +447,170 @@ fn a_table_on_the_line_of_a_list_marker_is_read() {
             1,
         ),
     ]);
+}
+
+/// A lead-in and a unit that repeats behind it for as long as the response
+/// goes on.
+fn unending() -> Vec<(&'static str, &'static str, &'static str)> {
+    let prose = "그리고 설명이 계속 이어지는 문장입니다. ";
+    vec![
+        ("<td> row without end", "<table><tr>", "<td>성명</td>"),
+        (
+            "<td> header tables",
+            "",
+            "<table><tr><td>성명</td><td>부서</td></tr><tr><td>홍길동</td><td>-</td></tr>",
+        ),
+        (
+            "<td> rows in <thead>",
+            "<table><thead>",
+            "<tr><td>성명</td><td>부서</td></tr>",
+        ),
+        (
+            "open cell under a <td> header",
+            "<table><tr><td>성명</td></tr><tr><td>",
+            prose,
+        ),
+        ("Markdown list of names", "| 성명 |\n|---|\n| ", "홍길동, "),
+        (
+            "HTML list of names",
+            "<table><tr><td>Full Name</td></tr><tr><td>",
+            "JOHN SMITH (a), ",
+        ),
+        (
+            "rows of lists",
+            "| 성명 |\n|---|\n",
+            "| 홍길동 과장, 김철수(팀장) 및 이영희, 박민수 외 2명 |\n",
+        ),
+        (
+            "rows of Latin lists",
+            "| Full Name |\n|---|\n",
+            "| John Smith, Anna Lee (sales); Bob Ray and Tom Fox - HR |\n",
+        ),
+        (
+            "rows in capitals",
+            "| Full Name |\n|---|\n",
+            "| HONG GILDONG |\n| KIM, MINSU |\n",
+        ),
+        ("delimited lines", "성명,부서\n", "홍길동,영업\n"),
+        ("delimited line without end", "성명,부서\n", prose),
+        ("delimited name without end", "성명,부서\n홍길동,", prose),
+        ("commas without end", "성명,부서\n", ","),
+        ("quotes without end", "성명,부서\n", "\""),
+        ("quoted field without end", "성명,부서\n\"", "홍길동, "),
+        ("header lines", "", "성명,부서,비고\n"),
+        ("header line without end", "", "성명,"),
+    ]
+}
+
+/// The most chars held back while `text` arrives in 32-char chunks.
+fn held(f: &DlpFactory, text: &str) -> usize {
+    run(f, text, 32).held
+}
+
+#[test]
+fn a_stream_is_held_back_by_a_bounded_number_of_chars() {
+    // the longest HTML cell (2048), the eighth of it that may arrive before a
+    // long hold is looked at again, and a chunk
+    const TABLE: usize = 2048 * 8 / 7 + 64;
+    // the longest line of delimited text (1024)
+    const LINE: usize = 1024 * 8 / 7 + 64;
+    let f = names();
+    let mut wrong = Vec::new();
+    for (label, lead, unit) in unending() {
+        let bound = if label.contains("cell") || label.contains("list") {
+            TABLE
+        } else {
+            LINE
+        };
+        let text = |chars: usize| format!("{lead}{}", unit.repeat(chars / unit.chars().count()));
+        let (short, long) = (held(&f, &text(24_000)), held(&f, &text(72_000)));
+        // (the inspector holds back 512 chars of any text at least)
+        if short.max(long) > 512 + bound {
+            wrong.push(format!("{label}: {short} / {long}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn unending_tables_stream_in_linear_time() {
+    let f = names();
+    let took = |text: &str| {
+        let t = Instant::now();
+        run(&f, text, 32);
+        t.elapsed()
+    };
+    let mut wrong = Vec::new();
+    for (label, lead, unit) in unending() {
+        let text = |bytes: usize| format!("{lead}{}", unit.repeat(bytes / unit.len()));
+        let quarter = took(&text(128 * 1024));
+        let full = took(&text(512 * 1024));
+        // linear is 4 times the quarter, quadratic 16 times
+        if full > quarter * 9 + Duration::from_secs(2) {
+            wrong.push(format!("{label}: {quarter:?} -> {full:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn streamed_output_equals_the_output_of_the_whole_text() {
+    let f = names();
+    let long = "가나다라 마바사 ".repeat(90);
+    let parts: &[&str] = &[
+        "성명,부서\n",
+        "부서\t담당자\n",
+        "No,\"Full Name\"\r\n",
+        "홍길동,영업\n",
+        "영업\t홍길동, 김철수\n",
+        "1,\"Smith, John\"\r\n",
+        "JOHN SMITH,",
+        "| Full Name | 성명 |\n|---|---|\n",
+        "| JOHN SMITH (a), Anna Lee | 홍길동 및 김철수 |\n",
+        "- | 성명 |\n  |---|\n",
+        "  | 홍길동/영업팀, 김철수 |\n",
+        "<table><tr><td>성명</td><td>부서</td></tr>",
+        "<table><thead><tr><td>Full Name</td></tr></thead>",
+        "<table><tr><td colspan=2>명단</td></tr><tr><td>",
+        "<tr><td>홍길동, 김철수</td><td>영업</td></tr>",
+        "<tr><td>KIM, MINSU</td>",
+        "</table>",
+        "<tbody>",
+        "<td>",
+        "성명",
+        "</td>",
+        "홍길동",
+        "김철수 과장",
+        " 및 ",
+        "과 ",
+        ", ",
+        ",",
+        "\t",
+        "\"",
+        "\n",
+        "\r\n",
+        "(",
+        ")",
+        " - ",
+        "/",
+        "&",
+        " and ",
+        "John Smith",
+        "ANNA LEE",
+        "PhD",
+        "| ",
+        "**",
+        "<br>",
+        &long,
+    ];
+    let mut rng = Rng(7);
+    for round in 0..1500 {
+        let n = 2 + rng.below(24);
+        let text: String = (0..n).map(|_| parts[rng.below(parts.len())]).collect();
+        let whole = run(&f, &text, text.chars().count());
+        for chunk in [1, 5, 64] {
+            let r = run(&f, &text, chunk);
+            assert_eq!(r.text, whole.text, "round {round}, chunk {chunk}: {text:?}");
+        }
+    }
 }

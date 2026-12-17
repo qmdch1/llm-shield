@@ -539,7 +539,11 @@ fn header_line(line: &str) -> Option<FieldHeader> {
         }
         let column = crate::names::column_of(text);
         columns.push(column);
-        cells.push((column, crate::names::is_value(text)));
+        // only the cell right of a label is asked
+        let behind = cells
+            .last()
+            .is_some_and(|c: &(Column, bool)| c.0 != Column::Other);
+        cells.push((column, behind && crate::names::is_value(text)));
         next = n;
     }
     (columns.len() > 1 && crate::names::heads(&cells)).then_some(FieldHeader {
@@ -931,15 +935,18 @@ impl Tables {
         if self.html_row.len() < MAX_COLS {
             // the cells of other rows head nothing
             let may_head = self.html_first || self.html_thead;
-            self.html_row.push(HeadCell {
-                th,
-                column: if th || may_head {
-                    cell.column()
-                } else {
-                    Column::Other
-                },
-                value: may_head && (cell.spoiled || crate::names::is_value(&cell.text)),
-            });
+            let column = if th || may_head {
+                cell.column()
+            } else {
+                Column::Other
+            };
+            // only the cell right of a label is asked
+            let behind = self
+                .html_row
+                .last()
+                .is_some_and(|c| c.column != Column::Other);
+            let value = may_head && behind && (cell.spoiled || crate::names::is_value(&cell.text));
+            self.html_row.push(HeadCell { th, column, value });
         }
         if let (false, Some(out)) = (th, out.as_deref_mut()) {
             let column = column_at(&self.html_names, self.html_col);

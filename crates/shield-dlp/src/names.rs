@@ -347,10 +347,10 @@ fn no_person(word: &str) -> bool {
 const LATIN_STOP: &[&str] = &[
     "above", "absent", "academy", "account", "accounting", "active", "address", "admin",
     "administration", "agency", "air", "alaska", "all", "amount", "analyst", "analytics", "and",
-    "annual", "anonymous", "app", "applicable", "apps", "are", "argentina", "arizona", "as", "asap",
-    "assigned", "association", "assurance", "at", "attendee", "attendees", "audit", "available",
-    "average", "bangladesh", "bank", "banned", "base", "be", "beijing", "belgium", "below",
-    "beverage", "birth", "blank", "board", "brazil", "bureau", "busan", "business", "by",
+    "annual", "anonymous", "api", "app", "applicable", "apps", "are", "argentina", "arizona", "as",
+    "asap", "assigned", "association", "assurance", "at", "attendee", "attendees", "audit",
+    "available", "average", "bangladesh", "bank", "banned", "base", "be", "beijing", "belgium",
+    "below", "beverage", "birth", "blank", "board", "brazil", "bureau", "busan", "business", "by",
     "california", "canada", "canceled", "cancelled", "capital", "care", "category", "center",
     "central", "centre", "ceo", "cfo", "chairman", "chemical", "chief", "city", "client", "clinic",
     "closed", "cloud", "club", "co", "code", "coffee", "college", "colombia", "colorado", "comment",
@@ -364,28 +364,29 @@ const LATIN_STOP: &[&str] = &[
     "end", "energy", "engineer", "engineering", "enterprise", "enterprises", "entertainment",
     "entry", "error", "europe", "example", "executive", "expired", "expiry", "express", "factory",
     "false", "female", "finance", "financial", "finland", "first", "florida", "food", "foods",
-    "for", "foundation", "france", "free", "from", "full", "galaxy", "gateway", "gender", "general",
-    "germany", "global", "gmbh", "government", "grand", "greece", "group", "guest", "hawaii",
-    "health", "heavy", "help", "helpdesk", "hire", "hired", "hold", "holding", "holdings", "home",
-    "hospital", "hotel", "human", "id", "illinois", "in", "inactive", "inapplicable", "inc",
-    "incheon", "incorporated", "incorrect", "indonesia", "industrial", "industries", "industry",
-    "information", "institute", "insurance", "intern", "international", "invalid", "investment",
-    "iowa", "ipad", "iphone", "is", "island", "item", "japan", "job", "joined", "junior", "kansas",
-    "kentucky", "keyboard", "kingdom", "korea", "korean", "lab", "laboratory", "labs", "laptop",
-    "last", "leader", "left", "legal", "life", "limited", "list", "llc", "llp", "location",
-    "logistics", "louisiana", "ltd", "macbook", "mail", "main", "malaysia", "male", "management",
-    "manager", "manufacturing", "marital", "marketing", "massachusetts", "media", "medical",
-    "member", "mexico", "michigan", "middle", "mini", "ministry", "minnesota", "missing", "mobile",
-    "model", "monitor", "morocco", "motor", "motors", "multiple", "museum", "name", "national",
-    "nationality", "nebraska", "netherlands", "network", "nevada", "new", "nigeria", "no", "none",
-    "norway", "not", "notebook", "notes", "null", "number", "nurse", "occupation", "of", "office",
-    "officer", "ohio", "oklahoma", "on", "online", "open", "operations", "optional", "or", "order",
-    "oregon", "osaka", "other", "others", "out", "owner", "package", "pakistan", "part", "partner",
-    "partners", "passport", "pay", "payment", "pending", "pennsylvania", "person", "peru",
-    "philippines", "phone", "pieces", "pilot", "planning", "platform", "plaza", "plc", "poland",
-    "portal", "portugal", "position", "premium", "president", "printer", "private", "pro",
-    "processing", "procurement", "product", "production", "professor", "project", "province", "pte",
-    "pty", "public", "quality", "quantity", "queue", "rank", "read", "ready", "redacted", "ref",
+    "for", "foundation", "france", "free", "from", "full", "function", "galaxy", "gateway",
+    "gender", "general", "germany", "global", "gmbh", "government", "grand", "greece", "group",
+    "guest", "hawaii", "health", "heavy", "help", "helpdesk", "hire", "hired", "hold", "holding",
+    "holdings", "home", "hospital", "hotel", "human", "id", "illinois", "in", "inactive",
+    "inapplicable", "inc", "incheon", "incorporated", "incorrect", "index", "indonesia",
+    "industrial", "industries", "industry", "information", "institute", "insurance", "intern",
+    "international", "invalid", "investment", "iowa", "ipad", "iphone", "is", "island", "item",
+    "japan", "job", "joined", "junior", "kansas", "kentucky", "keyboard", "kingdom", "korea",
+    "korean", "lab", "laboratory", "labs", "laptop", "last", "layer", "leader", "left", "legal",
+    "life", "limited", "list", "llc", "llp", "location", "logistics", "louisiana", "ltd", "macbook",
+    "mail", "main", "malaysia", "male", "management", "manager", "manual", "manufacturing",
+    "marital", "marketing", "massachusetts", "media", "medical", "member", "mexico", "michigan",
+    "middle", "mini", "ministry", "minnesota", "missing", "mobile", "model", "monitor", "morocco",
+    "motor", "motors", "multiple", "museum", "name", "national", "nationality", "nebraska",
+    "netherlands", "network", "nevada", "new", "nigeria", "no", "none", "norway", "not", "notebook",
+    "notes", "null", "number", "nurse", "occupation", "of", "office", "officer", "ohio", "oklahoma",
+    "on", "online", "open", "operation", "operations", "optional", "or", "order", "oregon", "osaka",
+    "other", "others", "out", "owner", "package", "pakistan", "part", "partner", "partners",
+    "passport", "pay", "payment", "pending", "pennsylvania", "person", "peru", "philippines",
+    "phone", "pieces", "pilot", "planning", "platform", "plaza", "plc", "poland", "portal",
+    "portugal", "position", "premium", "president", "printer", "private", "pro", "processing",
+    "procurement", "product", "production", "professor", "project", "province", "pte", "pty",
+    "public", "quality", "quantity", "queue", "rank", "read", "ready", "redacted", "ref",
     "reference", "region", "registry", "rejected", "relation", "relationship", "remark", "remarks",
     "removed", "republic", "required", "research", "reserved", "resigned", "resources", "result",
     "results", "retail", "retired", "review", "road", "role", "russia", "salary", "sales", "same",
@@ -417,6 +418,16 @@ const LATIN_PLACES: &[&str] = &[
     "kuala lumpur", "las vegas", "los angeles", "mexico city", "puerto rico", "rio de janeiro",
     "san diego", "san francisco", "san jose", "sao paulo", "saudi arabia", "south africa",
     "south korea", "sri lanka", "tel aviv",
+];
+
+/// Common Korean family names as passports write them.
+#[rustfmt::skip]
+const KOREAN_FAMILY_NAMES: &[&str] = &[
+    "AHN", "AN", "BAE", "BAEK", "BAK", "CHA", "CHAE", "CHANG", "CHO", "CHOE", "CHOI", "CHUN", "CHUNG",
+    "GANG", "GIM", "GO", "GWON", "HA", "HAN", "HEO", "HONG", "HWANG", "IM", "JANG", "JEON", "JEONG",
+    "JI", "JIN", "JO", "JOO", "JU", "JUNG", "KANG", "KIM", "KO", "KU", "KWAK", "KWON", "LEE", "LIM",
+    "MIN", "MOON", "NA", "NAM", "NOH", "OH", "PAIK", "PARK", "RHEE", "ROH", "RYU", "SEO", "SHIN", "SIM",
+    "SIN", "SOHN", "SON", "SONG", "SUH", "UM", "WOO", "YANG", "YEO", "YI", "YOO", "YOON", "YU", "YUN",
 ];
 
 /// What stands behind a name and is no part of it: degrees, and the titles
@@ -481,9 +492,10 @@ fn latin_stop(word: &str) -> bool {
 /// of [`LATIN_STOP`].
 ///
 /// Words in capitals are read in a name that is all capitals (`HONG
-/// GILDONG`), or as its first or last word (`KIM Minsu`, `John SMITH`). At
-/// least one of them has three letters, and one that long has a vowel: `HR IT`
-/// and `TBC XXX` are no names.
+/// GILDONG`): at least one of them has three letters, and one that long has a
+/// vowel (`HR IT` and `TBC XXX` are no names). In front of capitalised words
+/// one is read as the family name if a comma follows or it is a Korean one
+/// (`SMITH, John`, `KIM Minsu`, but not `API Key`).
 fn latin_full_name(name: &str) -> bool {
     let words: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).take(7).collect();
     if !(2..=6).contains(&words.len()) || name.chars().count() > crate::tables::MAX_LATIN {
@@ -534,7 +546,9 @@ fn latin_full_name(name: &str) -> bool {
     }
     let shape = match capitals[..] {
         [] => capitalised > 0,
-        [(i, long)] if capitalised > 0 => long && (i == 0 || i + 1 == words.len()),
+        [(0, long)] if capitalised > 0 => {
+            long && words[0].ends_with(',') || KOREAN_FAMILY_NAMES.contains(&words[0])
+        }
         _ => capitalised == 0 && capitals.iter().any(|&(_, long)| long),
     };
     shape && commas <= 1 && !LATIN_PLACES.contains(&name.replace(',', "").to_lowercase().as_str())
