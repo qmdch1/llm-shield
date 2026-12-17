@@ -756,7 +756,7 @@ pub const HEURISTIC_CREDENTIAL_COMMANDS: &[CredentialCommand] = &[
         "security",
         &["find-*-password"],
         // `-w` the password alone, `-g` next to the item.
-        &["-w", "-g", "-g?", "-?w", "-?g"],
+        &["-w", "-g", "-w?", "-g?", "-?w", "-?g"],
     ),
     prints_with("security", &["dump-keychain"], &["-d"]),
     prints("secret-tool", &["lookup|search"]),
