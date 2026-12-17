@@ -511,6 +511,8 @@ tool_guard:
   decoy_tool: false             # true: inject a decoy tool into requests that declare tools
   # D116/D117: classify tools; heuristics cover common names when lists are empty. A name is matched
   # whatever its style: WebFetch, web-fetch and mcp__server__web_fetch are web_fetch (in these lists too).
+  # What a shell or code tool sends by its own commands (curl -d, scp, git push) is not judged: list
+  # the tool in external_comm_tools to count every call of it as an external call.
   private_data_tools: []         # e.g. ["db_query", "read_file*"]
   external_comm_tools: []        # e.g. ["send_email", "http_*"]
   untrusted_input_tools: []      # e.g. ["web_fetch", "search*"]
