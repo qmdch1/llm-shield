@@ -75,6 +75,8 @@ Rule ids added for the native APIs and media (all without a block-list strike): 
 
 `normalizer/normalization_incomplete` (category `detector_failure`) means part of a text did not fit into the variants the detectors scan. It blocks the request and is not a block-list strike.
 
+`inspection_busy` (category `other.inspection_busy`, low, never a strike or a risk score, one event per client address and minute) means a request got no inspection slot within `inbound.inspect_queue_wait_ms` and was answered 503. In shadow mode and with `inbound.action: alert` the request was forwarded without inspection, and the event is `system.degraded` (high) with the same rule id.
+
 ## 3. Host Registration
 
 **Config file**: write just one URL line and defaults apply for the rest.

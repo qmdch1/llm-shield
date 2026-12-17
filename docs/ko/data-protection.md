@@ -178,6 +178,7 @@ inbound:
 | `inbound.action: off` | 공격 탐지는 꺼지지만 요청 DLP 는 계속 적용됩니다. |
 | `mode: shadow`, `inbound.action: alert` | 차단·마스킹하지 않고 "했을 것"만 기록합니다(이벤트에 `shadow` 표시). |
 | 검사 실패(시간 초과 등) | `failure_policy: closed`(기본)이면 503 `inspection_unavailable` 로 거부하고, `open` 이면 그대로 전달합니다. 위반 횟수에 포함하지 않습니다. |
+| 검사 대기 초과 | 텍스트가 32 KiB 를 넘는 요청의 요청 DLP 검사는 검사 슬롯(`inbound.inspect_concurrency`)을 사용합니다. `inbound.inspect_queue_wait_ms` 안에 슬롯을 얻지 못하면 `failure_policy` 와 관계없이 503 `inspection_busy` 로 거부합니다(`mode: shadow`, `inbound.action: alert` 에서는 전달하고 `system.degraded` 로 기록). 위반 횟수에 포함하지 않습니다. |
 
 ### 2.7 기록 내용
 

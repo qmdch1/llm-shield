@@ -67,7 +67,7 @@ shield reload
 | 모델 서버 | `upstream` 의 `timeout_s`, `connect_timeout_s`, `idle_timeout_s`, `max_stream_s`, `max_response_s`, `max_response_mb`, `max_buffered_response_mb`, `cache_isolation`, `cache_salt_secret`, `require_request_id_echo` |
 | 요청 정책 | `inbound` 의 `action`, `max_body_kb`, `max_messages`, `max_input_tokens`, `max_embedding_input_tokens`, `max_embedding_batch_tokens`, `json_max_depth`, `unknown_fields`, `client_system_role`, `system_prompt`, `allowed_paths`, `ip_allow`, `ip_deny`, `server_owned_fields`, `server_owned_action`, `params`, `http.browser`, `ollama` |
 | 요청 DLP, 안내 문구 | `inbound.dlp`, `messages` |
-| 탐지 | `inbound.detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `thresholds`, `inspect_cache_mb`(리로드하면 캐시를 비웁니다) |
+| 탐지 | `inbound.detectors`, `detector_timeout_ms`, `detector_timeout_per_mib_ms`, `detect_budget_bytes`, `detect_budget_scale`, `thresholds`, `inspect_concurrency`, `inspect_queue_wait_ms`, `inspect_cache_mb`(리로드하면 캐시를 비웁니다) |
 | 제한 | `inbound.rate_limit`(`ipv6_prefix` 제외), `inbound.quota` 의 토큰 한도(`persist` 제외), `inbound.risk`(`max_principals`, `persist` 제외) |
 | 자동 차단 | `auto_block` 의 `identity_priority`, `signed_user_header`, `instant_triggers`, `no_auto_block_stages`, `escalation`, `window`, `auth_failure_threshold`, `strike_threshold`, `shared_ip_policy`, `ip_strike_threshold`, `strike_dedup_window`, `no_strike_rules` |
 | 응답 | `response_dlp`, `stream`, `tool_guard` |
@@ -155,6 +155,7 @@ scrape_configs:
 | `shield_history_request_log_rows`, `shield_history_request_log_dropped_total` | 접속기록 건수, 대기열 초과로 버린 건수(증가하지 않아야 합니다) |
 | `shield_access_records_suppressed_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)). 급증하면 잘못 설정된 클라이언트나 공격을 의심합니다. |
 | `shield_inspect_cache_hits_total`, `shield_inspect_cache_misses_total`, `shield_inspect_cache_evictions_total`, `shield_inspect_cache_bytes`, `shield_inspect_cache_capacity_bytes` | 검사 결과 캐시([deployment-ha.md 8장](deployment-ha.md#8-성능-관련-설정)) |
+| `shield_inspect_slots`, `shield_inspect_slots_in_use`, `shield_inspect_waiting`, `shield_inspect_busy_total`, `shield_inspect_waits_total`, `shield_inspect_wait_seconds_total` | 검사 슬롯([deployment-ha.md 8장](deployment-ha.md#8-성능-관련-설정)). `waiting` 은 검사 순서를 기다리는 요청 수, `busy_total` 은 기다리다 503 `inspection_busy` 로 거부된 요청 수입니다. `busy_total` 이 계속 증가하면 처리 용량이 부족한 것입니다. |
 
 ## 4. 차단된 사용자 대응
 
@@ -561,6 +562,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 상황 | 동작 | 조치 |
 |---|---|---|
 | 검사기 실패·시간 초과 | `failure_policy: closed`(기본)이면 503 `inspection_unavailable`. 위반 횟수에 포함하지 않음 | 로그와 부하 확인 |
+| 텍스트 검사 요청이 몰림 | 동시에 CPU 수만큼만 검사하고 나머지는 순서를 기다립니다. `inbound.inspect_queue_wait_ms`(기본 2초) 안에 순서가 오지 않으면 503 `inspection_busy` 와 `Retry-After: 1`. `failure_policy: open` 이어도 검사하지 않은 요청은 전달하지 않음. 위반 횟수에 포함하지 않음 | `shield_inspect_waiting`, `shield_inspect_busy_total` 확인. 계속되면 코어 또는 인스턴스 증설 |
 | 모델 서버 중단 | 502 `upstream_error` 등. `/healthz` 는 200 | 모델 서버 확인, `shield status` |
 | 검사 모델 없음·손상 | 텍스트는 처리, 해당 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` | `shield models verify`, 재설치 후 재시작 |
 | 이력 DB 를 열 수 없음 | 메모리 저장으로 계속 동작, `system.degraded` | 원인 해결 후 재시작 |
