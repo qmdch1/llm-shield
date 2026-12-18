@@ -34,7 +34,11 @@
     accessLog: 'GET /admin/audit/access-log',
     verify: 'GET /admin/audit/verify',
     reload: 'POST /admin/reload',
-    exportData: 'GET /admin/export/{dataset}'
+    exportData: 'GET /admin/export/{dataset}',
+    tokensList: 'GET /admin/tokens',
+    tokenCreate: 'POST /admin/tokens',
+    tokenUpdate: 'POST /admin/tokens/{kind}/{id}',
+    tokenRevoke: 'POST /admin/tokens/{kind}/{id}/revoke'
   };
 
   /** Views in menu order, each shown when the token may use any of `any`. */
@@ -45,6 +49,7 @@
     { id: 'blocks', any: ['blocksActive', 'blocksHistory'] },
     { id: 'audit', any: ['accessLog', 'verify'] },
     { id: 'export', any: ['exportData'] },
+    { id: 'tokens', any: ['tokensList'] },
     { id: 'reload', any: ['reload'] }
   ];
 
@@ -437,7 +442,8 @@
           token_ip_not_allowed: 'err.token_ip_not_allowed',
           ip_not_allowed: 'err.ip_not_allowed',
           browser_request: 'err.browser_request',
-          host_not_allowed: 'err.host_not_allowed'
+          host_not_allowed: 'err.host_not_allowed',
+          second_factor_required: 'err.second_factor_required'
         };
         const r = typeof body.reason === 'string' ? body.reason : '';
         out.key = Object.prototype.hasOwnProperty.call(reasons, r) ? reasons[r] : 'err.forbidden';
@@ -453,8 +459,22 @@
       case 400:
         out.key = 'err.bad_request';
         return out;
+      case 409: {
+        // Configuration changes (token management).
+        const conflicts = {
+          config_changed: 'err.config_changed',
+          own_token: 'err.own_token',
+          exists: 'err.exists'
+        };
+        const e = typeof body.error === 'string' ? body.error : '';
+        out.key = Object.prototype.hasOwnProperty.call(conflicts, e) ? conflicts[e] : 'err.http';
+        return out;
+      }
       case 422:
-        out.key = 'err.rejected';
+        out.key = body.error === 'reload_rejected' ? 'err.reload_rejected' : 'err.rejected';
+        if (typeof body.message === 'string' && body.message) {
+          out.params.message = clean(truncate(body.message, 400));
+        }
         return out;
       case 429: {
         const n = parseInt(err.retryAfter, 10);
@@ -833,9 +853,52 @@
       type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' };
   }
 
+  // ------------------------------------------------------------ tokens
+
+  /** Token roles and kinds (`/admin/tokens`). */
+  const TOKEN_ROLES = ['admin', 'operator', 'auditor'];
+  const TOKEN_KINDS = ['admin', 'api'];
+  const TOKEN_ID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
+  const MAX_LIST = 64;
+
+  /** A token id the server accepts (it checks again). */
+  function checkTokenId(value) {
+    const s = String(value || '').trim();
+    return TOKEN_ID.test(s) && s !== 'env' ? s : null;
+  }
+
+  /**
+   * A list typed as text (commas, spaces or new lines between entries):
+   * the entries, or null when there are more than MAX_LIST or one is too
+   * long. The server checks every entry.
+   */
+  function splitList(value) {
+    const items = String(value || '').split(/[\s,]+/).filter(function (x) { return x !== ''; });
+    if (items.length > MAX_LIST || items.some(function (x) { return x.length > 128; })) return null;
+    return items;
+  }
+
+  /** `/admin/tokens/{kind}/{id}`, plus `/revoke` when asked. */
+  function tokenPath(kind, id, revoke) {
+    if (TOKEN_KINDS.indexOf(kind) < 0) throw new Error('invalid token kind');
+    return '/admin/tokens/' + kind + '/' + pathSegment(id) + (revoke ? '/revoke' : '');
+  }
+
+  /** The lines of a change preview (`diff`), as text lines only. */
+  function diffLines(data) {
+    const lines = data && Array.isArray(data.diff) ? data.diff : [];
+    return lines.filter(function (l) { return typeof l === 'string'; }).slice(0, 400);
+  }
+
   return {
     ACTIONS: ACTIONS,
     VIEWS: VIEWS,
+    TOKEN_ROLES: TOKEN_ROLES,
+    TOKEN_KINDS: TOKEN_KINDS,
+    checkTokenId: checkTokenId,
+    splitList: splitList,
+    tokenPath: tokenPath,
+    diffLines: diffLines,
     PRESETS: PRESETS,
     MAX_NOTE: MAX_NOTE,
     MAX_BLOCK_SECS: MAX_BLOCK_SECS,

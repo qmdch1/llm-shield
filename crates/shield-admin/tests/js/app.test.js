@@ -392,7 +392,7 @@ test('an administrator with a second factor walks every view', async () => {
   assert.equal(p.app.signedIn(), true);
   assert.equal(p.app.view(), 'overview');
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit'], EN['nav.export'], EN['nav.reload']]);
+    EN['nav.audit'], EN['nav.export'], EN['nav.tokens'], EN['nav.reload']]);
   let text = D.pageText(doc);
   assert.ok(text.includes('admin-1'), 'who is signed in');
   assert.ok(text.includes(EN['hdr.mfa_left'].replace('{rel}', '15m')), 'second-factor session left');
@@ -1244,5 +1244,140 @@ test('report export errors are shown and nothing is saved', async () => {
     JSON.stringify(alerts(p.doc)));
   assert.equal(p.doc.downloads.length, 0);
   assert.equal(p.blobs.length, 0);
+  assert.equal(p.app.signedIn(), true);
+});
+
+// ------------------------------------------------------------ token management
+
+const NEW_SECRET = 'shield-auditor-' + 'NEWSECRETVALUE0123456789abcdefghij';
+
+function tokensApi(extra) {
+  const posts = [];
+  let lists = 0;
+  const list = () => ({
+    admin: [
+      { id: 'admin-1', role: 'admin', expires_at: null, expired: false, allowed_ips: [], mfa: false },
+      { id: 'ci', role: 'auditor', expires_at: '2026-12-01T00:00:00Z', expired: true, allowed_ips: ['10.0.0.0/8'],
+        mfa: false }
+    ],
+    api: [{ id: XSS2, models: ['*'], enabled: true, expires_at: null, expired: false, allowed_ips: [] }],
+    base: 'b' + lists, you: 'admin-1', second_factor_required: false
+  });
+  const handler = api(Object.assign({
+    role: 'admin',
+    answer: (url, init) => {
+      if (!url.startsWith('/admin/tokens')) return null;
+      if (init.method === 'GET') {
+        lists += 1;
+        return { status: 200, body: list() };
+      }
+      const body = JSON.parse(init.body);
+      posts.push({ url, body });
+      if (body.dry_run) {
+        return { status: 200, body: { dry_run: true, changed: true, diff: [' admin:', '+  - id: x', '+    sha256: <redacted>', '+' + XSS], diff_truncated: false, base: body.base } };
+      }
+      if (url.endsWith('/revoke')) return { status: 409, body: { error: 'config_changed', message: 'changed' } };
+      if (url === '/admin/tokens') {
+        return { status: 201, body: { kind: body.kind, id: body.id, secret: NEW_SECRET, diff: [], base: 'next' } };
+      }
+      return { status: 200, body: { dry_run: false, diff: [], base: 'next' } };
+    }
+  }, extra || {}));
+  return { handler, posts, lists: () => lists };
+}
+
+test('token management: list, preview, create with the secret shown once, change, revoke', async () => {
+  const t = tokensApi();
+  const p = page(t.handler);
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.tokens']).click();
+  await settle();
+  assert.equal(p.app.view(), 'tokens');
+  const root = p.doc.documentElement;
+  let text = D.pageText(p.doc);
+  assert.ok(text.includes(EN['tk.you']), 'the token in use is marked');
+  assert.ok(text.includes(XSS2), 'ids are text');
+  assert.ok(text.includes(EN['tk.expired']));
+  // The token in use has no buttons; the other two have both.
+  assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.edit']).length, 2);
+  assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.revoke']).length, 2);
+
+  // A bad id is refused in the page.
+  let form = formLabelled(p.doc, EN['tk.create']);
+  type(fieldIn(form, EN['tk.id']), 'bad id');
+  submit(form);
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['tk.id_invalid']), JSON.stringify(alerts(p.doc)));
+  assert.equal(t.posts.length, 0);
+
+  // Create: preview first, then the change; the secret is shown once.
+  form = formLabelled(p.doc, EN['tk.create']);
+  type(fieldIn(form, EN['tk.id']), 'new-bot');
+  type(fieldIn(form, EN['tk.networks']), '10.0.0.0/8, 203.0.113.7');
+  submit(form);
+  await settle();
+  assert.deepEqual(t.posts[0], { url: '/admin/tokens', body: { dry_run: true, base: 'b1',
+    allowed_ips: ['10.0.0.0/8', '203.0.113.7'], role: 'auditor', kind: 'admin', id: 'new-bot' } });
+  text = D.pageText(p.doc);
+  assert.ok(text.includes('+    sha256: <redacted>') && text.includes(XSS), 'the preview is text');
+  buttonIn(root, EN['tk.run_create']).click();
+  await settle();
+  assert.deepEqual(t.posts[1].body, { base: 'b1', allowed_ips: ['10.0.0.0/8', '203.0.113.7'], role: 'auditor',
+    kind: 'admin', id: 'new-bot' });
+  assert.ok(D.pageText(p.doc).includes(NEW_SECRET));
+  assert.ok(D.pageText(p.doc).includes(EN['tk.secret_once']));
+  assert.equal(t.lists(), 2, 'the list is loaded again');
+  buttonIn(root, EN['tk.secret_done']).click();
+  assert.ok(!D.pageText(p.doc).includes(NEW_SECRET), 'gone once closed');
+
+  // Change the API key: disabled, expiry removed.
+  const editButtons = visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.edit']);
+  editButtons[1].click();
+  form = formLabelled(p.doc, EN['tk.change']);
+  const enabled = visibleElements(form, 'input').find((i) => i.getAttribute('type') === 'checkbox');
+  enabled.checked = false;
+  enabled.dispatch('change');
+  const exp = fieldIn(form, EN['tk.expires']);
+  exp.value = 'never';
+  exp.dispatch('change');
+  submit(form);
+  await settle();
+  assert.equal(t.posts[2].url, '/admin/tokens/api/' + encodeURIComponent(XSS2));
+  assert.deepEqual(t.posts[2].body, { dry_run: true, base: 'b2', allowed_ips: [], expires_at: null, enabled: false });
+  buttonIn(root, EN['tk.run_edit']).click();
+  await settle();
+  assert.equal(t.posts[3].body.dry_run, undefined);
+  assert.equal(t.lists(), 3);
+
+  // Revoke: preview at once, confirmed; the file changed meanwhile.
+  visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.revoke'])[0].click();
+  await settle();
+  assert.deepEqual(t.posts[4], { url: '/admin/tokens/admin/ci/revoke', body: { dry_run: true, base: 'b3' } });
+  assert.ok(D.pageText(p.doc).includes(EN['tk.revoke_warn']));
+  buttonIn(root, EN['tk.run_revoke']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.config_changed']), JSON.stringify(alerts(p.doc)));
+  assert.equal(t.lists(), 4, 'loaded again after the conflict');
+  assert.equal(p.app.signedIn(), true);
+  assertNoInjectedElements(p.doc);
+  assertRequestPolicy(p.calls);
+});
+
+test('token management needs the admin role and, when configured, a second factor', async () => {
+  for (const role of ['operator', 'auditor']) {
+    const p = page(tokensApi({ role }).handler);
+    await p.app.ready;
+    await signIn(p.doc, TOKEN);
+    assert.ok(!navLabels(p.doc).includes(EN['nav.tokens']), role);
+  }
+  const p = page(tokensApi({
+    answer: (url) => (url === '/admin/tokens' ? { status: 403, body: { error: 'forbidden', reason: 'second_factor_required' } } : null)
+  }).handler);
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.tokens']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.second_factor_required']), JSON.stringify(alerts(p.doc)));
   assert.equal(p.app.signedIn(), true);
 });

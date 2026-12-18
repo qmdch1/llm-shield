@@ -32,6 +32,9 @@ ring.workspace = true
 # Report export (`export`): the ranged read of the admin audit trail, on the
 # history's own pool. Same version and features as shield-history.
 sqlx.workspace = true
+# Token management (`manage`): edits of the configuration file's YAML tree,
+# the same library the binary's `shield set` uses.
+serde_yaml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Owner check of TOTP secret files (effective uid, no unsafe code); same
@@ -43,7 +46,6 @@ tower.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
-serde_yaml.workspace = true
 
 [lints]
 workspace = true

@@ -71,6 +71,12 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("PATCH", "/admin/notify/targets/{id}", AdminRole::Admin),
     ("DELETE", "/admin/notify/targets/{id}", AdminRole::Admin),
     ("POST", "/admin/audit/checkpoint", AdminRole::Admin),
+    // Token management (`manage`): who may use the admin API and the
+    // proxy. The list is admin-only too: it names every credential.
+    ("GET", "/admin/tokens", AdminRole::Admin),
+    ("POST", "/admin/tokens", AdminRole::Admin),
+    ("POST", "/admin/tokens/{kind}/{id}", AdminRole::Admin),
+    ("POST", "/admin/tokens/{kind}/{id}/revoke", AdminRole::Admin),
 ];
 
 /// How much a role may do: auditor < operator < admin.
@@ -214,12 +220,13 @@ mod tests {
         );
     }
 
-    /// Reads are open to auditors, with one deliberate exception: the
+    /// Reads are open to auditors, with two deliberate exceptions: the
     /// stored raw request of an event is what a client sent (it can hold
-    /// personal data), so only an admin may read it.
+    /// personal data), and the token list names every credential, so only
+    /// an admin may read them.
     #[test]
     fn every_get_is_auditor_and_roles_nest() {
-        const ADMIN_ONLY_READS: &[&str] = &["/admin/events/{id}/raw"];
+        const ADMIN_ONLY_READS: &[&str] = &["/admin/events/{id}/raw", "/admin/tokens"];
         for (m, p, r) in PERMISSIONS {
             if *m == "GET" {
                 let want = if ADMIN_ONLY_READS.contains(p) {

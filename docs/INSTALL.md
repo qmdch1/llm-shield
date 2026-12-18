@@ -738,12 +738,29 @@ admin:
 |---|---|
 | `auditor` | every read: events, access records, blocks, the audit trail, stats, status, metrics, chain verification |
 | `operator` | also block / unblock / forgive, retry and test deliveries, `POST /admin/reload` |
-| `admin` | everything: notify target changes, `POST /admin/audit/checkpoint`, and `GET /admin/events/{id}/raw` (stored raw requests) |
+| `admin` | everything: notify target changes, `POST /admin/audit/checkpoint`, `GET /admin/events/{id}/raw` (stored raw requests) and token management (below) |
 
 - A request is checked in this order: browser signals and `Host`, `admin.allowed_ips` (403 `ip_not_allowed`), the failed-login lockout (429), the token (401 for unknown, missing and expired alike), the token's own `allowed_ips` (403 `token_ip_not_allowed`), the role (403 `insufficient_role`). The table is exhaustive and denies by default.
 - `GET /admin/whoami` answers `{"id", "role", "expires_at", "permissions"}`.
 - Expiry is compared with the clock on every request. `admin.tokens` and `admin.allowed_ips` are reloadable. `SHIELD_ADMIN_TOKEN` in the service environment is id `env`, role `admin`, no expiry: avoid it in production.
 - Every request is written to the hash-chained audit trail (`GET /admin/audit/access-log`: `admin_id`, `client_ip`, `endpoint`, `query`, `status`); state-changing requests are refused when the row cannot be written.
+
+#### Token management through the admin API
+
+Admin tokens (`admin.tokens`) and client API keys (`auth.keys`) can also be listed, created, changed and revoked through the admin API, and so in the console's "Tokens" view. The `admin` role only. Tokens stay in the configuration file: a change is made the way `shield set` makes it (the YAML tree is edited, the leading comment block is kept and other comments are not, the result must load like the file at startup, the file is replaced atomically with mode 0600), then the configuration is reloaded. When the reload refuses the new file, the previous text is written back.
+
+```
+GET  /admin/tokens                              # admin tokens and API keys: id, role / models / enabled, expires_at, expired, allowed_ips, mfa; plus base, you
+POST /admin/tokens                              # {kind: admin|api, id, role (admin), models (api), expires_at, allowed_ips, base, dry_run}
+POST /admin/tokens/{admin|api}/{id}             # {role (admin), expires_at (null removes it), allowed_ips ([] removes the limit), enabled (api), base, dry_run}
+POST /admin/tokens/{admin|api}/{id}/revoke      # {base, dry_run}: the entry is removed from the file
+```
+
+- **Secrets.** A new token gets 32 random bytes (`shield-admin-`, `shield-operator-`, `shield-auditor-` or `sk-shield-` and URL-safe base64); the file gets its SHA-256 only, and the secret is in the answer of the request that created it (201), never again. Lists and previews never carry a secret, a hash or `totp_secret_file`.
+- **Preview.** With `"dry_run": true` nothing is written: the answer is the line diff the change makes to the file, with the value of every secret-looking key (`sha256`, `key`, `secret`, `password`, `token`, names ending in `_secret`, `_key`, `_token`, ...), the user part of URLs (`https://<redacted>@host`) and the text of comments hidden. The first change of a hand-written file also shows the reformatting.
+- **One change at a time, on what the caller saw.** Every answer carries `base`, the SHA-256 of the file text; every change must send it back and is refused with 409 `config_changed` when the file changed meanwhile (`shield set`, an editor, another console tab). Changes through the API run one after the other.
+- **Guards.** The token making the request cannot change or revoke itself (409 `own_token`), so the caller's admin access always remains. While any admin token has a second factor, token changes need a token that passed one (403 `second_factor_required`). Ids are 1 to 64 letters, digits, `.`, `_`, `@`, `-`, not `env`. A new token has no second factor: enrol it on the server with `shield totp new`.
+- **Audit.** Besides the request's own rows, every applied (or reload-refused) change writes a row whose `query` says what changed (`token created kind=admin id=ci role=auditor expires_at=never allowed_ips=any`), never a secret or hash, plus a `shield::audit` log line.
 
 ### API keys limited to source networks (`auth.keys[].allowed_ips`)
 
@@ -813,7 +830,7 @@ admin:
     #   Authorised administrators only. Access is recorded.
 ```
 
-An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification), report export (security events, access records or the audit trail of a time range as a CSV or JSON file, any role; `GET /admin/export/{dataset}`, see [04](04-notification-history.md#6-query-api)) and configuration reload. A token sees the views of its role. Token management, second-factor enrolment and configuration editing stay with the configuration file and the `shield` commands.
+An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification), report export (security events, access records or the audit trail of a time range as a CSV or JSON file, any role; `GET /admin/export/{dataset}`, see [04](04-notification-history.md#6-query-api)), tokens (the `admin` role: list, create with the secret shown once, change, revoke, each previewed as a diff of the configuration file first; see [token management](#token-management-through-the-admin-api)) and configuration reload. A token sees the views of its role. Second-factor enrolment and configuration editing stay with the configuration file and the `shield` commands.
 
 - **Little new on the server.** The page is five files embedded in the binary (about 130 KB, no external script, font or image, so it works in an air-gapped network) and calls the `/admin/*` API with the administrator's token. There is no console account, cookie or login endpoint: the source-address limits, the lockout, the token, the second factor, the role and the audit trail apply exactly as they do to the command line. The one thing the server keeps for the console is an idle clock per console session (below).
 - **Reaching it.** On the default loopback listener: `ssh -N -L 9000:127.0.0.1:9000 <admin>@<shield-host>`, then `http://127.0.0.1:9000/console/`. On a listener other hosts can reach, `admin.tls` is required: without it the console is not served, the proxy and the admin API run, and `shield --check` and `/admin/status` report the component `admin_console`. `admin.console` needs a restart.

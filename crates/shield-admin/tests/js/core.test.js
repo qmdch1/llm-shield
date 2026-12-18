@@ -58,8 +58,10 @@ test('permissions decide the views and buttons', () => {
   assert.equal(operator.can.eventRaw, false);
 
   const admin = Core.capabilities(whoami('admin'));
-  assert.deepEqual(admin.views, operator.views);
+  assert.deepEqual(admin.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'tokens', 'reload']);
   assert.equal(admin.can.eventRaw, true);
+  assert.equal(operator.can.tokensList || operator.can.tokenCreate || operator.can.tokenRevoke, false);
+  assert.equal(admin.can.tokenCreate && admin.can.tokenUpdate && admin.can.tokenRevoke, true);
 
   // The raw request needs the admin role on top of the permission.
   const odd = Core.capabilities({ role: 'operator', permissions: ['GET /admin/events/{id}/raw'] });
@@ -491,4 +493,23 @@ test('console session ids and the headers of the server idle clock', async () =>
   const g = fakeFetch({ status: 401, body: { error: 'console_idle' } });
   assert.equal(await Core.endSession(g, 'tok-1', {}, sid), false);
   assert.equal(g.calls[0].init.headers['X-Shield-Console-Session'], sid);
+});
+
+test('token helpers: ids, lists, paths and previews', () => {
+  assert.equal(Core.checkTokenId(' ci-bot_1@x.y '), 'ci-bot_1@x.y');
+  for (const bad of ['', 'env', '-a', 'a b', 'a/b', 'a'.repeat(65), '가']) assert.equal(Core.checkTokenId(bad), null, bad);
+  assert.deepEqual(Core.splitList(' 10.0.0.0/8,203.0.113.7\n ::1 '), ['10.0.0.0/8', '203.0.113.7', '::1']);
+  assert.deepEqual(Core.splitList(''), []);
+  assert.equal(Core.splitList(Array(65).fill('a').join(',')), null);
+  assert.equal(Core.tokenPath('admin', 'a/b', true), '/admin/tokens/admin/a%2Fb/revoke');
+  assert.equal(Core.tokenPath('api', 'k', false), '/admin/tokens/api/k');
+  assert.throws(() => Core.tokenPath('user', 'k'));
+  assert.throws(() => Core.tokenPath('admin', '..'));
+  assert.deepEqual(Core.diffLines({ diff: ['+a', 1, null, '-b'] }), ['+a', '-b']);
+  assert.deepEqual(Core.diffLines(null), []);
+  const d = Core.describeError({ status: 409, body: { error: 'own_token' } });
+  assert.equal(d.key, 'err.own_token');
+  assert.equal(Core.describeError({ status: 422, body: { error: 'reload_rejected', message: 'bad' } }).params.message, 'bad');
+  assert.equal(Core.describeError({ status: 403, body: { reason: 'second_factor_required' } }).key,
+    'err.second_factor_required');
 });

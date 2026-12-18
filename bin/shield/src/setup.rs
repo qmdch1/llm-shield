@@ -212,9 +212,14 @@ impl ConfigDoc {
                     path.display()
                 )
             })?;
+        Self::from_text(path, &text)
+    }
+
+    /// The file `path` from its text `text` (already read), as [`Self::open`].
+    pub(crate) fn from_text(path: &Path, text: &str) -> anyhow::Result<Self> {
         // A leading byte-order mark is not part of the document (the
         // configuration loader skips it too) and is not written back.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let header: String = text
             .lines()
             .take_while(|l| l.trim_start().starts_with('#'))
@@ -283,6 +288,12 @@ impl ConfigDoc {
             *t = Value::Sequence(Vec::new());
         }
         t.as_sequence_mut().expect("sequence")
+    }
+
+    /// The top-level mapping, for edits made elsewhere (the admin API's
+    /// token management, `crate::admin_config`).
+    pub(crate) fn root_mut(&mut self) -> &mut Mapping {
+        &mut self.root
     }
 
     pub fn render(&self) -> anyhow::Result<String> {

@@ -1,0 +1,1440 @@
+//! Changes to the configuration file through the admin API: token
+//! management (`/admin/tokens...`, role `admin`).
+//!
+//! # Where the change goes
+//!
+//! Tokens live in the configuration file (`admin.tokens`, `auth.keys`),
+//! and so do their changes: there is no second store. The binary gives the
+//! admin API a [`ConfigFile`] that reads the file, applies a [`Change`]
+//! with the same code as `shield set` (the leading comment block is kept,
+//! the result must load like the file at startup), and replaces the file
+//! atomically (temporary file and rename, mode 0600). The running
+//! configuration then takes the change through the ordinary reload. When
+//! the reload refuses the new file, the previous text is written back: the
+//! file never stays different from what runs because of the admin API.
+//!
+//! # One change at a time, on the text the caller saw
+//!
+//! Every answer that can lead to a change carries `base`, the SHA-256 of
+//! the file text it was made from, and every change must send it back. A
+//! change made on another text (someone ran `shield set`, edited the file
+//! or used the console from another tab meanwhile) is refused with 409
+//! `config_changed`, so nobody overwrites a change they have not seen.
+//! Changes of the admin API run one after the other.
+//!
+//! # What is never shown
+//!
+//! Token secrets are never stored: the file keeps the SHA-256 of a new
+//! secret, and the secret is in the answer of the request that created it
+//! only. Lists carry ids, roles, expiry, networks and whether a second
+//! factor is set, never `sha256`, `key` or `totp_secret_file`. The preview
+//! (`dry_run`) of a change is a line diff of the file with every value of
+//! a secret-looking key replaced by `<redacted>` ([`redacted_diff`]).
+//!
+//! # Guards
+//!
+//! - The token making the request cannot change or revoke itself
+//!   (409 `own_token`): an administrator cannot lock themselves out
+//!   through the console, and the remaining admin access is never the one
+//!   being edited. Because only the `admin` role may change tokens, at
+//!   least one admin token (the caller's, or the environment's or single
+//!   sign-on administrator) always remains.
+//! - When any configured admin token has a second factor, only a request
+//!   that passed one may change tokens (403 `second_factor_required`).
+//! - New tokens get no second factor here: enrolment (`shield totp new`)
+//!   writes a secret file and stays on the machine.
+
+use std::net::IpAddr;
+
+use ipnet::IpNet;
+use ring::rand::SecureRandom as _;
+use serde::Deserialize;
+use serde_yaml::{Mapping, Value};
+use sha2::{Digest, Sha256};
+use shield_config::AdminRole;
+use shield_core::datetime;
+
+/// Reads, changes and writes the configuration file for the admin API
+/// (implemented by the binary with the code of `shield set`). Every method
+/// may block (file system): the admin API calls them off the async
+/// runtime.
+pub trait ConfigFile: Send + Sync + 'static {
+    /// The file's current text.
+    fn read(&self) -> Result<String, String>;
+    /// `change` applied to `text`, validated like a configuration load:
+    /// the new text, or why it was refused. Writes nothing.
+    fn apply(&self, text: &str, change: &Change) -> Result<String, ChangeError>;
+    /// Replaces the file with `text` atomically.
+    fn write(&self, text: &str) -> Result<(), String>;
+}
+
+/// One change of the configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// A token of `admin.tokens` or `auth.keys` ([`apply_token_change`]).
+    Token(TokenChange),
+}
+
+/// Why a change was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeError {
+    /// The token (or entry) does not exist: 404.
+    NotFound,
+    /// The id is already taken: 409.
+    Exists(String),
+    /// The change or the file it would make is not valid: 422.
+    Invalid(String),
+    /// The file cannot be read or parsed: 500 (logged).
+    Io(String),
+}
+
+/// `admin.tokens` or `auth.keys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// An admin API token (`admin.tokens`).
+    Admin,
+    /// A client API key (`auth.keys`).
+    Api,
+}
+
+impl TokenKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "admin" => Some(Self::Admin),
+            "api" => Some(Self::Api),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Api => "api",
+        }
+    }
+
+    /// Where the list lives in the file.
+    fn path(self) -> [&'static str; 2] {
+        match self {
+            Self::Admin => ["admin", "tokens"],
+            Self::Api => ["auth", "keys"],
+        }
+    }
+}
+
+/// A change of one token. Values are checked and in their canonical form
+/// ([`check_id`], [`check_expiry`], [`check_networks`], [`check_models`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenChange {
+    Create {
+        kind: TokenKind,
+        id: String,
+        /// SHA-256 (hex) of the new secret.
+        sha256: String,
+        /// Admin tokens only.
+        role: Option<AdminRole>,
+        expires_at: Option<String>,
+        allowed_ips: Vec<String>,
+        /// API keys only (`None`: the default, every model).
+        models: Option<Vec<String>>,
+    },
+    Update {
+        kind: TokenKind,
+        id: String,
+        role: Option<AdminRole>,
+        /// `Some(None)` removes the expiry.
+        expires_at: Option<Option<String>>,
+        /// `Some(empty)` removes the limit.
+        allowed_ips: Option<Vec<String>>,
+        /// API keys only.
+        enabled: Option<bool>,
+    },
+    /// Removes the token from the file: it stops working with the reload.
+    Revoke { kind: TokenKind, id: String },
+}
+
+impl TokenChange {
+    pub fn kind(&self) -> TokenKind {
+        match self {
+            Self::Create { kind, .. } | Self::Update { kind, .. } | Self::Revoke { kind, .. } => {
+                *kind
+            }
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Create { id, .. } | Self::Update { id, .. } | Self::Revoke { id, .. } => id,
+        }
+    }
+
+    /// One line for the audit trail: what changed, never a secret or hash.
+    pub fn describe(&self) -> String {
+        let mut s = match self {
+            Self::Create { .. } => "token created",
+            Self::Update { .. } => "token updated",
+            Self::Revoke { .. } => "token revoked",
+        }
+        .to_string();
+        s.push_str(&format!(" kind={} id={}", self.kind().as_str(), self.id()));
+        let ips = |v: &[String]| {
+            if v.is_empty() {
+                "any".to_string()
+            } else {
+                v.join(",")
+            }
+        };
+        match self {
+            Self::Create {
+                role,
+                expires_at,
+                allowed_ips,
+                models,
+                ..
+            } => {
+                if let Some(r) = role {
+                    s.push_str(&format!(" role={}", role_name(*r)));
+                }
+                s.push_str(&format!(
+                    " expires_at={} allowed_ips={}",
+                    expires_at.as_deref().unwrap_or("never"),
+                    ips(allowed_ips)
+                ));
+                if let Some(m) = models {
+                    s.push_str(&format!(" models={}", m.join(",")));
+                }
+            }
+            Self::Update {
+                role,
+                expires_at,
+                allowed_ips,
+                enabled,
+                ..
+            } => {
+                if let Some(r) = role {
+                    s.push_str(&format!(" role={}", role_name(*r)));
+                }
+                if let Some(e) = expires_at {
+                    s.push_str(&format!(" expires_at={}", e.as_deref().unwrap_or("never")));
+                }
+                if let Some(v) = allowed_ips {
+                    s.push_str(&format!(" allowed_ips={}", ips(v)));
+                }
+                if let Some(e) = enabled {
+                    s.push_str(&format!(" enabled={e}"));
+                }
+            }
+            Self::Revoke { .. } => {}
+        }
+        s
+    }
+}
+
+pub fn role_name(r: AdminRole) -> &'static str {
+    match r {
+        AdminRole::Admin => "admin",
+        AdminRole::Operator => "operator",
+        AdminRole::Auditor => "auditor",
+    }
+}
+
+pub fn parse_role(s: &str) -> Option<AdminRole> {
+    match s {
+        "admin" => Some(AdminRole::Admin),
+        "operator" => Some(AdminRole::Operator),
+        "auditor" => Some(AdminRole::Auditor),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------ checks
+
+/// Most networks of one token.
+pub const MAX_NETWORKS: usize = 64;
+/// Most model patterns of one API key.
+pub const MAX_MODELS: usize = 64;
+
+/// A token id: 1 to 64 characters of `A-Z a-z 0-9 . _ @ -`, starting with
+/// a letter or digit, not `env` (the `SHIELD_ADMIN_TOKEN` id). Narrower
+/// than what the file accepts, so an id made here is valid for both lists
+/// and safe in logs and file names.
+pub fn check_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+    if !ok {
+        return Err(
+            "id must be 1 to 64 characters of letters, digits, '.', '_', '@' and '-', \
+             starting with a letter or digit"
+                .into(),
+        );
+    }
+    if id == crate::ENV_TOKEN_ID {
+        return Err(format!(
+            "id {:?} is reserved for the SHIELD_ADMIN_TOKEN environment variable",
+            crate::ENV_TOKEN_ID
+        ));
+    }
+    Ok(())
+}
+
+/// An expiry time: RFC 3339, written back in canonical form. A time in the
+/// past is allowed (it expires the token at the reload).
+pub fn check_expiry(s: &str) -> Result<String, String> {
+    datetime::parse_rfc3339(s.trim())
+        .map(datetime::format_rfc3339)
+        .map_err(|_| format!("expires_at {s:?} is not an RFC 3339 time (2027-01-31T00:00:00Z)"))
+}
+
+/// Networks: CIDR or a bare address (`/32`, `/128`), host bits cleared,
+/// duplicates dropped, at most [`MAX_NETWORKS`].
+pub fn check_networks(list: &[String]) -> Result<Vec<String>, String> {
+    if list.len() > MAX_NETWORKS {
+        return Err(format!("allowed_ips: at most {MAX_NETWORKS} networks"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for s in list {
+        let s = s.trim();
+        let net = s
+            .parse::<IpNet>()
+            .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
+            .map_err(|_| format!("allowed_ips: {s:?} is not an IP address or CIDR"))?
+            .trunc()
+            .to_string();
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    Ok(out)
+}
+
+/// Model patterns of an API key: 1 to [`MAX_MODELS`], each 1 to 128
+/// printable characters without spaces.
+pub fn check_models(list: &[String]) -> Result<Vec<String>, String> {
+    if list.is_empty() || list.len() > MAX_MODELS {
+        return Err(format!(
+            "models: 1 to {MAX_MODELS} patterns ('*' = every model)"
+        ));
+    }
+    list.iter()
+        .map(|m| {
+            let m = m.trim();
+            if m.is_empty() || m.len() > 128 || !m.bytes().all(|b| b.is_ascii_graphic()) {
+                Err(format!("models: {m:?} is not a model name or pattern"))
+            } else {
+                Ok(m.to_string())
+            }
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------ secrets
+
+/// A new token secret: `prefix` and 32 random bytes in URL-safe base64 (the
+/// format of the secrets `shield start` creates), and its SHA-256 (hex).
+pub fn new_secret(kind: TokenKind, role: Option<AdminRole>) -> Result<(String, String), String> {
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "the system random number generator failed".to_string())?;
+    let prefix = match (kind, role) {
+        (TokenKind::Api, _) => "sk-shield-",
+        (TokenKind::Admin, Some(AdminRole::Auditor)) => "shield-auditor-",
+        (TokenKind::Admin, Some(AdminRole::Operator)) => "shield-operator-",
+        (TokenKind::Admin, _) => "shield-admin-",
+    };
+    let secret = format!("{prefix}{}", b64url(&bytes));
+    let hash = hex::encode(Sha256::digest(secret.as_bytes()));
+    Ok((secret, hash))
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// SHA-256 (hex) of a file text: the `base` of changes.
+pub fn base_of(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+// ------------------------------------------------------------ YAML
+
+fn key(s: &str) -> Value {
+    Value::String(s.to_string())
+}
+
+/// The list at `path`, if there is one.
+fn seq_at<'a>(root: &'a Mapping, path: [&str; 2]) -> Option<&'a Vec<Value>> {
+    root.get(path[0])?.get(path[1])?.as_sequence()
+}
+
+/// The list at `path`, created (or replaced when it is not a list).
+fn list_mut<'a>(root: &'a mut Mapping, path: [&str; 2]) -> &'a mut Vec<Value> {
+    let outer = root
+        .entry(key(path[0]))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !outer.is_mapping() {
+        *outer = Value::Mapping(Mapping::new());
+    }
+    let inner = outer
+        .as_mapping_mut()
+        .expect("mapping")
+        .entry(key(path[1]))
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    if !inner.is_sequence() {
+        *inner = Value::Sequence(Vec::new());
+    }
+    inner.as_sequence_mut().expect("sequence")
+}
+
+fn id_of(entry: &Value) -> Option<&str> {
+    entry.get("id")?.as_str()
+}
+
+fn strings(list: &[String]) -> Value {
+    Value::Sequence(list.iter().map(|s| key(s)).collect())
+}
+
+/// Applies `change` to the parsed file `root` (the binary calls it from
+/// [`ConfigFile::apply`]; the result is validated there).
+pub fn apply_token_change(root: &mut Mapping, change: &TokenChange) -> Result<(), ChangeError> {
+    let kind = change.kind();
+    let entries = list_mut(root, kind.path());
+    let pos = entries.iter().position(|e| id_of(e) == Some(change.id()));
+    match change {
+        TokenChange::Create {
+            id,
+            sha256,
+            role,
+            expires_at,
+            allowed_ips,
+            models,
+            ..
+        } => {
+            if pos.is_some() {
+                return Err(ChangeError::Exists(format!(
+                    "a {} token with id {id:?} exists",
+                    kind.as_str()
+                )));
+            }
+            let mut m = Mapping::new();
+            m.insert(key("id"), key(id));
+            m.insert(key("sha256"), key(sha256));
+            if let (TokenKind::Admin, Some(r)) = (kind, role) {
+                m.insert(key("role"), key(role_name(*r)));
+            }
+            if let (TokenKind::Api, Some(list)) = (kind, models) {
+                m.insert(key("models"), strings(list));
+            }
+            if let Some(e) = expires_at {
+                m.insert(key("expires_at"), key(e));
+            }
+            if !allowed_ips.is_empty() {
+                m.insert(key("allowed_ips"), strings(allowed_ips));
+            }
+            entries.push(Value::Mapping(m));
+        }
+        TokenChange::Update {
+            role,
+            expires_at,
+            allowed_ips,
+            enabled,
+            ..
+        } => {
+            let entry = pos
+                .and_then(|i| entries[i].as_mapping_mut())
+                .ok_or(ChangeError::NotFound)?;
+            if let Some(r) = role {
+                if kind != TokenKind::Admin {
+                    return Err(ChangeError::Invalid("API keys have no role".into()));
+                }
+                entry.insert(key("role"), key(role_name(*r)));
+            }
+            match expires_at {
+                Some(Some(e)) => {
+                    entry.insert(key("expires_at"), key(e));
+                }
+                Some(None) => {
+                    entry.remove("expires_at");
+                }
+                None => {}
+            }
+            match allowed_ips {
+                Some(v) if v.is_empty() => {
+                    entry.remove("allowed_ips");
+                }
+                Some(v) => {
+                    entry.insert(key("allowed_ips"), strings(v));
+                }
+                None => {}
+            }
+            if let Some(e) = enabled {
+                if kind != TokenKind::Api {
+                    return Err(ChangeError::Invalid(
+                        "admin tokens cannot be disabled; revoke the token or set expires_at"
+                            .into(),
+                    ));
+                }
+                entry.insert(key("enabled"), Value::Bool(*e));
+            }
+        }
+        TokenChange::Revoke { .. } => {
+            let i = pos.ok_or(ChangeError::NotFound)?;
+            entries.remove(i);
+        }
+    }
+    Ok(())
+}
+
+/// The top-level mapping of a file text (an empty file is an empty
+/// mapping).
+pub fn parse_root(text: &str) -> Result<Mapping, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match serde_yaml::from_str::<Value>(text) {
+        Ok(Value::Mapping(m)) => Ok(m),
+        Ok(Value::Null) => Ok(Mapping::new()),
+        Ok(_) => Err("the top level of the configuration file is not a mapping".into()),
+        Err(e) => Err(format!("the configuration file is not valid YAML: {e}")),
+    }
+}
+
+/// The tokens of a file text without secrets, hashes or file paths:
+/// `{"admin": [...], "api": [...]}`.
+pub fn list_tokens(root: &Mapping, now: datetime::UtcDateTime) -> serde_json::Value {
+    let text = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    let texts = |e: &Value, k: &str| -> Vec<String> {
+        e.get(k)
+            .and_then(Value::as_sequence)
+            .map(|s| {
+                s.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let expired = |e: &Value| {
+        text(e, "expires_at")
+            .and_then(|s| datetime::parse_rfc3339(&s).ok())
+            .is_some_and(|t| t <= now)
+    };
+    let entries = |kind: TokenKind| -> Vec<serde_json::Value> {
+        seq_at(root, kind.path())
+            .map(|l| l.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| id_of(e).is_some())
+            .map(|e| {
+                let mut v = serde_json::json!({
+                    "id": id_of(e),
+                    "expires_at": text(e, "expires_at"),
+                    "expired": expired(e),
+                    "allowed_ips": texts(e, "allowed_ips"),
+                });
+                match kind {
+                    TokenKind::Admin => {
+                        v["role"] = serde_json::json!(text(e, "role").unwrap_or("admin".into()));
+                        v["mfa"] = serde_json::json!(e.get("totp_secret_file").is_some());
+                    }
+                    TokenKind::Api => {
+                        v["enabled"] = serde_json::json!(e
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true));
+                        let models = texts(e, "models");
+                        v["models"] = serde_json::json!(if models.is_empty() {
+                            vec!["*".to_string()]
+                        } else {
+                            models
+                        });
+                    }
+                }
+                v
+            })
+            .collect()
+    };
+    serde_json::json!({
+        "admin": entries(TokenKind::Admin),
+        "api": entries(TokenKind::Api),
+    })
+}
+
+/// The token `id` of `kind` exists in the file.
+pub fn token_exists(root: &Mapping, kind: TokenKind, id: &str) -> bool {
+    seq_at(root, kind.path()).is_some_and(|l| l.iter().any(|e| id_of(e) == Some(id)))
+}
+
+// ------------------------------------------------------------ diff
+
+/// Lines of a diff at most (the rest is cut; `truncated` says so).
+pub const MAX_DIFF_LINES: usize = 400;
+/// Above this many differing lines on either side the diff is not
+/// aligned: every old line is shown removed and every new one added.
+const MAX_ALIGN: usize = 1500;
+/// Unchanged lines shown around a change.
+const CONTEXT: usize = 2;
+
+/// A key whose value is (or may be) a secret: its value never appears in
+/// a diff.
+fn secret_key(name: &str) -> bool {
+    let n = name
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
+    const EXACT: [&str; 13] = [
+        "key",
+        "passphrase",
+        "cookie",
+        "pin",
+        "sha256",
+        "secret",
+        "secrets",
+        "password",
+        "token",
+        "authorization",
+        "bearer",
+        "credentials",
+        "private_key",
+    ];
+    const SUFFIX: [&str; 6] = [
+        "_secret",
+        "_secrets",
+        "_password",
+        "_token",
+        "_key",
+        "_sha256",
+    ];
+    EXACT.contains(&n.as_str()) || SUFFIX.iter().any(|s| n.ends_with(s))
+}
+
+/// `line` with the user part of every URL (`scheme://user:pass@host`)
+/// replaced by `<redacted>`: credentials can sit in any URL value.
+fn redact_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| {
+                c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ']' | '}')
+            })
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("<redacted>");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every line of `text` with the values of secret-looking keys (and
+/// everything nested under one), the user part of URLs and the text of
+/// comments replaced by `<redacted>` / `<comment>`.
+fn redact_lines(text: &str) -> Vec<String> {
+    // (indent, the key is secret) of the open parents.
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                return line.to_string();
+            }
+            // A comment can hold anything (a commented-out secret).
+            if trimmed.starts_with('#') {
+                return format!("{}# <comment>", &line[..line.len() - trimmed.len()]);
+            }
+            let mut indent = line.len() - trimmed.len();
+            let mut rest = trimmed;
+            while let Some(r) = rest.strip_prefix("- ") {
+                indent += 2;
+                rest = r.trim_start();
+            }
+            while stack.last().is_some_and(|(i, _)| *i >= indent) {
+                stack.pop();
+            }
+            let parent_secret = stack.iter().any(|(_, s)| *s);
+            let prefix = &line[..line.len() - rest.len()];
+            let (name, value) = match rest.split_once(':') {
+                Some((k, v)) if !k.contains(' ') || k.starts_with(['"', '\'']) => (Some(k), v),
+                _ => (None, rest),
+            };
+            match name {
+                Some(k) => {
+                    let secret = parent_secret || secret_key(k);
+                    stack.push((indent, secret));
+                    if secret && !value.trim().is_empty() {
+                        format!("{prefix}{k}: <redacted>")
+                    } else {
+                        redact_userinfo(line)
+                    }
+                }
+                None if parent_secret => format!("{prefix}<redacted>"),
+                None => redact_userinfo(line),
+            }
+        })
+        .collect()
+}
+
+/// The line diff from `old` to `new` (`" "`, `"-"`, `"+"` and the line),
+/// with values of secret-looking keys redacted. The alignment is made on
+/// the real lines, so a changed secret still shows as a changed line.
+pub fn redacted_diff(old: &str, new: &str) -> (Vec<String>, bool) {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (ra, rb) = (redact_lines(old), redact_lines(new));
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    // (tag, line index: in `b` for `+`, in `a` otherwise)
+    let mut ops: Vec<(char, usize)> = (0..pre).map(|i| (' ', i)).collect();
+    if am.len() > MAX_ALIGN || bm.len() > MAX_ALIGN {
+        ops.extend((0..am.len()).map(|i| ('-', pre + i)));
+        ops.extend((0..bm.len()).map(|i| ('+', pre + i)));
+    } else {
+        // Longest common subsequence of the middle.
+        let (n, m) = (am.len(), bm.len());
+        let mut lcs = vec![0u16; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * (m + 1) + j] = if am[i] == bm[j] {
+                    lcs[(i + 1) * (m + 1) + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * (m + 1) + j].max(lcs[i * (m + 1) + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && am[i] == bm[j] {
+                ops.push((' ', pre + i));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || lcs[(i + 1) * (m + 1) + j] >= lcs[i * (m + 1) + j + 1]) {
+                // Removed lines before added ones.
+                ops.push(('-', pre + i));
+                i += 1;
+            } else {
+                ops.push(('+', pre + j));
+                j += 1;
+            }
+        }
+    }
+    ops.extend((a.len() - suf..a.len()).map(|i| (' ', i)));
+    // Unchanged lines are kept only near a change.
+    let changed: Vec<bool> = ops.iter().map(|(t, _)| *t != ' ').collect();
+    let near = |k: usize| {
+        (k.saturating_sub(CONTEXT)..=(k + CONTEXT).min(ops.len().saturating_sub(1)))
+            .any(|x| changed[x])
+    };
+    let mut out = Vec::new();
+    let mut gap = false;
+    let mut truncated = false;
+    for (k, (tag, idx)) in ops.iter().enumerate() {
+        if *tag == ' ' && !near(k) {
+            gap = true;
+            continue;
+        }
+        if out.len() >= MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
+        if gap && !out.is_empty() {
+            out.push("@@".to_string());
+        }
+        gap = false;
+        // `+` indexes the new text, the others the old one.
+        let line = if *tag == '+' { &rb[*idx] } else { &ra[*idx] };
+        out.push(format!("{tag}{line}"));
+    }
+    (out, truncated)
+}
+
+// ------------------------------------------------------------ HTTP
+
+use axum::extract::{Extension, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+use shield_config::reload::{ReloadOutcome, ReloadReport};
+use std::sync::Arc;
+
+use crate::{AdminPrincipal, AdminState, Reloader, RequestContext};
+
+/// `reason` of a 403: token changes need a request that passed a second
+/// factor while any admin token has one.
+pub const SECOND_FACTOR_REQUIRED: &str = "second_factor_required";
+
+fn error(code: StatusCode, error: &str, message: impl Into<String>) -> Response {
+    (
+        code,
+        Json(json!({"error": error, "message": message.into()})),
+    )
+        .into_response()
+}
+
+fn internal(what: &str, e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "admin API: {what}");
+    crate::ApiError::Internal.into_response()
+}
+
+impl IntoResponse for ChangeError {
+    fn into_response(self) -> Response {
+        match self {
+            ChangeError::NotFound => crate::ApiError::NotFound.into_response(),
+            ChangeError::Exists(m) => error(StatusCode::CONFLICT, "exists", m),
+            ChangeError::Invalid(m) => error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m),
+            ChangeError::Io(m) => internal("configuration file", m),
+        }
+    }
+}
+
+/// Runs `f` off the async runtime (file system).
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Response> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| internal("configuration task failed", e))
+}
+
+/// The configuration file and the reloader of a change.
+type Parts = (Arc<dyn ConfigFile>, Arc<dyn Reloader>);
+
+/// The configuration file, the reloader and the second-factor rule of
+/// every token route.
+fn prepare(st: &AdminState, me: &AdminPrincipal) -> Result<Parts, Response> {
+    let (Some(file), Some(reloader)) = (st.config_file.clone(), st.reloader.clone()) else {
+        return Err(crate::ApiError::Unavailable(
+            "configuration changes are not available (no configuration file or reload)",
+        )
+        .into_response());
+    };
+    if st.second_factor_configured() && !me.mfa {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "reason": SECOND_FACTOR_REQUIRED,
+                "message": "an admin token has a second factor: change tokens with a token \
+                            that has one",
+            })),
+        )
+            .into_response());
+    }
+    Ok((file, reloader))
+}
+
+async fn read_text(file: &Arc<dyn ConfigFile>) -> Result<String, Response> {
+    let f = file.clone();
+    blocking(move || f.read())
+        .await?
+        .map_err(|e| internal("cannot read the configuration file", e))
+}
+
+/// What a change did (or would do).
+struct Outcome {
+    diff: Vec<String>,
+    truncated: bool,
+    /// `base` of the file after the change (the same when nothing
+    /// changed or on a preview).
+    base: String,
+    reload: Option<ReloadReport>,
+}
+
+impl Outcome {
+    fn json(&self, dry_run: bool) -> serde_json::Value {
+        json!({
+            "dry_run": dry_run,
+            "changed": !self.diff.is_empty(),
+            "diff": self.diff,
+            "diff_truncated": self.truncated,
+            "base": self.base,
+            "reload": self.reload,
+        })
+    }
+}
+
+/// The common flow of a change: under the change lock, on the text whose
+/// SHA-256 is `base`; validated, previewed (`dry_run`) or written and
+/// reloaded (the previous text written back when the reload refuses it),
+/// then audited.
+async fn run_change(
+    st: &AdminState,
+    me: &AdminPrincipal,
+    ctx: &RequestContext,
+    endpoint: &str,
+    change: Change,
+    base: &str,
+    dry_run: bool,
+) -> Result<Outcome, Response> {
+    let (file, reloader) = prepare(st, me)?;
+    let _one_at_a_time = st.config_lock.lock().await;
+    let old = read_text(&file).await?;
+    if base_of(&old) != base {
+        return Err(changed_meanwhile(&old));
+    }
+    let (f, text, c) = (file.clone(), old.clone(), change.clone());
+    let new = blocking(move || f.apply(&text, &c))
+        .await?
+        .map_err(IntoResponse::into_response)?;
+    let (diff, truncated) = redacted_diff(&old, &new);
+    if dry_run || new == old {
+        return Ok(Outcome {
+            diff,
+            truncated,
+            base: base_of(&old),
+            reload: None,
+        });
+    }
+    // The file can still change outside the admin API (`shield set`, an
+    // editor) between the read and the write: checked once more.
+    if read_text(&file).await? != old {
+        return Err(changed_meanwhile(""));
+    }
+    let (f, text) = (file.clone(), new.clone());
+    blocking(move || f.write(&text))
+        .await?
+        .map_err(|e| internal("cannot write the configuration file", e))?;
+    let report = reloader.reload(format!("admin:{}", me.id)).await;
+    let what = match &change {
+        Change::Token(t) => t.describe(),
+    };
+    if report.outcome == ReloadOutcome::Rejected {
+        let (f, text) = (file.clone(), old.clone());
+        if let Err(e) = blocking(move || f.write(&text)).await? {
+            // The running configuration is unchanged; only the file is not.
+            tracing::error!(
+                target: "shield::audit",
+                admin_id = %me.id,
+                error = %e,
+                "admin API: the reload refused a configuration change and the previous file \
+                 could not be written back; fix the configuration file"
+            );
+        }
+        audit(
+            st,
+            me,
+            ctx,
+            endpoint,
+            &format!("{what}; refused by reload"),
+            422,
+        )
+        .await;
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "reload_rejected",
+                "message": report.error.clone().unwrap_or_default(),
+                "reload": report,
+            })),
+        )
+            .into_response());
+    }
+    audit(st, me, ctx, endpoint, &what, 200).await;
+    Ok(Outcome {
+        diff,
+        truncated,
+        base: base_of(&new),
+        reload: Some(report),
+    })
+}
+
+fn changed_meanwhile(current: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "config_changed",
+            "message": "the configuration file changed since it was read; load it again",
+            "base": (!current.is_empty()).then(|| base_of(current)),
+        })),
+    )
+        .into_response()
+}
+
+/// An audit row for an applied (or refused) change, besides the request's
+/// own: what changed, never a secret or hash.
+async fn audit(
+    st: &AdminState,
+    me: &AdminPrincipal,
+    ctx: &RequestContext,
+    endpoint: &str,
+    what: &str,
+    status: u16,
+) {
+    tracing::warn!(
+        target: "shield::audit",
+        admin_id = %me.id,
+        peer = ?ctx.peer,
+        change = %what,
+        status,
+        "admin API: configuration changed"
+    );
+    if let Err(e) = st
+        .history
+        .store()
+        .log_admin_access_from(&me.id, endpoint, Some(what), Some(status), ctx.peer)
+        .await
+    {
+        tracing::error!(error = %e, "failed to write admin access log");
+    }
+}
+
+/// `GET /admin/tokens` (admin): the admin tokens and API keys of the
+/// configuration file (never a secret, hash or file path), `base` for a
+/// change, `you` (the caller's id, which it cannot change) and
+/// `second_factor_required`.
+pub(crate) async fn list(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+) -> Response {
+    let (file, _) = match prepare(&st, &me) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let text = match read_text(&file).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let root = match parse_root(&text) {
+        Ok(r) => r,
+        Err(e) => return internal("configuration file", e),
+    };
+    let mut doc = list_tokens(&root, st.history.store().now());
+    doc["base"] = json!(base_of(&text));
+    doc["you"] = json!(me.id);
+    doc["second_factor_required"] = json!(st.second_factor_configured());
+    Json(doc).into_response()
+}
+
+/// Accepts `"expires_at": null` (remove) apart from a missing field.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateBody {
+    kind: TokenKind,
+    id: String,
+    /// Admin tokens: `admin`, `operator` or `auditor` (required).
+    role: Option<String>,
+    expires_at: Option<String>,
+    #[serde(default)]
+    allowed_ips: Vec<String>,
+    /// API keys: model names or patterns (default every model).
+    models: Option<Vec<String>>,
+    base: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/tokens` (admin): creates a token with a new random secret.
+/// With `dry_run` the answer is the preview; otherwise 201 with `secret`,
+/// the only time it is shown.
+pub(crate) async fn create(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+    Json(b): Json<CreateBody>,
+) -> Response {
+    let checked = (|| {
+        check_id(&b.id)?;
+        let role = match (b.kind, b.role.as_deref()) {
+            (TokenKind::Admin, Some(r)) => {
+                Some(parse_role(r).ok_or("role must be admin, operator or auditor")?)
+            }
+            (TokenKind::Admin, None) => return Err("role is required for an admin token".into()),
+            (TokenKind::Api, Some(_)) => return Err("API keys have no role".into()),
+            (TokenKind::Api, None) => None,
+        };
+        let models = match (b.kind, &b.models) {
+            (TokenKind::Admin, Some(_)) => return Err("admin tokens have no models".into()),
+            (_, Some(m)) => Some(check_models(m)?),
+            (_, None) => None,
+        };
+        let expires_at = b.expires_at.as_deref().map(check_expiry).transpose()?;
+        Ok::<_, String>((role, models, expires_at, check_networks(&b.allowed_ips)?))
+    })();
+    let (role, models, expires_at, allowed_ips) = match checked {
+        Ok(c) => c,
+        Err(m) => return crate::ApiError::BadRequest(m).into_response(),
+    };
+    let (secret, sha256) = match new_secret(b.kind, role) {
+        Ok(s) => s,
+        Err(e) => return internal("token secret", e),
+    };
+    let change = TokenChange::Create {
+        kind: b.kind,
+        id: b.id.clone(),
+        sha256,
+        role,
+        expires_at,
+        allowed_ips,
+        models,
+    };
+    match run_change(
+        &st,
+        &me,
+        &ctx,
+        "POST /admin/tokens",
+        Change::Token(change),
+        &b.base,
+        b.dry_run,
+    )
+    .await
+    {
+        Ok(o) if b.dry_run => Json(o.json(true)).into_response(),
+        Ok(o) => {
+            let mut doc = o.json(false);
+            doc["kind"] = json!(b.kind.as_str());
+            doc["id"] = json!(b.id);
+            doc["secret"] = json!(secret);
+            (StatusCode::CREATED, Json(doc)).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateBody {
+    role: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    expires_at: Option<Option<String>>,
+    allowed_ips: Option<Vec<String>>,
+    enabled: Option<bool>,
+    base: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// The kind of the path, and the rule that nobody changes the token they
+/// are using.
+fn target(me: &AdminPrincipal, kind: &str, id: &str) -> Result<TokenKind, Response> {
+    let kind = TokenKind::parse(kind).ok_or_else(|| crate::ApiError::NotFound.into_response())?;
+    if kind == TokenKind::Admin && id == me.id {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "own_token",
+            "the token making this request cannot change or revoke itself; use another admin \
+             token or the configuration file",
+        ));
+    }
+    Ok(kind)
+}
+
+/// `POST /admin/tokens/{kind}/{id}` (admin): changes the role (admin
+/// tokens), `expires_at` (null removes it; a past time expires the
+/// token), `allowed_ips` (empty removes the limit) or `enabled` (API keys).
+pub(crate) async fn update(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(b): Json<UpdateBody>,
+) -> Response {
+    let kind = match target(&me, &kind, &id) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let checked = (|| {
+        if b.role.is_none()
+            && b.expires_at.is_none()
+            && b.allowed_ips.is_none()
+            && b.enabled.is_none()
+        {
+            return Err("nothing to change: give role, expires_at, allowed_ips or enabled".into());
+        }
+        match kind {
+            TokenKind::Api if b.role.is_some() => return Err("API keys have no role".into()),
+            TokenKind::Admin if b.enabled.is_some() => {
+                return Err(
+                    "admin tokens cannot be disabled; revoke the token or set expires_at".into(),
+                )
+            }
+            _ => {}
+        }
+        let role = b
+            .role
+            .as_deref()
+            .map(|r| parse_role(r).ok_or("role must be admin, operator or auditor"))
+            .transpose()?;
+        let expires_at = match &b.expires_at {
+            Some(Some(e)) => Some(Some(check_expiry(e)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let allowed_ips = b.allowed_ips.as_deref().map(check_networks).transpose()?;
+        Ok::<_, String>((role, expires_at, allowed_ips))
+    })();
+    let (role, expires_at, allowed_ips) = match checked {
+        Ok(c) => c,
+        Err(m) => return crate::ApiError::BadRequest(m).into_response(),
+    };
+    let change = TokenChange::Update {
+        kind,
+        id: id.clone(),
+        role,
+        expires_at,
+        allowed_ips,
+        enabled: b.enabled,
+    };
+    let endpoint = format!("POST /admin/tokens/{}/{id}", kind.as_str());
+    match run_change(
+        &st,
+        &me,
+        &ctx,
+        &endpoint,
+        Change::Token(change),
+        &b.base,
+        b.dry_run,
+    )
+    .await
+    {
+        Ok(o) => Json(o.json(b.dry_run)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevokeBody {
+    base: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/tokens/{kind}/{id}/revoke` (admin): removes the token
+/// from the file; it stops working with the reload.
+pub(crate) async fn revoke(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(b): Json<RevokeBody>,
+) -> Response {
+    let kind = match target(&me, &kind, &id) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let change = TokenChange::Revoke {
+        kind,
+        id: id.clone(),
+    };
+    let endpoint = format!("POST /admin/tokens/{}/{id}/revoke", kind.as_str());
+    match run_change(
+        &st,
+        &me,
+        &ctx,
+        &endpoint,
+        Change::Token(change),
+        &b.base,
+        b.dry_run,
+    )
+    .await
+    {
+        Ok(o) => Json(o.json(b.dry_run)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(text: &str) -> Mapping {
+        parse_root(text).unwrap()
+    }
+
+    #[test]
+    fn ids_networks_and_expiry() {
+        assert!(check_id("ci-bot_1.a@x").is_ok());
+        for bad in ["", "-a", "a b", "a:b", "env", &"a".repeat(65), "가"] {
+            assert!(check_id(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            check_networks(&[
+                "10.1.2.3/8".into(),
+                "203.0.113.7".into(),
+                "10.0.0.0/8".into()
+            ])
+            .unwrap(),
+            vec!["10.0.0.0/8", "203.0.113.7/32"]
+        );
+        assert!(check_networks(&["nope".into()]).is_err());
+        assert_eq!(
+            check_expiry("2027-01-31T09:00:00+09:00").unwrap(),
+            "2027-01-31T00:00:00Z"
+        );
+        assert!(check_expiry("tomorrow").is_err());
+        assert!(check_models(&[]).is_err());
+        assert!(check_models(&["a b".into()]).is_err());
+    }
+
+    #[test]
+    fn secrets_have_the_prefix_and_hash() {
+        let (s, h) = new_secret(TokenKind::Api, None).unwrap();
+        assert!(
+            s.starts_with("sk-shield-") && s.len() == "sk-shield-".len() + 43,
+            "{s}"
+        );
+        assert_eq!(h, hex::encode(Sha256::digest(s.as_bytes())));
+        let (a, _) = new_secret(TokenKind::Admin, Some(AdminRole::Auditor)).unwrap();
+        assert!(a.starts_with("shield-auditor-"));
+        assert_ne!(new_secret(TokenKind::Api, None).unwrap().0, s);
+        assert_eq!(b64url(b"\xfb\xff"), "-_8");
+        assert_eq!(b64url(b"Man"), "TWFu");
+    }
+
+    #[test]
+    fn create_update_revoke_and_list() {
+        let mut r =
+            root("admin:\n  tokens:\n  - id: root\n    sha256: aa\n    totp_secret_file: /x\n");
+        let create = TokenChange::Create {
+            kind: TokenKind::Admin,
+            id: "ci".into(),
+            sha256: "bb".into(),
+            role: Some(AdminRole::Auditor),
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+            allowed_ips: vec!["10.0.0.0/8".into()],
+            models: None,
+        };
+        apply_token_change(&mut r, &create).unwrap();
+        assert!(matches!(
+            apply_token_change(&mut r, &create),
+            Err(ChangeError::Exists(_))
+        ));
+        let api = TokenChange::Create {
+            kind: TokenKind::Api,
+            id: "app".into(),
+            sha256: "cc".into(),
+            role: None,
+            expires_at: None,
+            allowed_ips: vec![],
+            models: Some(vec!["gpt-*".into()]),
+        };
+        apply_token_change(&mut r, &api).unwrap();
+        let now = datetime::parse_rfc3339("2027-06-01T00:00:00Z").unwrap();
+        let l = list_tokens(&r, now);
+        assert_eq!(l["admin"][0]["mfa"], true);
+        assert_eq!(l["admin"][0]["role"], "admin");
+        assert_eq!(l["admin"][1]["role"], "auditor");
+        assert_eq!(l["admin"][1]["expired"], true);
+        assert_eq!(l["api"][0]["models"][0], "gpt-*");
+        assert_eq!(l["api"][0]["enabled"], true);
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(!text.contains("sha256") && !text.contains("\"bb\"") && !text.contains("/x"));
+
+        apply_token_change(
+            &mut r,
+            &TokenChange::Update {
+                kind: TokenKind::Admin,
+                id: "ci".into(),
+                role: Some(AdminRole::Operator),
+                expires_at: Some(None),
+                allowed_ips: Some(vec![]),
+                enabled: None,
+            },
+        )
+        .unwrap();
+        let l = list_tokens(&r, now);
+        assert_eq!(l["admin"][1]["role"], "operator");
+        assert_eq!(l["admin"][1]["expires_at"], serde_json::Value::Null);
+        assert_eq!(l["admin"][1]["allowed_ips"], serde_json::json!([]));
+        let disable = |kind| TokenChange::Update {
+            kind,
+            id: if kind == TokenKind::Api { "app" } else { "ci" }.into(),
+            role: None,
+            expires_at: None,
+            allowed_ips: None,
+            enabled: Some(false),
+        };
+        assert!(matches!(
+            apply_token_change(&mut r, &disable(TokenKind::Admin)),
+            Err(ChangeError::Invalid(_))
+        ));
+        apply_token_change(&mut r, &disable(TokenKind::Api)).unwrap();
+        assert_eq!(list_tokens(&r, now)["api"][0]["enabled"], false);
+
+        let revoke = TokenChange::Revoke {
+            kind: TokenKind::Admin,
+            id: "ci".into(),
+        };
+        apply_token_change(&mut r, &revoke).unwrap();
+        assert_eq!(
+            apply_token_change(&mut r, &revoke),
+            Err(ChangeError::NotFound)
+        );
+        assert!(!token_exists(&r, TokenKind::Admin, "ci"));
+        assert!(token_exists(&r, TokenKind::Admin, "root"));
+    }
+
+    #[test]
+    fn diff_redacts_secret_values() {
+        let old = "a: 1\nadmin:\n  tokens:\n  - id: root\n    sha256: aaaa\nz: 9\n";
+        let new = "a: 1\nadmin:\n  tokens:\n  - id: root\n    sha256: aaaa\n  - id: ci\n    \
+                   sha256: bbbb\n    role: auditor\nnotify:\n  targets:\n  - url: https://x\n    \
+                   secret: hush\nauth:\n  jwt:\n    secrets:\n    - s3cr3t\nz: 9\n";
+        let (d, truncated) = redacted_diff(old, new);
+        assert!(!truncated);
+        let all = d.join("\n");
+        for hidden in ["aaaa", "bbbb", "hush", "s3cr3t"] {
+            assert!(!all.contains(hidden), "{all}");
+        }
+        assert!(d.contains(&"+  - id: ci".to_string()), "{all}");
+        assert!(d.contains(&"+    sha256: <redacted>".to_string()), "{all}");
+        assert!(d.contains(&"+    role: auditor".to_string()), "{all}");
+        assert!(d.contains(&"+    secret: <redacted>".to_string()), "{all}");
+        assert!(d.contains(&"+    - <redacted>".to_string()), "{all}");
+        assert!(d.contains(&" z: 9".to_string()), "{all}");
+        // Credentials in URLs and comments are hidden too.
+        let (d, _) = redacted_diff(
+            "a: 1\n",
+            "a: 1\n# old: hush2\nurl: https://u:hush3@h.example/x\nlist: [\"http://h\", \"ftp://hush4@x\"]\n",
+        );
+        let all = d.join("\n");
+        assert!(!all.contains("hush"), "{all}");
+        assert!(
+            d.contains(&"+url: https://<redacted>@h.example/x".to_string()),
+            "{all}"
+        );
+        assert!(d.contains(&"+# <comment>".to_string()), "{all}");
+        assert!(all.contains("\"http://h\""), "{all}");
+        // A changed secret is a changed line, its values both hidden.
+        let (d, _) = redacted_diff("k:\n  secret: one\n", "k:\n  secret: two\n");
+        assert_eq!(
+            d,
+            vec![" k:", "-  secret: <redacted>", "+  secret: <redacted>"]
+        );
+        // Unchanged lines far from a change are left out.
+        let long_old: String = (0..20).map(|i| format!("l{i}: {i}\n")).collect();
+        let long_new = long_old.replace("l10: 10", "l10: x");
+        let (d, _) = redacted_diff(&long_old, &long_new);
+        assert_eq!(d.len(), 2 * CONTEXT + 2, "{d:?}");
+        assert_eq!(redacted_diff("a: 1\n", "a: 1\n").0, Vec::<String>::new());
+    }
+}

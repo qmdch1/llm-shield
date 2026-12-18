@@ -273,6 +273,7 @@
 pub mod console;
 pub mod export;
 pub mod idle;
+pub mod manage;
 pub mod prometheus;
 pub mod rbac;
 pub mod sso;
@@ -867,6 +868,11 @@ pub struct AdminState {
     console: Option<console::ConsoleSettings>,
     /// The server's idle clocks of console sessions ([`idle`]).
     console_idle: Arc<Mutex<idle::IdleTable>>,
+    /// The configuration file for token management ([`manage`]; 503 when
+    /// `None`).
+    config_file: Option<Arc<dyn manage::ConfigFile>>,
+    /// Changes of the configuration file run one at a time.
+    config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Key of the status source that lists the optional components that are
@@ -902,6 +908,8 @@ impl AdminState {
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             console: None,
             console_idle: Arc::new(Mutex::new(idle::IdleTable::default())),
+            config_file: None,
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1025,6 +1033,23 @@ impl AdminState {
     pub fn with_reloader(mut self, reloader: Arc<dyn Reloader>) -> Self {
         self.reloader = Some(reloader);
         self
+    }
+
+    /// Token management through the configuration file `file`
+    /// ([`manage`]); needs the reloader too ([`AdminState::with_reloader`]).
+    pub fn with_config_file(mut self, file: Arc<dyn manage::ConfigFile>) -> Self {
+        self.config_file = Some(file);
+        self
+    }
+
+    /// Any running admin token has a TOTP second factor (also one that
+    /// cannot be used): token changes then need a request that passed one.
+    fn second_factor_configured(&self) -> bool {
+        self.access
+            .0
+            .load()
+            .tokens()
+            .any(|t| matches!(t.factor, Factor::Totp(_) | Factor::Unusable(_)))
     }
 
     /// Sends one [`AdminAuditRecord`] per admin request to `sink`, after
@@ -1731,6 +1756,10 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::POST, "/admin/audit/checkpoint", create_checkpoint)
         .add(M::GET, "/admin/audit/access-log", access_log)
         .add(M::GET, "/admin/export/{dataset}", export_report)
+        .add(M::GET, "/admin/tokens", manage::list)
+        .add(M::POST, "/admin/tokens", manage::create)
+        .add(M::POST, "/admin/tokens/{kind}/{id}", manage::update)
+        .add(M::POST, "/admin/tokens/{kind}/{id}/revoke", manage::revoke)
         .add(M::GET, "/admin/notify/targets", list_targets)
         .add(M::POST, "/admin/notify/targets", create_target)
         .add(M::PATCH, "/admin/notify/targets/{id}", update_target)
