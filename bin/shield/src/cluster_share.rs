@@ -145,5 +145,9 @@ mod tests {
             shield_proxy::share::MAX_PEER_TOKENS,
             shield_cluster::protocol::MAX_TOKENS
         );
+        assert_eq!(
+            shield_proxy::share::MAX_RISK_ADD,
+            shield_cluster::protocol::MAX_RISK_ADD
+        );
     }
 }

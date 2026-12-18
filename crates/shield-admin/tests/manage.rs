@@ -137,6 +137,9 @@ struct FakeReloader {
     access: Mutex<Option<AdminAccessHandle>>,
     reject: AtomicBool,
     calls: AtomicUsize,
+    /// Written to the file during a reload (someone else changing it
+    /// meanwhile).
+    meanwhile: Mutex<Option<String>>,
 }
 
 impl FakeReloader {
@@ -151,6 +154,9 @@ impl FakeReloader {
 impl Reloader for FakeReloader {
     fn reload(&self, trigger: String) -> Pin<Box<dyn Future<Output = ReloadReport> + Send>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(text) = self.meanwhile.lock().unwrap().take() {
+            *self.file.text.lock().unwrap() = text;
+        }
         let rejected = self.reject.load(Ordering::SeqCst);
         let outcome = if rejected {
             ReloadOutcome::Rejected
@@ -262,6 +268,7 @@ async fn env_bare(extra: impl FnOnce(AdminState) -> AdminState) -> Env {
         access: Mutex::new(None),
         reject: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
+        meanwhile: Mutex::new(None),
     });
     let state = extra(
         AdminState::new(sink.clone())
@@ -741,6 +748,7 @@ async fn a_change_the_reload_refuses_is_written_back() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"], "reload_rejected");
     assert_eq!(b["reload"]["outcome"], "rejected");
+    assert_eq!(b["written_back"], true);
     assert_eq!(e.text(), before);
     // Written, then written back.
     assert_eq!(e.file.writes.load(Ordering::SeqCst), 2);
@@ -750,6 +758,37 @@ async fn a_change_the_reload_refuses_is_written_back() {
     assert!(audit.iter().any(|(_, _, q, st)| q.as_deref()
         == Some("token revoked kind=admin id=old; refused by reload")
         && *st == Some(422)));
+}
+
+/// A file changed by someone else while the refused reload ran is left
+/// as they wrote it, not replaced by the text from before the change.
+#[tokio::test]
+async fn a_file_changed_meanwhile_is_not_written_back() {
+    let e = env().await;
+    let base = e.base().await;
+    e.reloader.reject.store(true, Ordering::SeqCst);
+    let theirs = format!("{}mode: shadow\n", initial_file());
+    *e.reloader.meanwhile.lock().unwrap() = Some(theirs.clone());
+    let (st, b) = post(
+        &e.app,
+        "/admin/tokens/admin/old/revoke",
+        BOSS,
+        json!({"base": base}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"], "reload_rejected");
+    assert_eq!(b["written_back"], false);
+    assert_eq!(e.text(), theirs);
+    // Written once (the change), never back.
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 1);
+    let audit = e.audit().await;
+    assert!(
+        audit.iter().any(|(_, _, q, st)| q.as_deref()
+            == Some("token revoked kind=admin id=old; refused by reload; file not written back")
+            && *st == Some(422)),
+        "{audit:?}"
+    );
 }
 
 #[tokio::test]

@@ -12,8 +12,10 @@
 //! the result must load like the file at startup), and replaces the file
 //! atomically (temporary file and rename, mode 0600). The running
 //! configuration then takes the change through the ordinary reload. When
-//! the reload refuses the new file, the previous text is written back: the
-//! file never stays different from what runs because of the admin API.
+//! the reload refuses the new file, the previous text is written back, but
+//! only while the file still holds the text just written: a file someone
+//! changed meanwhile is left as it is and the answer says so
+//! (`written_back: false`), so a change made by hand is never overwritten.
 //!
 //! # One change at a time, on the text the caller saw
 //!
@@ -1302,23 +1304,55 @@ async fn run_change(
     let report = reloader.reload(format!("admin:{}", me.id)).await;
     let what = change.describe();
     if report.outcome == ReloadOutcome::Rejected {
+        // Written back only over the text written above: someone may have
+        // changed the file since (an editor, `shield set`), and their text
+        // is kept.
+        let written = base_of(&new);
         let (f, text) = (file.clone(), old.clone());
-        if let Err(e) = blocking(move || f.write(&text)).await? {
-            // The running configuration is unchanged; only the file is not.
-            tracing::error!(
-                target: "shield::audit",
-                admin_id = %me.id,
-                error = %e,
-                "admin API: the reload refused a configuration change and the previous file \
-                 could not be written back; fix the configuration file"
-            );
-        }
+        let back = blocking(move || -> Result<bool, String> {
+            if base_of(&f.read()?) != written {
+                return Ok(false);
+            }
+            f.write(&text).map(|()| true)
+        })
+        .await?;
+        let written_back = match back {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::error!(
+                    target: "shield::audit",
+                    admin_id = %me.id,
+                    "admin API: the reload refused a configuration change, and the configuration \
+                     file changed again before the previous text could be written back; it was \
+                     left as it is: check it"
+                );
+                false
+            }
+            Err(e) => {
+                // The running configuration is unchanged; only the file is not.
+                tracing::error!(
+                    target: "shield::audit",
+                    admin_id = %me.id,
+                    error = %e,
+                    "admin API: the reload refused a configuration change and the previous file \
+                     could not be written back; fix the configuration file"
+                );
+                false
+            }
+        };
         audit(
             st,
             me,
             ctx,
             endpoint,
-            &format!("{what}; refused by reload"),
+            &format!(
+                "{what}; refused by reload{}",
+                if written_back {
+                    ""
+                } else {
+                    "; file not written back"
+                }
+            ),
             422,
         )
         .await;
@@ -1327,6 +1361,7 @@ async fn run_change(
             Json(json!({
                 "error": "reload_rejected",
                 "message": report.error.clone().unwrap_or_default(),
+                "written_back": written_back,
                 "reload": report,
             })),
         )

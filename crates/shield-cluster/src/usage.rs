@@ -242,7 +242,7 @@ impl Backlog {
             }
             for r in &u.risk {
                 let e = RiskEntry {
-                    add: r.add,
+                    add: r.add.min(MAX_RISK_ADD),
                     at: r.at,
                     window: r.window,
                     fingerprints: r.fingerprints.clone(),
@@ -410,7 +410,8 @@ pub(crate) fn encode(boot: Uuid, seq: u64, usage: &Usage, now: Instant) -> Usage
             .iter()
             .map(|r| WireRisk {
                 principal: r.principal.clone(),
-                add: r.add,
+                // The receiver refuses larger contributions.
+                add: r.add.min(MAX_RISK_ADD),
                 age_ms: u64::try_from(now.saturating_duration_since(r.at).as_millis())
                     .unwrap_or(u64::MAX),
                 window_ms: u64::try_from(r.window.as_millis())
@@ -862,6 +863,31 @@ mod tests {
         assert_eq!(req.tokens[0].tokens, MAX_TOKENS);
         let (u, invalid) = decode(&req, now);
         assert_eq!((u.tokens.len(), invalid), (1, 0));
+    }
+
+    /// The same for risk contributions: a large local sum is sent as the
+    /// largest contribution the receiver accepts, not refused there.
+    #[test]
+    fn large_risk_sums_are_sent_within_the_limit() {
+        let b = Backlog::new(10);
+        let now = Instant::now();
+        let risk = |add| Usage {
+            risk: vec![RiskUsage {
+                principal: "ip:192.0.2.1".into(),
+                add,
+                at: now,
+                window: Duration::from_secs(600),
+                fingerprints: vec![1],
+            }],
+            ..Default::default()
+        };
+        b.merge(&risk(MAX_RISK_ADD * 5.0));
+        let f = b.take(now, || 1).unwrap();
+        assert_eq!(f.usage.risk[0].add, MAX_RISK_ADD);
+        let req = encode(Uuid::from_bytes(rand::random()), 1, &risk(1e300), now);
+        assert_eq!(req.risk[0].add, MAX_RISK_ADD);
+        let (u, invalid) = decode(&req, now);
+        assert_eq!((u.risk.len(), invalid), (1, 0));
     }
 
     #[test]
