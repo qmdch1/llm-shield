@@ -55,6 +55,9 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 ### Fixed
 
+- The systemd unit allows `pidfd_open`: under RHEL 8's systemd 239 the kernel drop stalled without an error.
+- The first `shield setup` checks the configuration as the service account (it fell back to root when it had just installed the unit).
+- The packages and the offline bundle ship `shield-block.nft` (`/usr/share/llm-shield/kernel-drop/`, `kernel-drop/` in the bundle).
 - Configuring `history.raw_encryption_key_file` on an existing installation changed the audit chain key on the next start, and the intact audit trail was reported as tampered with (`AUDIT CHAIN INTEGRITY FAILURE`). A key file that exists next to the database now stays the chain key.
 - `shield --check` accepted `history.store_raw: true` without an encryption key although the service then refused to start. The configuration check now reports it.
 - Components that disabled themselves at start-up did not show in `/admin/status`.
@@ -126,7 +129,7 @@ The residual lists were then gone through once more, and what could be solved wa
 - TLS certificates and their signatures are classical (ECDSA / RSA / Ed25519); only the key exchange is post-quantum. The AWS-LC build is not a FIPS-validated module.
 - The web console offers queries, block and release, reload, report export, token management and editing of the `shield set` settings; other settings and second-factor enrolment stay with the configuration file and the `shield` commands. The server enforces the idle sign-out but cannot tell real input from input a tampered page reports. Report export is paged (at most 5000 rows per answer, 100 000 per console download). It needs a browser with Fetch Metadata (Chrome / Edge 76, Firefox 90, Safari 16.4 or later).
 - No CC, GS or KCMVP certification. The compliance self-check is a checklist aid.
-- The packages and the offline installer were installed, following the install guide, in arm64 containers of Rocky Linux 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12 with systemd (signature check with `rpm -K` and gpg, service start with the unit's hardening, self-test, upgrade from the previous build, removal), and on Rocky Linux 8 without systemd. Not covered: an x86_64 host, SELinux, firewalld, the nftables kernel drop on a real kernel, a reboot, and the unit under RHEL 8's systemd 239.
+- The packages and the offline installer were installed, following the install guide, in arm64 containers of Rocky Linux 9 and 10, Ubuntu 22.04 and 24.04 and Debian 12 with systemd, and on OrbStack machines (system containers with real systemd on a Linux VM's kernel): x86_64 Rocky Linux 9 and Ubuntu 24.04 (x86_64 user space through Rosetta), and Rocky Linux 8 with its systemd 239 as PID 1 (arm64 and x86_64). There they covered signature checks, service start with the unit's hardening, self-test, upgrade from the 0.1.0 release, removal, firewalld, the nftables kernel drop and a restart of the machine. Not covered: SELinux, a reboot of the kernel itself and physical x86_64 hardware. On RHEL 8, systemd 239 ignores `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname` and `ProtectProc`.
 - The request-side and response DLP find values with a known format, Korean postal addresses, labelled Korean names and operator keywords: not names in free text, and not other free-form personal data.
 
 ## 0.1.x

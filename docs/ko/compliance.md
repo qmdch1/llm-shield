@@ -157,7 +157,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 | 관리자 인증 | 비밀번호 로그인이 없습니다. 토큰(Bearer) 방식이며, 토큰별 일회용 코드(TOTP)로 2단계 인증을 적용할 수 있고, 사내 인증 서버가 발급한 JWT(SSO)를 받을 수 있습니다. 선택적으로 mTLS 를 함께 씁니다. SAML·LDAP 직접 연동과 FIDO2 는 없습니다([admin-security.md](admin-security.md)). |
 | 이중화 | 인스턴스 사이에 공유되는 것은 차단 상태와 사용량(속도 제한, 할당량, 위험 점수)입니다(`cluster` 설정 시). 이력 DB 와 감사 체인은 인스턴스별입니다. [deployment-ha.md](deployment-ha.md) 를 참조하십시오. |
 | 접속기록 | 요청(접속) 기록은 스키마 5 부터 해시 체인 대상입니다. 업그레이드 전에 쓰인 기록은 포함되지 않습니다([4.1](#41-개인정보의-안전성-확보조치-기준) 유의 사항). 프롬프트 내용은 기록하지 않습니다. |
-| 설치 패키지 | RPM / DEB 와 오프라인 설치기는 Rocky Linux 9·10, Ubuntu 22.04·24.04, Debian 12 컨테이너(arm64)에서 설치 절차대로 확인했습니다(Rocky Linux 8 은 systemd 제외). x86_64 장비, SELinux·firewalld, 재부팅 후 자동 기동은 확인하지 않았으므로 납품 장비에서의 설치 검증이 필요합니다([README.md 4장](README.md#4-문서-작성-시-확인-범위)). |
+| 설치 패키지 | RPM / DEB 와 오프라인 설치기는 Rocky Linux 9·10, Ubuntu 22.04·24.04, Debian 12 컨테이너(arm64)에서 설치 절차대로 확인했습니다(Rocky Linux 8 은 systemd 제외). OrbStack 머신(실제 systemd, 리눅스 VM 커널)에서 x86_64 Rocky Linux 9·Ubuntu 24.04(Rosetta 로 실행한 x86_64 사용자 영역)와 systemd 239 의 Rocky Linux 8 에 설치해 firewalld, nftables 커널 차단, 머신 재시작 후 자동 기동도 확인했습니다. SELinux, 커널 자체의 재부팅, 실제 x86_64 장비는 확인하지 않았으므로 납품 장비에서의 설치 검증이 필요합니다([README.md 4장](README.md#4-문서-작성-시-확인-범위)). |
 | 탐지 한계 | 규칙·모델 기반 탐지는 오탐과 미탐이 있습니다. 이미지·음성의 적대적 변형은 약화할 뿐 제거하지 못합니다. 상세는 [README.md](README.md) 의 한계 항목을 참조하십시오. |
 
 ## 6. 감사 증적 수집 절차
