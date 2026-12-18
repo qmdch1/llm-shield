@@ -220,8 +220,14 @@ fi
 
 umask 022
 DOC="$STAGE/root/usr/share/doc/llm-shield"
-mkdir -p "$STAGE/root/usr/bin" "$STAGE/root/usr/lib/systemd/system" "$DOC/docs" "$DOC/config" "$STAGE/scripts" "$STAGE/pkg"
+# The kernel drop's nftables file is data, not documentation: minimised
+# images leave /usr/share/doc out, and a drop-in of the unit may load it.
+KDROP="$STAGE/root/usr/share/llm-shield/kernel-drop"
+mkdir -p "$STAGE/root/usr/bin" "$STAGE/root/usr/lib/systemd/system" "$DOC/docs" "$DOC/config" "$DOC/kernel-drop" \
+    "$KDROP" "$STAGE/scripts" "$STAGE/pkg"
 cp "$BINARY" "$STAGE/root/usr/bin/shield"
+cp "$SRC/deploy/kernel-drop/shield-block.nft" "$KDROP/"
+cp "$SRC/deploy/kernel-drop/README.md" "$DOC/kernel-drop/"
 cp "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PARTY-LICENSES.md" "$DOC/"
 for f in "$SRC/README.md" "$SRC/SECURITY.md" "$SRC/CHANGELOG.md"; do
     [ ! -f "$f" ] || cp "$f" "$DOC/"
