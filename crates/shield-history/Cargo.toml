@@ -8,8 +8,10 @@ publish.workspace = true
 
 [features]
 default = []
-# PostgreSQL backend (SQLite is always available).
-postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
+# PostgreSQL backend (SQLite is always available). sqlx builds its own
+# rustls configuration from the provider its feature names: aws-lc-rs, like
+# the rest of Shield (post-quantum key exchange, and no second provider).
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
 
 [dependencies]
 shield-core.workspace = true

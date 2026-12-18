@@ -61,18 +61,22 @@ http-body-util = "0.1"
 bytes = "1"
 tower = { version = "0.5", features = ["util"] }
 rand = "0.10"
-# rustls only (no native-tls / OpenSSL). reqwest 0.13's `rustls` feature
-# brings aws-lc-rs (C, cmake); `rustls-no-provider` does not: every crate
-# that builds a client installs Shield's provider process-wide first
-# (`shield_tls::install_crypto_provider`, which
+# rustls only (no native-tls / OpenSSL). The crypto provider is aws-lc-rs:
+# it has the hybrid post-quantum key exchange X25519MLKEM768, which *ring*
+# lacks. reqwest stays on `rustls-no-provider` so that it never picks a
+# provider of its own: every crate that builds a client installs Shield's
+# provider process-wide first (`shield_tls::install_crypto_provider`, which
 # `shield_proxy::tls::http_client_builder` calls); building a client
-# without one panics. The provider itself is chosen in one place:
-# crates/shield-tls.
+# without one panics. The provider and its key exchange groups are chosen
+# in one place: crates/shield-tls.
+# aws-lc-sys builds its C code with the `cc` crate (a C compiler only, no
+# cmake, no Go) on every target Shield ships for, musl included; NASM is
+# only needed on Windows, which Shield does not ship for.
 # Server certificates are verified by rustls-platform-verifier (the OS
 # trust store: ca-certificates on Linux, the keychain on macOS).
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 # The operating system's trust store as rustls roots, for TLS clients that
 # are not reqwest (shield-siem: syslog over TLS). Already in the tree via
 # rustls-platform-verifier.
@@ -187,6 +191,8 @@ aes-gcm = "0.11.1"
 metrics = "0.24.2"
 
 # Signature verification (JWT, client certificates, TOTP), encodings, URLs.
+# Not TLS: these call *ring* directly and stay on it (the TLS provider is
+# aws-lc-rs, see rustls above).
 ring = "0.17"
 x509-parser = { version = "0.18", default-features = false }
 base64 = "0.23.1"

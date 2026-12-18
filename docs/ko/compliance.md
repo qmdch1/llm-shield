@@ -151,7 +151,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 | 구분 | 내용 |
 |---|---|
 | CC 인증, GS 인증 | 보유하지 않습니다. |
-| 암호모듈 검증(KCMVP) | 검증필 암호모듈을 사용하지 않습니다. 국산 알고리즘(ARIA, SEED, LEA)을 지원하지 않습니다. TLS 는 rustls(ring) 구현으로 TLS 1.2 / 1.3, AEAD 암호 스위트(AES-GCM, ChaCha20-Poly1305), ECDHE 키 교환(X25519, P-256, P-384)만 사용합니다. 양자내성(PQC) 키 교환은 지원하지 않습니다. 저장 암호화는 AES-256-GCM, 해시는 SHA-256, 이력 체인은 HMAC-SHA-256 입니다. |
+| 암호모듈 검증(KCMVP) | 검증필 암호모듈을 사용하지 않습니다. 국산 알고리즘(ARIA, SEED, LEA)을 지원하지 않습니다. TLS 는 rustls(aws-lc-rs) 구현으로 TLS 1.2 / 1.3, AEAD 암호 스위트(AES-GCM, ChaCha20-Poly1305)만 사용합니다. 키 교환은 양자내성(PQC) 하이브리드 X25519MLKEM768(ML-KEM-768 + X25519)을 우선하고, 지원하지 않는 상대와는 ECDHE(X25519, P-256, P-384)를 사용합니다. 서명(인증서)은 기존 방식이며 양자내성 서명은 없습니다. Shield 가 쓰는 AWS-LC 빌드는 FIPS 검증 모듈이 아닙니다. 저장 암호화는 AES-256-GCM, 해시는 SHA-256, 이력 체인은 HMAC-SHA-256 입니다. |
 | 인증정보 저장 | API 키와 관리자 토큰은 솔트 없는 SHA-256 해시로 저장합니다. 충분히 긴 무작위 값을 전제로 한 방식이므로, `shield init` 이 생성한 값이나 동등한 무작위 값을 사용하십시오. 사람이 정한 짧은 문자열을 키로 쓰지 마십시오. |
 | 관리 화면 | 명령줄(`shield ...`)과 관리자 API 로 운영합니다. 웹 콘솔은 선택 기능이며(기본 꺼짐) 조회와 차단·해제·리로드만 제공합니다. 켜는 경우 관리자 PC 의 브라우저가 관리 경로에 포함되므로 [admin-security.md 11.4](admin-security.md#114-운영-시-유의-사항) 의 유의 사항을 검토하십시오. |
 | 관리자 인증 | 비밀번호 로그인이 없습니다. 토큰(Bearer) 방식이며, 토큰별 일회용 코드(TOTP)로 2단계 인증을 적용할 수 있고, 사내 인증 서버가 발급한 JWT(SSO)를 받을 수 있습니다. 선택적으로 mTLS 를 함께 씁니다. SAML·LDAP 직접 연동과 FIDO2 는 없습니다([admin-security.md](admin-security.md)). |

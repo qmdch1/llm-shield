@@ -20,9 +20,11 @@ COPY . .
 # scanners (`cargo audit bin`, Trivy, Syft) then see the Rust crates inside it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo install cargo-auditable --locked --version 0.7.8
+# aws-lc-sys (the TLS provider's C library) needs only the image's C compiler;
+# USE_SYSTEM=0: always the vendored, statically linked copy, never a system one.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo auditable build --release --locked -p shield \
+    AWS_LC_SYS_USE_SYSTEM=0 cargo auditable build --release --locked -p shield \
     && install -D target/release/shield /out/shield
 # Media inspection models: every image, audio clip and file is inspected inside Shield, and
 # the kinds whose models are missing are refused. The binary fetches exactly the set the

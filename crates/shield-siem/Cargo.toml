@@ -13,7 +13,7 @@ shield-config.workspace = true
 # `EventSink` is an `async_trait`.
 async-trait.workspace = true
 tokio.workspace = true
-# TLS transport (RFC 5425): rustls with the ring provider, roots from
+# TLS transport (RFC 5425): rustls with Shield's provider, roots from
 # `tls.ca` or the operating system's trust store.
 rustls.workspace = true
 tokio-rustls.workspace = true

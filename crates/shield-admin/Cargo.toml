@@ -27,7 +27,7 @@ hex.workspace = true
 ipnet.workspace = true
 tracing.workspace = true
 # TOTP second factor (`totp`): HMAC-SHA1 (RFC 6238) and the random secrets
-# of `shield totp new`. Already in the tree (rustls, shield-proxy's JWT).
+# of `shield totp new`. Already in the tree (shield-proxy's JWT).
 ring.workspace = true
 
 [target.'cfg(unix)'.dependencies]
