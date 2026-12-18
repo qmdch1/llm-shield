@@ -576,6 +576,15 @@ impl Host for SystemHost {
     }
 }
 
+/// Two paths name the same file (one is reached through a link, such as
+/// /lib -> usr/lib). Paths that cannot be resolved are not the same.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Largest output kept of a program run with [`Host::run_env`].
 #[cfg(unix)]
 const MAX_RUN_OUTPUT: u64 = 1 << 20;
@@ -1148,7 +1157,17 @@ impl<H: Host> Run<'_, H> {
         }
         // The unit's environment (as systemd assembles it for the service).
         let env = match &unit_path {
-            None => crate::svccheck::ServiceEnv::default(),
+            // No unit yet: the shipped one this run installs sets no
+            // variables, but systemd still gives the service its PATH. The
+            // check is run with exactly this environment, and `runuser` is
+            // looked up in it (in /usr/sbin or /sbin, which the libc's
+            // fallback search path does not contain).
+            None => {
+                let mut env = crate::svccheck::ServiceEnv::default();
+                env.vars
+                    .insert("PATH".into(), crate::svccheck::SERVICE_PATH.into());
+                env
+            }
             Some(path) => {
                 let texts = match self.unit_texts(path) {
                     Ok(t) => t,
@@ -1383,7 +1402,9 @@ impl<H: Host> Run<'_, H> {
                 .layout
                 .units
                 .iter()
-                .filter(|p| *p != path && p.exists())
+                // Where /lib is a link to /usr/lib (RHEL, Ubuntu, Debian 12),
+                // /lib/systemd/system/shield.service is the same file.
+                .filter(|p| *p != path && p.exists() && !same_file(p, path))
                 .collect();
             let mut detail = format!(
                 "using {} (runs {} as {})",
@@ -2808,6 +2829,15 @@ mod tests {
                 "runuser -u shield -- T/usr/bin/shield --check --config T/etc/shield/shield.yaml",
             ]
         );
+        // The unit did not exist when the run began: the check still gets
+        // the PATH systemd gives the service (runuser is looked up in it).
+        assert_eq!(
+            host.envs.last().unwrap(),
+            &[(
+                "PATH".to_string(),
+                crate::svccheck::SERVICE_PATH.to_string()
+            )]
+        );
         // One line per step on the output, in order.
         let lines: Vec<&str> = text.lines().filter(|l| l.starts_with('[')).collect();
         assert_eq!(lines.len(), 9, "{text}");
@@ -3084,6 +3114,37 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o644);
+    }
+
+    /// Where /lib is a link to /usr/lib, the packaged unit is found under
+    /// both names: it is not reported as overriding itself. A unit in /etc
+    /// in front of it still is.
+    #[test]
+    fn a_unit_reached_through_a_link_does_not_override_itself() {
+        let mut sys = Sys::new();
+        std::os::unix::fs::symlink("usr/lib", sys.root.join("lib")).unwrap();
+        let linked = sys.root.join("lib/systemd/system/shield.service");
+        sys.layout.units.push(linked);
+        sys.packaged_unit();
+        let mut host = Fake::new(sys.exe.clone()).with_account();
+        let (r, text) = sys.setup(&mut host, &[UPSTREAM, &["--no-start"]].concat());
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains("[ok] unit: using T/usr/lib/systemd/system/shield.service (runs"),
+            "{text}"
+        );
+        assert!(!text.contains("overrides"), "{text}");
+        let packaged = sys.read("usr/lib/systemd/system/shield.service");
+        std::fs::write(&sys.layout.units[0], packaged).unwrap();
+        let (r, text) = sys.setup(&mut host, &["--no-start"]);
+        assert_eq!(r.exit, 0, "{text}");
+        assert!(
+            text.contains(
+                "[ok] unit: using T/etc/systemd/system/shield.service (runs T/usr/bin/shield as \
+                 shield); it overrides T/usr/lib/systemd/system/shield.service"
+            ),
+            "{text}"
+        );
     }
 
     /// The ownership walk never follows a link, does not change a file
