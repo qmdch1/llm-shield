@@ -38,28 +38,36 @@ With family `ip` only `<set>` is used, with `ip6` only `<set>6`.
 
 ## Install
 
-1. Load the table, sets and drop rules (as root):
+The file [shield-block.nft](shield-block.nft) is installed by the rpm and the deb as `/usr/share/llm-shield/kernel-drop/shield-block.nft`; the offline bundle has it in `kernel-drop/`. With the bundle or this repository, copy it to a root-owned place first, for example `install -D -m 644 kernel-drop/shield-block.nft /usr/local/share/llm-shield/kernel-drop/shield-block.nft`, and use that path below. `FILE` stands for the path.
 
-   ```sh
-   nft -c -f deploy/kernel-drop/shield-block.nft   # syntax check
-   nft -f deploy/kernel-drop/shield-block.nft
-   ```
+1. Install nftables (`dnf install nftables`, `apt install nftables`) and check the file (as root): `nft -c -f FILE`. Interval sets with timeouts need a reasonably recent kernel (5.x or later recommended).
 
-   Make it persistent (e.g. include it from `/etc/nftables.conf` and `systemctl enable nftables`). Interval sets with timeouts need a reasonably recent kernel (5.x or later recommended).
-
-2. Give Shield `CAP_NET_ADMIN`. Shield runs `nft -f -` (commands on stdin, never through a shell; looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then in the absolute entries of `$PATH`; never in a relative entry) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket. In [deploy/systemd/shield.service](../systemd/shield.service) uncomment the three `kernel_drop` lines:
+2. Add a drop-in (as root, `systemctl edit shield`, or the file `/etc/systemd/system/shield.service.d/kernel-drop.conf`, then `systemctl daemon-reload`). A drop-in survives package upgrades; the packaged unit itself is replaced by each one.
 
    ```ini
+   [Service]
+   # Loads the table before every start, as root ("+"): only this table is
+   # touched, so it works with firewalld, ufw or no firewall at all.
+   ExecStartPre=+/usr/sbin/nft -f FILE
    CapabilityBoundingSet=CAP_NET_ADMIN
    AmbientCapabilities=CAP_NET_ADMIN
    RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
    ```
 
-   This is not on by default: with it, the proxy process (which parses untrusted client traffic) may change the host's firewall and network configuration, so only enable it together with `kernel_drop`.
+   Shield runs `nft -f -` (commands on stdin, never through a shell; looked up in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, then in the absolute entries of `$PATH`; never in a relative entry) as the service user; `nft` needs `CAP_NET_ADMIN` and a netlink socket, which the last three lines grant (the same lines are commented out in [deploy/systemd/shield.service](../systemd/shield.service)). This is not on by default: with it, the proxy process (which parses untrusted client traffic) may change the host's firewall and network configuration, so only enable it together with `kernel_drop`.
 
-   Docker: `--cap-add NET_ADMIN --network host` (the container must share the host's network namespace for the sets to protect the host).
+   Instead of the `ExecStartPre=` line, the distribution's nftables service can load the table at boot (it starts before the network, so before Shield):
 
-3. Check: `shield doctor` reports whether `nft` is found, the sets exist and the capability is present (run it as root, or it can only report missing permission).
+   - RHEL / Rocky Linux: copy the file to `/etc/nftables/shield-block.nft`, add `include "/etc/nftables/shield-block.nft"` to `/etc/sysconfig/nftables.conf` and `systemctl enable --now nftables`.
+   - Debian / Ubuntu: the shipped `/etc/nftables.conf` begins with `flush ruleset`, so every start of the service also removes rules that other software loaded (Docker, firewalld): prefer the drop-in there.
+
+   On RHEL, Debian and Ubuntu `systemctl stop nftables` and `restart` flush the whole ruleset (`ExecStop=nft flush ruleset`), the Shield table included: restart Shield afterwards (`systemctl restart shield`), which loads and re-fills it.
+
+   Docker: `--cap-add NET_ADMIN --network host` (the container must share the host's network namespace for the sets to protect the host), and load the file on the host.
+
+3. Enable it in the configuration (`auto_block.kernel_drop`, above), then `shield setup --restart` (or `systemctl restart shield`; `kernel_drop` is not applied by a reload).
+
+4. Check: `shield doctor` reports whether `nft` is found, the sets exist and the capability is present (run it as root, or it can only report missing permission). After a block of an address (`shield block <ip> --reason "..."` blocks it until released) `nft list set inet shield shield_block` lists it.
 
 ## Inspect and flush
 
@@ -87,6 +95,8 @@ SHIELD_REAL_NFT=1 cargo test -p shield-block --test kernel_real -- --ignored --n
 ```
 
 CI runs them as root in the job `kernel-drop-linux`.
+
+The installation above was also followed with the packages on a real Linux kernel (OrbStack machines, which are system containers on the kernel of a Linux VM: arm64 Rocky Linux 8 with systemd 239 and Rocky Linux 9, x86_64 Ubuntu 24.04, whose user space runs through Rosetta on an arm64 kernel): a client blocked by `shield block` has its packets dropped while other clients are served, `shield unblock` removes the element, the block and its kernel drop come back after the machine is restarted (the table loaded by the drop-in, and on Rocky Linux 9 by the nftables service), and with firewalld active, across `firewall-cmd --reload`.
 
 ## Limits
 

@@ -11,6 +11,7 @@ For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
 | `packages/` | optional rpm / deb; for signed packages also their public key (`RPM-GPG-KEY-llm-shield`), `SHA256SUMS` and `SHA256SUMS.asc` |
 | `PACKAGES.md` | package signing: how to verify the rpm / deb |
 | `systemd/shield.service` | the service unit |
+| `kernel-drop/` | `shield-block.nft` and its README: the nftables table of `auto_block.kernel_drop` (optional) |
 | `config/shield.example.yaml` | configuration reference |
 | `docs/` | documentation |
 | `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES.md` | licences and notices |
@@ -113,8 +114,9 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
 
 Open the client port (8443) in the firewall and close the LLM server's own port
 (see "Bypass Prevention" in `docs/INSTALL.md`). The older systemd of RHEL 8
-may log that it ignores some hardening settings of the unit (for example
-`ProtectClock`, `ProtectProc`).
+(239) logs `Unknown lvalue` for four hardening settings of the unit
+(`ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `ProtectProc`) and
+starts it without them; see "RHEL 8" in `docs/INSTALL.md`, section 8.
 
 ## Upgrade
 
