@@ -25,6 +25,11 @@ use std::time::{Duration, Instant};
 
 use shield_core::datetime::Date;
 
+/// Most tokens one peer quota entry can count, whatever the budgets (the
+/// cluster protocol refuses larger entries, `shield_cluster::protocol::
+/// MAX_TOKENS`, and the binary checks that both are the same).
+pub const MAX_PEER_TOKENS: u64 = 1 << 40;
+
 /// Lock stripes of the pending rate usage (recorded on every request).
 const RATE_SHARDS: usize = 16;
 

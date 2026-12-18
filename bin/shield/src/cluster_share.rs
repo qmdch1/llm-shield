@@ -137,4 +137,13 @@ mod tests {
         assert_eq!(day_string(d), "2026-02-03");
         assert!(shield_cluster::protocol::valid_day(&day_string(d)));
     }
+
+    /// The proxy and the protocol agree on the largest entry.
+    #[test]
+    fn entry_limits_agree() {
+        assert_eq!(
+            shield_proxy::share::MAX_PEER_TOKENS,
+            shield_cluster::protocol::MAX_TOKENS
+        );
+    }
 }

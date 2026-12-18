@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::peer::{call, pause, stopping, CallError, Link, Peer, Stop};
 use crate::protocol::{
     UsageRequest, UsageResponse, WireRate, WireRisk, WireTokens, MAX_FINGERPRINTS, MAX_RATE_OFFSET,
-    MAX_REQUEST_BODY, MAX_RISK_ADD, MAX_USAGE_ENTRIES, USAGE_PATH, VERSION,
+    MAX_REQUEST_BODY, MAX_RISK_ADD, MAX_TOKENS, MAX_USAGE_ENTRIES, USAGE_PATH, VERSION,
 };
 
 /// A rate entry whose virtual arrival time lies further in the past has
@@ -231,10 +231,11 @@ impl Backlog {
             for t in &u.tokens {
                 let k = (t.bucket.clone(), t.day.clone());
                 let full = st.tokens.len() >= cap;
+                // Summed only up to what one entry may carry.
                 match st.tokens.get_mut(&k) {
-                    Some(n) => *n = n.saturating_add(t.tokens),
+                    Some(n) => *n = n.saturating_add(t.tokens).min(MAX_TOKENS),
                     None if !full => {
-                        st.tokens.insert(k, t.tokens);
+                        st.tokens.insert(k, t.tokens.min(MAX_TOKENS));
                     }
                     None => dropped += 1,
                 }
@@ -401,7 +402,7 @@ pub(crate) fn encode(boot: Uuid, seq: u64, usage: &Usage, now: Instant) -> Usage
             .map(|t| WireTokens {
                 bucket: t.bucket.clone(),
                 day: t.day.clone(),
-                tokens: t.tokens,
+                tokens: t.tokens.min(MAX_TOKENS),
             })
             .collect(),
         risk: usage
@@ -798,11 +799,18 @@ mod tests {
                     cell_us: 1,
                 },
             ],
-            tokens: vec![WireTokens {
-                bucket: "k".into(),
-                day: "18-12-2026".into(),
-                tokens: 1,
-            }],
+            tokens: vec![
+                WireTokens {
+                    bucket: "k".into(),
+                    day: "18-12-2026".into(),
+                    tokens: 1,
+                },
+                WireTokens {
+                    bucket: "k".into(),
+                    day: "2026-12-18".into(),
+                    tokens: MAX_TOKENS + 1,
+                },
+            ],
             risk: vec![
                 WireRisk {
                     principal: "p".into(),
@@ -822,7 +830,38 @@ mod tests {
         };
         let (u, invalid) = decode(&req, now);
         assert!(u.is_empty());
-        assert_eq!(invalid, 5);
+        assert_eq!(invalid, 6);
+    }
+
+    /// Large local sums still reach the peers: an entry is summed only up
+    /// to what the receiver accepts.
+    #[test]
+    fn large_token_sums_are_sent_within_the_limit() {
+        let b = Backlog::new(10);
+        let now = Instant::now();
+        let big = Usage {
+            tokens: vec![TokenUsage {
+                bucket: "k".into(),
+                day: "2026-12-18".into(),
+                tokens: MAX_TOKENS - 1,
+            }],
+            ..Default::default()
+        };
+        b.merge(&big);
+        b.merge(&big);
+        let f = b.take(now, || 1).unwrap();
+        assert_eq!(f.usage.tokens[0].tokens, MAX_TOKENS);
+        let unmerged = Usage {
+            tokens: vec![TokenUsage {
+                tokens: u64::MAX,
+                ..big.tokens[0].clone()
+            }],
+            ..Default::default()
+        };
+        let req = encode(Uuid::from_bytes(rand::random()), 1, &unmerged, now);
+        assert_eq!(req.tokens[0].tokens, MAX_TOKENS);
+        let (u, invalid) = decode(&req, now);
+        assert_eq!((u.tokens.len(), invalid), (1, 0));
     }
 
     #[test]

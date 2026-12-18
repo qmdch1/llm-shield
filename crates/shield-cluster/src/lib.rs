@@ -181,7 +181,11 @@
 //!   receiver adds them to the day's counter when the day is today there
 //!   and to the month's counter when it is the same month, and persists
 //!   them with its own (`inbound.quota.persist`). Reservations in flight
-//!   stay local.
+//!   stay local. One entry counts at most the largest budget configured
+//!   on the receiver times the number of instances (and never more than
+//!   [`protocol::MAX_TOKENS`], which the sender sums up to and the
+//!   receiver refuses beyond); the excess is counted as refused, and
+//!   peers never raise a counter above that cap.
 //! - **Risk scores**: per principal, the contribution counted, its age
 //!   (decayed by the receiver with its `inbound.risk.window`) and the
 //!   fingerprints of the content counted. The receiver adds it and trips

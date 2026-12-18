@@ -26,6 +26,13 @@
 //! charged on all instances, up to the charges of the last hand-over
 //! interval and the reservations in flight on the other instances. Charges
 //! from a peer are persisted with the local ones.
+//!
+//! A peer entry counts at most [`peer_cap`] tokens: the largest budget
+//! configured here times the number of instances (never more than
+//! [`MAX_PEER_TOKENS`]). An entry above it is taken up to the cap and
+//! counted as refused, and tokens from peers never raise a counter above
+//! the cap either, so one entry cannot saturate a counter and the state
+//! file never holds more from the peers than the cap.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -47,6 +54,36 @@ pub(crate) const STATE_FILE: &str = "quota-state.json";
 /// Largest state file read (a larger one is ignored).
 pub(crate) const MAX_STATE_READ: u64 = 16 * 1024 * 1024;
 const STATE_VERSION: u32 = 1;
+use crate::share::MAX_PEER_TOKENS;
+
+/// The most tokens one peer entry (and the peers' share of a counter) may
+/// count here: the largest daily or monthly budget of any bucket
+/// (`inbound.quota`, every `auth.keys[]` override) times `instances`,
+/// capped at [`MAX_PEER_TOKENS`]; 0 when no bucket has a budget (nothing
+/// here counts tokens then). No real bucket has a larger budget, so the
+/// cap never lets a peer's genuine charges count less than they do.
+pub(crate) fn peer_cap(cfg: &shield_config::Config, instances: usize) -> u64 {
+    let q = &cfg.inbound.quota;
+    let largest = [
+        q.per_key_daily_tokens,
+        q.per_key_monthly_tokens,
+        q.per_user_daily_tokens,
+        q.per_user_monthly_tokens,
+    ]
+    .into_iter()
+    .chain(
+        cfg.auth
+            .keys
+            .iter()
+            .flat_map(|k| [k.daily_tokens, k.monthly_tokens]),
+    )
+    .flatten()
+    .max()
+    .unwrap_or(0);
+    largest
+        .saturating_mul(u64::try_from(instances.max(1)).unwrap_or(u64::MAX))
+        .min(MAX_PEER_TOKENS)
+}
 
 #[derive(Default)]
 struct Usage {
@@ -223,9 +260,16 @@ impl QuotaTracker {
 
     /// Adds tokens a peer charged (`cluster.share.quotas`): to the day's
     /// counter when it is today here, to the month's when it is this
-    /// month. Returns how many entries were taken; a bucket new here is
-    /// not added beyond `max_keys` buckets.
-    pub(crate) fn apply_shared(&self, entries: &[SharedTokens], max_keys: usize) -> (u32, u32) {
+    /// month. Returns (applied, refused) entries; a bucket new here is not
+    /// added beyond `max_keys` buckets. An entry counts at most `cap`
+    /// tokens ([`peer_cap`]; one above it is taken up to the cap and
+    /// counted as refused), and peers never raise a counter above `cap`.
+    pub(crate) fn apply_shared(
+        &self,
+        entries: &[SharedTokens],
+        max_keys: usize,
+        cap: u64,
+    ) -> (u32, u32) {
         let (mut applied, mut dropped) = (0u32, 0u32);
         let day = today();
         let month = month_of(day);
@@ -233,8 +277,9 @@ impl QuotaTracker {
         for t in entries {
             let this_day = t.day == day;
             let this_month = month_of(t.day) == month;
-            if !this_month || t.tokens == 0 {
-                // A charge of an earlier month no longer counts anywhere.
+            if !this_month || t.tokens == 0 || cap == 0 {
+                // A charge of an earlier month no longer counts anywhere;
+                // without a budget here nothing counts tokens.
                 dropped += 1;
                 continue;
             }
@@ -242,12 +287,20 @@ impl QuotaTracker {
                 dropped += 1;
                 continue;
             }
+            let take = t.tokens.min(cap);
+            // Peers raise a counter up to the cap, never beyond it (a
+            // counter already above it from local charges stays).
+            let add = |n: u64| n.max(n.saturating_add(take).min(cap));
             let u = Self::entry(&mut map, &t.bucket, day);
             if this_day {
-                u.used = u.used.saturating_add(t.tokens);
+                u.used = add(u.used);
             }
-            u.month_used = u.month_used.saturating_add(t.tokens);
-            applied += 1;
+            u.month_used = add(u.month_used);
+            if take < t.tokens {
+                dropped += 1;
+            } else {
+                applied += 1;
+            }
         }
         drop(map);
         if applied > 0 {
@@ -645,7 +698,7 @@ mod share_tests {
         let u = share.drain();
         assert_eq!(u.tokens.len(), 1);
         assert_eq!((u.tokens[0].tokens, u.tokens[0].day), (60, today()));
-        assert_eq!(b.apply_shared(&u.tokens, 100), (1, 0));
+        assert_eq!(b.apply_shared(&u.tokens, 100, 1000), (1, 0));
         assert_eq!((b.used("k"), b.used_month("k")), (60, 60));
         // The budget covers both instances' charges.
         assert!(b.reserve("k", 941, 1000).is_none());
@@ -673,12 +726,63 @@ mod share_tests {
                 entry("z", day, 7),
             ],
             2,
+            1000,
         );
         assert_eq!((a, d), (2, 2), "an old month and a third bucket");
         if month_of(yesterday) == month_of(day) {
             assert_eq!((b.used("x"), b.used_month("x")), (0, 5));
         }
         assert_eq!(b.used("y"), 7);
+        // Without a budget here nothing is counted.
+        assert_eq!(
+            QuotaTracker::new().apply_shared(&[entry("y", day, 7)], 2, 0),
+            (0, 1)
+        );
+    }
+
+    /// One entry never counts more than the cap, and entries from peers
+    /// never raise a counter (nor the state file) above it.
+    #[test]
+    fn peer_entries_are_capped() {
+        let b = QuotaTracker::new();
+        let day = today();
+        let e = |tokens| SharedTokens {
+            bucket: "k".into(),
+            day,
+            tokens,
+        };
+        assert_eq!(b.apply_shared(&[e(u64::MAX)], 10, 2000), (0, 1));
+        assert_eq!((b.used("k"), b.used_month("k")), (2000, 2000));
+        assert_eq!(b.apply_shared(&[e(500), e(500)], 10, 2000), (2, 0));
+        assert_eq!((b.used("k"), b.used_month("k")), (2000, 2000));
+        // Local charges still count above the cap.
+        b.with("k", |u| u.used = 2500);
+        b.apply_shared(&[e(10)], 10, 2000);
+        assert_eq!(b.used("k"), 2500);
+        let r = b.reserve("k", 10, u64::MAX).unwrap();
+        r.settle(10);
+        assert_eq!(b.used("k"), 2510);
+    }
+
+    #[test]
+    fn the_cap_follows_the_largest_budget() {
+        let cfg = |yaml: &str| {
+            shield_config::Config::from_yaml_str(&format!(
+                "upstream: {{ url: 'http://u' }}\n{yaml}"
+            ))
+            .unwrap()
+        };
+        assert_eq!(peer_cap(&cfg("auth: { required: false }\n"), 3), 0);
+        let c = cfg(
+            "inbound: { quota: { per_key_daily_tokens: 100, per_user_monthly_tokens: 400 } }\n\
+             auth: { keys: [ { id: a, sha256: '0000000000000000000000000000000000000000000000000000000000000000', daily_tokens: 900 } ] }\n",
+        );
+        assert_eq!(peer_cap(&c, 1), 900);
+        assert_eq!(peer_cap(&c, 3), 2700);
+        let huge = cfg(
+            "auth: { required: false }\ninbound: { quota: { per_key_monthly_tokens: 18446744073709551615 } }\n",
+        );
+        assert_eq!(peer_cap(&huge, 4), MAX_PEER_TOKENS);
     }
 }
 
