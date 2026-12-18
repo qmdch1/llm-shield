@@ -42,7 +42,7 @@ ipnet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 arc-swap.workspace = true
-# JWT verification (D13): ring is already used by rustls.
+# JWT verification (D13). Not TLS: TLS uses aws-lc-rs (shield-tls).
 ring.workspace = true
 base64.workspace = true
 # mTLS client certificate identities (SAN / CN), JWT SPKI keys.

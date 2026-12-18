@@ -11,7 +11,7 @@ shield-tls.workspace = true
 shield-core.workspace = true
 shield-config.workspace = true
 reqwest.workspace = true
-# The crypto provider reqwest uses (ring; see the workspace Cargo.toml).
+# The crypto provider reqwest uses (aws-lc-rs; see the workspace Cargo.toml).
 rustls.workspace = true
 futures.workspace = true
 tokio.workspace = true

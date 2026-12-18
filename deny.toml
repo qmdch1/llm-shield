@@ -83,16 +83,16 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
-# OpenSSL is not used: TLS goes through rustls with the ring provider
-# (reqwest's `rustls` feature would bring aws-lc-rs: Shield uses
-# `rustls-no-provider`). Compression is pure Rust (miniz_oxide,
+# OpenSSL is not used: TLS goes through rustls with the aws-lc-rs provider
+# (chosen in crates/shield-tls; reqwest is on `rustls-no-provider`).
+# aws-lc-sys builds with a C compiler alone; its FIPS variant needs cmake
+# and Go and is not used. Compression is pure Rust (miniz_oxide,
 # brotli-decompressor, ruzstd), no C zlib / zstd.
 deny = [
     { crate = "openssl", reason = "use rustls" },
     { crate = "openssl-sys", reason = "use rustls" },
     { crate = "native-tls", reason = "use rustls" },
-    { crate = "aws-lc-rs", reason = "rustls uses the ring provider (C build otherwise)" },
-    { crate = "aws-lc-sys", reason = "rustls uses the ring provider (C build otherwise)" },
+    { crate = "aws-lc-fips-sys", reason = "needs cmake and Go to build; Shield uses aws-lc-sys" },
     { crate = "libz-sys", reason = "pure Rust deflate (miniz_oxide)" },
     { crate = "zstd-sys", reason = "pure Rust zstd (ruzstd)" },
 ]

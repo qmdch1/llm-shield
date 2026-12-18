@@ -17,7 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
-# The crypto provider reqwest uses (ring; see the workspace Cargo.toml).
+# The crypto provider reqwest uses (aws-lc-rs; see the workspace Cargo.toml).
 rustls.workspace = true
 quick-xml.workspace = true
 weezl.workspace = true

@@ -15,7 +15,7 @@ shield-block.workspace = true
 shield-history.workspace = true
 tokio.workspace = true
 # The peer listener: plain hyper (two endpoints, explicit body limits),
-# TLS with rustls' ring provider.
+# TLS with rustls and Shield's provider (shield-tls).
 hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true

@@ -372,14 +372,14 @@ curl -sS -H @<(AUTH_ADMIN) http://127.0.0.1:9000/admin/events/<EVENT_ID>/raw
 
 | 구간 | 보호 | 설정 |
 |---|---|---|
-| 클라이언트 → Shield | TLS 1.2 / 1.3(AEAD 암호, ECDHE 키 교환). 필요 시 클라이언트 인증서(mTLS) | `tls`, `tls.min_version`, `tls.client_ca` |
+| 클라이언트 → Shield | TLS 1.2 / 1.3(AEAD 암호). 키 교환은 양자내성 하이브리드 X25519MLKEM768 을 우선하고, 지원하지 않는 클라이언트와는 ECDHE(X25519, P-256, P-384)로 연결합니다. 필요 시 클라이언트 인증서(mTLS) | `tls`, `tls.min_version`, `tls.client_ca` |
 | 브라우저 기반 클라이언트 | HSTS 헤더 | `tls.hsts_max_age_s` (기본 0 = 끔) |
 | Shield → 모델 서버 | 같은 서버(루프백)이면 평문 가능. 다른 서버이면 `https://` 권장 | `upstream.url` |
 | Shield → SIEM | TLS(RFC 5425) 권장 | `siem.targets[].transport: tls` |
 | 관리 API | 루프백. 원격이면 TLS + mTLS | `admin.tls` |
 
 - `tls.hsts_max_age_s` 는 API 포트만이 아니라 **호스트 이름 전체**에 적용됩니다. 같은 이름으로 HTTP 서비스를 함께 운영하면 켜지 마십시오. 켜는 경우의 예: `31536000`(1년).
-- 암호 모듈은 Rust 의 `rustls` 와 `ring` 입니다. KCMVP 검증필 암호모듈이 아니며 국산 알고리즘(ARIA, SEED, LEA)을 지원하지 않습니다([compliance.md 5장](compliance.md#5-보유하지-않은-인증과-제약)).
+- TLS 암호 모듈은 Rust 의 `rustls` 와 `aws-lc-rs`(AWS-LC) 입니다. Shield 가 쓰는 빌드는 FIPS 검증 모듈이 아니고 KCMVP 검증필 암호모듈도 아니며 국산 알고리즘(ARIA, SEED, LEA)을 지원하지 않습니다([compliance.md 5장](compliance.md#5-보유하지-않은-인증과-제약)).
 
 ## 8. 메모리와 장애 분석 자료
 

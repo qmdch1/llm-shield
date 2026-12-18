@@ -140,9 +140,14 @@ jobs:
       # against RustSec without its source.
       - name: Install cargo-auditable
         run: cargo install cargo-auditable --locked --version 0.7.8
+      # aws-lc-sys (the TLS provider's C library) builds with the C compiler
+      # alone on every target here: no cmake, Go or NASM. USE_SYSTEM=0 keeps it
+      # from linking an AWS-LC it might find installed on the runner, so the
+      # binary always carries the version Cargo.lock names, statically.
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
+          AWS_LC_SYS_USE_SYSTEM: "0"
         run: cargo auditable build --release --locked -p shield --target "$TARGET"
       - name: Smoke test
         if: ${{ !matrix.cross }}
