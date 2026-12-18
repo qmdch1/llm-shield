@@ -400,6 +400,8 @@
    * says that an administrator must fix the server. A 429 with reason
    * `otp_locked` (too many wrong codes for this token, from any address)
    * keeps the token and asks for a code again once the wait is over.
+   * `console_idle` (401): the server's idle clock of this console session
+   * ran out; the session is over.
    */
   function describeError(err) {
     if (!err || err.status === undefined || err.status === 0) {
@@ -419,6 +421,10 @@
           out.needOtp = true;
         } else if (msg === 'otp_unavailable') {
           out.key = 'err.otp_unavailable';
+        } else if (msg === 'console_idle') {
+          // The server's idle clock ran out (it ended the second-factor
+          // session too): a new sign-in, with a new code.
+          out.key = 'err.console_idle';
         } else {
           out.key = 'err.unauthorized';
         }
@@ -520,19 +526,35 @@
   }
 
   /**
-   * The admin API client. `credentials()` returns `{token, otp}` at call
-   * time (the code only while it is still to be sent). Each call resolves
-   * to `{status, data}` or rejects with an ApiError.
+   * The headers of the server's idle clock: the console session id and the
+   * whole seconds since the last input (each only when valid).
+   */
+  function sessionHeaders(headers, session, idleSecs) {
+    if (typeof session === 'string' && /^[0-9a-f]{32}$/.test(session)) {
+      headers['X-Shield-Console-Session'] = session;
+    }
+    if (typeof idleSecs === 'number' && Number.isFinite(idleSecs) && idleSecs >= 0) {
+      headers['X-Shield-Console-Idle'] = String(Math.min(Math.floor(idleSecs), 999999999));
+    }
+    return headers;
+  }
+
+  /**
+   * The admin API client. `credentials()` returns `{token, otp, session,
+   * idleSecs}` at call time (the code only while it is still to be sent;
+   * the console session id and the seconds since the last input for the
+   * server's idle clock). Each call resolves to `{status, data}` or rejects
+   * with an ApiError.
    */
   function createClient(fetchFn, credentials) {
     function call(method, path, query, body) {
       const c = credentials() || {};
       if (!c.token) return Promise.reject(new ApiError(401, { error: 'unauthorized' }, null));
-      const headers = {
+      const headers = sessionHeaders({
         'Accept': 'application/json',
         'Authorization': 'Bearer ' + c.token,
         'X-Shield-Console': '1'
-      };
+      }, c.session, c.idleSecs);
       if (c.otp) headers['X-Shield-OTP'] = c.otp;
       let payload;
       if (body !== undefined) {
@@ -551,30 +573,32 @@
   const END_SESSION_TIMEOUT_MS = 3000;
 
   /**
-   * Best-effort `POST /admin/session/end` with `token` (sign-out ends the
-   * token's second-factor session from this address on the server).
-   * Resolves to true (a session was ended), false (there was none, or it
-   * was over already: 401 otp_required) or null (no token, no answer
+   * Best-effort `POST /admin/session/end` with `token` and the console
+   * `session` id (sign-out ends the token's second-factor session from
+   * this address on the server). Resolves to true (a session was ended),
+   * false (there was none, or it was over already: 401 otp_required or
+   * console_idle) or null (no token, no answer
    * within the timeout, no connection, any other answer). Never rejects
    * and never waits longer than the timeout when `timers` has
    * `setTimeout` (and `clearTimeout`, `AbortController` to cancel the
    * request).
    */
-  function endSession(fetchFn, token, timers) {
+  function endSession(fetchFn, token, timers, session) {
     if (!token) return Promise.resolve(null);
     const t = timers || {};
     const abort = typeof t.AbortController === 'function' ? new t.AbortController() : null;
-    const headers = {
+    const headers = sessionHeaders({
       'Accept': 'application/json',
       'Authorization': 'Bearer ' + token,
       'X-Shield-Console': '1',
       'Content-Type': 'application/json'
-    };
+    }, session);
     const request = send(fetchFn, '/admin/session/end',
       fetchInit('POST', headers, '{}', abort ? abort.signal : null)).then(function (res) {
       return !!(res.data && res.data.ended === true);
     }, function (err) {
-      return err && err.status === 401 && serverText(err.body) === 'otp_required' ? false : null;
+      const gone = serverText(err && err.body);
+      return err && err.status === 401 && (gone === 'otp_required' || gone === 'console_idle') ? false : null;
     });
     if (typeof t.setTimeout !== 'function') return request;
     let timer = null;
@@ -675,8 +699,37 @@
       if (nowMs - last >= IDLE_THROTTLE_MS) last = nowMs;
       return state(nowMs).phase;
     }
-    return { state: state, input: input, limitMs: limit, warnMs: warnMs };
+    /** The time of the last input that moved the clock (the start before any). */
+    function lastInput() {
+      return last;
+    }
+    return { state: state, input: input, lastInput: lastInput, limitMs: limit, warnMs: warnMs };
   }
+
+  /**
+   * A new console session id: 32 lowercase hex digits from `random(n)`,
+   * which returns `n` random bytes (the browser's crypto.getRandomValues).
+   * null when `random` gives anything else (the page then cannot sign in).
+   */
+  function newSessionId(random) {
+    let bytes;
+    try {
+      bytes = random(16);
+    } catch (e) {
+      return null;
+    }
+    if (!bytes || bytes.length !== 16) return null;
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      const b = bytes[i];
+      if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) return null;
+      out += (b < 16 ? '0' : '') + b.toString(16);
+    }
+    return out;
+  }
+
+  /** Longest time the page lets input go unreported to the server's idle clock. */
+  const IDLE_REPORT_MS = 30000;
 
   return {
     ACTIONS: ACTIONS,
@@ -717,6 +770,8 @@
     IDLE_DEFAULT_MINUTES: IDLE_DEFAULT_MINUTES,
     IDLE_WARN_MS: IDLE_WARN_MS,
     idleMinutes: idleMinutes,
-    createIdle: createIdle
+    createIdle: createIdle,
+    newSessionId: newSessionId,
+    IDLE_REPORT_MS: IDLE_REPORT_MS
   };
 });

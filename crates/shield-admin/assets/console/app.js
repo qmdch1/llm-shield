@@ -31,6 +31,7 @@
       setTimeout: root.setTimeout.bind(root),
       clearTimeout: root.clearTimeout.bind(root),
       AbortController: root.AbortController,
+      random: function (n) { return root.crypto.getRandomValues(new Uint8Array(n)); },
       now: function () { return Date.now(); }
     });
   }
@@ -123,6 +124,12 @@
       prev: null,
       token: null,
       otp: null,
+      // The console session id of the server's idle clock (new at every
+      // sign-in that enters the token; memory only), the input time last
+      // reported to the server and when the last request went out.
+      session: null,
+      reported: null,
+      lastSent: 0,
       me: null,
       caps: null,
       view: null,
@@ -133,7 +140,16 @@
       gen: 0
     };
     const client = Core.createClient(env.fetch, function () {
-      return { token: S.token, otp: S.otp };
+      const c = { token: S.token, otp: S.otp, session: S.session };
+      if (S.idle !== null) {
+        // Every request tells the server's idle clock how long ago the
+        // last input was (the page's own refreshes report a growing time).
+        const last = S.idle.lastInput();
+        c.idleSecs = Math.max(0, (now() - last) / 1000);
+        S.reported = last;
+        S.lastSent = now();
+      }
+      return c;
     });
 
     /** `promise`, settled only while the session that started it lasts. */
@@ -498,6 +514,11 @@
           }
           code = c.value;
         }
+        if (S.session === null) S.session = Core.newSessionId(env.random);
+        if (S.session === null) {
+          setMessage(box, t('signin.no_random'));
+          return;
+        }
         submit.disabled = true;
         setMessage(box, t('signin.checking'));
         S.token = tk.value;
@@ -524,6 +545,7 @@
           // Refused (or no answer): the token is dropped, also from the field,
           // with what its earlier sign-in captured.
           S.token = null;
+          S.session = null;
           S.prev = null;
           idleStop();
           token.value = '';
@@ -578,6 +600,7 @@
      */
     function signOut(d, endServerSession) {
       const token = S.token;
+      const session = S.session;
       const wasSignedIn = S.me !== null;
       if (S.view && VIEWS[S.view].leave) VIEWS[S.view].leave();
       if (S.clock !== null) {
@@ -588,6 +611,8 @@
       const needOtp = !!(d && d.needOtp);
       if (!needOtp) {
         S.token = null;
+        S.session = null;
+        S.reported = null;
         S.prev = null;
         idleStop();
       }
@@ -601,7 +626,7 @@
       if (endServerSession && token && wasSignedIn) {
         Core.endSession(env.fetch, token, {
           setTimeout: env.setTimeout, clearTimeout: env.clearTimeout, AbortController: env.AbortController
-        });
+        }, session);
       }
     }
 
@@ -672,7 +697,19 @@
     }
 
     function onReturn() {
-      idleCheck();
+      if (!idleCheck()) reportInput();
+    }
+
+    /**
+     * Tells the server's idle clock about input it has not heard of when
+     * the page has sent nothing for IDLE_REPORT_MS (any request reports it;
+     * this one only when nothing else went out).
+     */
+    function reportInput() {
+      if (S.idle === null || S.me === null || S.reported === null) return;
+      if (S.idle.lastInput() <= S.reported) return;
+      if (now() - S.lastSent < Core.IDLE_REPORT_MS) return;
+      api.get('/admin/whoami').then(function () {}, function (err) { fail(err); });
     }
 
     /** Real input: signs out if the limit passed while away, else counts as activity. */
@@ -929,6 +966,8 @@
         st.el.updated.appendChild(doc.createTextNode(st.loading && !st.updated ? t('common.loading')
           : st.updated ? t('ov.updated', { time: Core.formatLocal(Core.toIso(st.updated)) }) : ''));
         drawStatus(st.el.status);
+        // A refused refresh (401) signs out while the status is drawn.
+        if (S.view !== 'overview') return;
         drawStats(st.el.stats);
       }
 

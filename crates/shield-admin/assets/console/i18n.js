@@ -62,6 +62,8 @@
       'idle.countdown': '{seconds}초 남음',
       'idle.stay': '로그인 유지',
       'idle.signed_out': '{minutes}분 동안 입력이 없어 자동으로 로그아웃했습니다. 다시 로그인하십시오.',
+      'signin.no_random': '이 브라우저에서 안전한 난수를 만들 수 없어 로그인할 수 없습니다.',
+      'err.console_idle': '입력이 없는 시간이 서버의 자동 로그아웃 시간을 넘어 세션이 끝났습니다. 다시 로그인하십시오.',
 
       'time.in': '{rel} 후',
       'time.ago': '{rel} 전',
@@ -389,6 +391,8 @@
       'idle.countdown': '{seconds} seconds left',
       'idle.stay': 'Stay signed in',
       'idle.signed_out': 'You were signed out automatically after {minutes} minutes without input. Sign in again.',
+      'signin.no_random': 'This browser cannot produce secure random numbers: signing in is not possible.',
+      'err.console_idle': 'The session ended: the server saw no input for longer than the automatic sign-out time. Sign in again.',
 
       'time.in': 'in {rel}',
       'time.ago': '{rel} ago',

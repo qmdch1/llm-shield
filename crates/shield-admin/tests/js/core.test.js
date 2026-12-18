@@ -465,3 +465,30 @@ test('session end at sign-out: best effort, bounded, never rejects', async () =>
   // Without timers it still never rejects.
   assert.equal(await Core.endSession(async () => { throw new Error('x'); }, 'tok-1'), null);
 });
+
+test('console session ids and the headers of the server idle clock', async () => {
+  assert.equal(Core.newSessionId((n) => new Uint8Array(n).fill(171)), 'ab'.repeat(16));
+  assert.equal(Core.newSessionId((n) => Uint8Array.from({ length: n }, (_, i) => i)),
+    '000102030405060708090a0b0c0d0e0f');
+  assert.equal(Core.newSessionId(() => new Uint8Array(8)), null, 'too short');
+  assert.equal(Core.newSessionId(() => { throw new Error('no crypto'); }), null);
+  assert.equal(Core.newSessionId(() => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 999]), null);
+  const f = fakeFetch({ status: 200, body: {} });
+  const sid = '0123456789abcdef0123456789abcdef';
+  let cred = { token: 't', session: sid, idleSecs: 12.7 };
+  const c = Core.createClient(f, () => cred);
+  await c.get('/admin/status');
+  assert.equal(f.calls[0].init.headers['X-Shield-Console-Session'], sid);
+  assert.equal(f.calls[0].init.headers['X-Shield-Console-Idle'], '12');
+  cred = { token: 't', session: 'NOT-HEX', idleSecs: -1 };
+  await c.get('/admin/status');
+  assert.equal(f.calls[1].init.headers['X-Shield-Console-Session'], undefined);
+  assert.equal(f.calls[1].init.headers['X-Shield-Console-Idle'], undefined);
+  const d = Core.describeError(new Core.ApiError(401, { error: 'console_idle' }, null));
+  assert.equal(d.key, 'err.console_idle');
+  assert.equal(d.signOut, true);
+  assert.equal(d.needOtp, false);
+  const g = fakeFetch({ status: 401, body: { error: 'console_idle' } });
+  assert.equal(await Core.endSession(g, 'tok-1', {}, sid), false);
+  assert.equal(g.calls[0].init.headers['X-Shield-Console-Session'], sid);
+});

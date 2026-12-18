@@ -58,7 +58,13 @@
 //!    token was refused. Expiry is compared with the clock on every
 //!    request, so a token stops working at `expires_at` without a reload;
 //! 4. the token's own `allowed_ips`: 403
-//!    `{"error":"forbidden","reason":"token_ip_not_allowed"}`;
+//!    `{"error":"forbidden","reason":"token_ip_not_allowed"}`; then, for a
+//!    console request (`X-Shield-Console`) while the console is served with
+//!    an idle limit, the server's idle clock of the console session
+//!    ([`idle`]): 401 `{"error":"console_idle"}` (the session ended, and
+//!    with it the token's second-factor session from that address) or
+//!    `{"error":"console_session_required"}` (no session id); neither
+//!    counts as a failed login;
 //! 5. the second factor of a token with a `totp_secret_file`: the request
 //!    needs a one-time code in `X-Shield-OTP: 123456` ([`OTP_HEADER`];
 //!    RFC 6238: HMAC-SHA1, 6 digits, 30 s; the current step and one either
@@ -87,6 +93,7 @@
 //! Requests refused in 4 to 6 are authenticated: they are written to
 //! `admin_access_log` with the token id, status 403 (401 for step 5) and a
 //! `query` that starts with `denied token_ip_not_allowed`, `denied
+//! console_idle`, `denied console_session_required`, `denied
 //! otp_required`, `denied otp_invalid`, `denied otp_locked` (status 429),
 //! `denied otp_unavailable` or
 //! `denied insufficient_role: required=<role> role=<role>` (followed by
@@ -264,6 +271,7 @@
 #![forbid(unsafe_code)]
 
 pub mod console;
+pub mod idle;
 pub mod prometheus;
 pub mod rbac;
 pub mod sso;
@@ -856,6 +864,8 @@ pub struct AdminState {
     metrics_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
     /// The web console (`admin.console`), see [`AdminState::with_console`].
     console: Option<console::ConsoleSettings>,
+    /// The server's idle clocks of console sessions ([`idle`]).
+    console_idle: Arc<Mutex<idle::IdleTable>>,
 }
 
 /// Key of the status source that lists the optional components that are
@@ -890,6 +900,7 @@ impl AdminState {
             last_access: Arc::new(Mutex::new(LastAccessTable::default())),
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             console: None,
+            console_idle: Arc::new(Mutex::new(idle::IdleTable::default())),
         }
     }
 
@@ -1171,6 +1182,63 @@ impl AdminState {
                     table.open(&token.id, p, binding, now, len);
                     datetime::saturating_add(now, len)
                 }))
+            }
+        }
+    }
+
+    /// The idle limit of console sessions: `Some` while the console is
+    /// served with `idle_minutes` above 0 ([`idle`]).
+    fn console_idle_limit(&self) -> Option<SignedDuration> {
+        let minutes = self.console.as_ref()?.idle_minutes();
+        (minutes > 0).then(|| SignedDuration::minutes(i64::from(minutes)))
+    }
+
+    fn idle_table(&self) -> std::sync::MutexGuard<'_, idle::IdleTable> {
+        self.console_idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The idle check of a console request ([`idle`]): `Ok(Some(key))` for
+    /// a live console session (its clock moves once the request passes
+    /// every other check), `Ok(None)` when there is no clock (not a console
+    /// request, or no idle limit), the refusal otherwise. A session that
+    /// runs out at this request also ends the token's second-factor session
+    /// from `peer`.
+    fn console_idle(
+        &self,
+        token: &AdminToken,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        now: UtcDateTime,
+    ) -> Result<Option<[u8; 32]>, Denied> {
+        let Some(limit) = self.console_idle_limit() else {
+            return Ok(None);
+        };
+        if !headers.contains_key(console::CONSOLE_HEADER) {
+            return Ok(None);
+        }
+        let Some(session) = idle::session_id(headers) else {
+            return Err(Denied::ConsoleSession);
+        };
+        let key = idle::key(&token.id, &token.sha256, session);
+        let check = self.idle_table().check(key, now, limit);
+        match check {
+            idle::IdleCheck::Live => Ok(Some(key)),
+            idle::IdleCheck::Ended => Err(Denied::ConsoleIdle),
+            idle::IdleCheck::Expired => {
+                // Only when the session runs out, not on every later
+                // request of it: a new sign-in of the same token from the
+                // same address may have opened a new second-factor session.
+                let ended = peer.is_some_and(|p| self.mfa_table().end(&token.id, p));
+                tracing::warn!(
+                    target: "shield::audit",
+                    admin_id = %token.id,
+                    peer = ?peer,
+                    idle_minutes = limit.whole_minutes(),
+                    mfa_session_ended = ended,
+                    "admin API: a console session was idle longer than admin.console.idle_minutes; \
+                     its requests are refused from now on"
+                );
+                Err(Denied::ConsoleIdle)
             }
         }
     }
@@ -2444,9 +2512,16 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
     let required = rbac::required_role(req.method(), route);
     let mut mfa_session = None;
+    let mut idle_key = None;
     let denied = 'check: {
         if !token.allowed_ips.is_empty() && !ip_allowed(&token.allowed_ips, peer) {
             break 'check Some(Denied::Address);
+        }
+        // Before the second factor: a console session past its idle limit
+        // must not use an open second-factor session.
+        match st.console_idle(&token, req.headers(), peer, now) {
+            Ok(key) => idle_key = key,
+            Err(why) => break 'check Some(why),
         }
         match st.second_factor(
             &token,
@@ -2526,6 +2601,11 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
         return resp;
     }
 
+    // Accepted: the console session's clock takes the reported input.
+    if let Some(key) = idle_key {
+        st.idle_table()
+            .touch(&key, now, idle::reported_idle(req.headers()));
+    }
     req.extensions_mut().insert(AdminId(admin_id.clone()));
     req.extensions_mut().insert(AdminPrincipal {
         id: admin_id.clone(),
@@ -2649,15 +2729,21 @@ enum Denied {
     OtpUnavailable,
     /// The token's role is below the route's.
     Role { required: AdminRole },
+    /// A console session past `admin.console.idle_minutes` ([`idle`]).
+    ConsoleIdle,
+    /// A console request without a session id ([`idle::SESSION_HEADER`]).
+    ConsoleSession,
 }
 
 impl Denied {
     fn status(&self) -> StatusCode {
         match self {
             Denied::Address | Denied::Role { .. } => StatusCode::FORBIDDEN,
-            Denied::OtpRequired | Denied::OtpInvalid(_) | Denied::OtpUnavailable => {
-                StatusCode::UNAUTHORIZED
-            }
+            Denied::OtpRequired
+            | Denied::OtpInvalid(_)
+            | Denied::OtpUnavailable
+            | Denied::ConsoleIdle
+            | Denied::ConsoleSession => StatusCode::UNAUTHORIZED,
             Denied::OtpLocked(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
@@ -2690,6 +2776,8 @@ impl Denied {
             Denied::OtpInvalid(_) => format!("denied {OTP_INVALID}"),
             Denied::OtpLocked(_) => format!("denied {OTP_LOCKED}"),
             Denied::OtpUnavailable => format!("denied {OTP_UNAVAILABLE}"),
+            Denied::ConsoleIdle => format!("denied {}", idle::CONSOLE_IDLE),
+            Denied::ConsoleSession => format!("denied {}", idle::CONSOLE_SESSION_REQUIRED),
             Denied::Role { required } => format!(
                 "denied {DENIED_ROLE}: required={} role={}",
                 required.as_str(),
@@ -2715,6 +2803,8 @@ impl Denied {
                 "reason": OTP_LOCKED,
             }),
             Denied::OtpUnavailable => json!({"error": OTP_UNAVAILABLE}),
+            Denied::ConsoleIdle => json!({"error": idle::CONSOLE_IDLE}),
+            Denied::ConsoleSession => json!({"error": idle::CONSOLE_SESSION_REQUIRED}),
             Denied::Role { required } => json!({
                 "error": "forbidden",
                 "reason": DENIED_ROLE,

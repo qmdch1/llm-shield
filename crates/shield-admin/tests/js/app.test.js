@@ -198,8 +198,11 @@ function page(handler) {
     setTimeout: function (fn, ms) { const id = nextTimer++; timeouts.set(id, { fn, ms }); return id; },
     clearTimeout: function (id) { timeouts.delete(id); },
     AbortController: AbortController,
+    // Not random: each sign-in gets the next of a known sequence.
+    random: function (n) { sessions += 1; return new Uint8Array(n).fill(sessions); },
     now: () => clock
   };
+  let sessions = 0;
   const app = start(env);
   return {
     doc, win, calls, timers, timeouts, app,
@@ -1057,4 +1060,89 @@ test('a token refused while the page waits for a new code takes its previous acc
   assert.equal(p.app.signedIn(), true);
   assert.ok(prev().textContent.includes('10.0.0.2'), prev().textContent);
   assertNoSecretInPage(doc);
+});
+
+test('the server idle clock: session id and seconds since input on every request, input reported within 30 s', async () => {
+  const MIN = 60000;
+  let idleAnswer = false;
+  const p = page(api({
+    role: 'admin',
+    config: { idle_minutes: 10 },
+    answer: (url) => (idleAnswer && url.startsWith('/admin/') ? { status: 401, body: { error: 'console_idle' } } : null)
+  }));
+  const { doc, win, calls } = p;
+  await p.app.ready;
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  const apiCalls = () => calls.filter((c) => c.url.startsWith('/admin/'));
+  const first = apiCalls();
+  assert.ok(first.length >= 1);
+  const sid = first[0].init.headers['X-Shield-Console-Session'];
+  assert.match(sid, /^[0-9a-f]{32}$/);
+  for (const c of first) {
+    assert.equal(c.init.headers['X-Shield-Console-Session'], sid, c.url);
+    assert.equal(c.init.headers['X-Shield-Console-Idle'], '0', c.url);
+  }
+  // The overview's refreshes report a growing idle time.
+  p.advance(30000);
+  p.tick();
+  await settle();
+  const refresh = apiCalls().slice(first.length);
+  assert.ok(refresh.length >= 1, 'refreshed');
+  for (const c of refresh) assert.equal(c.init.headers['X-Shield-Console-Idle'], '30', c.url);
+  // Input with nothing sent for 30 s: one GET /admin/whoami reports it.
+  const n = calls.length;
+  win.dispatch('pointermove');
+  p.advance(5000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  assert.equal(calls.length, n, 'within 30 s of the last request: nothing extra');
+  p.advance(25000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  const beat = calls.slice(n).filter((c) => c.url === '/admin/whoami');
+  assert.equal(beat.length, 1, 'one report');
+  assert.equal(beat[0].init.headers['X-Shield-Console-Idle'], '30', 'the input 30 s ago');
+  assert.equal(beat[0].init.headers['X-Shield-Console-Session'], sid);
+  // Without new input: no further report.
+  const m = calls.length;
+  p.advance(31000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  assert.equal(calls.slice(m).filter((c) => c.url === '/admin/whoami').length, 0);
+  // The server's clock ran out: signed out with the reason, token forgotten.
+  idleAnswer = true;
+  p.advance(MIN / 2);
+  p.tick();
+  await settle();
+  assert.equal(p.app.signedIn(), false);
+  assert.ok(alerts(doc).includes(EN['err.console_idle']), JSON.stringify(alerts(doc)));
+  assertNoSecretInPage(doc);
+  // A new sign-in uses a new session id.
+  idleAnswer = false;
+  const k = calls.length;
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  const again = calls.slice(k).filter((c) => c.url.startsWith('/admin/'));
+  assert.ok(again.length >= 1);
+  assert.match(again[0].init.headers['X-Shield-Console-Session'], /^[0-9a-f]{32}$/);
+  assert.notEqual(again[0].init.headers['X-Shield-Console-Session'], sid);
+  // Sign-out sends the session id with the end of the session.
+  buttonIn(doc.documentElement, EN['hdr.signout']).click();
+  const ends = sessionEnds(calls);
+  assert.equal(ends[ends.length - 1].init.headers['X-Shield-Console-Session'],
+    again[0].init.headers['X-Shield-Console-Session']);
+  assertRequestPolicy(calls);
+});
+
+test('without the idle sign-out no idle time is reported', async () => {
+  const p = page(api({ role: 'admin', config: { idle_minutes: 0 } }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  const c = p.calls.filter((x) => x.url.startsWith('/admin/'));
+  assert.ok(c.length >= 1);
+  for (const x of c) {
+    assert.match(x.init.headers['X-Shield-Console-Session'], /^[0-9a-f]{32}$/);
+    assert.equal(x.init.headers['X-Shield-Console-Idle'], undefined);
+  }
 });
