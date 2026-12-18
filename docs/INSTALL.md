@@ -762,6 +762,27 @@ POST /admin/tokens/{admin|api}/{id}/revoke      # {base, dry_run}: the entry is 
 - **Guards.** The token making the request cannot change or revoke itself (409 `own_token`), so the caller's admin access always remains. While any admin token has a second factor, token changes need a token that passed one (403 `second_factor_required`). Ids are 1 to 64 letters, digits, `.`, `_`, `@`, `-`, not `env`. A new token has no second factor: enrol it on the server with `shield totp new`.
 - **Audit.** Besides the request's own rows, every applied (or reload-refused) change writes a row whose `query` says what changed (`token created kind=admin id=ci role=auditor expires_at=never allowed_ips=any`), never a secret or hash, plus a `shield::audit` log line.
 
+#### Configuration editing through the admin API
+
+The settings `shield set` and `shield unset` change can also be changed through the admin API and the console's "Configuration" view, one at a time, by the `admin` role, with the same file handling, preview, `base`, second-factor rule, reload, write-back and audit row as token management. Nothing else: the API never takes or returns the file as text.
+
+```
+GET  /admin/config     # {base, settings: {upstream, input, output, mode, allow, alerts: [{index, url, min_severity, format, signed}]}}
+POST /admin/config     # {setting, value, min_severity, index, base, dry_run}
+```
+
+| `setting` | Same as | Value |
+|---|---|---|
+| `upstream` | `shield set upstream <url>` | the URL |
+| `input` | `shield set input` | `block`, `alert`, `off` |
+| `output` | `shield set output` | `block`, `mask`, `mask-full`, `alert`, `off` |
+| `mode` | `shield set mode` | `enforce`, `shadow` |
+| `allow_add` / `allow_remove` | `shield set allow` / `shield unset allow` | a network (`all` is not accepted: it would let every address connect) |
+| `alert_add` | `shield set alert <url> [--min-severity]` | an https URL, `min_severity` optional; no secret (put `secret: ${ENV_VAR}` in the file) |
+| `alert_remove` | `shield unset alert <url>` | `index`: the position in `alerts` |
+
+The commands' own checks apply (the URL policy of alert targets, an allow list that may not become empty, ...); their messages and warnings come back as `notes`. Alert URLs are shown as `scheme://host/...` only, since a webhook's path can be its secret, and the audit row names the setting and value the same way (`setting alert added=https://hooks.example.com/... min_severity=high`).
+
 ### API keys limited to source networks (`auth.keys[].allowed_ips`)
 
 ```yaml
@@ -830,9 +851,9 @@ admin:
     #   Authorised administrators only. Access is recorded.
 ```
 
-An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification), report export (security events, access records or the audit trail of a time range as a CSV or JSON file, any role; `GET /admin/export/{dataset}`, see [04](04-notification-history.md#6-query-api)), tokens (the `admin` role: list, create with the secret shown once, change, revoke, each previewed as a diff of the configuration file first; see [token management](#token-management-through-the-admin-api)) and configuration reload. A token sees the views of its role. Second-factor enrolment and configuration editing stay with the configuration file and the `shield` commands.
+An optional page on the admin listener under `/console/`: overview (`/admin/status`, components that are not running, statistics), security events (with the stored raw request for the `admin` role, behind a confirmation), access records, blocks (list, history, manual block, release with a note), the audit trail (with chain verification), report export (security events, access records or the audit trail of a time range as a CSV or JSON file, any role; `GET /admin/export/{dataset}`, see [04](04-notification-history.md#6-query-api)), tokens (the `admin` role: list, create with the secret shown once, change, revoke, each previewed as a diff of the configuration file first; see [token management](#token-management-through-the-admin-api)), configuration (the `admin` role: the settings of `shield set`, see [configuration editing](#configuration-editing-through-the-admin-api)) and configuration reload. A token sees the views of its role. Second-factor enrolment and every other setting stay with the configuration file and the `shield` commands.
 
-- **Little new on the server.** The page is five files embedded in the binary (about 130 KB, no external script, font or image, so it works in an air-gapped network) and calls the `/admin/*` API with the administrator's token. There is no console account, cookie or login endpoint: the source-address limits, the lockout, the token, the second factor, the role and the audit trail apply exactly as they do to the command line. The one thing the server keeps for the console is an idle clock per console session (below).
+- **Little new on the server.** The page is five files embedded in the binary (about 200 KB, no external script, font or image, so it works in an air-gapped network) and calls the `/admin/*` API with the administrator's token. There is no console account, cookie or login endpoint: the source-address limits, the lockout, the token, the second factor, the role and the audit trail apply exactly as they do to the command line. The one thing the server keeps for the console is an idle clock per console session (below); token management and configuration editing are admin API routes the command line can use too.
 - **Reaching it.** On the default loopback listener: `ssh -N -L 9000:127.0.0.1:9000 <admin>@<shield-host>`, then `http://127.0.0.1:9000/console/`. On a listener other hosts can reach, `admin.tls` is required: without it the console is not served, the proxy and the admin API run, and `shield --check` and `/admin/status` report the component `admin_console`. `admin.console` needs a restart.
 - **Signing in.** Paste the admin token (or the single sign-on token); a token with a second factor is asked for its one-time code. The token stays in the memory of that tab only (no cookie, no local or session storage): reloading or closing the page signs out. The sign-in page shows `admin.console.notice` as plain text when it is set (it is readable without a token, like the page itself: `/console/config.json` holds the language, the version, the instance name, the idle limit and the notice, nothing else). After sign-in the header shows the administrator's previous access (time and address, from `whoami`).
 - **Signing out.** The button, and the page by itself after `admin.console.idle_minutes` (default 10) without keyboard, pointer or touch input, forget the token and the loaded data and end the second-factor session on the server (`POST /admin/session/end`), so the next sign-in needs a new code. A warning with a countdown appears a minute before. The page's own refreshes are not input; a limit that passed while the computer slept or the tab was hidden signs out on return, before anything is drawn. Closing the tab does not end the server session; use the button.

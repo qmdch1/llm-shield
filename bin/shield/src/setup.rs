@@ -410,10 +410,18 @@ const SECRET_ON_COMMAND_LINE: &str = "warning: a secret given on the command lin
 fn notify_url_policy(
     notify: &shield_config::NotifyConfig,
 ) -> anyhow::Result<shield_notify::UrlPolicy> {
+    notify_url_policy_with(notify, &mut |w| eprintln!("{w}"))
+}
+
+/// [`notify_url_policy`], with the warnings given to `warn`.
+fn notify_url_policy_with(
+    notify: &shield_config::NotifyConfig,
+    warn: &mut dyn FnMut(String),
+) -> anyhow::Result<shield_notify::UrlPolicy> {
     let (policy, refused) =
         shield_notify::UrlPolicy::from_env_and_config(notify).map_err(anyhow::Error::msg)?;
     for r in refused {
-        eprintln!("warning: {r}");
+        warn(format!("warning: {r}"));
     }
     Ok(policy)
 }
@@ -421,8 +429,12 @@ fn notify_url_policy(
 /// Static webhook URL check with the notifier's own policy (environment
 /// and the config's `notify.allowed_nets`, as at startup), plus the hint to
 /// fix it.
-fn vet_alert_url(url: &str, notify: &shield_config::NotifyConfig) -> anyhow::Result<()> {
-    let policy = notify_url_policy(notify)?;
+fn vet_alert_url(
+    url: &str,
+    notify: &shield_config::NotifyConfig,
+    warn: &mut dyn FnMut(String),
+) -> anyhow::Result<()> {
+    let policy = notify_url_policy_with(notify, warn)?;
     let lookup = shield_notify::SystemLookup;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -438,7 +450,9 @@ fn vet_alert_url(url: &str, notify: &shield_config::NotifyConfig) -> anyhow::Res
     match res {
         Ok(()) => Ok(()),
         Err(shield_notify::VetError::Unresolved(e)) => {
-            eprintln!("warning: {e} (saved anyway; checked again at send time)");
+            warn(format!(
+                "warning: {e} (saved anyway; checked again at send time)"
+            ));
             Ok(())
         }
         Err(shield_notify::VetError::Rejected(e)) => {
@@ -479,7 +493,32 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
         )?;
     }
     let mut doc = ConfigDoc::open(&path)?;
-    let msg = match args.what {
+    if matches!(
+        &args.what,
+        SetCmd::Alert {
+            secret: Some(_),
+            ..
+        }
+    ) {
+        eprintln!("{SECRET_ON_COMMAND_LINE}");
+    }
+    let msg = apply_set(&mut doc, &path, args.what, &mut |w| eprintln!("{w}"))?;
+    doc.save()?;
+    println!("{msg} in {}. {RESTART_HINT}", path.display());
+    Ok(())
+}
+
+/// The edit `shield set` makes to `doc` (the file at `path`, not saved):
+/// the message to show, or why it is refused. Warnings go to `warn`. Also
+/// the edit of the admin API's configuration editing
+/// (`crate::admin_config`).
+pub(crate) fn apply_set(
+    doc: &mut ConfigDoc,
+    path: &Path,
+    what: SetCmd,
+    warn: &mut dyn FnMut(String),
+) -> anyhow::Result<String> {
+    let msg = match what {
         SetCmd::Allow { cidr } => {
             let net = parse_net(&cidr)?;
             let list = doc.ip_allow_mut();
@@ -527,7 +566,7 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             format!("input set to {v} ({what})")
         }
         SetCmd::Output { value } => {
-            apply_output(&mut doc, value);
+            apply_output(doc, value);
             let (name, what) = match value {
                 OutputSetting::Block => ("block", "responses leaking PII/secrets are blocked"),
                 OutputSetting::Mask => ("mask", "PII/secrets in responses are masked"),
@@ -553,16 +592,13 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             secret,
             min_severity,
         } => {
-            if secret.is_some() {
-                eprintln!("{SECRET_ON_COMMAND_LINE}");
-            }
             init::check_url("alert", &url, false)?;
             // The config's notify.allowed_nets applies like at startup (a
             // config that does not load yet: the environment only).
-            let notify = crate::fsafe::load_config(&path)
+            let notify = crate::fsafe::load_config(path)
                 .map(|c| c.notify)
                 .unwrap_or_default();
-            vet_alert_url(&url, &notify)?;
+            vet_alert_url(&url, &notify, warn)?;
             let mut entry = Mapping::new();
             entry.insert(key("url"), lit(&url));
             if let Some(s) = &secret {
@@ -599,15 +635,26 @@ pub fn set(args: SetArgs) -> anyhow::Result<()> {
             format!("alert target {verb}: {url}{fmt}")
         }
     };
-    doc.save()?;
-    println!("{msg} in {}. {RESTART_HINT}", path.display());
-    Ok(())
+    Ok(msg)
 }
 
 pub fn unset(args: UnsetArgs) -> anyhow::Result<()> {
     let path = resolve_config_path(args.cfg.config.as_deref());
     let mut doc = ConfigDoc::open(&path)?;
-    let msg = match args.what {
+    let msg = apply_unset(&mut doc, &path, args.what, &mut |w| eprintln!("{w}"))?;
+    doc.save()?;
+    println!("{msg} in {}. {RESTART_HINT}", path.display());
+    Ok(())
+}
+
+/// The edit `shield unset` makes to `doc` (see [`apply_set`]).
+pub(crate) fn apply_unset(
+    doc: &mut ConfigDoc,
+    path: &Path,
+    what: UnsetCmd,
+    warn: &mut dyn FnMut(String),
+) -> anyhow::Result<String> {
+    let msg = match what {
         UnsetCmd::Alert { url } => {
             let targets = doc.targets_mut();
             let before = targets.len();
@@ -629,10 +676,11 @@ pub fn unset(args: UnsetArgs) -> anyhow::Result<()> {
         UnsetCmd::Allow { cidr } => {
             if cidr == "all" {
                 doc.map_mut(&["inbound"]).remove("ip_allow");
-                eprintln!(
+                warn(
                     "warning: every client address may now connect. Unless a firewall or client \
                      API keys (`shield start --require-key`) protect Shield, this is an open relay \
                      to your LLM."
+                        .into(),
                 );
                 "removed the client allow list".to_string()
             } else {
@@ -656,9 +704,7 @@ pub fn unset(args: UnsetArgs) -> anyhow::Result<()> {
             }
         }
     };
-    doc.save()?;
-    println!("{msg} in {}. {RESTART_HINT}", path.display());
-    Ok(())
+    Ok(msg)
 }
 
 fn load(path: &Path) -> anyhow::Result<Config> {

@@ -392,7 +392,7 @@ test('an administrator with a second factor walks every view', async () => {
   assert.equal(p.app.signedIn(), true);
   assert.equal(p.app.view(), 'overview');
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit'], EN['nav.export'], EN['nav.tokens'], EN['nav.reload']]);
+    EN['nav.audit'], EN['nav.export'], EN['nav.tokens'], EN['nav.config'], EN['nav.reload']]);
   let text = D.pageText(doc);
   assert.ok(text.includes('admin-1'), 'who is signed in');
   assert.ok(text.includes(EN['hdr.mfa_left'].replace('{rel}', '15m')), 'second-factor session left');
@@ -1380,4 +1380,89 @@ test('token management needs the admin role and, when configured, a second facto
   await settle();
   assert.ok(alerts(p.doc).includes(EN['err.second_factor_required']), JSON.stringify(alerts(p.doc)));
   assert.equal(p.app.signedIn(), true);
+});
+
+// ------------------------------------------------------------ configuration editing
+
+test('configuration editing: current values, one setting previewed, confirmed, reloaded', async () => {
+  const posts = [];
+  let gets = 0;
+  const settings = { upstream: 'http://10.0.0.5:11434', input: 'block', output: 'mask', mode: 'enforce',
+    allow: ['10.0.0.0/8'], alerts: [{ index: 0, url: 'https://hooks.example.com/...', min_severity: 'high', format: 'slack',
+      signed: false }, { index: 1, url: XSS, min_severity: null, format: 'json', signed: true }] };
+  const p = page(api({
+    role: 'admin',
+    answer: (url, init) => {
+      if (url !== '/admin/config') return null;
+      if (init.method === 'GET') {
+        gets += 1;
+        return { status: 200, body: { base: 'c' + gets, settings, editable: [] } };
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.dry_run) {
+        return { status: 200, body: { dry_run: true, diff: ['-mode: enforce', '+mode: shadow'], notes: ['mode set to shadow'],
+          base: body.base } };
+      }
+      if (body.setting === 'upstream') return { status: 422, body: { error: 'invalid', message: 'not an http(s) URL' } };
+      return { status: 200, body: { dry_run: false, diff: [], notes: ['mode set to shadow', XSS], base: 'n',
+        reload: { outcome: 'applied' } } };
+    }
+  }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.config']).click();
+  await settle();
+  assert.equal(p.app.view(), 'config');
+  const root = p.doc.documentElement;
+  let text = D.pageText(p.doc);
+  assert.ok(text.includes('http://10.0.0.5:11434') && text.includes('10.0.0.0/8') && text.includes(XSS));
+
+  let form = formLabelled(p.doc, EN['cf.change']);
+  const setting = fieldIn(form, EN['cf.setting']);
+  setting.value = 'mode';
+  setting.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  const value = fieldIn(form, EN['cf.value']);
+  assert.equal(value.value, 'enforce', 'starts at the current value');
+  value.value = 'shadow';
+  value.dispatch('change');
+  submit(form);
+  await settle();
+  assert.deepEqual(posts[0], { dry_run: true, setting: 'mode', base: 'c1', value: 'shadow' });
+  text = D.pageText(p.doc);
+  assert.ok(text.includes('+mode: shadow') && text.includes(EN['cf.shadow_warn']));
+  buttonIn(root, EN['cf.run']).click();
+  await settle();
+  assert.deepEqual(posts[1], { setting: 'mode', base: 'c1', value: 'shadow' });
+  assert.equal(gets, 2, 'loaded again');
+  assert.ok(D.pageText(p.doc).includes('mode set to shadow'));
+
+  // An alert target is removed by its position; the server's refusal is shown.
+  form = formLabelled(p.doc, EN['cf.change']);
+  const s2 = fieldIn(form, EN['cf.setting']);
+  s2.value = 'alert_remove';
+  s2.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  const which = fieldIn(form, EN['cf.value']);
+  which.value = '1';
+  which.dispatch('change');
+  submit(form);
+  await settle();
+  assert.deepEqual(posts[2], { dry_run: true, setting: 'alert_remove', base: 'c2', index: 1 });
+  buttonIn(root, EN['common.back']).click();
+  form = formLabelled(p.doc, EN['cf.change']);
+  const s3 = fieldIn(form, EN['cf.setting']);
+  s3.value = 'upstream';
+  s3.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  type(fieldIn(form, EN['cf.value']), 'ftp://x');
+  submit(form);
+  await settle();
+  buttonIn(root, EN['cf.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.rejected'].replace('{message}', 'not an http(s) URL')),
+    JSON.stringify(alerts(p.doc)));
+  assertNoInjectedElements(p.doc);
+  assertRequestPolicy(p.calls);
 });

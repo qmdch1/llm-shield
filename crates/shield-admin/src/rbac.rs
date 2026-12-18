@@ -77,6 +77,11 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("POST", "/admin/tokens", AdminRole::Admin),
     ("POST", "/admin/tokens/{kind}/{id}", AdminRole::Admin),
     ("POST", "/admin/tokens/{kind}/{id}/revoke", AdminRole::Admin),
+    // Configuration editing (`manage`): the settings of `shield set`. The
+    // read is admin-only like the change: it is the preview's starting
+    // point and shows the upstream and alert hosts.
+    ("GET", "/admin/config", AdminRole::Admin),
+    ("POST", "/admin/config", AdminRole::Admin),
 ];
 
 /// How much a role may do: auditor < operator < admin.
@@ -220,13 +225,14 @@ mod tests {
         );
     }
 
-    /// Reads are open to auditors, with two deliberate exceptions: the
-    /// stored raw request of an event is what a client sent (it can hold
-    /// personal data), and the token list names every credential, so only
-    /// an admin may read them.
+    /// Reads are open to auditors, with deliberate exceptions: the stored
+    /// raw request of an event is what a client sent (it can hold personal
+    /// data), the token list names every credential, and the configuration
+    /// read belongs to its editing, so only an admin may read them.
     #[test]
     fn every_get_is_auditor_and_roles_nest() {
-        const ADMIN_ONLY_READS: &[&str] = &["/admin/events/{id}/raw", "/admin/tokens"];
+        const ADMIN_ONLY_READS: &[&str] =
+            &["/admin/events/{id}/raw", "/admin/tokens", "/admin/config"];
         for (m, p, r) in PERMISSIONS {
             if *m == "GET" {
                 let want = if ADMIN_ONLY_READS.contains(p) {

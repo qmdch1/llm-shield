@@ -58,7 +58,9 @@ test('permissions decide the views and buttons', () => {
   assert.equal(operator.can.eventRaw, false);
 
   const admin = Core.capabilities(whoami('admin'));
-  assert.deepEqual(admin.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'tokens', 'reload']);
+  assert.deepEqual(admin.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'tokens', 'config',
+    'reload']);
+  assert.equal(operator.can.configGet || operator.can.configSet, false);
   assert.equal(admin.can.eventRaw, true);
   assert.equal(operator.can.tokensList || operator.can.tokenCreate || operator.can.tokenRevoke, false);
   assert.equal(admin.can.tokenCreate && admin.can.tokenUpdate && admin.can.tokenRevoke, true);
@@ -512,4 +514,18 @@ test('token helpers: ids, lists, paths and previews', () => {
   assert.equal(Core.describeError({ status: 422, body: { error: 'reload_rejected', message: 'bad' } }).params.message, 'bad');
   assert.equal(Core.describeError({ status: 403, body: { reason: 'second_factor_required' } }).key,
     'err.second_factor_required');
+});
+
+test('configuration requests: one setting, checked values', () => {
+  const r = (f) => Core.configRequest(f, 'b1');
+  assert.deepEqual(r({ setting: 'mode', value: 'shadow' }), { body: { setting: 'mode', base: 'b1', value: 'shadow' } });
+  assert.deepEqual(r({ setting: 'alert_add', value: ' https://h.example/x ', minSeverity: 'high' }),
+    { body: { setting: 'alert_add', base: 'b1', value: 'https://h.example/x', min_severity: 'high' } });
+  assert.deepEqual(r({ setting: 'alert_remove', index: '2' }), { body: { setting: 'alert_remove', base: 'b1', index: 2 } });
+  for (const bad of [{ setting: 'raw', value: 'x' }, { setting: 'mode', value: 'off' }, { setting: 'allow_remove', value: 'all' },
+    { setting: 'upstream', value: '' }, { setting: 'upstream', value: 'a b' }, { setting: 'alert_remove', index: '-1' },
+    { setting: 'alert_add', value: 'https://h', minSeverity: 'loud' }, null]) {
+    assert.equal(r(bad).error, 'cf.value_invalid', JSON.stringify(bad));
+  }
+  assert.equal(Core.configRequest({ setting: 'mode', value: 'shadow' }, null).error, 'tk.not_loaded');
 });

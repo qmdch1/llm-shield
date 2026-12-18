@@ -249,13 +249,14 @@ GET  /admin/status                            # degraded components, history mod
 GET  /admin/metrics                           # JSON; Prometheus text with ?format=prometheus (see INSTALL.md)
 POST /admin/reload                            # re-read the config file: 200 applied, 422 rejected, 503 unavailable
 GET  /admin/tokens                            # admin role: token management (INSTALL.md), also POST /admin/tokens[/{kind}/{id}[/revoke]]
+GET  /admin/config                            # admin role: the settings of `shield set`, changed one at a time with POST /admin/config (INSTALL.md)
 ```
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
 A token with a second factor also needs `X-Shield-OTP: <code>` unless its session is open (401 `otp_required` / `otp_invalid` / `otp_unavailable`); a bearer token may also be a JWT of the identity provider (`admin.jwt`, id `sso:<name>`). See [INSTALL.md](INSTALL.md#second-factor-and-single-sign-on-for-administrators).
 
-Roles: every `GET` above except `/admin/events/{id}/raw` and `/admin/tokens` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
+Roles: every `GET` above except `/admin/events/{id}/raw`, `/admin/tokens` and `/admin/config` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
 
 **Access records.** One row per finished API request, written when the response body is done: also for refused requests (401, 403, 404, 429), responses blocked or masked by the response DLP, and requests the client abandoned (status 499 when no response was sent). `/healthz` is not recorded. `verdict` is the strongest decision of the request: `block` > `redact` > `alert` > `error` > `allow` (shadow-mode decisions count as `alert`). Token counts are the model server's own usage when it reports one, else Shield's input estimate. The writer is batched and separate from the event writer; a full queue drops records and counts them (`shield_history_request_log_dropped_total`). Refusals before a model was named (wrong key, rate limit, unknown path, blocked client) are limited to 60 records per client address per minute, like the events of such floods are aggregated; the rest is counted (`shield_access_records_suppressed_total`).
 

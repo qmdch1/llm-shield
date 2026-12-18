@@ -62,6 +62,7 @@
     audit: 'nav.audit',
     export: 'nav.export',
     tokens: 'nav.tokens',
+    config: 'nav.config',
     reload: 'nav.reload'
   };
 
@@ -85,6 +86,11 @@
   const ROLE_LABELS = { admin: 'tk.role_admin', operator: 'tk.role_operator', auditor: 'tk.role_auditor' };
   const KIND_LABELS = { admin: 'tk.kind_admin', api: 'tk.kind_api' };
   const EXPIRY_LABELS = { keep: 'tk.exp_keep', never: 'tk.exp_never', at: 'tk.exp_at' };
+  const SETTING_LABELS = {
+    upstream: 'cf.s_upstream', input: 'cf.s_input', output: 'cf.s_output', mode: 'cf.s_mode',
+    allow_add: 'cf.s_allow_add', allow_remove: 'cf.s_allow_remove', alert_add: 'cf.s_alert_add',
+    alert_remove: 'cf.s_alert_remove'
+  };
   /** Per kind of token change: confirmation title, its button, the announcement. */
   const CHANGE_LABELS = {
     create: { confirm: 'tk.confirm_create', run: 'tk.run_create', done: 'tk.done_create' },
@@ -2339,6 +2345,195 @@
         }
         const form = h('form', { class: 'filters', 'aria-label': f.mode === 'create' ? t('tk.create') : t('tk.change') },
           controls, h('div', { class: 'actions' }, buttons), st.el.formBox);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          preview(f);
+        });
+        el.appendChild(form);
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () { if (st.data === null) load(); },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- configuration editing
+
+    VIEWS.config = (function () {
+      let st;
+      function newForm() {
+        return { setting: 'input', value: '', minSeverity: '', index: '', step: 'form', body: null, diff: null,
+          notes: null, truncated: false };
+      }
+      function reset() {
+        st = { data: null, error: null, form: newForm(), result: null, el: null };
+      }
+      reset();
+
+      function load() {
+        return api.get('/admin/config').then(function (r) {
+          st.data = r.data || {};
+          st.error = null;
+          drawCurrent();
+          drawForm();
+        }, function (err) {
+          st.error = err;
+          drawCurrent();
+        });
+      }
+
+      function render(main) {
+        st.el = { current: h('section', { class: 'panel' }), form: h('section', { class: 'panel' }), box: null };
+        main.appendChild(st.el.current);
+        main.appendChild(st.el.form);
+        drawCurrent();
+        drawForm();
+      }
+
+      function current() {
+        return st.data && st.data.settings && typeof st.data.settings === 'object' ? st.data.settings : {};
+      }
+
+      function drawCurrent() {
+        if (!st.el || S.view !== 'config') return;
+        const el = st.el.current;
+        clear(el);
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('nav.config')),
+          button(t('common.refresh'), 'secondary', function () { load(); })));
+        el.appendChild(h('p', { class: 'note' }, t('cf.note')));
+        if (st.error) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.error, box);
+          return;
+        }
+        if (st.data === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        const c = current();
+        const alerts = Array.isArray(c.alerts) ? c.alerts : [];
+        el.appendChild(kvTable([
+          [t('cf.s_upstream'), h('code', null, text(c.upstream, 300))],
+          [t('cf.s_input'), text(c.input)],
+          [t('cf.s_output'), text(c.output)],
+          [t('cf.s_mode'), c.mode === 'shadow' ? badge('warn', 'shadow') : text(c.mode)],
+          [t('cf.allow'), Array.isArray(c.allow) && c.allow.length ? text(c.allow.join(', '), 600) : text(t('cf.allow_any'))],
+          [t('cf.alerts'), alerts.length ? h('ul', { class: 'list' }, alerts.map(function (a) {
+            return h('li', null, text(a.url, 200), a.min_severity ? ' (>= ' + Core.display(a.min_severity) + ')' : null);
+          })) : text(t('common.none'))]
+        ]));
+        if (st.result) {
+          el.appendChild(h('h3', null, t('cf.result')));
+          el.appendChild(h('ul', { class: 'list' }, st.result.map(function (n) { return h('li', null, text(n, 600)); })));
+        }
+      }
+
+      function preview(f) {
+        const req = Core.configRequest(f, st.data && st.data.base);
+        if (req.error) {
+          setMessage(st.el.box, t(req.error));
+          return;
+        }
+        f.body = req.body;
+        api.post('/admin/config', Object.assign({ dry_run: true }, req.body)).then(function (r) {
+          const d = r.data || {};
+          f.diff = Core.diffLines(d);
+          f.truncated = !!d.diff_truncated;
+          f.notes = Array.isArray(d.notes) ? d.notes.filter(function (n) { return typeof n === 'string'; }) : [];
+          f.step = 'confirm';
+          drawForm();
+        }, function (err) { fail(err, st.el ? st.el.box : null); });
+      }
+
+      function apply(f, box) {
+        return api.post('/admin/config', f.body).then(function (r) {
+          const d = r.data || {};
+          st.result = Array.isArray(d.notes) ? d.notes.filter(function (n) { return typeof n === 'string'; }) : [];
+          announce(t('cf.done'));
+          st.form = newForm();
+          load();
+        }, function (err) {
+          if (err && err.status === 409) load();
+          fail(err, box);
+        });
+      }
+
+      function drawForm() {
+        if (!st.el || S.view !== 'config') return;
+        const el = st.el.form;
+        clear(el);
+        if (!S.caps.can.configSet || st.data === null) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        const f = st.form;
+        st.el.box = errorBox();
+        el.appendChild(h('h2', null, t('cf.change')));
+        if (f.step === 'confirm') {
+          const diff = h('pre', { class: 'raw diff' }, doc.createTextNode(Core.clean(f.diff.length
+            ? f.diff.join('\n') : t('tk.no_change'), true)));
+          const warn = f.body.setting === 'mode' && f.body.value === 'shadow' ? t('cf.shadow_warn')
+            : f.body.setting === 'input' && f.body.value === 'off' ? t('cf.off_warn')
+              : f.body.setting === 'output' && f.body.value === 'off' ? t('cf.off_warn')
+                : f.truncated ? t('tk.diff_truncated') : null;
+          const c = confirmPanel({
+            title: t('cf.confirm'),
+            warn: warn,
+            rows: [[t('cf.setting'), text(t(SETTING_LABELS[f.body.setting]))],
+              [t('cf.value'), h('code', null, text(f.body.value !== undefined ? f.body.value : f.body.index, 300))],
+              [t('cf.notes'), f.notes.length ? h('ul', { class: 'list' }, f.notes.map(function (n) {
+                return h('li', null, text(n, 600));
+              })) : text(null)],
+              [t('tk.diff'), diff]],
+            confirm: t('cf.run'),
+            danger: !!warn && warn !== t('tk.diff_truncated'),
+            back: function () { f.step = 'form'; drawForm(); },
+            run: function (box) { return apply(f, box); }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const c = current();
+        const settingSel = select(Core.CONFIG_SETTINGS.map(function (n) { return [n, t(SETTING_LABELS[n])]; }), f.setting,
+          t('cf.setting'), function (v) { f.setting = v; f.value = ''; f.index = ''; f.minSeverity = ''; drawForm(); });
+        const controls = [field(t('cf.setting'), settingSel)];
+        const n = f.setting;
+        if (Object.prototype.hasOwnProperty.call(Core.CONFIG_CHOICES, n)) {
+          const choices = Core.CONFIG_CHOICES[n];
+          if (choices.indexOf(f.value) < 0) f.value = c[n] && choices.indexOf(c[n]) >= 0 ? c[n] : choices[0];
+          controls.push(field(t('cf.value'), select(choices.map(function (v) { return [v, v]; }), f.value, t('cf.value'),
+            function (v) { f.value = v; })));
+        } else if (n === 'allow_remove') {
+          const nets = Array.isArray(c.allow) ? c.allow.map(String) : [];
+          if (nets.indexOf(f.value) < 0) f.value = nets.length ? nets[0] : '';
+          controls.push(field(t('cf.value'), select(nets.map(function (x) { return [x, x]; }), f.value, t('cf.value'),
+            function (v) { f.value = v; })));
+        } else if (n === 'alert_remove') {
+          const alerts = Array.isArray(c.alerts) ? c.alerts : [];
+          if (f.index === '' && alerts.length) f.index = String(alerts[0].index);
+          controls.push(field(t('cf.value'), select(alerts.map(function (a) {
+            return [String(a.index), Core.display(a.url)];
+          }), f.index, t('cf.value'), function (v) { f.index = v; })));
+        } else {
+          // No example URL as a placeholder: the page holds no absolute URL.
+          const attrs = { maxlength: '2048', required: true };
+          if (n === 'allow_add') attrs.placeholder = '10.0.9.0/24';
+          const hint = n === 'alert_add' ? t('cf.alert_hint') : n === 'upstream' ? t('cf.upstream_hint') : null;
+          controls.push(field(t('cf.value'), input('text', f.value, attrs, function (v) { f.value = v; }), hint));
+          if (n === 'alert_add') {
+            controls.push(field(t('cf.min_severity'), select([['', t('cf.any_severity')]].concat(
+              Core.SEVERITY_NAMES.map(function (x) { return [x, x]; })), f.minSeverity, t('cf.min_severity'),
+            function (v) { f.minSeverity = v; })));
+          }
+        }
+        const form = h('form', { class: 'filters', 'aria-label': t('cf.change') }, controls,
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('tk.preview'))), st.el.box);
         on(form, 'submit', function (ev) {
           ev.preventDefault();
           preview(f);

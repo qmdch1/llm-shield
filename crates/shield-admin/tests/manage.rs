@@ -1,9 +1,11 @@
-//! Token management (`/admin/tokens...`, `shield_admin::manage`): the role
-//! matrix, refusals, the secret shown once, changes taking effect through
-//! the reload, the rollback of a refused reload, the second-factor rule
-//! and the audit trail. The configuration file and the reload are fakes
-//! that behave like the binary's: the reload installs the file's
-//! `admin.tokens`.
+//! Changes of the configuration file through the admin API
+//! (`shield_admin::manage`): token management (`/admin/tokens...`) and
+//! configuration editing (`/admin/config`). The role matrix, refusals, the
+//! secret shown once, changes taking effect through the reload, the
+//! rollback of a refused reload, the second-factor rule and the audit
+//! trail. The configuration file and the reload are fakes that behave like
+//! the binary's: settings are made on the YAML tree, the reload installs
+//! the file's `admin.tokens`.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -17,7 +19,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use shield_admin::manage::{self, Change, ChangeError, ConfigFile};
+use shield_admin::manage::{self, Applied, Change, ChangeError, ConfigFile, Setting};
 use shield_admin::totp::TotpSecret;
 use shield_admin::{router, AdminAccessHandle, AdminState, AdminToken, Reloader};
 use shield_config::reload::{ReloadOutcome, ReloadReport, ReloadStats};
@@ -48,15 +50,19 @@ impl ConfigFile for FakeFile {
         Ok(self.text.lock().unwrap().clone())
     }
 
-    fn apply(&self, text: &str, change: &Change) -> Result<String, ChangeError> {
+    fn apply(&self, text: &str, change: &Change) -> Result<Applied, ChangeError> {
         let mut root = manage::parse_root(text).map_err(ChangeError::Io)?;
         match change {
             Change::Token(t) => manage::apply_token_change(&mut root, t)?,
+            Change::Setting(s) => fake_setting(&mut root, s)?,
         }
         let new = serde_yaml::to_string(&root).unwrap();
         // Validated like a load: the admin section must parse.
         admin_section(&new).map_err(ChangeError::Invalid)?;
-        Ok(new)
+        Ok(Applied {
+            text: new,
+            notes: vec![],
+        })
     }
 
     fn write(&self, text: &str) -> Result<(), String> {
@@ -64,6 +70,54 @@ impl ConfigFile for FakeFile {
         *self.text.lock().unwrap() = text.to_string();
         Ok(())
     }
+
+    fn settings(&self, text: &str) -> Result<Value, String> {
+        let root = manage::parse_root(text)?;
+        let v = serde_json::to_value(&root).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "input": v["inbound"]["action"].as_str().unwrap_or("block"),
+            "mode": v["mode"].as_str().unwrap_or("enforce"),
+            "allow": v["inbound"]["ip_allow"].clone(),
+        }))
+    }
+}
+
+/// What the binary does with `shield set`, for the settings these tests
+/// use; an `ftp://` upstream is refused like the command refuses it.
+fn fake_setting(root: &mut serde_yaml::Mapping, s: &Setting) -> Result<(), ChangeError> {
+    use serde_yaml::Value as Y;
+    let section = |root: &mut serde_yaml::Mapping, k: &str| -> serde_yaml::Mapping {
+        root.get(k)
+            .and_then(Y::as_mapping)
+            .cloned()
+            .unwrap_or_default()
+    };
+    match s {
+        Setting::Input(v) => {
+            let mut inbound = section(root, "inbound");
+            inbound.insert("action".into(), Y::String(v.clone()));
+            root.insert("inbound".into(), Y::Mapping(inbound));
+        }
+        Setting::Mode(v) => {
+            root.insert("mode".into(), Y::String(v.clone()));
+        }
+        Setting::AllowAdd(n) => {
+            let mut inbound = section(root, "inbound");
+            let mut list = inbound
+                .get("ip_allow")
+                .and_then(Y::as_sequence)
+                .cloned()
+                .unwrap_or_default();
+            list.push(Y::String(n.clone()));
+            inbound.insert("ip_allow".into(), Y::Sequence(list));
+            root.insert("inbound".into(), Y::Mapping(inbound));
+        }
+        Setting::Upstream(u) if u.starts_with("ftp:") => {
+            return Err(ChangeError::Invalid(format!("{u:?}: not an http(s) URL")))
+        }
+        other => return Err(ChangeError::Invalid(format!("{other:?} not in this test"))),
+    }
+    Ok(())
 }
 
 fn admin_section(text: &str) -> Result<AdminConfig, String> {
@@ -686,4 +740,165 @@ async fn with_a_second_factor_configured_only_a_request_that_passed_one_may_chan
     assert_eq!(st, StatusCode::OK, "{l}");
     assert_eq!(l["second_factor_required"], true);
     assert_eq!(l["you"], "kim");
+}
+
+// ------------------------------------------------------------ configuration editing
+
+async fn config_base(e: &Env) -> String {
+    let (st, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    c["base"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn only_the_admin_role_edits_the_configuration() {
+    let e = env().await;
+    let base = config_base(&e).await;
+    let body = json!({"setting": "mode", "value": "shadow", "base": base, "dry_run": true});
+    for token in [OPERATOR, AUDITOR] {
+        let (st, b) = get(&e.app, "/admin/config", token).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+        let (st, b) = post(&e.app, "/admin/config", token, body.clone()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+        assert_eq!(b["reason"], "insufficient_role");
+    }
+    let (st, _) = send(&e.app, Method::GET, "/admin/config", None, None, &[]).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(c["settings"]["mode"], "enforce");
+    assert_eq!(
+        c["editable"].as_array().unwrap().len(),
+        manage::SETTINGS.len()
+    );
+    let (st, b) = post(&e.app, "/admin/config", BOSS, body).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_setting_is_previewed_applied_reloaded_and_audited() {
+    let e = env().await;
+    let before = e.text();
+    let base = config_base(&e).await;
+    let (st, p) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "input", "value": "alert", "base": base, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert!(
+        p["diff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == "+  action: alert"),
+        "{p}"
+    );
+    // The preview hides the token hashes it shows as context.
+    assert!(!p.to_string().contains(&sha(OPERATOR)));
+    assert_eq!(e.text(), before);
+
+    let (st, a) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "input", "value": "alert", "base": base}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["reload"]["outcome"], "applied");
+    assert_eq!(e.reloader.calls.load(Ordering::SeqCst), 1);
+    let (_, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert_eq!(c["settings"]["input"], "alert");
+    assert_eq!(c["base"], a["base"]);
+    let audit = e.audit().await;
+    assert!(
+        audit.iter().any(|(who, ep, q, st)| who == "boss"
+            && ep == "POST /admin/config"
+            && q.as_deref() == Some("setting input=alert")
+            && *st == Some(200)),
+        "{audit:?}"
+    );
+
+    // Refused by the reload: written back.
+    let now = e.text();
+    e.reloader.reject.store(true, Ordering::SeqCst);
+    let base = config_base(&e).await;
+    let (st, b) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "mode", "value": "shadow", "base": base}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"], "reload_rejected");
+    assert_eq!(e.text(), now);
+}
+
+#[tokio::test]
+async fn bad_settings_are_refused_before_anything_changes() {
+    let e = env().await;
+    let base = config_base(&e).await;
+    let cases = [
+        (json!({"setting": "raw", "value": "x", "base": base}), 400),
+        (
+            json!({"setting": "input", "value": "maybe", "base": base}),
+            400,
+        ),
+        (
+            json!({"setting": "allow_remove", "value": "all", "base": base}),
+            400,
+        ),
+        (json!({"setting": "alert_remove", "base": base}), 400),
+        (
+            json!({"setting": "alert_add", "value": "https://h.example", "min_severity": "loud", "base": base}),
+            400,
+        ),
+        // The file is never taken as text.
+        (
+            json!({"setting": "mode", "value": "shadow", "text": "mode: shadow", "base": base}),
+            422,
+        ),
+        (
+            json!({"setting": "upstream", "value": "ftp://h.example", "base": base}),
+            422,
+        ),
+        (
+            json!({"setting": "mode", "value": "shadow", "base": "stale"}),
+            409,
+        ),
+    ];
+    for (body, want) in cases {
+        let (st, b) = post(&e.app, "/admin/config", BOSS, body.clone()).await;
+        assert_eq!(st.as_u16(), want, "{body}: {b}");
+    }
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.reloader.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn configuration_editing_needs_a_second_factor_when_one_is_configured() {
+    let e = env_with(|s| {
+        s.with_admin_token(
+            AdminToken::from_plain("kim", "tokens-kim-token-0123456789abcdef")
+                .with_role(AdminRole::Admin)
+                .with_totp(TotpSecret::from_base32(SECRET).unwrap()),
+        )
+    })
+    .await;
+    let (st, b) = get(&e.app, "/admin/config", BOSS).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["reason"], "second_factor_required");
+    let (st, b) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "mode", "value": "shadow", "base": "x"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
 }

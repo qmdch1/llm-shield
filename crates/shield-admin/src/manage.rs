@@ -1,5 +1,7 @@
-//! Changes to the configuration file through the admin API: token
-//! management (`/admin/tokens...`, role `admin`).
+//! Changes to the configuration file through the admin API (role
+//! `admin`): token management (`/admin/tokens...`) and configuration
+//! editing (`/admin/config`: the settings of `shield set` and `shield
+//! unset`, nothing else; the file itself is never sent or taken as text).
 //!
 //! # Where the change goes
 //!
@@ -63,9 +65,23 @@ pub trait ConfigFile: Send + Sync + 'static {
     fn read(&self) -> Result<String, String>;
     /// `change` applied to `text`, validated like a configuration load:
     /// the new text, or why it was refused. Writes nothing.
-    fn apply(&self, text: &str, change: &Change) -> Result<String, ChangeError>;
+    fn apply(&self, text: &str, change: &Change) -> Result<Applied, ChangeError>;
     /// Replaces the file with `text` atomically.
     fn write(&self, text: &str) -> Result<(), String>;
+    /// The current values of the editable settings of `text`
+    /// (`GET /admin/config`): `upstream`, `input`, `output`, `mode`,
+    /// `allow` (networks) and `alerts` (`[{"index", "url", "min_severity",
+    /// "format", "signed"}]`, URLs as [`url_shape`]).
+    fn settings(&self, text: &str) -> Result<serde_json::Value, String>;
+}
+
+/// A change applied to a file text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The new text.
+    pub text: String,
+    /// What the change did and its warnings, in the words of `shield set`.
+    pub notes: Vec<String>,
 }
 
 /// One change of the configuration file.
@@ -73,6 +89,167 @@ pub trait ConfigFile: Send + Sync + 'static {
 pub enum Change {
     /// A token of `admin.tokens` or `auth.keys` ([`apply_token_change`]).
     Token(TokenChange),
+    /// A setting of `shield set` / `shield unset`.
+    Setting(Setting),
+}
+
+impl Change {
+    /// One line for the audit trail (never a secret, hash or full alert
+    /// URL).
+    pub fn describe(&self) -> String {
+        match self {
+            Change::Token(t) => t.describe(),
+            Change::Setting(s) => s.describe(),
+        }
+    }
+}
+
+/// One setting of `shield set` / `shield unset`, values checked by
+/// [`Setting::parse`] (the binary checks them again as the commands do).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    /// `shield set upstream <url>`.
+    Upstream(String),
+    /// `shield set input block|alert|off`.
+    Input(String),
+    /// `shield set output block|mask|mask-full|alert|off`.
+    Output(String),
+    /// `shield set mode enforce|shadow`.
+    Mode(String),
+    /// `shield set allow <cidr>`.
+    AllowAdd(String),
+    /// `shield unset allow <cidr>` (never `all`: that would let every
+    /// address connect).
+    AllowRemove(String),
+    /// `shield set alert <url> [--min-severity]` (no `--secret`: a webhook
+    /// secret belongs in the file as an environment reference).
+    AlertAdd {
+        url: String,
+        min_severity: Option<String>,
+    },
+    /// `shield unset alert <url>` of the target at this position of
+    /// `notify.targets` (the API shows alert URLs shortened, see
+    /// [`url_shape`]; `base` makes sure the position is the one shown).
+    AlertRemove(usize),
+}
+
+/// The names of [`Setting`] in requests.
+pub const SETTINGS: [&str; 8] = [
+    "upstream",
+    "input",
+    "output",
+    "mode",
+    "allow_add",
+    "allow_remove",
+    "alert_add",
+    "alert_remove",
+];
+
+/// Longest URL accepted.
+const MAX_URL: usize = 2048;
+
+impl Setting {
+    /// A setting from its request fields.
+    pub fn parse(
+        name: &str,
+        value: Option<&str>,
+        min_severity: Option<&str>,
+        index: Option<usize>,
+    ) -> Result<Self, String> {
+        let one_of = |allowed: &[&str]| -> Result<String, String> {
+            let v = value.unwrap_or_default().trim();
+            if allowed.contains(&v) {
+                Ok(v.to_string())
+            } else {
+                Err(format!(
+                    "{name}: value must be one of {}",
+                    allowed.join(", ")
+                ))
+            }
+        };
+        let url = || -> Result<String, String> {
+            let v = value.unwrap_or_default().trim();
+            if v.is_empty() || v.len() > MAX_URL || v.chars().any(char::is_control) {
+                return Err(format!(
+                    "{name}: value must be a URL of at most {MAX_URL} characters"
+                ));
+            }
+            Ok(v.to_string())
+        };
+        let net = || -> Result<String, String> {
+            let v = value.unwrap_or_default();
+            let mut nets = check_networks(&[v.to_string()])
+                .map_err(|_| format!("{name}: {v:?} is not an IP address or CIDR"))?;
+            Ok(nets.remove(0))
+        };
+        if min_severity.is_some() && name != "alert_add" {
+            return Err("min_severity is for alert_add only".into());
+        }
+        if index.is_some() != (name == "alert_remove") {
+            return Err("index is for alert_remove only, and alert_remove needs it".into());
+        }
+        if value.is_some() && name == "alert_remove" {
+            return Err("alert_remove takes index, not value".into());
+        }
+        Ok(match name {
+            "upstream" => Self::Upstream(url()?),
+            "input" => Self::Input(one_of(&["block", "alert", "off"])?),
+            "output" => Self::Output(one_of(&["block", "mask", "mask-full", "alert", "off"])?),
+            "mode" => Self::Mode(one_of(&["enforce", "shadow"])?),
+            "allow_add" => Self::AllowAdd(net()?),
+            "allow_remove" => Self::AllowRemove(net()?),
+            "alert_add" => Self::AlertAdd {
+                url: url()?,
+                min_severity: match min_severity {
+                    None => None,
+                    Some(m) if ["info", "low", "medium", "high", "critical"].contains(&m) => {
+                        Some(m.to_string())
+                    }
+                    Some(_) => {
+                        return Err(
+                            "min_severity must be one of info, low, medium, high, critical".into(),
+                        )
+                    }
+                },
+            },
+            "alert_remove" => Self::AlertRemove(index.unwrap_or_default()),
+            _ => return Err(format!("setting must be one of {}", SETTINGS.join(", "))),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Upstream(u) => format!("setting upstream={}", redact_userinfo(u)),
+            Self::Input(v) => format!("setting input={v}"),
+            Self::Output(v) => format!("setting output={v}"),
+            Self::Mode(v) => format!("setting mode={v}"),
+            Self::AllowAdd(n) => format!("setting allow added={n}"),
+            Self::AllowRemove(n) => format!("setting allow removed={n}"),
+            Self::AlertAdd { url, min_severity } => format!(
+                "setting alert added={} min_severity={}",
+                url_shape(url),
+                min_severity.as_deref().unwrap_or("any")
+            ),
+            Self::AlertRemove(i) => format!("setting alert removed index={i}"),
+        }
+    }
+}
+
+/// `scheme://host/...`: a URL without its user part, path and query,
+/// which can hold credentials (a chat webhook's path is its secret).
+pub fn url_shape(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<not a URL>".into();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let more = if end < rest.len() && rest[end..] != *"/" {
+        "/..."
+    } else {
+        ""
+    };
+    format!("{scheme}://{host}{more}")
 }
 
 /// Why a change was refused.
@@ -623,7 +800,7 @@ fn secret_key(name: &str) -> bool {
 
 /// `line` with the user part of every URL (`scheme://user:pass@host`)
 /// replaced by `<redacted>`: credentials can sit in any URL value.
-fn redact_userinfo(line: &str) -> String {
+pub fn redact_userinfo(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(i) = rest.find("://") {
@@ -863,6 +1040,8 @@ struct Outcome {
     /// changed or on a preview).
     base: String,
     reload: Option<ReloadReport>,
+    /// What the change did and its warnings ([`Applied::notes`]).
+    notes: Vec<String>,
 }
 
 impl Outcome {
@@ -874,6 +1053,7 @@ impl Outcome {
             "diff_truncated": self.truncated,
             "base": self.base,
             "reload": self.reload,
+            "notes": self.notes,
         })
     }
 }
@@ -898,7 +1078,7 @@ async fn run_change(
         return Err(changed_meanwhile(&old));
     }
     let (f, text, c) = (file.clone(), old.clone(), change.clone());
-    let new = blocking(move || f.apply(&text, &c))
+    let Applied { text: new, notes } = blocking(move || f.apply(&text, &c))
         .await?
         .map_err(IntoResponse::into_response)?;
     let (diff, truncated) = redacted_diff(&old, &new);
@@ -908,6 +1088,7 @@ async fn run_change(
             truncated,
             base: base_of(&old),
             reload: None,
+            notes,
         });
     }
     // The file can still change outside the admin API (`shield set`, an
@@ -920,9 +1101,7 @@ async fn run_change(
         .await?
         .map_err(|e| internal("cannot write the configuration file", e))?;
     let report = reloader.reload(format!("admin:{}", me.id)).await;
-    let what = match &change {
-        Change::Token(t) => t.describe(),
-    };
+    let what = change.describe();
     if report.outcome == ReloadOutcome::Rejected {
         let (f, text) = (file.clone(), old.clone());
         if let Err(e) = blocking(move || f.write(&text)).await? {
@@ -960,6 +1139,7 @@ async fn run_change(
         truncated,
         base: base_of(&new),
         reload: Some(report),
+        notes,
     })
 }
 
@@ -1262,6 +1442,80 @@ pub(crate) async fn revoke(
     }
 }
 
+/// `GET /admin/config` (admin): the current values of the settings that
+/// `POST /admin/config` changes, and `base`.
+pub(crate) async fn config_get(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+) -> Response {
+    let (file, _) = match prepare(&st, &me) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let text = match read_text(&file).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let (f, t) = (file.clone(), text.clone());
+    let settings = match blocking(move || f.settings(&t)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e),
+        Err(r) => return r,
+    };
+    Json(json!({
+        "base": base_of(&text),
+        "settings": settings,
+        "editable": SETTINGS,
+        "second_factor_required": st.second_factor_configured(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SettingBody {
+    setting: String,
+    value: Option<String>,
+    min_severity: Option<String>,
+    index: Option<usize>,
+    base: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/config` (admin): one setting of `shield set` / `shield
+/// unset`, previewed with `dry_run`, otherwise written and reloaded.
+pub(crate) async fn config_set(
+    State(st): State<AdminState>,
+    Extension(me): Extension<AdminPrincipal>,
+    Extension(ctx): Extension<RequestContext>,
+    Json(b): Json<SettingBody>,
+) -> Response {
+    let setting = match Setting::parse(
+        &b.setting,
+        b.value.as_deref(),
+        b.min_severity.as_deref(),
+        b.index,
+    ) {
+        Ok(s) => s,
+        Err(m) => return crate::ApiError::BadRequest(m).into_response(),
+    };
+    match run_change(
+        &st,
+        &me,
+        &ctx,
+        "POST /admin/config",
+        Change::Setting(setting),
+        &b.base,
+        b.dry_run,
+    )
+    .await
+    {
+        Ok(o) => Json(o.json(b.dry_run)).into_response(),
+        Err(r) => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1391,6 +1645,56 @@ mod tests {
         );
         assert!(!token_exists(&r, TokenKind::Admin, "ci"));
         assert!(token_exists(&r, TokenKind::Admin, "root"));
+    }
+
+    #[test]
+    fn settings_are_checked() {
+        let p = |n, v, m, i| Setting::parse(n, v, m, i);
+        assert_eq!(
+            p("input", Some("alert"), None, None),
+            Ok(Setting::Input("alert".into()))
+        );
+        assert_eq!(
+            p("output", Some("mask-full"), None, None),
+            Ok(Setting::Output("mask-full".into()))
+        );
+        assert_eq!(
+            p("allow_add", Some("10.1.2.3/8"), None, None),
+            Ok(Setting::AllowAdd("10.0.0.0/8".into()))
+        );
+        assert_eq!(
+            p("alert_remove", None, None, Some(2)),
+            Ok(Setting::AlertRemove(2))
+        );
+        for (n, v, m, i) in [
+            ("input", Some("maybe"), None, None),
+            ("mode", None, None, None),
+            ("allow_remove", Some("all"), None, None),
+            ("upstream", Some(""), None, None),
+            ("upstream", Some("http://a\nb"), None, None),
+            ("alert_add", Some("https://x"), Some("loud"), None),
+            ("input", Some("off"), Some("high"), None),
+            ("alert_remove", None, None, None),
+            ("alert_remove", Some("https://x"), None, Some(0)),
+            ("mode", Some("enforce"), None, Some(0)),
+            ("raw", Some("x"), None, None),
+        ] {
+            assert!(p(n, v, m, i).is_err(), "{n} {v:?} {m:?} {i:?}");
+        }
+        assert_eq!(
+            url_shape("https://user:pw@hooks.example.com/services/T0/B0/xyz?a=1"),
+            "https://hooks.example.com/..."
+        );
+        assert_eq!(url_shape("http://10.0.0.5:8080"), "http://10.0.0.5:8080");
+        assert_eq!(url_shape("nope"), "<not a URL>");
+        assert_eq!(
+            Setting::AlertAdd {
+                url: "https://h.example/secret-path".into(),
+                min_severity: None
+            }
+            .describe(),
+            "setting alert added=https://h.example/... min_severity=any"
+        );
     }
 
     #[test]

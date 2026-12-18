@@ -38,7 +38,9 @@
     tokensList: 'GET /admin/tokens',
     tokenCreate: 'POST /admin/tokens',
     tokenUpdate: 'POST /admin/tokens/{kind}/{id}',
-    tokenRevoke: 'POST /admin/tokens/{kind}/{id}/revoke'
+    tokenRevoke: 'POST /admin/tokens/{kind}/{id}/revoke',
+    configGet: 'GET /admin/config',
+    configSet: 'POST /admin/config'
   };
 
   /** Views in menu order, each shown when the token may use any of `any`. */
@@ -50,6 +52,7 @@
     { id: 'audit', any: ['accessLog', 'verify'] },
     { id: 'export', any: ['exportData'] },
     { id: 'tokens', any: ['tokensList'] },
+    { id: 'config', any: ['configGet'] },
     { id: 'reload', any: ['reload'] }
   ];
 
@@ -884,6 +887,46 @@
     return '/admin/tokens/' + kind + '/' + pathSegment(id) + (revoke ? '/revoke' : '');
   }
 
+  /** The settings `POST /admin/config` changes, and the values of the fixed ones. */
+  const CONFIG_SETTINGS = ['upstream', 'input', 'output', 'mode', 'allow_add', 'allow_remove', 'alert_add',
+    'alert_remove'];
+  const CONFIG_CHOICES = {
+    input: ['block', 'alert', 'off'],
+    output: ['block', 'mask', 'mask-full', 'alert', 'off'],
+    mode: ['enforce', 'shadow']
+  };
+  const SEVERITY_NAMES = ['info', 'low', 'medium', 'high', 'critical'];
+
+  /**
+   * The body of `POST /admin/config` from the form `f` (`setting`, `value`,
+   * `minSeverity`, `index`): `{body}` or `{error: key}`. The server checks
+   * every value again, with the code of `shield set`.
+   */
+  function configRequest(f, base) {
+    if (typeof base !== 'string' || !base) return { error: 'tk.not_loaded' };
+    const name = f && CONFIG_SETTINGS.indexOf(f.setting) >= 0 ? f.setting : null;
+    if (!name) return { error: 'cf.value_invalid' };
+    const body = { setting: name, base: base };
+    if (name === 'alert_remove') {
+      const i = parseInt(f.index, 10);
+      if (!Number.isInteger(i) || i < 0) return { error: 'cf.value_invalid' };
+      body.index = i;
+      return { body: body };
+    }
+    const v = String(f.value || '').trim();
+    if (Object.prototype.hasOwnProperty.call(CONFIG_CHOICES, name)) {
+      if (CONFIG_CHOICES[name].indexOf(v) < 0) return { error: 'cf.value_invalid' };
+    } else if (v === '' || v.length > 2048 || /\s/.test(v) || v === 'all') {
+      return { error: 'cf.value_invalid' };
+    }
+    body.value = v;
+    if (name === 'alert_add' && f.minSeverity) {
+      if (SEVERITY_NAMES.indexOf(f.minSeverity) < 0) return { error: 'cf.value_invalid' };
+      body.min_severity = f.minSeverity;
+    }
+    return { body: body };
+  }
+
   /** The lines of a change preview (`diff`), as text lines only. */
   function diffLines(data) {
     const lines = data && Array.isArray(data.diff) ? data.diff : [];
@@ -899,6 +942,10 @@
     splitList: splitList,
     tokenPath: tokenPath,
     diffLines: diffLines,
+    CONFIG_SETTINGS: CONFIG_SETTINGS,
+    CONFIG_CHOICES: CONFIG_CHOICES,
+    SEVERITY_NAMES: SEVERITY_NAMES,
+    configRequest: configRequest,
     PRESETS: PRESETS,
     MAX_NOTE: MAX_NOTE,
     MAX_BLOCK_SECS: MAX_BLOCK_SECS,

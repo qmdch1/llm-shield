@@ -1760,6 +1760,8 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::POST, "/admin/tokens", manage::create)
         .add(M::POST, "/admin/tokens/{kind}/{id}", manage::update)
         .add(M::POST, "/admin/tokens/{kind}/{id}/revoke", manage::revoke)
+        .add(M::GET, "/admin/config", manage::config_get)
+        .add(M::POST, "/admin/config", manage::config_set)
         .add(M::GET, "/admin/notify/targets", list_targets)
         .add(M::POST, "/admin/notify/targets", create_target)
         .add(M::PATCH, "/admin/notify/targets/{id}", update_target)
