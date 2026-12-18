@@ -15,17 +15,17 @@ are not part of the binary.
 
 ## Summary by licence
 
-344 crates.
+337 crates.
 
 | Licence expression | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 184 |
-| MIT | 59 |
-| Apache-2.0 OR MIT | 30 |
+| MIT OR Apache-2.0 | 182 |
+| MIT | 56 |
+| Apache-2.0 OR MIT | 29 |
 | Unicode-3.0 | 18 |
 | MPL-2.0 | 9 |
 | Unlicense OR MIT | 6 |
-| Apache-2.0 | 5 |
+| Apache-2.0 | 4 |
 | Apache-2.0 OR ISC OR MIT | 3 |
 | BSD-3-Clause | 3 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 2 |
@@ -152,13 +152,11 @@ are not part of the binary.
 | futures-macro | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | futures-sink | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
-| futures-timer | 3.0.4 | MIT OR Apache-2.0 | https://github.com/async-rs/futures-timer |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | ghash | 0.6.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |
 | gif | 0.14.2 | MIT OR Apache-2.0 | https://github.com/image-rs/image-gif |
-| governor | 0.10.4 | MIT | https://github.com/boinkor-net/governor.git |
 | h2 | 0.4.21 | MIT | https://github.com/hyperium/h2 |
 | half | 2.7.1 | MIT OR Apache-2.0 | https://github.com/VoidStarKat/half-rs |
 | hashbrown | 0.14.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
@@ -229,7 +227,6 @@ are not part of the binary.
 | nom | 7.1.3 | MIT | https://github.com/Geal/nom |
 | nom | 8.0.0 | MIT | https://github.com/rust-bakery/nom |
 | nom-language | 0.1.0 | MIT | https://github.com/rust-bakery/nom |
-| nonzero_ext | 0.3.0 | Apache-2.0 | https://github.com/antifuchs/nonzero_ext |
 | nu-ansi-term | 0.50.3 | MIT | https://github.com/nushell/nu-ansi-term |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | https://github.com/rust-num/num-complex |
@@ -249,7 +246,6 @@ are not part of the binary.
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | polyval | 0.7.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |
-| portable-atomic | 1.15.0 | Apache-2.0 OR MIT | https://github.com/taiki-e/portable-atomic |
 | potential_utf | 0.1.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt |
 | primal-check | 0.3.4 | MIT OR Apache-2.0 | https://github.com/huonw/primal |
@@ -257,7 +253,6 @@ are not part of the binary.
 | prost | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost-derive | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
-| quanta | 0.12.6 | MIT | https://github.com/metrics-rs/quanta |
 | quick-error | 2.0.1 | MIT OR Apache-2.0 | http://github.com/tailhook/quick-error |
 | quick-xml | 0.42.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
@@ -265,7 +260,6 @@ are not part of the binary.
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_core |
 | rand_distr | 0.6.0 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_distr |
 | rapidhash | 4.5.1 | MIT OR Apache-2.0 | https://github.com/hoxxep/rapidhash |
-| raw-cpuid | 11.6.0 | MIT | https://github.com/gz/rust-cpuid |
 | rawpointer | 0.2.1 | MIT OR Apache-2.0 | https://github.com/bluss/rawpointer/ |
 | regex | 1.13.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
@@ -303,7 +297,6 @@ are not part of the binary.
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2 |
 | spin | 0.9.9 | MIT | https://github.com/mvdnes/spin-rs.git |
-| spinning_top | 0.3.1 | MIT OR Apache-2.0 | https://github.com/rust-osdev/spinning_top |
 | sqlx | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
 | sqlx-core | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
 | sqlx-sqlite | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |

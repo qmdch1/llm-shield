@@ -28,14 +28,13 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-governor.workspace = true
 subtle.workspace = true
 sha2.workspace = true
 rand.workspace = true
 hmac.workspace = true
 hex.workspace = true
 uuid.workspace = true
-# In-flight access traces by request id (already in the tree: governor,
+# In-flight access traces by request id (already in the tree:
 # shield-core's active request table).
 dashmap.workspace = true
 ipnet.workspace = true

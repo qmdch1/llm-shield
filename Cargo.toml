@@ -92,9 +92,6 @@ serde_yaml = { package = "serde_norway", version = "0.9.42" }
 # Lock-free swap of the configuration snapshot and TLS certificates on
 # reload (one atomic load per request). MIT OR Apache-2.0.
 arc-swap = "1.9.2"
-# `jitter` (a default feature) is unused and pulled in rand 0.9; keep the
-# default clock (quanta) and the keyed dashmap store.
-governor = { version = "0.10", default-features = false, features = ["std", "dashmap", "quanta"] }
 dashmap = "6"
 subtle = "2.6"
 sha2 = "0.11"

@@ -111,7 +111,7 @@ shield doctor --compliance                         # 32 checks mapped to the Kor
 | Evidence | Optional encrypted storage of the raw request of a detected attack, readable by the `admin` role only (`history.store_raw`) |
 | Delivery | Static x86_64 binary, rpm / deb (GPG-signed when built with a key), offline bundle with checksums, third-party licence list |
 
-What it does not have: CC, GS or KCMVP certification (`shield doctor --compliance` is a checklist aid, not a certificate); shared rate-limit counters, quotas or history between instances (only the block state is shared); SAML, direct LDAP / AD or FIDO2 for administrators (one-time codes and identity-provider JWTs only); configuration editing or token management in the web console; detection of personal names in free text (labelled names and postal addresses only); post-quantum key exchange in TLS (ECDHE only).
+What it does not have: CC, GS or KCMVP certification (`shield doctor --compliance` is a checklist aid, not a certificate); a shared history database between instances (blocks, rate limits, quotas and risk scores are shared; the history and the audit chain stay per instance); SAML, direct LDAP / AD or FIDO2 for administrators (one-time codes and identity-provider JWTs only); detection of personal names in free text (labelled names and postal addresses only); post-quantum certificate signatures in TLS (the key exchange is post-quantum: X25519MLKEM768, with ECDHE for older peers).
 
 ## Unblocking a client (false positive or pentest)
 

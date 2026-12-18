@@ -36,10 +36,10 @@ pub enum TlsError {
     ClientCa(String, String),
 }
 
-/// Installs rustls' ring provider as the process-wide default (a no-op
-/// when a provider is already installed). reqwest is built with
-/// `rustls-no-provider` (its `rustls` feature would bring aws-lc-rs, C
-/// code): it takes the process default and panics when there is none.
+/// Installs Shield's TLS crypto provider (aws-lc-rs, chosen in
+/// shield-tls) as the process-wide default (a no-op when a provider is
+/// already installed). reqwest is built with `rustls-no-provider`: it
+/// takes the process default and panics when there is none.
 pub fn install_crypto_provider() {
     shield_tls::install_crypto_provider();
 }

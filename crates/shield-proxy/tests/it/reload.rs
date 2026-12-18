@@ -510,6 +510,15 @@ async fn a_rotated_certificate_is_served_to_new_connections() {
     ));
     let (mut before, leaf) = tls_connect(addr).await;
     assert_eq!(leaf, der_a);
+    // The real listener prefers the hybrid post-quantum key exchange.
+    assert_eq!(
+        before
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
     assert!(healthz(&mut before).await.starts_with("HTTP/1.1 200"));
 
     // Same files, unchanged: nothing to swap.
