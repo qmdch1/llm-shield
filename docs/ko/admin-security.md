@@ -183,7 +183,7 @@ POST /admin/tokens/{admin|api}/{id}/revoke      # 폐기: {base, dry_run}. 설�
 ```
 
 - **비밀값**: 새 토큰은 무작위 32바이트로 만듭니다(`shield-admin-`, `shield-operator-`, `shield-auditor-`, `sk-shield-` 접두어). 설정 파일에는 SHA-256 만 저장하며, 비밀값은 발급 요청의 응답(201)에 **한 번만** 들어 있습니다. 목록과 미리보기에는 비밀값, 해시, `totp_secret_file` 이 나오지 않습니다.
-- **미리보기**: `"dry_run": true` 이면 아무것도 쓰지 않고, 설정 파일에 생길 차이(줄 단위)를 돌려줍니다. 비밀값으로 보이는 키(`sha256`, `key`, `secret`, `password`, `token`, `_secret`·`_key`·`_token` 으로 끝나는 이름 등)의 값, URL 의 사용자 정보(`https://<redacted>@host`), 주석 내용은 가립니다. 손으로 작성한 설정 파일을 처음 바꿀 때는 서식 변경도 함께 보입니다.
+- **미리보기**: `"dry_run": true` 이면 아무것도 쓰지 않고, 변경 전후의 설정을 YAML 로 읽어 같은 표준 형식으로 쓴 뒤 줄 단위 차이를 돌려줍니다. 그래서 손으로 작성한 설정 파일을 처음 바꿀 때도 변경한 부분만 보입니다. 비밀값은 어느 쪽에도 나오지 않습니다. 비밀값으로 보이는 키(`sha256`, `key`, `secret`, `password`, `token`, `authorization`, `_secret`·`_key`·`_token`·`-key` 로 끝나는 이름 등)의 값은 통째로 `<redacted>` 로 바꾸고(변경 후 쪽에서 값이 바뀐 경우 `<redacted, changed>`), 모든 URL 은 `scheme://host/...` 까지만 보이며, 주석은 빠집니다. 파일이 어떤 YAML 형식(한 줄 형식 `{...}`·`[...]` 포함)으로 쓰여 있어도 같습니다.
 - **동시 변경 방지**: 모든 응답에 설정 파일 내용의 SHA-256(`base`)이 있고, 변경 요청은 이 값을 함께 보내야 합니다. 그사이 파일이 바뀌었으면(`shield set`, 직접 편집, 다른 콘솔 탭) 409 `config_changed` 로 거부합니다. API 를 통한 변경은 한 번에 하나씩 처리합니다.
 - **보호 장치**: 요청에 사용한 토큰 자신은 바꾸거나 폐기할 수 없습니다(409 `own_token`). 그래서 요청한 관리자의 `admin` 접근은 항상 남습니다. 2단계 인증이 설정된 관리자 토큰이 하나라도 있으면, 2단계 인증을 거친 토큰으로만 토큰을 관리할 수 있습니다(403 `second_factor_required`). ID 는 영문자·숫자로 시작하는 64자 이하(영문자, 숫자, `.`, `_`, `@`, `-`)이며 `env` 는 쓸 수 없습니다. 새 토큰에는 2단계 인증이 없으므로 서버에서 `shield totp new` 로 등록합니다([9.1](#91-적용-root--변경)).
 - **감사**: 요청 자체의 기록에 더해, 적용된(또는 리로드가 거부한) 변경마다 무엇이 바뀌었는지 `query` 에 적은 행을 감사 추적에 남깁니다(예: `token created kind=admin id=ci role=auditor expires_at=never allowed_ips=any`). 비밀값과 해시는 남기지 않습니다.

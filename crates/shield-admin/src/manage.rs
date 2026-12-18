@@ -30,8 +30,10 @@
 //! secret, and the secret is in the answer of the request that created it
 //! only. Lists carry ids, roles, expiry, networks and whether a second
 //! factor is set, never `sha256`, `key` or `totp_secret_file`. The preview
-//! (`dry_run`) of a change is a line diff of the file with every value of
-//! a secret-looking key replaced by `<redacted>` ([`redacted_diff`]).
+//! (`dry_run`) of a change is a line diff of the parsed file before and
+//! after it, both written in one canonical form, with every value of a
+//! secret-looking key replaced by `<redacted>`, every URL shortened to its
+//! scheme and host, and no comments ([`redacted_diff`]).
 //!
 //! # Guards
 //!
@@ -772,7 +774,9 @@ fn secret_key(name: &str) -> bool {
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .to_ascii_lowercase();
-    const EXACT: [&str; 13] = [
+    const EXACT: [&str; 15] = [
+        "hash",
+        "dsn",
         "key",
         "passphrase",
         "cookie",
@@ -787,15 +791,22 @@ fn secret_key(name: &str) -> bool {
         "credentials",
         "private_key",
     ];
-    const SUFFIX: [&str; 6] = [
-        "_secret",
-        "_secrets",
-        "_password",
-        "_token",
-        "_key",
-        "_sha256",
+    const SUFFIX: [&str; 7] = [
+        "secret", "secrets", "password", "token", "key", "sha256", "hash",
     ];
-    EXACT.contains(&n.as_str()) || SUFFIX.iter().any(|s| n.ends_with(s))
+    // `api_key`, `client-secret`, `X-Api-Key`, `webhookToken`: the word
+    // at the end, after a separator or in camel case.
+    let raw = name.trim().trim_matches(|c| c == '"' || c == '\'');
+    EXACT.contains(&n.as_str())
+        || SUFFIX.iter().any(|s| {
+            n.len() > s.len()
+                && n.ends_with(s)
+                && match n.as_bytes()[n.len() - s.len() - 1] {
+                    b'_' | b'-' | b'.' => true,
+                    // camelCase: the word starts with a capital letter.
+                    _ => raw.as_bytes()[raw.len() - s.len()].is_ascii_uppercase(),
+                }
+        })
 }
 
 /// `line` with the user part of every URL (`scheme://user:pass@host`)
@@ -823,61 +834,147 @@ pub fn redact_userinfo(line: &str) -> String {
     out
 }
 
-/// Every line of `text` with the values of secret-looking keys (and
-/// everything nested under one), the user part of URLs and the text of
-/// comments replaced by `<redacted>` / `<comment>`.
-fn redact_lines(text: &str) -> Vec<String> {
-    // (indent, the key is secret) of the open parents.
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    text.lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() {
-                return line.to_string();
-            }
-            // A comment can hold anything (a commented-out secret).
-            if trimmed.starts_with('#') {
-                return format!("{}# <comment>", &line[..line.len() - trimmed.len()]);
-            }
-            let mut indent = line.len() - trimmed.len();
-            let mut rest = trimmed;
-            while let Some(r) = rest.strip_prefix("- ") {
-                indent += 2;
-                rest = r.trim_start();
-            }
-            while stack.last().is_some_and(|(i, _)| *i >= indent) {
-                stack.pop();
-            }
-            let parent_secret = stack.iter().any(|(_, s)| *s);
-            let prefix = &line[..line.len() - rest.len()];
-            let (name, value) = match rest.split_once(':') {
-                Some((k, v)) if !k.contains(' ') || k.starts_with(['"', '\'']) => (Some(k), v),
-                _ => (None, rest),
-            };
-            match name {
-                Some(k) => {
-                    let secret = parent_secret || secret_key(k);
-                    stack.push((indent, secret));
-                    if secret && !value.trim().is_empty() {
-                        format!("{prefix}{k}: <redacted>")
-                    } else {
-                        redact_userinfo(line)
-                    }
-                }
-                None if parent_secret => format!("{prefix}<redacted>"),
-                None => redact_userinfo(line),
-            }
-        })
-        .collect()
+/// The value that stands for a secret in a preview.
+const REDACTED: &str = "<redacted>";
+/// The value that stands for a secret the change replaces (the new side
+/// of the preview), so a changed secret still shows as a changed line.
+const REDACTED_CHANGED: &str = "<redacted, changed>";
+
+/// A string that looks like a URL: `scheme://...` with a scheme of a
+/// letter followed by letters, digits, `+`, `-` or `.`.
+fn looks_like_url(s: &str) -> bool {
+    s.split_once("://").is_some_and(|(scheme, _)| {
+        let mut b = scheme.bytes();
+        b.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    })
 }
 
-/// The line diff from `old` to `new` (`" "`, `"-"`, `"+"` and the line),
-/// with values of secret-looking keys redacted. The alignment is made on
-/// the real lines, so a changed secret still shows as a changed line.
+/// The element of the list `other` that corresponds to `entry`, the one at
+/// `index` of its own list: the element with the same `id` when `entry`
+/// has one (token lists, so removing one token does not shift the
+/// others), the one at the same position otherwise.
+fn counterpart<'a>(entry: &Value, index: usize, other: &'a [Value]) -> Option<&'a Value> {
+    match id_of(entry) {
+        Some(id) => other.iter().find(|o| id_of(o) == Some(id)),
+        None => other.get(index),
+    }
+}
+
+/// Stands for a place that does not exist before the change.
+static ABSENT: Value = Value::Null;
+
+/// `value` with every secret replaced: the whole value of a secret-looking
+/// key ([`secret_key`], nested mappings and lists included) by
+/// [`REDACTED`], and every string that looks like a URL by its
+/// [`url_shape`] (credentials can sit in the user part, the path or the
+/// query of any URL: a chat webhook's path is its secret). `before` is
+/// `None` for the text before the change; for the text after it, the same
+/// place before the change, and a secret that differs from it is marked
+/// [`REDACTED_CHANGED`].
+///
+/// Working on the parsed document, not on lines, covers every way YAML
+/// can write a value (flow mappings and lists, quoted keys, multi-line
+/// strings), and comments, which can hold anything, are not part of it.
+fn redact_value(value: &Value, before: Option<&Value>) -> Value {
+    match value {
+        Value::Mapping(m) => {
+            let mut out = Mapping::new();
+            for (k, v) in m {
+                let prev = before.map(|b| b.as_mapping().and_then(|b| b.get(k)).unwrap_or(&ABSENT));
+                let secret = matches!(k, Value::String(name) if secret_key(name));
+                let shown = if secret && !v.is_null() {
+                    let changed = prev.is_some_and(|p| p != v);
+                    Value::String(if changed { REDACTED_CHANGED } else { REDACTED }.into())
+                } else {
+                    redact_value(v, prev)
+                };
+                out.insert(redact_key(k), shown);
+            }
+            Value::Mapping(out)
+        }
+        Value::Sequence(s) => Value::Sequence(
+            s.iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let prev = before.map(|b| {
+                        b.as_sequence()
+                            .and_then(|o| counterpart(v, i, o))
+                            .unwrap_or(&ABSENT)
+                    });
+                    redact_value(v, prev)
+                })
+                .collect(),
+        ),
+        Value::String(s) if looks_like_url(s) => Value::String(url_shape(s)),
+        Value::Tagged(t) => Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+            tag: t.tag.clone(),
+            value: redact_value(
+                &t.value,
+                before.map(|b| match b {
+                    Value::Tagged(bt) => &bt.value,
+                    other => other,
+                }),
+            ),
+        })),
+        other => other.clone(),
+    }
+}
+
+/// A mapping key as shown: a key that looks like a URL is shortened like a
+/// value.
+fn redact_key(k: &Value) -> Value {
+    match k {
+        Value::String(s) if looks_like_url(s) => Value::String(url_shape(s)),
+        other => other.clone(),
+    }
+}
+
+/// The text of `value` (redacted) as the preview shows it, one entry per
+/// line.
+fn render_redacted(value: &Value) -> Vec<String> {
+    match value {
+        Value::Null => Vec::new(),
+        v => serde_yaml::to_string(v)
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_else(|_| vec!["<the preview could not be made>".to_string()]),
+    }
+}
+
+/// The parsed document of a file text for the preview (`Null` for an empty
+/// file; a text that is not YAML shows as one line saying so, never as
+/// its text).
+fn preview_doc(text: &str) -> Result<Value, ()> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_yaml::from_str::<Value>(text).map_err(|_| ())
+}
+
+/// The diff from `old` to `new` (`" "`, `"-"`, `"+"` and the line) of the
+/// two documents with their secrets redacted ([`redact_value`]): both
+/// sides are parsed, redacted and written in the same canonical form, then
+/// compared line by line. Only what the change did shows (a file written
+/// by hand differs from the canonical form everywhere, which a diff of the
+/// texts would show as a change of every line), and nothing of a secret,
+/// a URL's path or a comment appears on either side.
 pub fn redacted_diff(old: &str, new: &str) -> (Vec<String>, bool) {
-    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let (ra, rb) = (redact_lines(old), redact_lines(new));
-    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let unreadable = || vec!["<the configuration file is not valid YAML>".to_string()];
+    let (ra, rb) = match (preview_doc(old), preview_doc(new)) {
+        (Ok(a), Ok(b)) => (
+            render_redacted(&redact_value(&a, None)),
+            render_redacted(&redact_value(&b, Some(&a))),
+        ),
+        (Ok(a), Err(())) => (render_redacted(&redact_value(&a, None)), unreadable()),
+        (Err(()), Ok(b)) => (unreadable(), render_redacted(&redact_value(&b, None))),
+        (Err(()), Err(())) => (unreadable(), unreadable()),
+    };
+    let a: Vec<&str> = ra.iter().map(String::as_str).collect();
+    let b: Vec<&str> = rb.iter().map(String::as_str).collect();
+    line_diff(&a, &b)
+}
+
+/// The line diff from `a` to `b`, unchanged lines kept only near a change.
+fn line_diff(a: &[&str], b: &[&str]) -> (Vec<String>, bool) {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..]
         .iter()
         .rev()
@@ -943,7 +1040,7 @@ pub fn redacted_diff(old: &str, new: &str) -> (Vec<String>, bool) {
         }
         gap = false;
         // `+` indexes the new text, the others the old one.
-        let line = if *tag == '+' { &rb[*idx] } else { &ra[*idx] };
+        let line = if *tag == '+' { b[*idx] } else { a[*idx] };
         out.push(format!("{tag}{line}"));
     }
     (out, truncated)
@@ -1034,6 +1131,8 @@ async fn read_text(file: &Arc<dyn ConfigFile>) -> Result<String, Response> {
 
 /// What a change did (or would do).
 struct Outcome {
+    /// The file text changed (also when only a redacted value did).
+    changed: bool,
     diff: Vec<String>,
     truncated: bool,
     /// `base` of the file after the change (the same when nothing
@@ -1048,7 +1147,7 @@ impl Outcome {
     fn json(&self, dry_run: bool) -> serde_json::Value {
         json!({
             "dry_run": dry_run,
-            "changed": !self.diff.is_empty(),
+            "changed": self.changed,
             "diff": self.diff,
             "diff_truncated": self.truncated,
             "base": self.base,
@@ -1084,6 +1183,7 @@ async fn run_change(
     let (diff, truncated) = redacted_diff(&old, &new);
     if dry_run || new == old {
         return Ok(Outcome {
+            changed: new != old,
             diff,
             truncated,
             base: base_of(&old),
@@ -1135,6 +1235,7 @@ async fn run_change(
     }
     audit(st, me, ctx, endpoint, &what, 200).await;
     Ok(Outcome {
+        changed: true,
         diff,
         truncated,
         base: base_of(&new),
@@ -1710,29 +1811,30 @@ mod tests {
             assert!(!all.contains(hidden), "{all}");
         }
         assert!(d.contains(&"+  - id: ci".to_string()), "{all}");
-        assert!(d.contains(&"+    sha256: <redacted>".to_string()), "{all}");
-        assert!(d.contains(&"+    role: auditor".to_string()), "{all}");
-        assert!(d.contains(&"+    secret: <redacted>".to_string()), "{all}");
-        assert!(d.contains(&"+    - <redacted>".to_string()), "{all}");
-        assert!(d.contains(&" z: 9".to_string()), "{all}");
-        // Credentials in URLs and comments are hidden too.
-        let (d, _) = redacted_diff(
-            "a: 1\n",
-            "a: 1\n# old: hush2\nurl: https://u:hush3@h.example/x\nlist: [\"http://h\", \"ftp://hush4@x\"]\n",
-        );
-        let all = d.join("\n");
-        assert!(!all.contains("hush"), "{all}");
         assert!(
-            d.contains(&"+url: https://<redacted>@h.example/x".to_string()),
+            d.contains(&"+    sha256: <redacted, changed>".to_string()),
             "{all}"
         );
-        assert!(d.contains(&"+# <comment>".to_string()), "{all}");
-        assert!(all.contains("\"http://h\""), "{all}");
+        assert!(d.contains(&"     sha256: <redacted>".to_string()), "{all}");
+        assert!(d.contains(&"+    role: auditor".to_string()), "{all}");
+        assert!(
+            d.contains(&"+    secret: <redacted, changed>".to_string()),
+            "{all}"
+        );
+        assert!(
+            d.contains(&"+    secrets: <redacted, changed>".to_string()),
+            "{all}"
+        );
+        assert!(d.contains(&" z: 9".to_string()), "{all}");
         // A changed secret is a changed line, its values both hidden.
         let (d, _) = redacted_diff("k:\n  secret: one\n", "k:\n  secret: two\n");
         assert_eq!(
             d,
-            vec![" k:", "-  secret: <redacted>", "+  secret: <redacted>"]
+            vec![
+                " k:",
+                "-  secret: <redacted>",
+                "+  secret: <redacted, changed>"
+            ]
         );
         // Unchanged lines far from a change are left out.
         let long_old: String = (0..20).map(|i| format!("l{i}: {i}\n")).collect();
@@ -1740,5 +1842,114 @@ mod tests {
         let (d, _) = redacted_diff(&long_old, &long_new);
         assert_eq!(d.len(), 2 * CONTEXT + 2, "{d:?}");
         assert_eq!(redacted_diff("a: 1\n", "a: 1\n").0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn secret_key_names() {
+        for k in [
+            "api_key",
+            "sha256",
+            "secret",
+            "client-secret",
+            "X-Api-Key",
+            "webhookToken",
+            "\"password\"",
+            "Authorization",
+            "private_key",
+            "key",
+        ] {
+            assert!(secret_key(k), "{k}");
+        }
+        for k in [
+            "id",
+            "url",
+            "monkey",
+            "keys",
+            "api_key_file",
+            "max_tokens",
+            "daily_tokens",
+            "role",
+        ] {
+            assert!(!secret_key(k), "{k}");
+        }
+    }
+
+    /// Flow style, nested lists, quoted keys and comments: nothing of a
+    /// secret, a URL path or a comment appears on either side of a change.
+    #[test]
+    fn diff_redacts_every_yaml_form() {
+        let sk = concat!("sk-", "live-", "0123456789abcdef");
+        let hook = "https://hooks.example.com/services/T000/B000/hookpath";
+        let old = format!(
+            "# api_key: commented-out-secret\n\
+             upstream: {{url: \"https://user:pw@llm.example.com:8443/v1?tok=qs1\", api_key: {sk}}}\n\
+             admin:\n  tokens:\n  - {{id: root, sha256: {h1}}}\n  - {{id: ops, sha256: {h2}, \
+             role: operator}}\n\
+             notify:\n  targets: [{{url: \"{hook}\", headers: {{X-Api-Key: hdr1}}}}]\n\
+             jwt: {{\"secrets\": [[nested1, nested2]], 'issuer': https://idp.example.com/realm}}\n\
+             mode: enforce\n",
+            h1 = "a".repeat(64),
+            h2 = "b".repeat(64),
+        );
+        let new = old.replace("mode: enforce", "mode: shadow");
+        let (d, _) = redacted_diff(&old, &new);
+        let all = d.join("\n");
+        assert_eq!(
+            d.iter().filter(|l| !l.starts_with(' ')).count(),
+            2,
+            "only the changed line: {all}"
+        );
+        assert!(d.contains(&"-mode: enforce".to_string()), "{all}");
+        assert!(d.contains(&"+mode: shadow".to_string()), "{all}");
+        // The whole document, as a removal of every line, shows nothing
+        // either.
+        let (d, _) = redacted_diff(&old, "{}\n");
+        let all = d.join("\n");
+        for hidden in [
+            sk,
+            "pw@",
+            "user",
+            "/v1",
+            "qs1",
+            "aaaa",
+            "bbbb",
+            "hookpath",
+            "B000",
+            "hdr1",
+            "nested1",
+            "realm",
+            "commented-out",
+        ] {
+            assert!(!all.contains(hidden), "{hidden}: {all}");
+        }
+        assert!(all.contains("https://llm.example.com:8443/..."), "{all}");
+        assert!(all.contains("https://hooks.example.com/..."), "{all}");
+        assert!(all.contains("role: operator"), "{all}");
+        assert!(all.contains("id: ops"), "{all}");
+    }
+
+    /// A file written by hand: its first change shows that change only,
+    /// not the whole file in the canonical form.
+    #[test]
+    fn diff_of_a_hand_written_file_shows_the_change_only() {
+        let old = "# Shield\n\nupstream:\n    url:   'http://127.0.0.1:11434'   # local\n\n\
+                   inbound:\n    ip_allow: [ 10.0.0.0/8 ,  192.168.0.0/16 ]\nadmin:\n    \
+                   tokens:\n        -   id: \"root\"\n            sha256: \"cafe\"\n";
+        let new = "upstream:\n  url: http://127.0.0.1:11434\ninbound:\n  ip_allow:\n  - \
+                   10.0.0.0/8\n  - 192.168.0.0/16\n  - 172.16.0.0/12\nadmin:\n  tokens:\n  - \
+                   id: root\n    sha256: cafe\n";
+        let (d, _) = redacted_diff(old, new);
+        let changed: Vec<&String> = d.iter().filter(|l| !l.starts_with(' ')).collect();
+        assert_eq!(changed, ["+  - 172.16.0.0/12"], "{d:?}");
+        // Removing a token does not mark the following ones as changed.
+        let three = "admin:\n  tokens:\n  - {id: a, sha256: '1'}\n  - {id: b, sha256: '2'}\n  \
+                     - {id: c, sha256: '3'}\n";
+        let two = "admin:\n  tokens:\n  - {id: b, sha256: '2'}\n  - {id: c, sha256: '3'}\n";
+        let (d, _) = redacted_diff(three, two);
+        assert!(!d.iter().any(|l| l.contains("changed")), "{d:?}");
+        assert_eq!(d.iter().filter(|l| l.starts_with('-')).count(), 2, "{d:?}");
+        // A text that is not YAML is never shown.
+        let (d, _) = redacted_diff("a: [unclosed secret-text", "a: 1\n");
+        assert!(!d.join("\n").contains("secret-text"), "{d:?}");
     }
 }
