@@ -33,7 +33,8 @@
     blockForgive: 'POST /admin/blocks/{target}/forgive',
     accessLog: 'GET /admin/audit/access-log',
     verify: 'GET /admin/audit/verify',
-    reload: 'POST /admin/reload'
+    reload: 'POST /admin/reload',
+    exportData: 'GET /admin/export/{dataset}'
   };
 
   /** Views in menu order, each shown when the token may use any of `any`. */
@@ -43,6 +44,7 @@
     { id: 'requests', any: ['requests'] },
     { id: 'blocks', any: ['blocksActive', 'blocksHistory'] },
     { id: 'audit', any: ['accessLog', 'verify'] },
+    { id: 'export', any: ['exportData'] },
     { id: 'reload', any: ['reload'] }
   ];
 
@@ -519,6 +521,33 @@
     throw new ApiError(res.status, data, retry);
   }
 
+  /**
+   * Like `send`, for an answer that is not JSON (an export page): resolves
+   * to `{status, text, rows, next}` (the `X-Shield-Export-Rows` and
+   * `X-Shield-Export-Next` headers).
+   */
+  async function sendText(fetchFn, url, init) {
+    let res;
+    try {
+      res = await fetchFn(url, init);
+    } catch (e) {
+      throw new ApiError(0, null, null);
+    }
+    const header = function (name) {
+      return res.headers && typeof res.headers.get === 'function' ? res.headers.get(name) : null;
+    };
+    if (!res.ok) throw new ApiError(res.status, await readJson(res), header('Retry-After'));
+    let text;
+    try {
+      text = await res.text();
+    } catch (e) {
+      throw new ApiError(0, null, null);
+    }
+    const rows = parseInt(header('X-Shield-Export-Rows'), 10);
+    return { status: res.status, text: text, rows: Number.isFinite(rows) && rows >= 0 ? rows : 0,
+      next: header('X-Shield-Export-Next') || null };
+  }
+
   /** `GET /console/config.json` (no token). */
   function fetchConfig(fetchFn) {
     return send(fetchFn, '/console/config.json',
@@ -561,10 +590,12 @@
         headers['Content-Type'] = 'application/json';
         payload = JSON.stringify(body);
       }
-      return send(fetchFn, path + buildQuery(query), fetchInit(method, headers, payload));
+      const how = method === 'TEXT' ? sendText : send;
+      return how(fetchFn, path + buildQuery(query), fetchInit(method === 'TEXT' ? 'GET' : method, headers, payload));
     }
     return {
       get: function (path, query) { return call('GET', path, query); },
+      getText: function (path, query) { return call('TEXT', path, query); },
       post: function (path, body) { return call('POST', path, undefined, body === undefined ? {} : body); }
     };
   }
@@ -731,6 +762,77 @@
   /** Longest time the page lets input go unreported to the server's idle clock. */
   const IDLE_REPORT_MS = 30000;
 
+  // ------------------------------------------------------------ report export
+
+  const EXPORT_DATASETS = ['events', 'requests', 'audit'];
+  const EXPORT_FORMATS = ['csv', 'json'];
+  /** Rows assembled into one file at most (the server's `export::MAX_ROWS`). */
+  const EXPORT_MAX_ROWS = 100000;
+
+  /**
+   * `{from, to}` of an export (both ends; a preset ends now), or
+   * `{error}`.
+   */
+  function exportRange(preset, custom, nowMs, offsetMinutes) {
+    const r = rangeQuery(preset, custom, nowMs, offsetMinutes);
+    if (r.error) return r;
+    const out = { from: r.from, to: r.to || toIso(nowMs) };
+    if (!out.from) return { error: 'ex.range_required' };
+    if (Date.parse(out.from) >= Date.parse(out.to)) return { error: 'form.range_invalid' };
+    return out;
+  }
+
+  /** `shield-events-20261210T030000Z-20261211T030000Z.csv`. */
+  function exportName(dataset, range, format) {
+    const s = function (iso) { return String(iso).replace(/[^0-9A-Za-z]/g, ''); };
+    return 'shield-' + dataset + '-' + s(range.from) + '-' + s(range.to) + '.' + format;
+  }
+
+  /**
+   * Every page of an export (`getText(path, query)` -> `{text, rows,
+   * next}`) as one file: `{text, rows, truncated, name, type}`. CSV pages
+   * are joined (the server sends the header row with the first page only);
+   * JSON pages become one document with all items. Stops after
+   * EXPORT_MAX_ROWS rows (`truncated`). `onProgress(rows)` after each page.
+   */
+  async function exportAll(getText, dataset, format, range, onProgress) {
+    const parts = [];
+    let items = [];
+    let rows = 0;
+    let cursor = null;
+    let truncated = false;
+    for (;;) {
+      const res = await getText('/admin/export/' + pathSegment(dataset),
+        { from: range.from, to: range.to, format: format, cursor: cursor || undefined });
+      if (format === 'json') {
+        let page = null;
+        try {
+          page = JSON.parse(res.text);
+        } catch (e) {
+          page = null;
+        }
+        if (!page || !Array.isArray(page.items)) throw new ApiError(0, null, null);
+        items = items.concat(page.items);
+      } else {
+        parts.push(res.text);
+      }
+      rows += res.rows;
+      if (onProgress) onProgress(rows);
+      cursor = res.next;
+      if (!cursor) break;
+      if (rows >= EXPORT_MAX_ROWS) {
+        truncated = true;
+        break;
+      }
+    }
+    const text = format === 'json'
+      ? JSON.stringify({ dataset: dataset, from: range.from, to: range.to, rows: rows, truncated: truncated,
+        items: items }, null, 1)
+      : parts.join('');
+    return { text: text, rows: rows, truncated: truncated, name: exportName(dataset, range, format),
+      type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' };
+  }
+
   return {
     ACTIONS: ACTIONS,
     VIEWS: VIEWS,
@@ -772,6 +874,12 @@
     idleMinutes: idleMinutes,
     createIdle: createIdle,
     newSessionId: newSessionId,
+    EXPORT_DATASETS: EXPORT_DATASETS,
+    EXPORT_FORMATS: EXPORT_FORMATS,
+    EXPORT_MAX_ROWS: EXPORT_MAX_ROWS,
+    exportRange: exportRange,
+    exportName: exportName,
+    exportAll: exportAll,
     IDLE_REPORT_MS: IDLE_REPORT_MS
   };
 });

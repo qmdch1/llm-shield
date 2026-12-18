@@ -1644,6 +1644,17 @@ fn the_scripts_hold_no_markup_code_or_url_sink_and_no_external_reference() {
         let path = format!("/console/{s}");
         let a = ASSETS.iter().find(|a| a.path == path).expect("embedded");
         assert_eq!(a.body, src.as_bytes(), "{s} embedded as on disk");
+        // The one URL the page sets: in saveFile() of app.js, a blob: URL
+        // it has just made from its own Blob (report export). Exactly these
+        // two lines, once, in app.js only (as tests/js/scripts.test.js).
+        const BLOB_DOWNLOAD: &str =
+            "const blobUrl = env.createObjectURL(blob);\n      link.href = blobUrl;\n";
+        assert_eq!(
+            src.matches(BLOB_DOWNLOAD).count(),
+            usize::from(s == "app.js"),
+            "{s}: the blob: download link"
+        );
+        let src = src.replacen(BLOB_DOWNLOAD, "", 1);
         // Comments too: nothing that reads like a recipe for these.
         for text in [src.clone(), scan::code(&src)] {
             if let Some(what) = hit(&text) {
@@ -1752,7 +1763,7 @@ fn the_style_sheet_and_page_reference_nothing_outside_the_listener() {
     assert!(lower.contains(r#"<meta name="referrer" content="no-referrer">"#));
     // Size of everything embedded (kept small; no bundled libraries).
     let total: usize = INDEX.body.len() + ASSETS.iter().map(|a| a.body.len()).sum::<usize>();
-    assert!(total < 200 * 1024, "embedded console: {total} bytes");
+    assert!(total < 280 * 1024, "embedded console: {total} bytes");
 }
 
 // ------------------------------------------------------------ Node tests

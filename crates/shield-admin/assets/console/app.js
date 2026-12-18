@@ -32,6 +32,9 @@
       clearTimeout: root.clearTimeout.bind(root),
       AbortController: root.AbortController,
       random: function (n) { return root.crypto.getRandomValues(new Uint8Array(n)); },
+      Blob: root.Blob,
+      createObjectURL: function (blob) { return root.URL.createObjectURL(blob); },
+      revokeObjectURL: function (url) { root.URL.revokeObjectURL(url); },
       now: function () { return Date.now(); }
     });
   }
@@ -57,6 +60,7 @@
     requests: 'nav.requests',
     blocks: 'nav.blocks',
     audit: 'nav.audit',
+    export: 'nav.export',
     reload: 'nav.reload'
   };
 
@@ -76,6 +80,7 @@
     custom: 'dur.custom', until: 'dur.until', indefinite: 'dur.indefinite'
   };
   const LIMITS = ['50', '100', '200', '500'];
+  const DATASET_LABELS = { events: 'ex.ds_events', requests: 'ex.ds_requests', audit: 'ex.ds_audit' };
   /** Top-level keys of `/admin/status` drawn by name; any other key is drawn generically. */
   const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify'];
   const REFRESH_MS = 30000;
@@ -164,6 +169,7 @@
     /** The API client of signed-in views. */
     const api = {
       get: function (path, query) { return current(client.get(path, query)); },
+      getText: function (path, query) { return current(client.getText(path, query)); },
       post: function (path, body) { return current(client.post(path, body)); }
     };
     const R = {};
@@ -1947,6 +1953,91 @@
         append(el, list(t('rl.applied_keys'), r.applied));
         append(el, list(t('rl.restart_keys'), r.restart_required, 'warn'));
         append(el, list(t('rl.warnings'), r.warnings, 'warn'));
+      }
+
+      return { reset: reset, render: render, enter: function () {}, leave: function () { st.el = null; } };
+    })();
+
+    // ----- report export
+
+    /**
+     * Offers `content` (built by the page from API answers) as a download
+     * named `name`. The one place that gives an element a URL, and only a
+     * blob: URL the page has just made from its own Blob; it is revoked
+     * right after the click.
+     */
+    function saveFile(content, name, type) {
+      const blob = new env.Blob([content], { type: type });
+      const link = doc.createElement('a');
+      link.download = name;
+      const blobUrl = env.createObjectURL(blob);
+      link.href = blobUrl;
+      link.hidden = true;
+      doc.body.appendChild(link);
+      link.click();
+      doc.body.removeChild(link);
+      env.revokeObjectURL(blobUrl);
+    }
+
+    VIEWS.export = (function () {
+      let st;
+      function reset() {
+        st = { dataset: 'events', format: 'csv', range: '24h', from: '', to: '', busy: false, rows: 0,
+          done: null, el: null, box: null };
+      }
+      reset();
+
+      function render(main) {
+        st.el = h('section', { class: 'panel' });
+        main.appendChild(st.el);
+        draw();
+      }
+
+      function draw() {
+        if (!st.el || S.view !== 'export') return;
+        const el = st.el;
+        clear(el);
+        el.appendChild(h('p', { class: 'note' }, t('ex.note', { max: Core.EXPORT_MAX_ROWS })));
+        const ds = select(Core.EXPORT_DATASETS.map(function (d) { return [d, t(DATASET_LABELS[d])]; }), st.dataset,
+          t('ex.dataset'), function (v) { st.dataset = v; });
+        const fmt = select(Core.EXPORT_FORMATS.map(function (f) { return [f, f.toUpperCase()]; }), st.format,
+          t('ex.format'), function (v) { st.format = v; });
+        const go = button(t('ex.run'), 'primary', run);
+        go.disabled = st.busy;
+        st.box = errorBox();
+        el.appendChild(h('div', { class: 'filters' }, field(t('ex.dataset'), ds), rangeControls(st),
+          field(t('ex.format'), fmt)));
+        el.appendChild(h('div', { class: 'actions' }, go));
+        el.appendChild(st.box);
+        const status = st.busy ? t('ex.progress', { rows: st.rows })
+          : st.done ? t(st.done.truncated ? 'ex.truncated' : 'ex.done', { rows: st.done.rows, name: st.done.name,
+            max: Core.EXPORT_MAX_ROWS }) : '';
+        el.appendChild(h('p', { role: 'status', class: st.done && st.done.truncated ? 'warn' : 'muted' }, status));
+      }
+
+      function run() {
+        const range = Core.exportRange(st.range, { from: st.from, to: st.to }, now());
+        if (range.error) {
+          setMessage(st.box, t(range.error));
+          return;
+        }
+        st.busy = true;
+        st.rows = 0;
+        st.done = null;
+        draw();
+        Core.exportAll(api.getText, st.dataset, st.format, range, function (rows) {
+          st.rows = rows;
+          draw();
+        }).then(function (file) {
+          st.busy = false;
+          st.done = file;
+          saveFile(file.text, file.name, file.type);
+          draw();
+        }, function (err) {
+          st.busy = false;
+          draw();
+          fail(err, st.box);
+        });
       }
 
       return { reset: reset, render: render, enter: function () {}, leave: function () { st.el = null; } };

@@ -52,9 +52,22 @@ test('every script parses', () => {
   }
 });
 
+/**
+ * The one URL the page sets: in saveFile() of app.js, a blob: URL it has
+ * just made from its own Blob (report export). Exactly these two lines,
+ * once, in app.js only; the scan runs on the rest.
+ */
+const BLOB_DOWNLOAD = 'const blobUrl = env.createObjectURL(blob);\n      link.href = blobUrl;\n';
+
+function withoutBlobDownload(f, src) {
+  const n = src.split(BLOB_DOWNLOAD).length - 1;
+  assert.equal(n, f === 'app.js' ? 1 : 0, f + ': the blob: download link');
+  return src.replace(BLOB_DOWNLOAD, '');
+}
+
 test('no markup, code or URL sinks, no storage, no external reference', () => {
   for (const f of SCRIPTS) {
-    const src = fs.readFileSync(path.join(ASSETS, f), 'utf8');
+    const src = withoutBlobDownload(f, fs.readFileSync(path.join(ASSETS, f), 'utf8'));
     for (const [re, what] of FORBIDDEN) {
       // Comments too: nothing that reads like a recipe for these.
       assert.doesNotMatch(src, re, f + ': ' + what);
@@ -85,5 +98,7 @@ test('the scripts are plain source, small and free of non-ASCII escapes tricks',
     // Hidden or reordering characters in the source itself.
     assert.doesNotMatch(src, /[​-‏‪-‮⁦-⁩﻿]/, f);
   }
-  assert.ok(total < 150 * 1024, 'scripts total ' + total + ' bytes');
+  // Report export, token management and configuration editing made the
+  // page larger; still one small download without dependencies.
+  assert.ok(total < 230 * 1024, 'scripts total ' + total + ' bytes');
 });

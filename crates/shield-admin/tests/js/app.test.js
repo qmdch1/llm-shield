@@ -190,7 +190,7 @@ function page(handler) {
         ok: a.status >= 200 && a.status < 300,
         status: a.status,
         headers: { get: (n) => (a.headers || {})[n] || null },
-        text: async () => JSON.stringify(a.body)
+        text: async () => (a.text !== undefined ? a.text : JSON.stringify(a.body))
       });
     },
     setInterval: function (fn, ms) { const id = nextTimer++; timers.set(id, Object.assign(fn.bind(null), { ms })); return id; },
@@ -200,12 +200,18 @@ function page(handler) {
     AbortController: AbortController,
     // Not random: each sign-in gets the next of a known sequence.
     random: function (n) { sessions += 1; return new Uint8Array(n).fill(sessions); },
+    // Blobs and their URLs, recorded (report export).
+    Blob: function (parts, opts) { this.parts = parts; this.type = opts && opts.type; },
+    createObjectURL: function (blob) { blobs.push(blob); return 'blob:console/' + blobs.length; },
+    revokeObjectURL: function (url) { revoked.push(url); },
     now: () => clock
   };
   let sessions = 0;
+  const blobs = [];
+  const revoked = [];
   const app = start(env);
   return {
-    doc, win, calls, timers, timeouts, app,
+    doc, win, calls, timers, timeouts, app, blobs, revoked,
     advance: function (ms) { clock += ms; },
     /** Runs every interval once (as a browser would after `advance`). */
     tick: function () { for (const fn of Array.from(timers.values())) fn(); }
@@ -386,7 +392,7 @@ test('an administrator with a second factor walks every view', async () => {
   assert.equal(p.app.signedIn(), true);
   assert.equal(p.app.view(), 'overview');
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit'], EN['nav.reload']]);
+    EN['nav.audit'], EN['nav.export'], EN['nav.reload']]);
   let text = D.pageText(doc);
   assert.ok(text.includes('admin-1'), 'who is signed in');
   assert.ok(text.includes(EN['hdr.mfa_left'].replace('{rel}', '15m')), 'second-factor session left');
@@ -566,7 +572,7 @@ test('an auditor sees no block, release, raw request or reload controls', async 
   await signIn(doc, TOKEN);
   assert.equal(p.app.signedIn(), true);
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit']]);
+    EN['nav.audit'], EN['nav.export']]);
   assert.ok(D.pageText(doc).includes(EN['hdr.mfa_off']));
 
   buttonIn(nav(doc), EN['nav.blocks']).click();
@@ -1145,4 +1151,98 @@ test('without the idle sign-out no idle time is reported', async () => {
     assert.match(x.init.headers['X-Shield-Console-Session'], /^[0-9a-f]{32}$/);
     assert.equal(x.init.headers['X-Shield-Console-Idle'], undefined);
   }
+});
+
+test('report export: pages joined into one file, saved through a blob: link, every role', async () => {
+  const pages = {
+    csv: [
+      { text: '\ufeffid,ts\r\n1,a\r\n2,b\r\n', headers: { 'X-Shield-Export-Rows': '2', 'X-Shield-Export-Next': 'c1' } },
+      { text: '3,c\r\n', headers: { 'X-Shield-Export-Rows': '1' } }
+    ],
+    json: [
+      { body: { items: [{ id: '1' }, { id: '2' }], next_cursor: 'c1' },
+        headers: { 'X-Shield-Export-Rows': '2', 'X-Shield-Export-Next': 'c1' } },
+      { body: { items: [{ id: '3', user_agent: XSS }], next_cursor: null }, headers: { 'X-Shield-Export-Rows': '1' } }
+    ]
+  };
+  for (const role of ['auditor', 'admin']) {
+    for (const fmt of ['csv', 'json']) {
+      const seen = [];
+      const p = page(api({
+        role,
+        answer: (url) => {
+          if (!url.startsWith('/admin/export/')) return null;
+          seen.push(url);
+          const u = new URL(url, 'x:/');
+          const ans = pages[fmt][u.searchParams.get('cursor') === 'c1' ? 1 : 0];
+          return Object.assign({ status: 200 }, ans);
+        }
+      }));
+      await p.app.ready;
+      await signIn(p.doc, TOKEN);
+      buttonIn(nav(p.doc), EN['nav.export']).click();
+      assert.equal(p.app.view(), 'export');
+      const main = p.doc.documentElement;
+      const ds = fieldIn(main, EN['ex.dataset']);
+      ds.value = 'audit';
+      ds.dispatch('change');
+      const f = fieldIn(main, EN['ex.format']);
+      f.value = fmt;
+      f.dispatch('change');
+      buttonIn(main, EN['ex.run']).click();
+      await settle();
+      assert.equal(seen.length, 2, role + ' ' + fmt);
+      assert.match(seen[0], /^\/admin\/export\/audit\?from=[^&]+&to=[^&]+&format=/);
+      assert.ok(!seen[0].includes('cursor='));
+      assert.ok(seen[1].endsWith('&cursor=c1'));
+      assert.equal(p.doc.downloads.length, 1);
+      const dl = p.doc.downloads[0];
+      assert.match(dl.name, new RegExp('^shield-audit-\\d{8}T\\d{6}Z-\\d{8}T\\d{6}Z\\.' + fmt + '$'));
+      assert.ok(dl.href.startsWith('blob:'));
+      assert.ok(dl.attached, 'clicked while in the document');
+      assert.deepEqual(p.revoked, [dl.href], 'revoked after the click');
+      assert.equal(p.blobs.length, 1);
+      const content = p.blobs[0].parts.join('');
+      if (fmt === 'csv') {
+        assert.equal(content, '\ufeffid,ts\r\n1,a\r\n2,b\r\n3,c\r\n');
+        assert.equal(p.blobs[0].type, 'text/csv;charset=utf-8');
+      } else {
+        const doc = JSON.parse(content);
+        assert.equal(doc.rows, 3);
+        assert.equal(doc.truncated, false);
+        assert.deepEqual(doc.items.map((i) => i.id), ['1', '2', '3']);
+        assert.equal(p.blobs[0].type, 'application/json');
+      }
+      assert.ok(D.pageText(p.doc).includes(EN['ex.done'].replace('{rows}', '3').replace('{name}', dl.name)));
+      assertNoSecretInPage(p.doc);
+      assertRequestPolicy(p.calls);
+    }
+  }
+});
+
+test('report export errors are shown and nothing is saved', async () => {
+  const p = page(api({
+    role: 'auditor',
+    answer: (url) => (url.startsWith('/admin/export/') ? { status: 400, body: { error: 'the range must not exceed 366 days' } } : null)
+  }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.export']).click();
+  const main = p.doc.documentElement;
+  // A custom range without a start: refused in the page.
+  const range = fieldIn(main, EN['form.range']);
+  range.value = 'custom';
+  range.dispatch('change');
+  buttonIn(main, EN['ex.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['ex.range_required']), JSON.stringify(alerts(p.doc)));
+  range.value = '24h';
+  range.dispatch('change');
+  buttonIn(main, EN['ex.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.bad_request'].replace('{message}', 'the range must not exceed 366 days')),
+    JSON.stringify(alerts(p.doc)));
+  assert.equal(p.doc.downloads.length, 0);
+  assert.equal(p.blobs.length, 0);
+  assert.equal(p.app.signedIn(), true);
 });

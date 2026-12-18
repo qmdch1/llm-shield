@@ -271,6 +271,7 @@
 #![forbid(unsafe_code)]
 
 pub mod console;
+pub mod export;
 pub mod idle;
 pub mod prometheus;
 pub mod rbac;
@@ -1729,6 +1730,7 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::POST, "/admin/audit/verify", verify_chain_against)
         .add(M::POST, "/admin/audit/checkpoint", create_checkpoint)
         .add(M::GET, "/admin/audit/access-log", access_log)
+        .add(M::GET, "/admin/export/{dataset}", export_report)
         .add(M::GET, "/admin/notify/targets", list_targets)
         .add(M::POST, "/admin/notify/targets", create_target)
         .add(M::PATCH, "/admin/notify/targets/{id}", update_target)
@@ -1780,7 +1782,10 @@ async fn harden_headers(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .map(|v| {
             let v = v.trim().to_ascii_lowercase();
-            v.starts_with("application/json") || v.starts_with("text/plain")
+            // `text/csv`: report exports (`export`), sent as attachments.
+            v.starts_with("application/json")
+                || v.starts_with("text/plain")
+                || v.starts_with("text/csv")
         })
         .unwrap_or(false);
     if !safe {
@@ -3365,6 +3370,17 @@ async fn access_log(State(st): State<AdminState>, Query(q): Query<LimitQuery>) -
         .admin_access_log(q.limit.unwrap_or(100))
         .await?;
     Ok(Json(json!({ "items": rows })))
+}
+
+// ---------------------------------------------------------------- export
+
+/// `GET /admin/export/{dataset}` (any role): see [`export`].
+async fn export_report(
+    State(st): State<AdminState>,
+    Path(dataset): Path<String>,
+    Query(q): Query<export::ExportQuery>,
+) -> Result<Response, ApiError> {
+    export::export(st.history.store(), &dataset, q).await
 }
 
 // ---------------------------------------------------------------- notify targets

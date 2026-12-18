@@ -35,6 +35,8 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     // Verification against a supplied anchor: reads only.
     ("POST", "/admin/audit/verify", AdminRole::Auditor),
     ("GET", "/admin/audit/access-log", AdminRole::Auditor),
+    // Report export: the rows of the three reads above, for a time range.
+    ("GET", "/admin/export/{dataset}", AdminRole::Auditor),
     ("GET", "/admin/notify/targets", AdminRole::Auditor),
     ("GET", "/admin/metrics", AdminRole::Auditor),
     ("GET", "/admin/status", AdminRole::Auditor),

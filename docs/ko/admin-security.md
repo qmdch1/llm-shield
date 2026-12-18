@@ -48,6 +48,7 @@
 | `GET /admin/deliveries` | auditor |
 | `GET /admin/audit/verify`, `POST /admin/audit/verify` | auditor |
 | `GET /admin/audit/access-log` | auditor |
+| `GET /admin/export/{dataset}` (보고서 내보내기: `events`, `requests`, `audit`) | auditor |
 | `GET /admin/notify/targets` | auditor (URL 은 `scheme://host/...` 까지만 표시) |
 | `GET /admin/metrics`, `GET /admin/status` | auditor |
 | `POST /admin/blocks`, `DELETE /admin/blocks/{target}` | operator |
@@ -262,6 +263,20 @@ curl -sS -H @<(AUTH_AUDITOR) 'http://127.0.0.1:9000/admin/audit/access-log?limit
 - 토큰 값과 `Authorization` 헤더는 어떤 기록에도 남지 않습니다.
 - `client_ip` 는 0.2.0 부터 기록합니다. 업그레이드 전에 쓰인 행은 값이 비어 있습니다.
 
+### 7.1 보고서 내보내기 [읽기]
+
+보안 이벤트, 접속기록, 관리자 감사 추적을 기간을 정해 CSV 또는 JSON 파일로 받을 수 있습니다(`auditor` 이상). 웹 콘솔의 "보고서 내보내기" 메뉴도 같은 API 를 씁니다.
+
+```sh
+curl -sS -H @<(AUTH_AUDITOR) -o audit.csv -D - \
+  'http://127.0.0.1:9000/admin/export/audit?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z&format=csv'
+```
+
+- 대상은 `events`(보안 이벤트, 저장된 원문과 웹훅 본문 제외), `requests`(접속기록), `audit`(관리자 감사 추적)입니다. `from`, `to` 는 필수이며 최대 366일입니다(`from` 이상 `to` 미만).
+- 한 응답은 최대 5000건(`limit`)이며 최신 순입니다. 다음 페이지가 있으면 응답 헤더 `X-Shield-Export-Next` 의 값을 `cursor` 로 넘깁니다. 서버는 한 번에 한 페이지만 메모리에 둡니다. 콘솔은 페이지를 이어 받아 최대 100,000건을 한 파일로 저장합니다.
+- CSV 는 첫 페이지에만 머리글 행과 UTF-8 BOM 을 붙입니다(엑셀에서 한글이 깨지지 않게). `=`, `+`, `-`, `@`, 탭으로 시작하는 문자열 칸에는 앞에 `'` 를 붙여 클라이언트가 보낸 문자열이 스프레드시트 수식으로 실행되지 않게 합니다.
+- 내보내기도 조건(쿼리)과 함께 감사 추적에 남습니다.
+
 감사 추적은 Shield 서버 안에 있으므로, 서버 관리자 권한을 가진 사람으로부터 독립된 사본이 필요합니다. `siem.admin_audit: true`(기본)로 SIEM 에 실시간 전송하십시오([siem.md](siem.md)). 유형은 `admin.audit`, 결과는 `allowed`, `denied`, `unauthenticated`, `rejected` 입니다.
 
 ## 8. 점검 항목
@@ -457,6 +472,7 @@ ssh -N -L 9000:127.0.0.1:9000 <관리자 계정>@<Shield 서버>      # 관리�
 | 접속기록 | 조건 조회(기간, IP, 키, 사용자, 모델, 결과) | `auditor` 이상 |
 | 차단 | 차단 목록과 이력, 수동 차단, 해제(사유 필수) | 조회 `auditor`, 차단·해제 `operator` 이상 |
 | 감사 추적 | 관리자 접속기록 조회, 해시 체인 검증 | `auditor` 이상 |
+| 보고서 내보내기 | 보안 이벤트·접속기록·감사 추적을 기간별 CSV·JSON 파일로 저장([7.1](#71-보고서-내보내기-읽기)) | `auditor` 이상 |
 | 설정 리로드 | 리로드 실행과 결과 | `admin` |
 
 - 토큰은 **그 탭의 메모리에만** 있습니다. 쿠키, 로컬 저장소, 세션 저장소에 쓰지 않으므로 페이지를 새로 고치거나 탭을 닫으면 로그아웃됩니다.

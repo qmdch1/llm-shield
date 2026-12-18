@@ -29,6 +29,9 @@ tracing.workspace = true
 # TOTP second factor (`totp`): HMAC-SHA1 (RFC 6238) and the random secrets
 # of `shield totp new`. Already in the tree (rustls, shield-proxy's JWT).
 ring.workspace = true
+# Report export (`export`): the ranged read of the admin audit trail, on the
+# history's own pool. Same version and features as shield-history.
+sqlx.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Owner check of TOTP secret files (effective uid, no unsafe code); same
@@ -41,9 +44,6 @@ http-body-util.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 serde_yaml.workspace = true
-# Same version/features as shield-history (already in the tree): tests
-# simulate audit-log write failures with SQL triggers.
-sqlx.workspace = true
 
 [lints]
 workspace = true

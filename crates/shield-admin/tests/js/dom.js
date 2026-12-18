@@ -113,6 +113,9 @@ class Element extends Node {
 
   click() {
     if (this.disabled) throw new Error('click on a disabled element: ' + this.textContent);
+    if (this.tagName === 'A' && this.blobHref) {
+      this.ownerDocument.downloads.push({ name: this.download, href: this.blobHref, attached: !!this.parentNode });
+    }
     return this.dispatch('click');
   }
 
@@ -192,9 +195,21 @@ function forbid(proto, name) {
     set() { throw new Error(name + ' written'); }
   });
 }
-for (const name of ['innerHTML', 'outerHTML', 'href', 'src', 'srcdoc', 'style', 'onclick', 'onerror', 'onload']) {
+for (const name of ['innerHTML', 'outerHTML', 'src', 'srcdoc', 'style', 'onclick', 'onerror', 'onload']) {
   forbid(Element.prototype, name);
 }
+// The one URL the page may set: a blob: URL on a link (report export,
+// saveFile() of app.js). Anything else throws; a click on such a link is
+// recorded as a download of the document.
+Object.defineProperty(Element.prototype, 'href', {
+  get() { throw new Error('href read'); },
+  set(v) {
+    if (this.tagName !== 'A' || typeof v !== 'string' || !v.startsWith('blob:')) {
+      throw new Error('href written: ' + String(v).slice(0, 40));
+    }
+    this.blobHref = v;
+  }
+});
 Element.prototype.insertAdjacentHTML = function () { throw new Error('insertAdjacentHTML used'); };
 
 class Document {
@@ -203,6 +218,7 @@ class Document {
     this.body = new Element(this, 'body');
     this.documentElement.appendChild(this.body);
     this.title = '';
+    this.downloads = [];
     this.hidden = false;
     this.activeElement = null;
     this.listeners = new Listeners();

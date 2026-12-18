@@ -43,7 +43,7 @@ test('every action names a route of the permission table', () => {
 
 test('permissions decide the views and buttons', () => {
   const auditor = Core.capabilities(whoami('auditor'));
-  assert.deepEqual(auditor.views, ['overview', 'events', 'requests', 'blocks', 'audit']);
+  assert.deepEqual(auditor.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export']);
   assert.equal(auditor.can.blockCreate, false);
   assert.equal(auditor.can.blockRelease, false);
   assert.equal(auditor.can.reload, false);
@@ -51,7 +51,7 @@ test('permissions decide the views and buttons', () => {
   assert.equal(auditor.can.verify, true);
 
   const operator = Core.capabilities(whoami('operator'));
-  assert.deepEqual(operator.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'reload']);
+  assert.deepEqual(operator.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'reload']);
   assert.equal(operator.can.blockCreate, true);
   assert.equal(operator.can.blockRelease, true);
   assert.equal(operator.can.blockForgive, true);
