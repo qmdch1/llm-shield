@@ -1261,7 +1261,7 @@ function tokensApi(extra) {
         mfa: false }
     ],
     api: [{ id: XSS2, models: ['*'], enabled: true, expires_at: null, expired: false, allowed_ips: [] }],
-    base: 'b' + lists, you: 'admin-1', second_factor_required: false
+    base: 'b' + lists, you: 'admin-1', second_factor_required: true, changes_enabled: true, second_factor: true
   });
   const handler = api(Object.assign({
     role: 'admin',
@@ -1382,6 +1382,41 @@ test('token management needs the admin role and, when configured, a second facto
   assert.equal(p.app.signedIn(), true);
 });
 
+test('token and configuration changes are read only when off or without a second factor', async () => {
+  for (const [extra, key] of [[{ changes_enabled: false, second_factor: true }, 'tk.changes_off'],
+    [{ changes_enabled: true, second_factor: false }, 'tk.needs_factor'], [{}, 'tk.changes_off']]) {
+    const lists = () => Object.assign({
+      admin: [{ id: 'admin-1', role: 'admin', expires_at: null, expired: false, allowed_ips: [], mfa: false },
+        { id: 'ci', role: 'auditor', expires_at: null, expired: false, allowed_ips: [], mfa: false }],
+      api: [], base: 'b', you: 'admin-1'
+    }, extra);
+    const config = () => Object.assign({ base: 'c', settings: { upstream: 'http://10.0.0.5:11434', input: 'block',
+      output: 'mask', mode: 'enforce', allow: [], alerts: [] }, editable: [] }, extra);
+    const p = page(api({
+      role: 'admin',
+      answer: (url, init) => {
+        if (init.method !== 'GET') return { status: 500, body: {} };
+        if (url === '/admin/tokens') return { status: 200, body: lists() };
+        if (url === '/admin/config') return { status: 200, body: config() };
+        return null;
+      }
+    }));
+    await p.app.ready;
+    await signIn(p.doc, TOKEN);
+    buttonIn(nav(p.doc), EN['nav.tokens']).click();
+    await settle();
+    const root = p.doc.documentElement;
+    assert.ok(D.pageText(p.doc).includes(EN[key]), key);
+    assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.edit']).length, 0);
+    assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.revoke']).length, 0);
+    assert.ok(!visibleElements(root, 'form').some((f) => f.getAttribute('aria-label') === EN['tk.create']));
+    buttonIn(nav(p.doc), EN['nav.config']).click();
+    await settle();
+    assert.ok(D.pageText(p.doc).includes(EN[key]), key);
+    assert.ok(!visibleElements(root, 'form').some((f) => f.getAttribute('aria-label') === EN['cf.change']));
+  }
+});
+
 // ------------------------------------------------------------ configuration editing
 
 test('configuration editing: current values, one setting previewed, confirmed, reloaded', async () => {
@@ -1396,7 +1431,7 @@ test('configuration editing: current values, one setting previewed, confirmed, r
       if (url !== '/admin/config') return null;
       if (init.method === 'GET') {
         gets += 1;
-        return { status: 200, body: { base: 'c' + gets, settings, editable: [] } };
+        return { status: 200, body: { base: 'c' + gets, settings, editable: [], changes_enabled: true, second_factor: true } };
       }
       const body = JSON.parse(init.body);
       posts.push(body);

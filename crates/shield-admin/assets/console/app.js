@@ -2076,9 +2076,13 @@
 
       function load() {
         return api.get('/admin/tokens').then(function (r) {
+          // The form is drawn again only when whether changes are possible
+          // changed (a redraw would drop the message of a refused change).
+          const before = st.data === null ? 'unloaded' : Core.changeBlock(st.data);
           st.data = r.data || {};
           st.error = null;
           drawList();
+          if (before !== Core.changeBlock(st.data)) drawForm();
         }, function (err) {
           st.error = err;
           drawList();
@@ -2136,6 +2140,7 @@
       function actions(kind, x) {
         if (kind === 'admin' && S.me && x.id === S.me.id) return badge('info', t('tk.you'));
         const out = [];
+        if (Core.changeBlock(st.data)) return h('span', null, out);
         if (S.caps.can.tokenUpdate) {
           out.push(button(t('tk.edit'), 'secondary', function () {
             st.form = Object.assign(newForm(), {
@@ -2173,6 +2178,8 @@
           el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
           return;
         }
+        const blocked = Core.changeBlock(st.data);
+        if (blocked) el.appendChild(h('p', { class: 'warn' }, t(blocked)));
         const admins = Array.isArray(st.data.admin) ? st.data.admin : [];
         const keys = Array.isArray(st.data.api) ? st.data.api : [];
         el.appendChild(h('h3', null, t('tk.kind_admin'), ' (' + admins.length + ')'));
@@ -2293,7 +2300,8 @@
         clear(el);
         const f = st.form;
         const can = f.mode === 'create' ? S.caps.can.tokenCreate : S.caps.can.tokenUpdate || S.caps.can.tokenRevoke;
-        if (!can) {
+        // Read only until the list says changes are possible.
+        if (!can || st.data === null || Core.changeBlock(st.data)) {
           el.hidden = true;
           return;
         }
@@ -2404,6 +2412,9 @@
         el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('nav.config')),
           button(t('common.refresh'), 'secondary', function () { load(); })));
         el.appendChild(h('p', { class: 'note' }, t('cf.note')));
+        if (st.data !== null && Core.changeBlock(st.data)) {
+          el.appendChild(h('p', { class: 'warn' }, t(Core.changeBlock(st.data))));
+        }
         if (st.error) {
           const box = errorBox();
           el.appendChild(box);
@@ -2466,7 +2477,7 @@
         if (!st.el || S.view !== 'config') return;
         const el = st.el.form;
         clear(el);
-        if (!S.caps.can.configSet || st.data === null) {
+        if (!S.caps.can.configSet || st.data === null || Core.changeBlock(st.data)) {
           el.hidden = true;
           return;
         }

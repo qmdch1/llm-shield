@@ -509,6 +509,11 @@ test('token helpers: ids, lists, paths and previews', () => {
   assert.throws(() => Core.tokenPath('admin', '..'));
   assert.deepEqual(Core.diffLines({ diff: ['+a', 1, null, '-b'] }), ['+a', '-b']);
   assert.deepEqual(Core.diffLines(null), []);
+  assert.equal(Core.changeBlock({ changes_enabled: true, second_factor: true }), null);
+  assert.equal(Core.changeBlock({ changes_enabled: false, second_factor: true }), 'tk.changes_off');
+  assert.equal(Core.changeBlock({ changes_enabled: true, second_factor: false }), 'tk.needs_factor');
+  assert.equal(Core.changeBlock({ changes_enabled: 'true', second_factor: true }), 'tk.changes_off');
+  assert.equal(Core.changeBlock(null), 'tk.changes_off');
   const d = Core.describeError({ status: 409, body: { error: 'own_token' } });
   assert.equal(d.key, 'err.own_token');
   assert.equal(Core.describeError({ status: 422, body: { error: 'reload_rejected', message: 'bad' } }).params.message, 'bad');

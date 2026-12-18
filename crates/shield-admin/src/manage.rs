@@ -37,14 +37,25 @@
 //!
 //! # Guards
 //!
+//! - Changes are off unless `admin.manage.enabled` is set: every change
+//!   (`POST`) is refused with 403 `management_disabled` and the console
+//!   shows the views read-only. The lists and settings can still be read.
+//!   Without the switch, a stolen admin token cannot add tokens or change
+//!   where requests go.
+//! - With it, only a request that passed a second factor may change
+//!   anything: a token with `totp_secret_file`, or a single sign-on token
+//!   whose `amr` satisfied `admin.jwt.require_amr`. A request without one
+//!   is refused with 403 `second_factor_required`, also when no identity
+//!   has a second factor configured (no factor, no changes).
 //! - The token making the request cannot change or revoke itself
 //!   (409 `own_token`): an administrator cannot lock themselves out
 //!   through the console, and the remaining admin access is never the one
 //!   being edited. Because only the `admin` role may change tokens, at
 //!   least one admin token (the caller's, or the environment's or single
 //!   sign-on administrator) always remains.
-//! - When any configured admin token has a second factor, only a request
-//!   that passed one may change tokens (403 `second_factor_required`).
+//! - `upstream` cannot be moved to another scheme, host or port while
+//!   `upstream.api_key` is set (409 `upstream_credentials`): the key would
+//!   be sent to the new address. That change is made in the file.
 //! - New tokens get no second factor here: enrolment (`shield totp new`)
 //!   writes a secret file and stays on the machine.
 
@@ -1058,9 +1069,73 @@ use std::sync::Arc;
 
 use crate::{AdminPrincipal, AdminState, Reloader, RequestContext};
 
-/// `reason` of a 403: token changes need a request that passed a second
-/// factor while any admin token has one.
+/// `reason` of a 403: changes need a request that passed a second factor.
 pub const SECOND_FACTOR_REQUIRED: &str = "second_factor_required";
+/// `reason` of a 403: changes are off (`admin.manage.enabled` is false).
+pub const MANAGEMENT_DISABLED: &str = "management_disabled";
+/// `error` of a 409: an upstream change that would send `upstream.api_key`
+/// to another address.
+pub const UPSTREAM_CREDENTIALS: &str = "upstream_credentials";
+
+/// `(scheme, host, port)` of a URL, lower case, the port filled in for
+/// `http` and `https`; `None` when it is not a URL with a host.
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match host_port.strip_prefix('[') {
+        // [v6]:port
+        Some(v6) => {
+            let (h, after) = v6.split_once(']')?;
+            (h, after.strip_prefix(':'))
+        }
+        None => match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        },
+    };
+    let port = match port {
+        Some(p) => p.parse().ok()?,
+        None => match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        },
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+/// Refuses an upstream change to another scheme, host or port while the
+/// file sets an upstream credential (`upstream.api_key`): through the
+/// admin API that would send the credential to an address of the caller's
+/// choice. A URL that cannot be read (an environment reference) counts as
+/// another address.
+pub fn check_upstream_change(root: &Mapping, new_url: &str) -> Result<(), String> {
+    let Some(upstream) = root.get("upstream").and_then(Value::as_mapping) else {
+        return Ok(());
+    };
+    let has_credential = ["api_key", "api_key_file"]
+        .iter()
+        .any(|k| upstream.get(*k).is_some_and(|v| !v.is_null()));
+    if !has_credential {
+        return Ok(());
+    }
+    let old = upstream.get("url").and_then(Value::as_str).and_then(origin);
+    match (old, origin(new_url)) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        _ => Err(
+            "upstream.api_key is set: the upstream can be moved to another scheme, host or port \
+             only in the configuration file (the key would be sent to the new address)"
+                .into(),
+        ),
+    }
+}
 
 fn error(code: StatusCode, error: &str, message: impl Into<String>) -> Response {
     (
@@ -1098,28 +1173,46 @@ async fn blocking<T: Send + 'static>(
 /// The configuration file and the reloader of a change.
 type Parts = (Arc<dyn ConfigFile>, Arc<dyn Reloader>);
 
-/// The configuration file, the reloader and the second-factor rule of
-/// every token route.
-fn prepare(st: &AdminState, me: &AdminPrincipal) -> Result<Parts, Response> {
+/// The configuration file and the reloader of every route of this module.
+fn prepare(st: &AdminState) -> Result<Parts, Response> {
     let (Some(file), Some(reloader)) = (st.config_file.clone(), st.reloader.clone()) else {
         return Err(crate::ApiError::Unavailable(
             "configuration changes are not available (no configuration file or reload)",
         )
         .into_response());
     };
-    if st.second_factor_configured() && !me.mfa {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "forbidden",
-                "reason": SECOND_FACTOR_REQUIRED,
-                "message": "an admin token has a second factor: change tokens with a token \
-                            that has one",
-            })),
-        )
-            .into_response());
-    }
     Ok((file, reloader))
+}
+
+fn forbidden(reason: &str, message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "forbidden", "reason": reason, "message": message})),
+    )
+        .into_response()
+}
+
+/// [`prepare`] for a change: changes must be turned on
+/// (`admin.manage.enabled`) and the request must have passed a second
+/// factor.
+fn prepare_change(st: &AdminState, me: &AdminPrincipal) -> Result<Parts, Response> {
+    let parts = prepare(st)?;
+    if !st.manage_enabled {
+        return Err(forbidden(
+            MANAGEMENT_DISABLED,
+            "token and configuration changes through the admin API are off; set \
+             admin.manage.enabled: true in the configuration file (and give admin tokens a \
+             second factor) or make the change in the file",
+        ));
+    }
+    if !me.mfa {
+        return Err(forbidden(
+            SECOND_FACTOR_REQUIRED,
+            "changes need a request that passed a second factor: a token with \
+             totp_secret_file, or single sign-on with admin.jwt.require_amr",
+        ));
+    }
+    Ok(parts)
 }
 
 async fn read_text(file: &Arc<dyn ConfigFile>) -> Result<String, Response> {
@@ -1170,11 +1263,17 @@ async fn run_change(
     base: &str,
     dry_run: bool,
 ) -> Result<Outcome, Response> {
-    let (file, reloader) = prepare(st, me)?;
+    let (file, reloader) = prepare_change(st, me)?;
     let _one_at_a_time = st.config_lock.lock().await;
     let old = read_text(&file).await?;
     if base_of(&old) != base {
         return Err(changed_meanwhile(&old));
+    }
+    if let Change::Setting(Setting::Upstream(url)) = &change {
+        let root = parse_root(&old).map_err(|e| internal("configuration file", e))?;
+        if let Err(m) = check_upstream_change(&root, url) {
+            return Err(error(StatusCode::CONFLICT, UPSTREAM_CREDENTIALS, m));
+        }
     }
     let (f, text, c) = (file.clone(), old.clone(), change.clone());
     let Applied { text: new, notes } = blocking(move || f.apply(&text, &c))
@@ -1284,15 +1383,24 @@ async fn audit(
     }
 }
 
+/// Whether the caller may change anything: `changes_enabled`
+/// (`admin.manage.enabled`), `second_factor_required` (always true: a
+/// change needs one) and `second_factor` (this request passed one).
+fn change_rules(st: &AdminState, me: &AdminPrincipal, doc: &mut serde_json::Value) {
+    doc["changes_enabled"] = json!(st.manage_enabled);
+    doc["second_factor_required"] = json!(true);
+    doc["second_factor"] = json!(me.mfa);
+}
+
 /// `GET /admin/tokens` (admin): the admin tokens and API keys of the
 /// configuration file (never a secret, hash or file path), `base` for a
-/// change, `you` (the caller's id, which it cannot change) and
-/// `second_factor_required`.
+/// change, `you` (the caller's id, which it cannot change) and the change
+/// rules ([`change_rules`]).
 pub(crate) async fn list(
     State(st): State<AdminState>,
     Extension(me): Extension<AdminPrincipal>,
 ) -> Response {
-    let (file, _) = match prepare(&st, &me) {
+    let (file, _) = match prepare(&st) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1307,7 +1415,7 @@ pub(crate) async fn list(
     let mut doc = list_tokens(&root, st.history.store().now());
     doc["base"] = json!(base_of(&text));
     doc["you"] = json!(me.id);
-    doc["second_factor_required"] = json!(st.second_factor_configured());
+    change_rules(&st, &me, &mut doc);
     Json(doc).into_response()
 }
 
@@ -1544,12 +1652,13 @@ pub(crate) async fn revoke(
 }
 
 /// `GET /admin/config` (admin): the current values of the settings that
-/// `POST /admin/config` changes, and `base`.
+/// `POST /admin/config` changes, `base` and the change rules
+/// ([`change_rules`]).
 pub(crate) async fn config_get(
     State(st): State<AdminState>,
     Extension(me): Extension<AdminPrincipal>,
 ) -> Response {
-    let (file, _) = match prepare(&st, &me) {
+    let (file, _) = match prepare(&st) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -1563,13 +1672,13 @@ pub(crate) async fn config_get(
         Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e),
         Err(r) => return r,
     };
-    Json(json!({
+    let mut doc = json!({
         "base": base_of(&text),
         "settings": settings,
         "editable": SETTINGS,
-        "second_factor_required": st.second_factor_configured(),
-    }))
-    .into_response()
+    });
+    change_rules(&st, &me, &mut doc);
+    Json(doc).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1842,6 +1951,45 @@ mod tests {
         let (d, _) = redacted_diff(&long_old, &long_new);
         assert_eq!(d.len(), 2 * CONTEXT + 2, "{d:?}");
         assert_eq!(redacted_diff("a: 1\n", "a: 1\n").0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn upstream_moves_with_a_credential_are_refused() {
+        assert_eq!(
+            origin("HTTPS://User@LLM.example.:443/v1"),
+            Some(("https".into(), "llm.example".into(), 443))
+        );
+        assert_eq!(
+            origin("http://[::1]:8000"),
+            Some(("http".into(), "::1".into(), 8000))
+        );
+        assert_eq!(origin("http://h"), Some(("http".into(), "h".into(), 80)));
+        for bad in ["${UPSTREAM}", "h:80", "http://", "http://h:x", "ftp://h"] {
+            assert_eq!(origin(bad), None, "{bad}");
+        }
+        let with = root("upstream:\n  url: http://10.0.0.5:8000/v1\n  api_key: k\n");
+        assert!(check_upstream_change(&with, "http://10.0.0.5:8000").is_ok());
+        assert!(check_upstream_change(&with, "http://10.0.0.5:8000/other").is_ok());
+        for moved in [
+            "http://10.0.0.6:8000",
+            "https://10.0.0.5:8000",
+            "http://10.0.0.5:80",
+            "${URL}",
+        ] {
+            assert!(check_upstream_change(&with, moved).is_err(), "{moved}");
+        }
+        let file = root("upstream:\n  url: http://a:1\n  api_key_file: /k\n");
+        assert!(check_upstream_change(&file, "http://b:1").is_err());
+        for none in [
+            "upstream:\n  url: http://a:1\n",
+            "upstream:\n  url: http://a:1\n  api_key: null\n",
+            "mode: enforce\n",
+        ] {
+            assert!(
+                check_upstream_change(&root(none), "http://b:2").is_ok(),
+                "{none}"
+            );
+        }
     }
 
     #[test]

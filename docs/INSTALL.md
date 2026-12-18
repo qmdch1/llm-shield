@@ -397,7 +397,7 @@ The steps:
 | `admin.tokens[]` gained `role` (default `admin`), `expires_at` and `allowed_ips`; `admin.allowed_ips` is new | Existing tokens keep full access. Issue per-person tokens with the smallest role |
 | `/admin/status` gained `components` and answers `ok: false` while an optional component is not running (media models missing, SIEM unusable); `shield_degraded` follows | Monitoring that alerts on `ok` or `shield_degraded` now also fires for those: fix the component or adjust the alert |
 | A request-side DLP redaction is recorded as action `redact` (event) and verdict `redact` (access record) | Only relevant if you already parse those values |
-| New optional sections and keys: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0), `cluster`, `admin.mfa`, `admin.jwt`, `admin.console`, `admin.tokens[].totp_secret_file`, `auth.keys[].allowed_ips`; new PII kinds `address` and `name` | Nothing: all off or neutral by default except the inspection cache, which changes no result, and the console's idle sign-out (10 minutes), which applies once the console is turned on |
+| New optional sections and keys: `siem`, `messages`, `inbound.dlp`, `inbound.inspect_cache_mb` (default 64), `tls.hsts_max_age_s` (default 0), `cluster`, `admin.mfa`, `admin.jwt`, `admin.console`, `admin.manage`, `admin.tokens[].totp_secret_file`, `auth.keys[].allowed_ips`; new PII kinds `address` and `name` | Nothing: all off or neutral by default except the inspection cache, which changes no result, and the console's idle sign-out (10 minutes), which applies once the console is turned on |
 | `shield doctor --compliance` has 32 checks. New: ADM-06 (a second factor for administrators: MANUAL on a loopback admin listener without one-time codes, WARN when the listener is reachable from other hosts), AUTH-04 (API keys that work from any address: WARN) and ADM-07 (the web console's idle sign-out: FAIL when the console is on and `idle_minutes` is 0) | Give the tokens a one-time code or confirm the host login has a second factor; give API keys `allowed_ips` or set `inbound.ip_allow` |
 | `shield doctor`, `shield --check` and the compliance check DATA-04 accept a configuration file owned by the account the installed service runs as (`User=` of `shield.service`); before, the documented layout (`chown -R shield:shield /etc/shield`) was reported as a foreign owner when checked by root | Nothing |
 | `shield start --require-key` on a configuration that has `auth.keys` but `auth.required: false` keeps those keys (before, it replaced the list with one new key) | Nothing |
@@ -747,7 +747,15 @@ admin:
 
 #### Token management through the admin API
 
-Admin tokens (`admin.tokens`) and client API keys (`auth.keys`) can also be listed, created, changed and revoked through the admin API, and so in the console's "Tokens" view. The `admin` role only. Tokens stay in the configuration file: a change is made the way `shield set` makes it (the YAML tree is edited, the leading comment block is kept and other comments are not, the result must load like the file at startup, the file is replaced atomically with mode 0600), then the configuration is reloaded. When the reload refuses the new file, the previous text is written back.
+Admin tokens (`admin.tokens`) and client API keys (`auth.keys`) can also be listed, created, changed and revoked through the admin API, and so in the console's "Tokens" view. The `admin` role only. Changes are off by default and need a second factor:
+
+```yaml
+admin:
+  manage:
+    enabled: true        # default false: lists and settings can be read, every change is refused (403 management_disabled). Needs a restart
+```
+
+With it on, every change (previews included) needs a request that passed a second factor: a token with `totp_secret_file` and its one-time code, or a single sign-on token that met `admin.jwt.require_amr`. A request without one is refused with 403 `second_factor_required`, also when no identity has a second factor configured: no factor, no changes (startup and `shield --check` warn about that configuration). The `GET` answers say whether the caller may change anything (`changes_enabled`, `second_factor`), and the console shows the views read only otherwise. Without the switch, a stolen admin token cannot add tokens or change where requests go. Tokens stay in the configuration file: a change is made the way `shield set` makes it (the YAML tree is edited, the leading comment block is kept and other comments are not, the result must load like the file at startup, the file is replaced atomically with mode 0600), then the configuration is reloaded. When the reload refuses the new file, the previous text is written back.
 
 ```
 GET  /admin/tokens                              # admin tokens and API keys: id, role / models / enabled, expires_at, expired, allowed_ips, mfa; plus base, you
@@ -759,7 +767,7 @@ POST /admin/tokens/{admin|api}/{id}/revoke      # {base, dry_run}: the entry is 
 - **Secrets.** A new token gets 32 random bytes (`shield-admin-`, `shield-operator-`, `shield-auditor-` or `sk-shield-` and URL-safe base64); the file gets its SHA-256 only, and the secret is in the answer of the request that created it (201), never again. Lists and previews never carry a secret, a hash or `totp_secret_file`.
 - **Preview.** With `"dry_run": true` nothing is written: the answer is a line diff of the configuration before and after the change, both read as YAML and written in one canonical form, so only what the change does shows (also on the first change of a hand-written file). Secrets never appear on either side: the whole value of every secret-looking key (`sha256`, `key`, `secret`, `password`, `token`, `authorization`, names ending in `_secret`, `_key`, `_token`, `-key`, ...) is `<redacted>` (`<redacted, changed>` on the new side when the change replaces it), every URL is shortened to `scheme://host/...`, and comments are left out, whatever YAML style the file uses.
 - **One change at a time, on what the caller saw.** Every answer carries `base`, the SHA-256 of the file text; every change must send it back and is refused with 409 `config_changed` when the file changed meanwhile (`shield set`, an editor, another console tab). Changes through the API run one after the other.
-- **Guards.** The token making the request cannot change or revoke itself (409 `own_token`), so the caller's admin access always remains. While any admin token has a second factor, token changes need a token that passed one (403 `second_factor_required`). Ids are 1 to 64 letters, digits, `.`, `_`, `@`, `-`, not `env`. A new token has no second factor: enrol it on the server with `shield totp new`.
+- **Guards.** The token making the request cannot change or revoke itself (409 `own_token`), so the caller's admin access always remains. Changes need `admin.manage.enabled` and a request that passed a second factor (above). Ids are 1 to 64 letters, digits, `.`, `_`, `@`, `-`, not `env`. A new token has no second factor: enrol it on the server with `shield totp new`.
 - **Audit.** Besides the request's own rows, every applied (or reload-refused) change writes a row whose `query` says what changed (`token created kind=admin id=ci role=auditor expires_at=never allowed_ips=any`), never a secret or hash, plus a `shield::audit` log line.
 
 #### Configuration editing through the admin API
@@ -773,7 +781,7 @@ POST /admin/config     # {setting, value, min_severity, index, base, dry_run}
 
 | `setting` | Same as | Value |
 |---|---|---|
-| `upstream` | `shield set upstream <url>` | the URL |
+| `upstream` | `shield set upstream <url>` | the URL; while `upstream.api_key` is set, only a URL with the same scheme, host and port (409 `upstream_credentials` otherwise: the key would be sent to the new address; change it in the file) |
 | `input` | `shield set input` | `block`, `alert`, `off` |
 | `output` | `shield set output` | `block`, `mask`, `mask-full`, `alert`, `off` |
 | `mode` | `shield set mode` | `enforce`, `shadow` |

@@ -1162,10 +1162,13 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
             let cache_of = live.clone();
             let admin_state = admin_state
                 .with_reloader(Arc::new(reload::AdminReloader(reloads.clone())))
-                // Token management edits the file the reloads read.
+                // Token management and configuration editing read the
+                // file the reloads read; changes only with
+                // `admin.manage.enabled` (and a second factor).
                 .with_config_file(Arc::new(admin_config::AdminConfigFile {
                     path: path.to_path_buf(),
                 }))
+                .with_manage(config.admin.manage.enabled)
                 .with_status_source(
                     "inspect_cache",
                     Arc::new(move || inspect_cache_status(&cache_of.state())),

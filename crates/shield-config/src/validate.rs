@@ -734,6 +734,26 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     let ib = &cfg.inbound;
     shared_admin_secrets(cfg, &mut w);
 
+    // Changes through the admin API need a request that passed a second
+    // factor: with none configured, every change is refused.
+    if cfg.admin.manage.enabled {
+        if cfg.listen.admin.is_none() {
+            w.push(
+                "admin.manage.enabled has no effect: the admin API is off (listen.admin is not \
+                 set)"
+                    .into(),
+            );
+        } else if !cfg.admin.second_factor_configured() {
+            w.push(
+                "admin.manage.enabled is set but no admin token has a totp_secret_file and \
+                 admin.jwt.require_amr is empty: every token or configuration change through \
+                 the admin API will be refused (second_factor_required); enrol a second factor \
+                 with `shield totp new`"
+                    .into(),
+            );
+        }
+    }
+
     // The signed user header covers "<t>.<key id or ->.<user>": a key id
     // with a '.' or named "-" makes two (key, user) pairs sign the same
     // string (key "a.b" + user "c" = key "a" + user "b.c"; key "-" = no key).
@@ -1173,6 +1193,42 @@ mod tests {
         load("history: { store_raw: false, raw_encryption_key_file: /etc/shield/raw.key }\n")
             .unwrap();
         load("history: { store_raw: false }\n").unwrap();
+    }
+
+    /// `admin.manage.enabled` without a second factor anyone can pass
+    /// refuses every change: said at startup and by `--check`.
+    #[test]
+    fn manage_without_a_second_factor_is_warned() {
+        let warned = |yaml: &str| {
+            load(yaml)
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|w| w.contains("admin.manage.enabled"))
+        };
+        let admin = "listen: { admin: '127.0.0.1:9000' }\n";
+        assert!(!warned(admin));
+        assert!(warned(&format!(
+            "{admin}admin: {{ manage: {{ enabled: true }} }}\n"
+        )));
+        assert!(
+            warned("admin: { manage: { enabled: true } }\n"),
+            "no admin API"
+        );
+        let hash = "0".repeat(64);
+        assert!(!warned(&format!(
+            "{admin}admin: {{ manage: {{ enabled: true }}, tokens: [{{ id: kim, sha256: '{hash}', \
+             totp_secret_file: /etc/shield/kim.totp }}] }}\n"
+        )));
+        assert!(!warned(&format!(
+            "{admin}admin: {{ manage: {{ enabled: true }}, jwt: {{ issuer: i, audience: [a], \
+             jwks_url: 'https://x/jwks', roles: {{ admin: [x] }}, require_amr: [mfa] }} }}\n"
+        )));
+        assert!(load("admin: { manage: { enabled: true, other: 1 } }\n").is_err());
+        assert!(
+            !load("mode: enforce\n").unwrap().admin.manage.enabled,
+            "off by default"
+        );
     }
 
     /// 0.1.0 (and `shield init --admin 0.0.0.0:..` there) wrote non-loopback
