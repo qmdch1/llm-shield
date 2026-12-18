@@ -77,11 +77,15 @@
 //!   measured with the clock, not by counting timer ticks, so a hidden tab
 //!   or a sleeping computer is signed out as soon as it is used again,
 //!   before anything is drawn. The page's own refreshes and API answers do
-//!   not count as activity. This is enforced by the page, not by the
-//!   server: a token used outside the page, or a page whose scripts were
-//!   changed on the administrator's machine, is not signed out by it. On
-//!   the server, `admin.mfa.session_minutes` and the token's expiry are
-//!   the limits.
+//!   not count as activity. The server enforces the same limit for the
+//!   console's requests ([`crate::idle`]): every request carries the
+//!   console session id the page drew at sign-in and the seconds since the
+//!   last input, and a session idle past the limit is refused (401
+//!   `console_idle`) and loses its second-factor session. The server
+//!   cannot see input itself, so a page whose scripts were changed can
+//!   still report input that never happened; a token used outside the page
+//!   has no idle clock. `admin.mfa.session_minutes` and the token's expiry
+//!   stay the hard limits.
 //! - The notice is shown above the sign-in form as text (the page never
 //!   interprets it as markup; line breaks are kept).
 //! - After sign-in the page shows the administrator's previous access
@@ -239,8 +243,8 @@ impl ConsoleSettings {
 
     /// Minutes without keyboard, pointer, wheel or touch input after which
     /// the page signs out by itself (0: never; more than
-    /// [`IDLE_MAX_MINUTES`] counts as that). Enforced by the page, not by
-    /// the server: see the module docs.
+    /// [`IDLE_MAX_MINUTES`] counts as that). The page signs out and the
+    /// server refuses the console session's requests ([`crate::idle`]).
     pub fn with_idle_minutes(mut self, minutes: u32) -> Self {
         self.idle_minutes = minutes.min(IDLE_MAX_MINUTES);
         self

@@ -43,7 +43,7 @@ test('every action names a route of the permission table', () => {
 
 test('permissions decide the views and buttons', () => {
   const auditor = Core.capabilities(whoami('auditor'));
-  assert.deepEqual(auditor.views, ['overview', 'events', 'requests', 'blocks', 'audit']);
+  assert.deepEqual(auditor.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export']);
   assert.equal(auditor.can.blockCreate, false);
   assert.equal(auditor.can.blockRelease, false);
   assert.equal(auditor.can.reload, false);
@@ -51,15 +51,19 @@ test('permissions decide the views and buttons', () => {
   assert.equal(auditor.can.verify, true);
 
   const operator = Core.capabilities(whoami('operator'));
-  assert.deepEqual(operator.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'reload']);
+  assert.deepEqual(operator.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'reload']);
   assert.equal(operator.can.blockCreate, true);
   assert.equal(operator.can.blockRelease, true);
   assert.equal(operator.can.blockForgive, true);
   assert.equal(operator.can.eventRaw, false);
 
   const admin = Core.capabilities(whoami('admin'));
-  assert.deepEqual(admin.views, operator.views);
+  assert.deepEqual(admin.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'tokens', 'config',
+    'reload']);
+  assert.equal(operator.can.configGet || operator.can.configSet, false);
   assert.equal(admin.can.eventRaw, true);
+  assert.equal(operator.can.tokensList || operator.can.tokenCreate || operator.can.tokenRevoke, false);
+  assert.equal(admin.can.tokenCreate && admin.can.tokenUpdate && admin.can.tokenRevoke, true);
 
   // The raw request needs the admin role on top of the permission.
   const odd = Core.capabilities({ role: 'operator', permissions: ['GET /admin/events/{id}/raw'] });
@@ -464,4 +468,64 @@ test('session end at sign-out: best effort, bounded, never rejects', async () =>
   assert.equal(signal.aborted, true);
   // Without timers it still never rejects.
   assert.equal(await Core.endSession(async () => { throw new Error('x'); }, 'tok-1'), null);
+});
+
+test('console session ids and the headers of the server idle clock', async () => {
+  assert.equal(Core.newSessionId((n) => new Uint8Array(n).fill(171)), 'ab'.repeat(16));
+  assert.equal(Core.newSessionId((n) => Uint8Array.from({ length: n }, (_, i) => i)),
+    '000102030405060708090a0b0c0d0e0f');
+  assert.equal(Core.newSessionId(() => new Uint8Array(8)), null, 'too short');
+  assert.equal(Core.newSessionId(() => { throw new Error('no crypto'); }), null);
+  assert.equal(Core.newSessionId(() => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 999]), null);
+  const f = fakeFetch({ status: 200, body: {} });
+  const sid = '0123456789abcdef0123456789abcdef';
+  let cred = { token: 't', session: sid, idleSecs: 12.7 };
+  const c = Core.createClient(f, () => cred);
+  await c.get('/admin/status');
+  assert.equal(f.calls[0].init.headers['X-Shield-Console-Session'], sid);
+  assert.equal(f.calls[0].init.headers['X-Shield-Console-Idle'], '12');
+  cred = { token: 't', session: 'NOT-HEX', idleSecs: -1 };
+  await c.get('/admin/status');
+  assert.equal(f.calls[1].init.headers['X-Shield-Console-Session'], undefined);
+  assert.equal(f.calls[1].init.headers['X-Shield-Console-Idle'], undefined);
+  const d = Core.describeError(new Core.ApiError(401, { error: 'console_idle' }, null));
+  assert.equal(d.key, 'err.console_idle');
+  assert.equal(d.signOut, true);
+  assert.equal(d.needOtp, false);
+  const g = fakeFetch({ status: 401, body: { error: 'console_idle' } });
+  assert.equal(await Core.endSession(g, 'tok-1', {}, sid), false);
+  assert.equal(g.calls[0].init.headers['X-Shield-Console-Session'], sid);
+});
+
+test('token helpers: ids, lists, paths and previews', () => {
+  assert.equal(Core.checkTokenId(' ci-bot_1@x.y '), 'ci-bot_1@x.y');
+  for (const bad of ['', 'env', '-a', 'a b', 'a/b', 'a'.repeat(65), '가']) assert.equal(Core.checkTokenId(bad), null, bad);
+  assert.deepEqual(Core.splitList(' 10.0.0.0/8,203.0.113.7\n ::1 '), ['10.0.0.0/8', '203.0.113.7', '::1']);
+  assert.deepEqual(Core.splitList(''), []);
+  assert.equal(Core.splitList(Array(65).fill('a').join(',')), null);
+  assert.equal(Core.tokenPath('admin', 'a/b', true), '/admin/tokens/admin/a%2Fb/revoke');
+  assert.equal(Core.tokenPath('api', 'k', false), '/admin/tokens/api/k');
+  assert.throws(() => Core.tokenPath('user', 'k'));
+  assert.throws(() => Core.tokenPath('admin', '..'));
+  assert.deepEqual(Core.diffLines({ diff: ['+a', 1, null, '-b'] }), ['+a', '-b']);
+  assert.deepEqual(Core.diffLines(null), []);
+  const d = Core.describeError({ status: 409, body: { error: 'own_token' } });
+  assert.equal(d.key, 'err.own_token');
+  assert.equal(Core.describeError({ status: 422, body: { error: 'reload_rejected', message: 'bad' } }).params.message, 'bad');
+  assert.equal(Core.describeError({ status: 403, body: { reason: 'second_factor_required' } }).key,
+    'err.second_factor_required');
+});
+
+test('configuration requests: one setting, checked values', () => {
+  const r = (f) => Core.configRequest(f, 'b1');
+  assert.deepEqual(r({ setting: 'mode', value: 'shadow' }), { body: { setting: 'mode', base: 'b1', value: 'shadow' } });
+  assert.deepEqual(r({ setting: 'alert_add', value: ' https://h.example/x ', minSeverity: 'high' }),
+    { body: { setting: 'alert_add', base: 'b1', value: 'https://h.example/x', min_severity: 'high' } });
+  assert.deepEqual(r({ setting: 'alert_remove', index: '2' }), { body: { setting: 'alert_remove', base: 'b1', index: 2 } });
+  for (const bad of [{ setting: 'raw', value: 'x' }, { setting: 'mode', value: 'off' }, { setting: 'allow_remove', value: 'all' },
+    { setting: 'upstream', value: '' }, { setting: 'upstream', value: 'a b' }, { setting: 'alert_remove', index: '-1' },
+    { setting: 'alert_add', value: 'https://h', minSeverity: 'loud' }, null]) {
+    assert.equal(r(bad).error, 'cf.value_invalid', JSON.stringify(bad));
+  }
+  assert.equal(Core.configRequest({ setting: 'mode', value: 'shadow' }, null).error, 'tk.not_loaded');
 });

@@ -235,6 +235,7 @@ GET  /admin/events/{id}/raw                   # admin role only: the stored raw 
 GET  /admin/requests?from=&to=&ip=&user_id=&key_id=&model=&verdict=&status=&cursor=&limit=   # access records
 GET  /admin/whoami                            # id, role, expires_at, permissions, mfa and mfa_session_expires_at of the token
 GET  /admin/audit/access-log?limit=           # the admin audit trail: admin_id, client_ip, endpoint, query, status
+GET  /admin/export/{events|requests|audit}?from=&to=&format=csv|json&cursor=&limit=   # report export (below)
 GET  /admin/stats?group_by=category|key_id|day
 GET  /admin/stats/top-attackers?days=7
 GET  /admin/blocks?active=true
@@ -247,15 +248,19 @@ POST /admin/blocks/{target}/forgive           # reset strikes and level of a pri
 GET  /admin/status                            # degraded components, history mode, notify state, siem, cluster, inspect_cache, access_records (`ok` is false when anything is degraded)
 GET  /admin/metrics                           # JSON; Prometheus text with ?format=prometheus (see INSTALL.md)
 POST /admin/reload                            # re-read the config file: 200 applied, 422 rejected, 503 unavailable
+GET  /admin/tokens                            # admin role: token management (INSTALL.md), also POST /admin/tokens[/{kind}/{id}[/revoke]]
+GET  /admin/config                            # admin role: the settings of `shield set`, changed one at a time with POST /admin/config (INSTALL.md)
 ```
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).
 
 A token with a second factor also needs `X-Shield-OTP: <code>` unless its session is open (401 `otp_required` / `otp_invalid` / `otp_unavailable`); a bearer token may also be a JWT of the identity provider (`admin.jwt`, id `sso:<name>`). See [INSTALL.md](INSTALL.md#second-factor-and-single-sign-on-for-administrators).
 
-Roles: every `GET` above except `/admin/events/{id}/raw` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
+Roles: every `GET` above except `/admin/events/{id}/raw`, `/admin/tokens` and `/admin/config` needs `auditor`; block, release, forgive, retry and reload need `operator`; the rest needs `admin` ([INSTALL.md](INSTALL.md#admin-roles-and-tokens)).
 
 **Access records.** One row per finished API request, written when the response body is done: also for refused requests (401, 403, 404, 429), responses blocked or masked by the response DLP, and requests the client abandoned (status 499 when no response was sent). `/healthz` is not recorded. `verdict` is the strongest decision of the request: `block` > `redact` > `alert` > `error` > `allow` (shadow-mode decisions count as `alert`). Token counts are the model server's own usage when it reports one, else Shield's input estimate. The writer is batched and separate from the event writer; a full queue drops records and counts them (`shield_history_request_log_dropped_total`). Refusals before a model was named (wrong key, rate limit, unknown path, blocked client) are limited to 60 records per client address per minute, like the events of such floods are aggregated; the rest is counted (`shield_access_records_suppressed_total`).
+
+**Report export.** `GET /admin/export/{dataset}` (any role) returns the security events (without the raw request and the webhook body), the access records or the admin audit trail with `from <= ts < to` (both required, at most 366 days apart) as JSON (`{"dataset", "from", "to", "rows", "items", "next_cursor"}`, items as in the list endpoints) or CSV (`format=csv`: RFC 4180, a header row and a UTF-8 byte order mark on the first page only). Rows come newest first, at most 5000 per answer (`limit`): `X-Shield-Export-Rows` gives the rows of the answer and `X-Shield-Export-Next` the `cursor` of the next page while there is one, so the server never holds more than one page. Both formats come as an attachment (`Content-Disposition`). A CSV text cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet does not take client text for a formula. Every export is a row of the admin audit trail with its query. The console's "Report export" view follows the cursor and saves one file of at most 100,000 rows.
 
 The web console (`admin.console`, off by default) is a static page under `/console/` on the same listener that calls these endpoints with the administrator's token; its files and `/console/config.json` (language, version, instance name) are served without a token and hold no data ([INSTALL.md](INSTALL.md#web-console-adminconsole)).
 

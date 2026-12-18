@@ -190,7 +190,7 @@ function page(handler) {
         ok: a.status >= 200 && a.status < 300,
         status: a.status,
         headers: { get: (n) => (a.headers || {})[n] || null },
-        text: async () => JSON.stringify(a.body)
+        text: async () => (a.text !== undefined ? a.text : JSON.stringify(a.body))
       });
     },
     setInterval: function (fn, ms) { const id = nextTimer++; timers.set(id, Object.assign(fn.bind(null), { ms })); return id; },
@@ -198,11 +198,20 @@ function page(handler) {
     setTimeout: function (fn, ms) { const id = nextTimer++; timeouts.set(id, { fn, ms }); return id; },
     clearTimeout: function (id) { timeouts.delete(id); },
     AbortController: AbortController,
+    // Not random: each sign-in gets the next of a known sequence.
+    random: function (n) { sessions += 1; return new Uint8Array(n).fill(sessions); },
+    // Blobs and their URLs, recorded (report export).
+    Blob: function (parts, opts) { this.parts = parts; this.type = opts && opts.type; },
+    createObjectURL: function (blob) { blobs.push(blob); return 'blob:console/' + blobs.length; },
+    revokeObjectURL: function (url) { revoked.push(url); },
     now: () => clock
   };
+  let sessions = 0;
+  const blobs = [];
+  const revoked = [];
   const app = start(env);
   return {
-    doc, win, calls, timers, timeouts, app,
+    doc, win, calls, timers, timeouts, app, blobs, revoked,
     advance: function (ms) { clock += ms; },
     /** Runs every interval once (as a browser would after `advance`). */
     tick: function () { for (const fn of Array.from(timers.values())) fn(); }
@@ -383,7 +392,7 @@ test('an administrator with a second factor walks every view', async () => {
   assert.equal(p.app.signedIn(), true);
   assert.equal(p.app.view(), 'overview');
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit'], EN['nav.reload']]);
+    EN['nav.audit'], EN['nav.export'], EN['nav.tokens'], EN['nav.config'], EN['nav.reload']]);
   let text = D.pageText(doc);
   assert.ok(text.includes('admin-1'), 'who is signed in');
   assert.ok(text.includes(EN['hdr.mfa_left'].replace('{rel}', '15m')), 'second-factor session left');
@@ -563,7 +572,7 @@ test('an auditor sees no block, release, raw request or reload controls', async 
   await signIn(doc, TOKEN);
   assert.equal(p.app.signedIn(), true);
   assert.deepEqual(navLabels(doc), [EN['nav.overview'], EN['nav.events'], EN['nav.requests'], EN['nav.blocks'],
-    EN['nav.audit']]);
+    EN['nav.audit'], EN['nav.export']]);
   assert.ok(D.pageText(doc).includes(EN['hdr.mfa_off']));
 
   buttonIn(nav(doc), EN['nav.blocks']).click();
@@ -1057,4 +1066,403 @@ test('a token refused while the page waits for a new code takes its previous acc
   assert.equal(p.app.signedIn(), true);
   assert.ok(prev().textContent.includes('10.0.0.2'), prev().textContent);
   assertNoSecretInPage(doc);
+});
+
+test('the server idle clock: session id and seconds since input on every request, input reported within 30 s', async () => {
+  const MIN = 60000;
+  let idleAnswer = false;
+  const p = page(api({
+    role: 'admin',
+    config: { idle_minutes: 10 },
+    answer: (url) => (idleAnswer && url.startsWith('/admin/') ? { status: 401, body: { error: 'console_idle' } } : null)
+  }));
+  const { doc, win, calls } = p;
+  await p.app.ready;
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  const apiCalls = () => calls.filter((c) => c.url.startsWith('/admin/'));
+  const first = apiCalls();
+  assert.ok(first.length >= 1);
+  const sid = first[0].init.headers['X-Shield-Console-Session'];
+  assert.match(sid, /^[0-9a-f]{32}$/);
+  for (const c of first) {
+    assert.equal(c.init.headers['X-Shield-Console-Session'], sid, c.url);
+    assert.equal(c.init.headers['X-Shield-Console-Idle'], '0', c.url);
+  }
+  // The overview's refreshes report a growing idle time.
+  p.advance(30000);
+  p.tick();
+  await settle();
+  const refresh = apiCalls().slice(first.length);
+  assert.ok(refresh.length >= 1, 'refreshed');
+  for (const c of refresh) assert.equal(c.init.headers['X-Shield-Console-Idle'], '30', c.url);
+  // Input with nothing sent for 30 s: one GET /admin/whoami reports it.
+  const n = calls.length;
+  win.dispatch('pointermove');
+  p.advance(5000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  assert.equal(calls.length, n, 'within 30 s of the last request: nothing extra');
+  p.advance(25000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  const beat = calls.slice(n).filter((c) => c.url === '/admin/whoami');
+  assert.equal(beat.length, 1, 'one report');
+  assert.equal(beat[0].init.headers['X-Shield-Console-Idle'], '30', 'the input 30 s ago');
+  assert.equal(beat[0].init.headers['X-Shield-Console-Session'], sid);
+  // Without new input: no further report.
+  const m = calls.length;
+  p.advance(31000);
+  [...p.timers.values()].find((f) => f.ms === 1000)();
+  await settle();
+  assert.equal(calls.slice(m).filter((c) => c.url === '/admin/whoami').length, 0);
+  // The server's clock ran out: signed out with the reason, token forgotten.
+  idleAnswer = true;
+  p.advance(MIN / 2);
+  p.tick();
+  await settle();
+  assert.equal(p.app.signedIn(), false);
+  assert.ok(alerts(doc).includes(EN['err.console_idle']), JSON.stringify(alerts(doc)));
+  assertNoSecretInPage(doc);
+  // A new sign-in uses a new session id.
+  idleAnswer = false;
+  const k = calls.length;
+  await signIn(doc, TOKEN);
+  assert.equal(p.app.signedIn(), true);
+  const again = calls.slice(k).filter((c) => c.url.startsWith('/admin/'));
+  assert.ok(again.length >= 1);
+  assert.match(again[0].init.headers['X-Shield-Console-Session'], /^[0-9a-f]{32}$/);
+  assert.notEqual(again[0].init.headers['X-Shield-Console-Session'], sid);
+  // Sign-out sends the session id with the end of the session.
+  buttonIn(doc.documentElement, EN['hdr.signout']).click();
+  const ends = sessionEnds(calls);
+  assert.equal(ends[ends.length - 1].init.headers['X-Shield-Console-Session'],
+    again[0].init.headers['X-Shield-Console-Session']);
+  assertRequestPolicy(calls);
+});
+
+test('without the idle sign-out no idle time is reported', async () => {
+  const p = page(api({ role: 'admin', config: { idle_minutes: 0 } }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  const c = p.calls.filter((x) => x.url.startsWith('/admin/'));
+  assert.ok(c.length >= 1);
+  for (const x of c) {
+    assert.match(x.init.headers['X-Shield-Console-Session'], /^[0-9a-f]{32}$/);
+    assert.equal(x.init.headers['X-Shield-Console-Idle'], undefined);
+  }
+});
+
+test('report export: pages joined into one file, saved through a blob: link, every role', async () => {
+  const pages = {
+    csv: [
+      { text: '\ufeffid,ts\r\n1,a\r\n2,b\r\n', headers: { 'X-Shield-Export-Rows': '2', 'X-Shield-Export-Next': 'c1' } },
+      { text: '3,c\r\n', headers: { 'X-Shield-Export-Rows': '1' } }
+    ],
+    json: [
+      { body: { items: [{ id: '1' }, { id: '2' }], next_cursor: 'c1' },
+        headers: { 'X-Shield-Export-Rows': '2', 'X-Shield-Export-Next': 'c1' } },
+      { body: { items: [{ id: '3', user_agent: XSS }], next_cursor: null }, headers: { 'X-Shield-Export-Rows': '1' } }
+    ]
+  };
+  for (const role of ['auditor', 'admin']) {
+    for (const fmt of ['csv', 'json']) {
+      const seen = [];
+      const p = page(api({
+        role,
+        answer: (url) => {
+          if (!url.startsWith('/admin/export/')) return null;
+          seen.push(url);
+          const u = new URL(url, 'x:/');
+          const ans = pages[fmt][u.searchParams.get('cursor') === 'c1' ? 1 : 0];
+          return Object.assign({ status: 200 }, ans);
+        }
+      }));
+      await p.app.ready;
+      await signIn(p.doc, TOKEN);
+      buttonIn(nav(p.doc), EN['nav.export']).click();
+      assert.equal(p.app.view(), 'export');
+      const main = p.doc.documentElement;
+      const ds = fieldIn(main, EN['ex.dataset']);
+      ds.value = 'audit';
+      ds.dispatch('change');
+      const f = fieldIn(main, EN['ex.format']);
+      f.value = fmt;
+      f.dispatch('change');
+      buttonIn(main, EN['ex.run']).click();
+      await settle();
+      assert.equal(seen.length, 2, role + ' ' + fmt);
+      assert.match(seen[0], /^\/admin\/export\/audit\?from=[^&]+&to=[^&]+&format=/);
+      assert.ok(!seen[0].includes('cursor='));
+      assert.ok(seen[1].endsWith('&cursor=c1'));
+      assert.equal(p.doc.downloads.length, 1);
+      const dl = p.doc.downloads[0];
+      assert.match(dl.name, new RegExp('^shield-audit-\\d{8}T\\d{6}Z-\\d{8}T\\d{6}Z\\.' + fmt + '$'));
+      assert.ok(dl.href.startsWith('blob:'));
+      assert.ok(dl.attached, 'clicked while in the document');
+      assert.deepEqual(p.revoked, [dl.href], 'revoked after the click');
+      assert.equal(p.blobs.length, 1);
+      const content = p.blobs[0].parts.join('');
+      if (fmt === 'csv') {
+        assert.equal(content, '\ufeffid,ts\r\n1,a\r\n2,b\r\n3,c\r\n');
+        assert.equal(p.blobs[0].type, 'text/csv;charset=utf-8');
+      } else {
+        const doc = JSON.parse(content);
+        assert.equal(doc.rows, 3);
+        assert.equal(doc.truncated, false);
+        assert.deepEqual(doc.items.map((i) => i.id), ['1', '2', '3']);
+        assert.equal(p.blobs[0].type, 'application/json');
+      }
+      assert.ok(D.pageText(p.doc).includes(EN['ex.done'].replace('{rows}', '3').replace('{name}', dl.name)));
+      assertNoSecretInPage(p.doc);
+      assertRequestPolicy(p.calls);
+    }
+  }
+});
+
+test('report export errors are shown and nothing is saved', async () => {
+  const p = page(api({
+    role: 'auditor',
+    answer: (url) => (url.startsWith('/admin/export/') ? { status: 400, body: { error: 'the range must not exceed 366 days' } } : null)
+  }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.export']).click();
+  const main = p.doc.documentElement;
+  // A custom range without a start: refused in the page.
+  const range = fieldIn(main, EN['form.range']);
+  range.value = 'custom';
+  range.dispatch('change');
+  buttonIn(main, EN['ex.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['ex.range_required']), JSON.stringify(alerts(p.doc)));
+  range.value = '24h';
+  range.dispatch('change');
+  buttonIn(main, EN['ex.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.bad_request'].replace('{message}', 'the range must not exceed 366 days')),
+    JSON.stringify(alerts(p.doc)));
+  assert.equal(p.doc.downloads.length, 0);
+  assert.equal(p.blobs.length, 0);
+  assert.equal(p.app.signedIn(), true);
+});
+
+// ------------------------------------------------------------ token management
+
+const NEW_SECRET = 'shield-auditor-' + 'NEWSECRETVALUE0123456789abcdefghij';
+
+function tokensApi(extra) {
+  const posts = [];
+  let lists = 0;
+  const list = () => ({
+    admin: [
+      { id: 'admin-1', role: 'admin', expires_at: null, expired: false, allowed_ips: [], mfa: false },
+      { id: 'ci', role: 'auditor', expires_at: '2026-12-01T00:00:00Z', expired: true, allowed_ips: ['10.0.0.0/8'],
+        mfa: false }
+    ],
+    api: [{ id: XSS2, models: ['*'], enabled: true, expires_at: null, expired: false, allowed_ips: [] }],
+    base: 'b' + lists, you: 'admin-1', second_factor_required: false
+  });
+  const handler = api(Object.assign({
+    role: 'admin',
+    answer: (url, init) => {
+      if (!url.startsWith('/admin/tokens')) return null;
+      if (init.method === 'GET') {
+        lists += 1;
+        return { status: 200, body: list() };
+      }
+      const body = JSON.parse(init.body);
+      posts.push({ url, body });
+      if (body.dry_run) {
+        return { status: 200, body: { dry_run: true, changed: true, diff: [' admin:', '+  - id: x', '+    sha256: <redacted>', '+' + XSS], diff_truncated: false, base: body.base } };
+      }
+      if (url.endsWith('/revoke')) return { status: 409, body: { error: 'config_changed', message: 'changed' } };
+      if (url === '/admin/tokens') {
+        return { status: 201, body: { kind: body.kind, id: body.id, secret: NEW_SECRET, diff: [], base: 'next' } };
+      }
+      return { status: 200, body: { dry_run: false, diff: [], base: 'next' } };
+    }
+  }, extra || {}));
+  return { handler, posts, lists: () => lists };
+}
+
+test('token management: list, preview, create with the secret shown once, change, revoke', async () => {
+  const t = tokensApi();
+  const p = page(t.handler);
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.tokens']).click();
+  await settle();
+  assert.equal(p.app.view(), 'tokens');
+  const root = p.doc.documentElement;
+  let text = D.pageText(p.doc);
+  assert.ok(text.includes(EN['tk.you']), 'the token in use is marked');
+  assert.ok(text.includes(XSS2), 'ids are text');
+  assert.ok(text.includes(EN['tk.expired']));
+  // The token in use has no buttons; the other two have both.
+  assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.edit']).length, 2);
+  assert.equal(visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.revoke']).length, 2);
+
+  // A bad id is refused in the page.
+  let form = formLabelled(p.doc, EN['tk.create']);
+  type(fieldIn(form, EN['tk.id']), 'bad id');
+  submit(form);
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['tk.id_invalid']), JSON.stringify(alerts(p.doc)));
+  assert.equal(t.posts.length, 0);
+
+  // Create: preview first, then the change; the secret is shown once.
+  form = formLabelled(p.doc, EN['tk.create']);
+  type(fieldIn(form, EN['tk.id']), 'new-bot');
+  type(fieldIn(form, EN['tk.networks']), '10.0.0.0/8, 203.0.113.7');
+  submit(form);
+  await settle();
+  assert.deepEqual(t.posts[0], { url: '/admin/tokens', body: { dry_run: true, base: 'b1',
+    allowed_ips: ['10.0.0.0/8', '203.0.113.7'], role: 'auditor', kind: 'admin', id: 'new-bot' } });
+  text = D.pageText(p.doc);
+  assert.ok(text.includes('+    sha256: <redacted>') && text.includes(XSS), 'the preview is text');
+  buttonIn(root, EN['tk.run_create']).click();
+  await settle();
+  assert.deepEqual(t.posts[1].body, { base: 'b1', allowed_ips: ['10.0.0.0/8', '203.0.113.7'], role: 'auditor',
+    kind: 'admin', id: 'new-bot' });
+  assert.ok(D.pageText(p.doc).includes(NEW_SECRET));
+  assert.ok(D.pageText(p.doc).includes(EN['tk.secret_once']));
+  assert.equal(t.lists(), 2, 'the list is loaded again');
+  buttonIn(root, EN['tk.secret_done']).click();
+  assert.ok(!D.pageText(p.doc).includes(NEW_SECRET), 'gone once closed');
+
+  // Change the API key: disabled, expiry removed.
+  const editButtons = visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.edit']);
+  editButtons[1].click();
+  form = formLabelled(p.doc, EN['tk.change']);
+  const enabled = visibleElements(form, 'input').find((i) => i.getAttribute('type') === 'checkbox');
+  enabled.checked = false;
+  enabled.dispatch('change');
+  const exp = fieldIn(form, EN['tk.expires']);
+  exp.value = 'never';
+  exp.dispatch('change');
+  submit(form);
+  await settle();
+  assert.equal(t.posts[2].url, '/admin/tokens/api/' + encodeURIComponent(XSS2));
+  assert.deepEqual(t.posts[2].body, { dry_run: true, base: 'b2', allowed_ips: [], expires_at: null, enabled: false });
+  buttonIn(root, EN['tk.run_edit']).click();
+  await settle();
+  assert.equal(t.posts[3].body.dry_run, undefined);
+  assert.equal(t.lists(), 3);
+
+  // Revoke: preview at once, confirmed; the file changed meanwhile.
+  visibleElements(root, 'button').filter((b) => b.textContent === EN['tk.revoke'])[0].click();
+  await settle();
+  assert.deepEqual(t.posts[4], { url: '/admin/tokens/admin/ci/revoke', body: { dry_run: true, base: 'b3' } });
+  assert.ok(D.pageText(p.doc).includes(EN['tk.revoke_warn']));
+  buttonIn(root, EN['tk.run_revoke']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.config_changed']), JSON.stringify(alerts(p.doc)));
+  assert.equal(t.lists(), 4, 'loaded again after the conflict');
+  assert.equal(p.app.signedIn(), true);
+  assertNoInjectedElements(p.doc);
+  assertRequestPolicy(p.calls);
+});
+
+test('token management needs the admin role and, when configured, a second factor', async () => {
+  for (const role of ['operator', 'auditor']) {
+    const p = page(tokensApi({ role }).handler);
+    await p.app.ready;
+    await signIn(p.doc, TOKEN);
+    assert.ok(!navLabels(p.doc).includes(EN['nav.tokens']), role);
+  }
+  const p = page(tokensApi({
+    answer: (url) => (url === '/admin/tokens' ? { status: 403, body: { error: 'forbidden', reason: 'second_factor_required' } } : null)
+  }).handler);
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.tokens']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.second_factor_required']), JSON.stringify(alerts(p.doc)));
+  assert.equal(p.app.signedIn(), true);
+});
+
+// ------------------------------------------------------------ configuration editing
+
+test('configuration editing: current values, one setting previewed, confirmed, reloaded', async () => {
+  const posts = [];
+  let gets = 0;
+  const settings = { upstream: 'http://10.0.0.5:11434', input: 'block', output: 'mask', mode: 'enforce',
+    allow: ['10.0.0.0/8'], alerts: [{ index: 0, url: 'https://hooks.example.com/...', min_severity: 'high', format: 'slack',
+      signed: false }, { index: 1, url: XSS, min_severity: null, format: 'json', signed: true }] };
+  const p = page(api({
+    role: 'admin',
+    answer: (url, init) => {
+      if (url !== '/admin/config') return null;
+      if (init.method === 'GET') {
+        gets += 1;
+        return { status: 200, body: { base: 'c' + gets, settings, editable: [] } };
+      }
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.dry_run) {
+        return { status: 200, body: { dry_run: true, diff: ['-mode: enforce', '+mode: shadow'], notes: ['mode set to shadow'],
+          base: body.base } };
+      }
+      if (body.setting === 'upstream') return { status: 422, body: { error: 'invalid', message: 'not an http(s) URL' } };
+      return { status: 200, body: { dry_run: false, diff: [], notes: ['mode set to shadow', XSS], base: 'n',
+        reload: { outcome: 'applied' } } };
+    }
+  }));
+  await p.app.ready;
+  await signIn(p.doc, TOKEN);
+  buttonIn(nav(p.doc), EN['nav.config']).click();
+  await settle();
+  assert.equal(p.app.view(), 'config');
+  const root = p.doc.documentElement;
+  let text = D.pageText(p.doc);
+  assert.ok(text.includes('http://10.0.0.5:11434') && text.includes('10.0.0.0/8') && text.includes(XSS));
+
+  let form = formLabelled(p.doc, EN['cf.change']);
+  const setting = fieldIn(form, EN['cf.setting']);
+  setting.value = 'mode';
+  setting.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  const value = fieldIn(form, EN['cf.value']);
+  assert.equal(value.value, 'enforce', 'starts at the current value');
+  value.value = 'shadow';
+  value.dispatch('change');
+  submit(form);
+  await settle();
+  assert.deepEqual(posts[0], { dry_run: true, setting: 'mode', base: 'c1', value: 'shadow' });
+  text = D.pageText(p.doc);
+  assert.ok(text.includes('+mode: shadow') && text.includes(EN['cf.shadow_warn']));
+  buttonIn(root, EN['cf.run']).click();
+  await settle();
+  assert.deepEqual(posts[1], { setting: 'mode', base: 'c1', value: 'shadow' });
+  assert.equal(gets, 2, 'loaded again');
+  assert.ok(D.pageText(p.doc).includes('mode set to shadow'));
+
+  // An alert target is removed by its position; the server's refusal is shown.
+  form = formLabelled(p.doc, EN['cf.change']);
+  const s2 = fieldIn(form, EN['cf.setting']);
+  s2.value = 'alert_remove';
+  s2.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  const which = fieldIn(form, EN['cf.value']);
+  which.value = '1';
+  which.dispatch('change');
+  submit(form);
+  await settle();
+  assert.deepEqual(posts[2], { dry_run: true, setting: 'alert_remove', base: 'c2', index: 1 });
+  buttonIn(root, EN['common.back']).click();
+  form = formLabelled(p.doc, EN['cf.change']);
+  const s3 = fieldIn(form, EN['cf.setting']);
+  s3.value = 'upstream';
+  s3.dispatch('change');
+  form = formLabelled(p.doc, EN['cf.change']);
+  type(fieldIn(form, EN['cf.value']), 'ftp://x');
+  submit(form);
+  await settle();
+  buttonIn(root, EN['cf.run']).click();
+  await settle();
+  assert.ok(alerts(p.doc).includes(EN['err.rejected'].replace('{message}', 'not an http(s) URL')),
+    JSON.stringify(alerts(p.doc)));
+  assertNoInjectedElements(p.doc);
+  assertRequestPolicy(p.calls);
 });

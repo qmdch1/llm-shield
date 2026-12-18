@@ -820,10 +820,12 @@ fn the_web_console_is_off_by_default_and_same_origin_only_when_on() {
     assert_eq!(v["language"], json!("ko"), "{v}");
     assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")), "{v}");
 
-    // The page's own API call: same origin, the console header, the token.
+    // The page's own API call: same origin, the console header, the
+    // console session id (the server's idle clock), the token.
     let same_origin = format!(
         "User-Agent: Mozilla/5.0\r\nOrigin: http://127.0.0.1:{admin}\r\nSec-Fetch-Site: same-origin\r\n\
          Sec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\nX-Shield-Console: 1\r\n\
+         X-Shield-Console-Session: 00112233445566778899aabbccddeeff\r\nX-Shield-Console-Idle: 0\r\n\
          Authorization: Bearer {token}\r\n"
     );
     let (status, _, body) = raw(admin, "GET /admin/whoami", &same_origin);

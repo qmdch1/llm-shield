@@ -35,6 +35,8 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     // Verification against a supplied anchor: reads only.
     ("POST", "/admin/audit/verify", AdminRole::Auditor),
     ("GET", "/admin/audit/access-log", AdminRole::Auditor),
+    // Report export: the rows of the three reads above, for a time range.
+    ("GET", "/admin/export/{dataset}", AdminRole::Auditor),
     ("GET", "/admin/notify/targets", AdminRole::Auditor),
     ("GET", "/admin/metrics", AdminRole::Auditor),
     ("GET", "/admin/status", AdminRole::Auditor),
@@ -69,6 +71,17 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("PATCH", "/admin/notify/targets/{id}", AdminRole::Admin),
     ("DELETE", "/admin/notify/targets/{id}", AdminRole::Admin),
     ("POST", "/admin/audit/checkpoint", AdminRole::Admin),
+    // Token management (`manage`): who may use the admin API and the
+    // proxy. The list is admin-only too: it names every credential.
+    ("GET", "/admin/tokens", AdminRole::Admin),
+    ("POST", "/admin/tokens", AdminRole::Admin),
+    ("POST", "/admin/tokens/{kind}/{id}", AdminRole::Admin),
+    ("POST", "/admin/tokens/{kind}/{id}/revoke", AdminRole::Admin),
+    // Configuration editing (`manage`): the settings of `shield set`. The
+    // read is admin-only like the change: it is the preview's starting
+    // point and shows the upstream and alert hosts.
+    ("GET", "/admin/config", AdminRole::Admin),
+    ("POST", "/admin/config", AdminRole::Admin),
 ];
 
 /// How much a role may do: auditor < operator < admin.
@@ -212,12 +225,14 @@ mod tests {
         );
     }
 
-    /// Reads are open to auditors, with one deliberate exception: the
-    /// stored raw request of an event is what a client sent (it can hold
-    /// personal data), so only an admin may read it.
+    /// Reads are open to auditors, with deliberate exceptions: the stored
+    /// raw request of an event is what a client sent (it can hold personal
+    /// data), the token list names every credential, and the configuration
+    /// read belongs to its editing, so only an admin may read them.
     #[test]
     fn every_get_is_auditor_and_roles_nest() {
-        const ADMIN_ONLY_READS: &[&str] = &["/admin/events/{id}/raw"];
+        const ADMIN_ONLY_READS: &[&str] =
+            &["/admin/events/{id}/raw", "/admin/tokens", "/admin/config"];
         for (m, p, r) in PERMISSIONS {
             if *m == "GET" {
                 let want = if ADMIN_ONLY_READS.contains(p) {

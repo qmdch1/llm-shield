@@ -34,6 +34,7 @@ const AUDITOR: &str = "console-auditor-token-0123456789";
 const MFA: &str = "console-mfa-token-0123456789";
 const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const HOST: &str = "127.0.0.1:9000";
+const SESSION: &str = "00112233445566778899aabbccddeeff";
 const CHROME: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36";
 
@@ -224,6 +225,9 @@ fn api(host: &str, token: &str, post: bool) -> Headers {
         ("sec-fetch-mode", "same-origin".into()),
         ("sec-fetch-dest", "empty".into()),
         ("x-shield-console", "1".into()),
+        // The page's session id and its idle report (`shield_admin::idle`).
+        ("x-shield-console-session", SESSION.into()),
+        ("x-shield-console-idle", "0".into()),
         ("accept", "application/json".into()),
         ("user-agent", CHROME.into()),
         ("accept-language", "ko-KR".into()),
@@ -1640,6 +1644,17 @@ fn the_scripts_hold_no_markup_code_or_url_sink_and_no_external_reference() {
         let path = format!("/console/{s}");
         let a = ASSETS.iter().find(|a| a.path == path).expect("embedded");
         assert_eq!(a.body, src.as_bytes(), "{s} embedded as on disk");
+        // The one URL the page sets: in saveFile() of app.js, a blob: URL
+        // it has just made from its own Blob (report export). Exactly these
+        // two lines, once, in app.js only (as tests/js/scripts.test.js).
+        const BLOB_DOWNLOAD: &str =
+            "const blobUrl = env.createObjectURL(blob);\n      link.href = blobUrl;\n";
+        assert_eq!(
+            src.matches(BLOB_DOWNLOAD).count(),
+            usize::from(s == "app.js"),
+            "{s}: the blob: download link"
+        );
+        let src = src.replacen(BLOB_DOWNLOAD, "", 1);
         // Comments too: nothing that reads like a recipe for these.
         for text in [src.clone(), scan::code(&src)] {
             if let Some(what) = hit(&text) {
@@ -1748,7 +1763,7 @@ fn the_style_sheet_and_page_reference_nothing_outside_the_listener() {
     assert!(lower.contains(r#"<meta name="referrer" content="no-referrer">"#));
     // Size of everything embedded (kept small; no bundled libraries).
     let total: usize = INDEX.body.len() + ASSETS.iter().map(|a| a.body.len()).sum::<usize>();
-    assert!(total < 200 * 1024, "embedded console: {total} bytes");
+    assert!(total < 280 * 1024, "embedded console: {total} bytes");
 }
 
 // ------------------------------------------------------------ Node tests

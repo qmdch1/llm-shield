@@ -343,3 +343,7 @@ ul.list-warn li { color: var(--warn-text); }
   table.kv { min-width: 100%; }
   textarea { min-width: 0; }
 }
+
+/* Token management: the secret of a new token, the change preview. */
+code.secret { display: inline-block; padding: 0.25rem 0.4rem; word-break: break-all; user-select: all; }
+pre.diff { max-height: 24rem; }

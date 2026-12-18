@@ -33,7 +33,14 @@
     blockForgive: 'POST /admin/blocks/{target}/forgive',
     accessLog: 'GET /admin/audit/access-log',
     verify: 'GET /admin/audit/verify',
-    reload: 'POST /admin/reload'
+    reload: 'POST /admin/reload',
+    exportData: 'GET /admin/export/{dataset}',
+    tokensList: 'GET /admin/tokens',
+    tokenCreate: 'POST /admin/tokens',
+    tokenUpdate: 'POST /admin/tokens/{kind}/{id}',
+    tokenRevoke: 'POST /admin/tokens/{kind}/{id}/revoke',
+    configGet: 'GET /admin/config',
+    configSet: 'POST /admin/config'
   };
 
   /** Views in menu order, each shown when the token may use any of `any`. */
@@ -43,6 +50,9 @@
     { id: 'requests', any: ['requests'] },
     { id: 'blocks', any: ['blocksActive', 'blocksHistory'] },
     { id: 'audit', any: ['accessLog', 'verify'] },
+    { id: 'export', any: ['exportData'] },
+    { id: 'tokens', any: ['tokensList'] },
+    { id: 'config', any: ['configGet'] },
     { id: 'reload', any: ['reload'] }
   ];
 
@@ -400,6 +410,8 @@
    * says that an administrator must fix the server. A 429 with reason
    * `otp_locked` (too many wrong codes for this token, from any address)
    * keeps the token and asks for a code again once the wait is over.
+   * `console_idle` (401): the server's idle clock of this console session
+   * ran out; the session is over.
    */
   function describeError(err) {
     if (!err || err.status === undefined || err.status === 0) {
@@ -419,6 +431,10 @@
           out.needOtp = true;
         } else if (msg === 'otp_unavailable') {
           out.key = 'err.otp_unavailable';
+        } else if (msg === 'console_idle') {
+          // The server's idle clock ran out (it ended the second-factor
+          // session too): a new sign-in, with a new code.
+          out.key = 'err.console_idle';
         } else {
           out.key = 'err.unauthorized';
         }
@@ -429,7 +445,8 @@
           token_ip_not_allowed: 'err.token_ip_not_allowed',
           ip_not_allowed: 'err.ip_not_allowed',
           browser_request: 'err.browser_request',
-          host_not_allowed: 'err.host_not_allowed'
+          host_not_allowed: 'err.host_not_allowed',
+          second_factor_required: 'err.second_factor_required'
         };
         const r = typeof body.reason === 'string' ? body.reason : '';
         out.key = Object.prototype.hasOwnProperty.call(reasons, r) ? reasons[r] : 'err.forbidden';
@@ -445,8 +462,22 @@
       case 400:
         out.key = 'err.bad_request';
         return out;
+      case 409: {
+        // Configuration changes (token management).
+        const conflicts = {
+          config_changed: 'err.config_changed',
+          own_token: 'err.own_token',
+          exists: 'err.exists'
+        };
+        const e = typeof body.error === 'string' ? body.error : '';
+        out.key = Object.prototype.hasOwnProperty.call(conflicts, e) ? conflicts[e] : 'err.http';
+        return out;
+      }
       case 422:
-        out.key = 'err.rejected';
+        out.key = body.error === 'reload_rejected' ? 'err.reload_rejected' : 'err.rejected';
+        if (typeof body.message === 'string' && body.message) {
+          out.params.message = clean(truncate(body.message, 400));
+        }
         return out;
       case 429: {
         const n = parseInt(err.retryAfter, 10);
@@ -513,6 +544,33 @@
     throw new ApiError(res.status, data, retry);
   }
 
+  /**
+   * Like `send`, for an answer that is not JSON (an export page): resolves
+   * to `{status, text, rows, next}` (the `X-Shield-Export-Rows` and
+   * `X-Shield-Export-Next` headers).
+   */
+  async function sendText(fetchFn, url, init) {
+    let res;
+    try {
+      res = await fetchFn(url, init);
+    } catch (e) {
+      throw new ApiError(0, null, null);
+    }
+    const header = function (name) {
+      return res.headers && typeof res.headers.get === 'function' ? res.headers.get(name) : null;
+    };
+    if (!res.ok) throw new ApiError(res.status, await readJson(res), header('Retry-After'));
+    let text;
+    try {
+      text = await res.text();
+    } catch (e) {
+      throw new ApiError(0, null, null);
+    }
+    const rows = parseInt(header('X-Shield-Export-Rows'), 10);
+    return { status: res.status, text: text, rows: Number.isFinite(rows) && rows >= 0 ? rows : 0,
+      next: header('X-Shield-Export-Next') || null };
+  }
+
   /** `GET /console/config.json` (no token). */
   function fetchConfig(fetchFn) {
     return send(fetchFn, '/console/config.json',
@@ -520,29 +578,47 @@
   }
 
   /**
-   * The admin API client. `credentials()` returns `{token, otp}` at call
-   * time (the code only while it is still to be sent). Each call resolves
-   * to `{status, data}` or rejects with an ApiError.
+   * The headers of the server's idle clock: the console session id and the
+   * whole seconds since the last input (each only when valid).
+   */
+  function sessionHeaders(headers, session, idleSecs) {
+    if (typeof session === 'string' && /^[0-9a-f]{32}$/.test(session)) {
+      headers['X-Shield-Console-Session'] = session;
+    }
+    if (typeof idleSecs === 'number' && Number.isFinite(idleSecs) && idleSecs >= 0) {
+      headers['X-Shield-Console-Idle'] = String(Math.min(Math.floor(idleSecs), 999999999));
+    }
+    return headers;
+  }
+
+  /**
+   * The admin API client. `credentials()` returns `{token, otp, session,
+   * idleSecs}` at call time (the code only while it is still to be sent;
+   * the console session id and the seconds since the last input for the
+   * server's idle clock). Each call resolves to `{status, data}` or rejects
+   * with an ApiError.
    */
   function createClient(fetchFn, credentials) {
     function call(method, path, query, body) {
       const c = credentials() || {};
       if (!c.token) return Promise.reject(new ApiError(401, { error: 'unauthorized' }, null));
-      const headers = {
+      const headers = sessionHeaders({
         'Accept': 'application/json',
         'Authorization': 'Bearer ' + c.token,
         'X-Shield-Console': '1'
-      };
+      }, c.session, c.idleSecs);
       if (c.otp) headers['X-Shield-OTP'] = c.otp;
       let payload;
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
         payload = JSON.stringify(body);
       }
-      return send(fetchFn, path + buildQuery(query), fetchInit(method, headers, payload));
+      const how = method === 'TEXT' ? sendText : send;
+      return how(fetchFn, path + buildQuery(query), fetchInit(method === 'TEXT' ? 'GET' : method, headers, payload));
     }
     return {
       get: function (path, query) { return call('GET', path, query); },
+      getText: function (path, query) { return call('TEXT', path, query); },
       post: function (path, body) { return call('POST', path, undefined, body === undefined ? {} : body); }
     };
   }
@@ -551,30 +627,32 @@
   const END_SESSION_TIMEOUT_MS = 3000;
 
   /**
-   * Best-effort `POST /admin/session/end` with `token` (sign-out ends the
-   * token's second-factor session from this address on the server).
-   * Resolves to true (a session was ended), false (there was none, or it
-   * was over already: 401 otp_required) or null (no token, no answer
+   * Best-effort `POST /admin/session/end` with `token` and the console
+   * `session` id (sign-out ends the token's second-factor session from
+   * this address on the server). Resolves to true (a session was ended),
+   * false (there was none, or it was over already: 401 otp_required or
+   * console_idle) or null (no token, no answer
    * within the timeout, no connection, any other answer). Never rejects
    * and never waits longer than the timeout when `timers` has
    * `setTimeout` (and `clearTimeout`, `AbortController` to cancel the
    * request).
    */
-  function endSession(fetchFn, token, timers) {
+  function endSession(fetchFn, token, timers, session) {
     if (!token) return Promise.resolve(null);
     const t = timers || {};
     const abort = typeof t.AbortController === 'function' ? new t.AbortController() : null;
-    const headers = {
+    const headers = sessionHeaders({
       'Accept': 'application/json',
       'Authorization': 'Bearer ' + token,
       'X-Shield-Console': '1',
       'Content-Type': 'application/json'
-    };
+    }, session);
     const request = send(fetchFn, '/admin/session/end',
       fetchInit('POST', headers, '{}', abort ? abort.signal : null)).then(function (res) {
       return !!(res.data && res.data.ended === true);
     }, function (err) {
-      return err && err.status === 401 && serverText(err.body) === 'otp_required' ? false : null;
+      const gone = serverText(err && err.body);
+      return err && err.status === 401 && (gone === 'otp_required' || gone === 'console_idle') ? false : null;
     });
     if (typeof t.setTimeout !== 'function') return request;
     let timer = null;
@@ -675,12 +753,199 @@
       if (nowMs - last >= IDLE_THROTTLE_MS) last = nowMs;
       return state(nowMs).phase;
     }
-    return { state: state, input: input, limitMs: limit, warnMs: warnMs };
+    /** The time of the last input that moved the clock (the start before any). */
+    function lastInput() {
+      return last;
+    }
+    return { state: state, input: input, lastInput: lastInput, limitMs: limit, warnMs: warnMs };
+  }
+
+  /**
+   * A new console session id: 32 lowercase hex digits from `random(n)`,
+   * which returns `n` random bytes (the browser's crypto.getRandomValues).
+   * null when `random` gives anything else (the page then cannot sign in).
+   */
+  function newSessionId(random) {
+    let bytes;
+    try {
+      bytes = random(16);
+    } catch (e) {
+      return null;
+    }
+    if (!bytes || bytes.length !== 16) return null;
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      const b = bytes[i];
+      if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) return null;
+      out += (b < 16 ? '0' : '') + b.toString(16);
+    }
+    return out;
+  }
+
+  /** Longest time the page lets input go unreported to the server's idle clock. */
+  const IDLE_REPORT_MS = 30000;
+
+  // ------------------------------------------------------------ report export
+
+  const EXPORT_DATASETS = ['events', 'requests', 'audit'];
+  const EXPORT_FORMATS = ['csv', 'json'];
+  /** Rows assembled into one file at most (the server's `export::MAX_ROWS`). */
+  const EXPORT_MAX_ROWS = 100000;
+
+  /**
+   * `{from, to}` of an export (both ends; a preset ends now), or
+   * `{error}`.
+   */
+  function exportRange(preset, custom, nowMs, offsetMinutes) {
+    const r = rangeQuery(preset, custom, nowMs, offsetMinutes);
+    if (r.error) return r;
+    const out = { from: r.from, to: r.to || toIso(nowMs) };
+    if (!out.from) return { error: 'ex.range_required' };
+    if (Date.parse(out.from) >= Date.parse(out.to)) return { error: 'form.range_invalid' };
+    return out;
+  }
+
+  /** `shield-events-20261210T030000Z-20261211T030000Z.csv`. */
+  function exportName(dataset, range, format) {
+    const s = function (iso) { return String(iso).replace(/[^0-9A-Za-z]/g, ''); };
+    return 'shield-' + dataset + '-' + s(range.from) + '-' + s(range.to) + '.' + format;
+  }
+
+  /**
+   * Every page of an export (`getText(path, query)` -> `{text, rows,
+   * next}`) as one file: `{text, rows, truncated, name, type}`. CSV pages
+   * are joined (the server sends the header row with the first page only);
+   * JSON pages become one document with all items. Stops after
+   * EXPORT_MAX_ROWS rows (`truncated`). `onProgress(rows)` after each page.
+   */
+  async function exportAll(getText, dataset, format, range, onProgress) {
+    const parts = [];
+    let items = [];
+    let rows = 0;
+    let cursor = null;
+    let truncated = false;
+    for (;;) {
+      const res = await getText('/admin/export/' + pathSegment(dataset),
+        { from: range.from, to: range.to, format: format, cursor: cursor || undefined });
+      if (format === 'json') {
+        let page = null;
+        try {
+          page = JSON.parse(res.text);
+        } catch (e) {
+          page = null;
+        }
+        if (!page || !Array.isArray(page.items)) throw new ApiError(0, null, null);
+        items = items.concat(page.items);
+      } else {
+        parts.push(res.text);
+      }
+      rows += res.rows;
+      if (onProgress) onProgress(rows);
+      cursor = res.next;
+      if (!cursor) break;
+      if (rows >= EXPORT_MAX_ROWS) {
+        truncated = true;
+        break;
+      }
+    }
+    const text = format === 'json'
+      ? JSON.stringify({ dataset: dataset, from: range.from, to: range.to, rows: rows, truncated: truncated,
+        items: items }, null, 1)
+      : parts.join('');
+    return { text: text, rows: rows, truncated: truncated, name: exportName(dataset, range, format),
+      type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' };
+  }
+
+  // ------------------------------------------------------------ tokens
+
+  /** Token roles and kinds (`/admin/tokens`). */
+  const TOKEN_ROLES = ['admin', 'operator', 'auditor'];
+  const TOKEN_KINDS = ['admin', 'api'];
+  const TOKEN_ID = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
+  const MAX_LIST = 64;
+
+  /** A token id the server accepts (it checks again). */
+  function checkTokenId(value) {
+    const s = String(value || '').trim();
+    return TOKEN_ID.test(s) && s !== 'env' ? s : null;
+  }
+
+  /**
+   * A list typed as text (commas, spaces or new lines between entries):
+   * the entries, or null when there are more than MAX_LIST or one is too
+   * long. The server checks every entry.
+   */
+  function splitList(value) {
+    const items = String(value || '').split(/[\s,]+/).filter(function (x) { return x !== ''; });
+    if (items.length > MAX_LIST || items.some(function (x) { return x.length > 128; })) return null;
+    return items;
+  }
+
+  /** `/admin/tokens/{kind}/{id}`, plus `/revoke` when asked. */
+  function tokenPath(kind, id, revoke) {
+    if (TOKEN_KINDS.indexOf(kind) < 0) throw new Error('invalid token kind');
+    return '/admin/tokens/' + kind + '/' + pathSegment(id) + (revoke ? '/revoke' : '');
+  }
+
+  /** The settings `POST /admin/config` changes, and the values of the fixed ones. */
+  const CONFIG_SETTINGS = ['upstream', 'input', 'output', 'mode', 'allow_add', 'allow_remove', 'alert_add',
+    'alert_remove'];
+  const CONFIG_CHOICES = {
+    input: ['block', 'alert', 'off'],
+    output: ['block', 'mask', 'mask-full', 'alert', 'off'],
+    mode: ['enforce', 'shadow']
+  };
+  const SEVERITY_NAMES = ['info', 'low', 'medium', 'high', 'critical'];
+
+  /**
+   * The body of `POST /admin/config` from the form `f` (`setting`, `value`,
+   * `minSeverity`, `index`): `{body}` or `{error: key}`. The server checks
+   * every value again, with the code of `shield set`.
+   */
+  function configRequest(f, base) {
+    if (typeof base !== 'string' || !base) return { error: 'tk.not_loaded' };
+    const name = f && CONFIG_SETTINGS.indexOf(f.setting) >= 0 ? f.setting : null;
+    if (!name) return { error: 'cf.value_invalid' };
+    const body = { setting: name, base: base };
+    if (name === 'alert_remove') {
+      const i = parseInt(f.index, 10);
+      if (!Number.isInteger(i) || i < 0) return { error: 'cf.value_invalid' };
+      body.index = i;
+      return { body: body };
+    }
+    const v = String(f.value || '').trim();
+    if (Object.prototype.hasOwnProperty.call(CONFIG_CHOICES, name)) {
+      if (CONFIG_CHOICES[name].indexOf(v) < 0) return { error: 'cf.value_invalid' };
+    } else if (v === '' || v.length > 2048 || /\s/.test(v) || v === 'all') {
+      return { error: 'cf.value_invalid' };
+    }
+    body.value = v;
+    if (name === 'alert_add' && f.minSeverity) {
+      if (SEVERITY_NAMES.indexOf(f.minSeverity) < 0) return { error: 'cf.value_invalid' };
+      body.min_severity = f.minSeverity;
+    }
+    return { body: body };
+  }
+
+  /** The lines of a change preview (`diff`), as text lines only. */
+  function diffLines(data) {
+    const lines = data && Array.isArray(data.diff) ? data.diff : [];
+    return lines.filter(function (l) { return typeof l === 'string'; }).slice(0, 400);
   }
 
   return {
     ACTIONS: ACTIONS,
     VIEWS: VIEWS,
+    TOKEN_ROLES: TOKEN_ROLES,
+    TOKEN_KINDS: TOKEN_KINDS,
+    checkTokenId: checkTokenId,
+    splitList: splitList,
+    tokenPath: tokenPath,
+    diffLines: diffLines,
+    CONFIG_SETTINGS: CONFIG_SETTINGS,
+    CONFIG_CHOICES: CONFIG_CHOICES,
+    SEVERITY_NAMES: SEVERITY_NAMES,
+    configRequest: configRequest,
     PRESETS: PRESETS,
     MAX_NOTE: MAX_NOTE,
     MAX_BLOCK_SECS: MAX_BLOCK_SECS,
@@ -717,6 +982,14 @@
     IDLE_DEFAULT_MINUTES: IDLE_DEFAULT_MINUTES,
     IDLE_WARN_MS: IDLE_WARN_MS,
     idleMinutes: idleMinutes,
-    createIdle: createIdle
+    createIdle: createIdle,
+    newSessionId: newSessionId,
+    EXPORT_DATASETS: EXPORT_DATASETS,
+    EXPORT_FORMATS: EXPORT_FORMATS,
+    EXPORT_MAX_ROWS: EXPORT_MAX_ROWS,
+    exportRange: exportRange,
+    exportName: exportName,
+    exportAll: exportAll,
+    IDLE_REPORT_MS: IDLE_REPORT_MS
   };
 });

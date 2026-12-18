@@ -31,6 +31,10 @@
       setTimeout: root.setTimeout.bind(root),
       clearTimeout: root.clearTimeout.bind(root),
       AbortController: root.AbortController,
+      random: function (n) { return root.crypto.getRandomValues(new Uint8Array(n)); },
+      Blob: root.Blob,
+      createObjectURL: function (blob) { return root.URL.createObjectURL(blob); },
+      revokeObjectURL: function (url) { root.URL.revokeObjectURL(url); },
       now: function () { return Date.now(); }
     });
   }
@@ -56,6 +60,9 @@
     requests: 'nav.requests',
     blocks: 'nav.blocks',
     audit: 'nav.audit',
+    export: 'nav.export',
+    tokens: 'nav.tokens',
+    config: 'nav.config',
     reload: 'nav.reload'
   };
 
@@ -75,6 +82,21 @@
     custom: 'dur.custom', until: 'dur.until', indefinite: 'dur.indefinite'
   };
   const LIMITS = ['50', '100', '200', '500'];
+  const DATASET_LABELS = { events: 'ex.ds_events', requests: 'ex.ds_requests', audit: 'ex.ds_audit' };
+  const ROLE_LABELS = { admin: 'tk.role_admin', operator: 'tk.role_operator', auditor: 'tk.role_auditor' };
+  const KIND_LABELS = { admin: 'tk.kind_admin', api: 'tk.kind_api' };
+  const EXPIRY_LABELS = { keep: 'tk.exp_keep', never: 'tk.exp_never', at: 'tk.exp_at' };
+  const SETTING_LABELS = {
+    upstream: 'cf.s_upstream', input: 'cf.s_input', output: 'cf.s_output', mode: 'cf.s_mode',
+    allow_add: 'cf.s_allow_add', allow_remove: 'cf.s_allow_remove', alert_add: 'cf.s_alert_add',
+    alert_remove: 'cf.s_alert_remove'
+  };
+  /** Per kind of token change: confirmation title, its button, the announcement. */
+  const CHANGE_LABELS = {
+    create: { confirm: 'tk.confirm_create', run: 'tk.run_create', done: 'tk.done_create' },
+    edit: { confirm: 'tk.confirm_edit', run: 'tk.run_edit', done: 'tk.done_edit' },
+    revoke: { confirm: 'tk.confirm_revoke', run: 'tk.run_revoke', done: 'tk.done_revoke' }
+  };
   /** Top-level keys of `/admin/status` drawn by name; any other key is drawn generically. */
   const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify'];
   const REFRESH_MS = 30000;
@@ -123,6 +145,12 @@
       prev: null,
       token: null,
       otp: null,
+      // The console session id of the server's idle clock (new at every
+      // sign-in that enters the token; memory only), the input time last
+      // reported to the server and when the last request went out.
+      session: null,
+      reported: null,
+      lastSent: 0,
       me: null,
       caps: null,
       view: null,
@@ -133,7 +161,16 @@
       gen: 0
     };
     const client = Core.createClient(env.fetch, function () {
-      return { token: S.token, otp: S.otp };
+      const c = { token: S.token, otp: S.otp, session: S.session };
+      if (S.idle !== null) {
+        // Every request tells the server's idle clock how long ago the
+        // last input was (the page's own refreshes report a growing time).
+        const last = S.idle.lastInput();
+        c.idleSecs = Math.max(0, (now() - last) / 1000);
+        S.reported = last;
+        S.lastSent = now();
+      }
+      return c;
     });
 
     /** `promise`, settled only while the session that started it lasts. */
@@ -148,6 +185,7 @@
     /** The API client of signed-in views. */
     const api = {
       get: function (path, query) { return current(client.get(path, query)); },
+      getText: function (path, query) { return current(client.getText(path, query)); },
       post: function (path, body) { return current(client.post(path, body)); }
     };
     const R = {};
@@ -498,6 +536,11 @@
           }
           code = c.value;
         }
+        if (S.session === null) S.session = Core.newSessionId(env.random);
+        if (S.session === null) {
+          setMessage(box, t('signin.no_random'));
+          return;
+        }
         submit.disabled = true;
         setMessage(box, t('signin.checking'));
         S.token = tk.value;
@@ -524,6 +567,7 @@
           // Refused (or no answer): the token is dropped, also from the field,
           // with what its earlier sign-in captured.
           S.token = null;
+          S.session = null;
           S.prev = null;
           idleStop();
           token.value = '';
@@ -578,6 +622,7 @@
      */
     function signOut(d, endServerSession) {
       const token = S.token;
+      const session = S.session;
       const wasSignedIn = S.me !== null;
       if (S.view && VIEWS[S.view].leave) VIEWS[S.view].leave();
       if (S.clock !== null) {
@@ -588,6 +633,8 @@
       const needOtp = !!(d && d.needOtp);
       if (!needOtp) {
         S.token = null;
+        S.session = null;
+        S.reported = null;
         S.prev = null;
         idleStop();
       }
@@ -601,7 +648,7 @@
       if (endServerSession && token && wasSignedIn) {
         Core.endSession(env.fetch, token, {
           setTimeout: env.setTimeout, clearTimeout: env.clearTimeout, AbortController: env.AbortController
-        });
+        }, session);
       }
     }
 
@@ -672,7 +719,19 @@
     }
 
     function onReturn() {
-      idleCheck();
+      if (!idleCheck()) reportInput();
+    }
+
+    /**
+     * Tells the server's idle clock about input it has not heard of when
+     * the page has sent nothing for IDLE_REPORT_MS (any request reports it;
+     * this one only when nothing else went out).
+     */
+    function reportInput() {
+      if (S.idle === null || S.me === null || S.reported === null) return;
+      if (S.idle.lastInput() <= S.reported) return;
+      if (now() - S.lastSent < Core.IDLE_REPORT_MS) return;
+      api.get('/admin/whoami').then(function () {}, function (err) { fail(err); });
     }
 
     /** Real input: signs out if the limit passed while away, else counts as activity. */
@@ -929,6 +988,8 @@
         st.el.updated.appendChild(doc.createTextNode(st.loading && !st.updated ? t('common.loading')
           : st.updated ? t('ov.updated', { time: Core.formatLocal(Core.toIso(st.updated)) }) : ''));
         drawStatus(st.el.status);
+        // A refused refresh (401) signs out while the status is drawn.
+        if (S.view !== 'overview') return;
         drawStats(st.el.stats);
       }
 
@@ -1911,6 +1972,581 @@
       }
 
       return { reset: reset, render: render, enter: function () {}, leave: function () { st.el = null; } };
+    })();
+
+    // ----- report export
+
+    /**
+     * Offers `content` (built by the page from API answers) as a download
+     * named `name`. The one place that gives an element a URL, and only a
+     * blob: URL the page has just made from its own Blob; it is revoked
+     * right after the click.
+     */
+    function saveFile(content, name, type) {
+      const blob = new env.Blob([content], { type: type });
+      const link = doc.createElement('a');
+      link.download = name;
+      const blobUrl = env.createObjectURL(blob);
+      link.href = blobUrl;
+      link.hidden = true;
+      doc.body.appendChild(link);
+      link.click();
+      doc.body.removeChild(link);
+      env.revokeObjectURL(blobUrl);
+    }
+
+    VIEWS.export = (function () {
+      let st;
+      function reset() {
+        st = { dataset: 'events', format: 'csv', range: '24h', from: '', to: '', busy: false, rows: 0,
+          done: null, el: null, box: null };
+      }
+      reset();
+
+      function render(main) {
+        st.el = h('section', { class: 'panel' });
+        main.appendChild(st.el);
+        draw();
+      }
+
+      function draw() {
+        if (!st.el || S.view !== 'export') return;
+        const el = st.el;
+        clear(el);
+        el.appendChild(h('p', { class: 'note' }, t('ex.note', { max: Core.EXPORT_MAX_ROWS })));
+        const ds = select(Core.EXPORT_DATASETS.map(function (d) { return [d, t(DATASET_LABELS[d])]; }), st.dataset,
+          t('ex.dataset'), function (v) { st.dataset = v; });
+        const fmt = select(Core.EXPORT_FORMATS.map(function (f) { return [f, f.toUpperCase()]; }), st.format,
+          t('ex.format'), function (v) { st.format = v; });
+        const go = button(t('ex.run'), 'primary', run);
+        go.disabled = st.busy;
+        st.box = errorBox();
+        el.appendChild(h('div', { class: 'filters' }, field(t('ex.dataset'), ds), rangeControls(st),
+          field(t('ex.format'), fmt)));
+        el.appendChild(h('div', { class: 'actions' }, go));
+        el.appendChild(st.box);
+        const status = st.busy ? t('ex.progress', { rows: st.rows })
+          : st.done ? t(st.done.truncated ? 'ex.truncated' : 'ex.done', { rows: st.done.rows, name: st.done.name,
+            max: Core.EXPORT_MAX_ROWS }) : '';
+        el.appendChild(h('p', { role: 'status', class: st.done && st.done.truncated ? 'warn' : 'muted' }, status));
+      }
+
+      function run() {
+        const range = Core.exportRange(st.range, { from: st.from, to: st.to }, now());
+        if (range.error) {
+          setMessage(st.box, t(range.error));
+          return;
+        }
+        st.busy = true;
+        st.rows = 0;
+        st.done = null;
+        draw();
+        Core.exportAll(api.getText, st.dataset, st.format, range, function (rows) {
+          st.rows = rows;
+          draw();
+        }).then(function (file) {
+          st.busy = false;
+          st.done = file;
+          saveFile(file.text, file.name, file.type);
+          draw();
+        }, function (err) {
+          st.busy = false;
+          draw();
+          fail(err, st.box);
+        });
+      }
+
+      return { reset: reset, render: render, enter: function () {}, leave: function () { st.el = null; } };
+    })();
+
+    // ----- token management
+
+    VIEWS.tokens = (function () {
+      let st;
+      function newForm() {
+        return { mode: 'create', kind: 'admin', id: '', role: 'auditor', models: '', expiry: 'never', at: '',
+          ips: '', enabled: true, step: 'form', path: null, body: null, diff: null, truncated: false };
+      }
+      function reset() {
+        // `secret`: the secret of the token just created, shown until the
+        // user closes it (it is never sent by the server again).
+        st = { data: null, error: null, form: newForm(), secret: null, el: null };
+      }
+      reset();
+
+      function load() {
+        return api.get('/admin/tokens').then(function (r) {
+          st.data = r.data || {};
+          st.error = null;
+          drawList();
+        }, function (err) {
+          st.error = err;
+          drawList();
+        });
+      }
+
+      function render(main) {
+        st.el = {
+          secret: h('section', { class: 'panel', hidden: true }),
+          list: h('section', { class: 'panel' }),
+          form: h('section', { class: 'panel' })
+        };
+        main.appendChild(st.el.secret);
+        main.appendChild(st.el.list);
+        main.appendChild(st.el.form);
+        drawSecret();
+        drawList();
+        drawForm();
+      }
+
+      function drawSecret() {
+        if (!st.el || S.view !== 'tokens') return;
+        const el = st.el.secret;
+        clear(el);
+        if (!st.secret) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        const done = button(t('tk.secret_done'), 'primary', function () {
+          st.secret = null;
+          drawSecret();
+        });
+        el.appendChild(h('h2', null, t('tk.secret_title')));
+        el.appendChild(h('p', { class: 'warn' }, t('tk.secret_once')));
+        el.appendChild(kvTable([
+          [t('tk.kind'), text(t(KIND_LABELS[st.secret.kind]))],
+          [t('tk.id'), h('code', null, text(st.secret.id))],
+          [t('tk.secret'), h('code', { class: 'secret' }, doc.createTextNode(Core.clean(st.secret.secret)))]
+        ]));
+        el.appendChild(h('div', { class: 'actions' }, done));
+        done.focus();
+      }
+
+      function expiryCell(x) {
+        if (!x.expires_at) return text(t('tk.exp_never'));
+        return h('span', null, time(x.expires_at), x.expired ? [' ', badge('bad', t('tk.expired'))] : null);
+      }
+
+      function networks(x) {
+        return Array.isArray(x.allowed_ips) && x.allowed_ips.length ? text(x.allowed_ips.join(', '), 200)
+          : text(t('tk.any'));
+      }
+
+      function actions(kind, x) {
+        if (kind === 'admin' && S.me && x.id === S.me.id) return badge('info', t('tk.you'));
+        const out = [];
+        if (S.caps.can.tokenUpdate) {
+          out.push(button(t('tk.edit'), 'secondary', function () {
+            st.form = Object.assign(newForm(), {
+              mode: 'edit', kind: kind, id: String(x.id), role: ROLE_LABELS[x.role] ? x.role : 'auditor',
+              expiry: 'keep', ips: Array.isArray(x.allowed_ips) ? x.allowed_ips.join(', ') : '',
+              enabled: x.enabled !== false
+            });
+            drawForm();
+          }));
+        }
+        if (S.caps.can.tokenRevoke) {
+          out.push(' ');
+          out.push(button(t('tk.revoke'), 'danger', function () {
+            st.form = Object.assign(newForm(), { mode: 'revoke', kind: kind, id: String(x.id) });
+            preview(st.form);
+          }));
+        }
+        return h('span', null, out);
+      }
+
+      function drawList() {
+        if (!st.el || S.view !== 'tokens') return;
+        const el = st.el.list;
+        clear(el);
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('nav.tokens')),
+          button(t('common.refresh'), 'secondary', function () { load(); })));
+        el.appendChild(h('p', { class: 'note' }, t('tk.note')));
+        if (st.error) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.error, box);
+          return;
+        }
+        if (st.data === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        const admins = Array.isArray(st.data.admin) ? st.data.admin : [];
+        const keys = Array.isArray(st.data.api) ? st.data.api : [];
+        el.appendChild(h('h3', null, t('tk.kind_admin'), ' (' + admins.length + ')'));
+        el.appendChild(admins.length === 0 ? h('p', { class: 'muted' }, t('common.none'))
+          : table([t('tk.id'), t('tk.role'), t('tk.expires'), t('tk.networks'), t('tk.mfa'), t('col.actions')],
+            admins.map(function (x) {
+              return [h('code', null, text(x.id)), text(ROLE_LABELS[x.role] ? t(ROLE_LABELS[x.role]) : x.role),
+                expiryCell(x), networks(x), x.mfa ? badge('ok', t('common.yes')) : text(t('common.no')),
+                actions('admin', x)];
+            })));
+        el.appendChild(h('h3', null, t('tk.kind_api'), ' (' + keys.length + ')'));
+        el.appendChild(keys.length === 0 ? h('p', { class: 'muted' }, t('common.none'))
+          : table([t('tk.id'), t('tk.models'), t('tk.enabled'), t('tk.expires'), t('tk.networks'), t('col.actions')],
+            keys.map(function (x) {
+              return [h('code', null, text(x.id)), text(Array.isArray(x.models) ? x.models.join(', ') : x.models, 200),
+                x.enabled === false ? badge('warn', t('common.no')) : text(t('common.yes')), expiryCell(x),
+                networks(x), actions('api', x)];
+            })));
+      }
+
+      /** The request of the form, or a message key when it is not valid. */
+      function request(f) {
+        const base = st.data && typeof st.data.base === 'string' ? st.data.base : null;
+        if (!base) return { error: 'tk.not_loaded' };
+        if (f.mode === 'revoke') return { path: Core.tokenPath(f.kind, f.id, true), body: { base: base } };
+        const ips = Core.splitList(f.ips);
+        if (ips === null) return { error: 'tk.list_invalid' };
+        const body = { base: base, allowed_ips: ips };
+        if (f.expiry === 'at') {
+          const iso = Core.localInputToIso(f.at);
+          if (!iso) return { error: 'tk.expiry_invalid' };
+          body.expires_at = iso;
+        } else if (f.expiry === 'never' && f.mode === 'edit') {
+          body.expires_at = null;
+        }
+        if (f.kind === 'admin') body.role = f.role;
+        if (f.mode === 'edit') {
+          if (f.kind === 'api') body.enabled = f.enabled;
+          return { path: Core.tokenPath(f.kind, f.id, false), body: body };
+        }
+        const id = Core.checkTokenId(f.id);
+        if (!id) return { error: 'tk.id_invalid' };
+        body.kind = f.kind;
+        body.id = id;
+        if (f.kind === 'api') {
+          const models = Core.splitList(f.models);
+          if (models === null) return { error: 'tk.list_invalid' };
+          if (models.length) body.models = models;
+        }
+        return { path: '/admin/tokens', body: body };
+      }
+
+      /** Asks the server for the preview of the change, then confirms. */
+      function preview(f) {
+        const req = request(f);
+        if (req.error) {
+          drawForm();
+          if (st.el) setMessage(st.el.formBox, t(req.error));
+          return;
+        }
+        f.path = req.path;
+        f.body = req.body;
+        api.post(req.path, Object.assign({ dry_run: true }, req.body)).then(function (r) {
+          f.diff = Core.diffLines(r.data);
+          f.truncated = !!(r.data && r.data.diff_truncated);
+          f.step = 'confirm';
+          drawForm();
+        }, function (err) {
+          f.step = 'form';
+          drawForm();
+          fail(err, st.el ? st.el.formBox : null);
+        });
+      }
+
+      function apply(f, box) {
+        return api.post(f.path, f.body).then(function (r) {
+          const data = r.data || {};
+          if (f.mode === 'create' && typeof data.secret === 'string') {
+            st.secret = { kind: f.kind, id: String(data.id || f.body.id), secret: data.secret };
+          }
+          announce(t(CHANGE_LABELS[f.mode].done, { id: Core.display(f.mode === 'create' ? f.body.id : f.id) }));
+          st.form = newForm();
+          drawSecret();
+          drawForm();
+          load();
+        }, function (err) {
+          if (err && err.status === 409) load();
+          fail(err, box);
+        });
+      }
+
+      function drawConfirm(el, f) {
+        const lines = f.diff || [];
+        const diff = h('pre', { class: 'raw diff' }, doc.createTextNode(Core.clean(lines.length
+          ? lines.join('\n') : t('tk.no_change'), true)));
+        const c = confirmPanel({
+          title: t(CHANGE_LABELS[f.mode].confirm),
+          warn: f.mode === 'revoke' ? t('tk.revoke_warn') : (f.truncated ? t('tk.diff_truncated') : null),
+          rows: [[t('tk.kind'), text(t(KIND_LABELS[f.kind]))],
+            [t('tk.id'), h('code', null, text(f.mode === 'create' ? f.body.id : f.id))],
+            [t('tk.diff'), diff]],
+          confirm: t(CHANGE_LABELS[f.mode].run),
+          danger: f.mode === 'revoke',
+          back: function () {
+            if (f.mode === 'revoke') st.form = newForm();
+            else f.step = 'form';
+            drawForm();
+          },
+          run: function (box) { return apply(f, box); }
+        });
+        el.appendChild(c.panel);
+        c.focus();
+      }
+
+      function drawForm() {
+        if (!st.el || S.view !== 'tokens') return;
+        const el = st.el.form;
+        clear(el);
+        const f = st.form;
+        const can = f.mode === 'create' ? S.caps.can.tokenCreate : S.caps.can.tokenUpdate || S.caps.can.tokenRevoke;
+        if (!can) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        st.el.formBox = errorBox();
+        el.appendChild(h('h2', null, f.mode === 'create' ? t('tk.create') : t('tk.change'),
+          f.mode === 'create' ? null : [' ', h('code', null, text(f.id))]));
+        if (f.step === 'confirm') {
+          drawConfirm(el, f);
+          return;
+        }
+        if (f.mode === 'revoke') {
+          // Waiting for the preview, or it failed (the box says why).
+          el.appendChild(st.el.formBox);
+          el.appendChild(h('div', { class: 'actions' },
+            button(t('common.cancel'), 'secondary', function () { st.form = newForm(); drawForm(); })));
+          return;
+        }
+        const controls = [];
+        if (f.mode === 'create') {
+          controls.push(field(t('tk.kind'), select(Core.TOKEN_KINDS.map(function (k) { return [k, t(KIND_LABELS[k])]; }),
+            f.kind, t('tk.kind'), function (v) { f.kind = v; drawForm(); })));
+          controls.push(field(t('tk.id'), input('text', f.id, { maxlength: '64', required: true },
+            function (v) { f.id = v; }), t('tk.id_hint')));
+        }
+        if (f.kind === 'admin') {
+          controls.push(field(t('tk.role'), select(Core.TOKEN_ROLES.map(function (r) { return [r, t(ROLE_LABELS[r])]; }),
+            f.role, t('tk.role'), function (v) { f.role = v; })));
+        } else if (f.mode === 'create') {
+          controls.push(field(t('tk.models'), input('text', f.models, { placeholder: '*' },
+            function (v) { f.models = v; }), t('tk.models_hint')));
+        } else {
+          const enabled = h('input', { type: 'checkbox', checked: f.enabled });
+          on(enabled, 'change', function () { f.enabled = enabled.checked; });
+          controls.push(h('label', { class: 'check' }, enabled, ' ', t('tk.enabled')));
+        }
+        const at = input('datetime-local', f.at, { step: '1' }, function (v) { f.at = v; });
+        const atField = field(t('tk.exp_at'), at);
+        atField.hidden = f.expiry !== 'at';
+        const expiries = f.mode === 'create' ? ['never', 'at'] : ['keep', 'never', 'at'];
+        controls.push(field(t('tk.expires'), select(expiries.map(function (x) { return [x, t(EXPIRY_LABELS[x])]; }),
+          f.expiry, t('tk.expires'), function (v) { f.expiry = v; atField.hidden = v !== 'at'; })));
+        controls.push(atField);
+        controls.push(field(t('tk.networks'), input('text', f.ips, { placeholder: '10.0.0.0/8, 203.0.113.7' },
+          function (v) { f.ips = v; }), t('tk.networks_hint')));
+        const buttons = [h('button', { type: 'submit', class: 'primary' }, t('tk.preview'))];
+        if (f.mode === 'edit') {
+          buttons.push(button(t('common.cancel'), 'secondary', function () { st.form = newForm(); drawForm(); }));
+        }
+        const form = h('form', { class: 'filters', 'aria-label': f.mode === 'create' ? t('tk.create') : t('tk.change') },
+          controls, h('div', { class: 'actions' }, buttons), st.el.formBox);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          preview(f);
+        });
+        el.appendChild(form);
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () { if (st.data === null) load(); },
+        leave: function () { st.el = null; }
+      };
+    })();
+
+    // ----- configuration editing
+
+    VIEWS.config = (function () {
+      let st;
+      function newForm() {
+        return { setting: 'input', value: '', minSeverity: '', index: '', step: 'form', body: null, diff: null,
+          notes: null, truncated: false };
+      }
+      function reset() {
+        st = { data: null, error: null, form: newForm(), result: null, el: null };
+      }
+      reset();
+
+      function load() {
+        return api.get('/admin/config').then(function (r) {
+          st.data = r.data || {};
+          st.error = null;
+          drawCurrent();
+          drawForm();
+        }, function (err) {
+          st.error = err;
+          drawCurrent();
+        });
+      }
+
+      function render(main) {
+        st.el = { current: h('section', { class: 'panel' }), form: h('section', { class: 'panel' }), box: null };
+        main.appendChild(st.el.current);
+        main.appendChild(st.el.form);
+        drawCurrent();
+        drawForm();
+      }
+
+      function current() {
+        return st.data && st.data.settings && typeof st.data.settings === 'object' ? st.data.settings : {};
+      }
+
+      function drawCurrent() {
+        if (!st.el || S.view !== 'config') return;
+        const el = st.el.current;
+        clear(el);
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('nav.config')),
+          button(t('common.refresh'), 'secondary', function () { load(); })));
+        el.appendChild(h('p', { class: 'note' }, t('cf.note')));
+        if (st.error) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.error, box);
+          return;
+        }
+        if (st.data === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        const c = current();
+        const alerts = Array.isArray(c.alerts) ? c.alerts : [];
+        el.appendChild(kvTable([
+          [t('cf.s_upstream'), h('code', null, text(c.upstream, 300))],
+          [t('cf.s_input'), text(c.input)],
+          [t('cf.s_output'), text(c.output)],
+          [t('cf.s_mode'), c.mode === 'shadow' ? badge('warn', 'shadow') : text(c.mode)],
+          [t('cf.allow'), Array.isArray(c.allow) && c.allow.length ? text(c.allow.join(', '), 600) : text(t('cf.allow_any'))],
+          [t('cf.alerts'), alerts.length ? h('ul', { class: 'list' }, alerts.map(function (a) {
+            return h('li', null, text(a.url, 200), a.min_severity ? ' (>= ' + Core.display(a.min_severity) + ')' : null);
+          })) : text(t('common.none'))]
+        ]));
+        if (st.result) {
+          el.appendChild(h('h3', null, t('cf.result')));
+          el.appendChild(h('ul', { class: 'list' }, st.result.map(function (n) { return h('li', null, text(n, 600)); })));
+        }
+      }
+
+      function preview(f) {
+        const req = Core.configRequest(f, st.data && st.data.base);
+        if (req.error) {
+          setMessage(st.el.box, t(req.error));
+          return;
+        }
+        f.body = req.body;
+        api.post('/admin/config', Object.assign({ dry_run: true }, req.body)).then(function (r) {
+          const d = r.data || {};
+          f.diff = Core.diffLines(d);
+          f.truncated = !!d.diff_truncated;
+          f.notes = Array.isArray(d.notes) ? d.notes.filter(function (n) { return typeof n === 'string'; }) : [];
+          f.step = 'confirm';
+          drawForm();
+        }, function (err) { fail(err, st.el ? st.el.box : null); });
+      }
+
+      function apply(f, box) {
+        return api.post('/admin/config', f.body).then(function (r) {
+          const d = r.data || {};
+          st.result = Array.isArray(d.notes) ? d.notes.filter(function (n) { return typeof n === 'string'; }) : [];
+          announce(t('cf.done'));
+          st.form = newForm();
+          load();
+        }, function (err) {
+          if (err && err.status === 409) load();
+          fail(err, box);
+        });
+      }
+
+      function drawForm() {
+        if (!st.el || S.view !== 'config') return;
+        const el = st.el.form;
+        clear(el);
+        if (!S.caps.can.configSet || st.data === null) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        const f = st.form;
+        st.el.box = errorBox();
+        el.appendChild(h('h2', null, t('cf.change')));
+        if (f.step === 'confirm') {
+          const diff = h('pre', { class: 'raw diff' }, doc.createTextNode(Core.clean(f.diff.length
+            ? f.diff.join('\n') : t('tk.no_change'), true)));
+          const warn = f.body.setting === 'mode' && f.body.value === 'shadow' ? t('cf.shadow_warn')
+            : f.body.setting === 'input' && f.body.value === 'off' ? t('cf.off_warn')
+              : f.body.setting === 'output' && f.body.value === 'off' ? t('cf.off_warn')
+                : f.truncated ? t('tk.diff_truncated') : null;
+          const c = confirmPanel({
+            title: t('cf.confirm'),
+            warn: warn,
+            rows: [[t('cf.setting'), text(t(SETTING_LABELS[f.body.setting]))],
+              [t('cf.value'), h('code', null, text(f.body.value !== undefined ? f.body.value : f.body.index, 300))],
+              [t('cf.notes'), f.notes.length ? h('ul', { class: 'list' }, f.notes.map(function (n) {
+                return h('li', null, text(n, 600));
+              })) : text(null)],
+              [t('tk.diff'), diff]],
+            confirm: t('cf.run'),
+            danger: !!warn && warn !== t('tk.diff_truncated'),
+            back: function () { f.step = 'form'; drawForm(); },
+            run: function (box) { return apply(f, box); }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const c = current();
+        const settingSel = select(Core.CONFIG_SETTINGS.map(function (n) { return [n, t(SETTING_LABELS[n])]; }), f.setting,
+          t('cf.setting'), function (v) { f.setting = v; f.value = ''; f.index = ''; f.minSeverity = ''; drawForm(); });
+        const controls = [field(t('cf.setting'), settingSel)];
+        const n = f.setting;
+        if (Object.prototype.hasOwnProperty.call(Core.CONFIG_CHOICES, n)) {
+          const choices = Core.CONFIG_CHOICES[n];
+          if (choices.indexOf(f.value) < 0) f.value = c[n] && choices.indexOf(c[n]) >= 0 ? c[n] : choices[0];
+          controls.push(field(t('cf.value'), select(choices.map(function (v) { return [v, v]; }), f.value, t('cf.value'),
+            function (v) { f.value = v; })));
+        } else if (n === 'allow_remove') {
+          const nets = Array.isArray(c.allow) ? c.allow.map(String) : [];
+          if (nets.indexOf(f.value) < 0) f.value = nets.length ? nets[0] : '';
+          controls.push(field(t('cf.value'), select(nets.map(function (x) { return [x, x]; }), f.value, t('cf.value'),
+            function (v) { f.value = v; })));
+        } else if (n === 'alert_remove') {
+          const alerts = Array.isArray(c.alerts) ? c.alerts : [];
+          if (f.index === '' && alerts.length) f.index = String(alerts[0].index);
+          controls.push(field(t('cf.value'), select(alerts.map(function (a) {
+            return [String(a.index), Core.display(a.url)];
+          }), f.index, t('cf.value'), function (v) { f.index = v; })));
+        } else {
+          // No example URL as a placeholder: the page holds no absolute URL.
+          const attrs = { maxlength: '2048', required: true };
+          if (n === 'allow_add') attrs.placeholder = '10.0.9.0/24';
+          const hint = n === 'alert_add' ? t('cf.alert_hint') : n === 'upstream' ? t('cf.upstream_hint') : null;
+          controls.push(field(t('cf.value'), input('text', f.value, attrs, function (v) { f.value = v; }), hint));
+          if (n === 'alert_add') {
+            controls.push(field(t('cf.min_severity'), select([['', t('cf.any_severity')]].concat(
+              Core.SEVERITY_NAMES.map(function (x) { return [x, x]; })), f.minSeverity, t('cf.min_severity'),
+            function (v) { f.minSeverity = v; })));
+          }
+        }
+        const form = h('form', { class: 'filters', 'aria-label': t('cf.change') }, controls,
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('tk.preview'))), st.el.box);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          preview(f);
+        });
+        el.appendChild(form);
+      }
+
+      return {
+        reset: reset,
+        render: render,
+        enter: function () { if (st.data === null) load(); },
+        leave: function () { st.el = null; }
+      };
     })();
 
     // ---------------------------------------------------------- start
