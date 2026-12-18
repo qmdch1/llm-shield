@@ -18,6 +18,7 @@ use crate::protocol::{
     MAX_BATCH, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
 };
 use crate::queue::Queue;
+use crate::usage::{Backlog, Seen, UsageCounters};
 use crate::{PeerStats, Timing};
 
 /// Failure warnings per peer.
@@ -45,6 +46,13 @@ pub(crate) struct Peer {
     pub(crate) name: String,
     pub(crate) url: String,
     pub(crate) queue: Queue<Arc<Change>>,
+    /// Usage waiting to be sent to this peer (`cluster.share`).
+    pub(crate) usage: Backlog,
+    /// Sequence number of the latest usage request to this peer.
+    pub(crate) usage_seq: AtomicU64,
+    pub(crate) usage_counters: UsageCounters,
+    /// The latest usage request applied from this peer.
+    pub(crate) usage_seen: Seen,
     connected: AtomicBool,
     sent: AtomicU64,
     failed: AtomicU64,
@@ -76,11 +84,15 @@ struct Warn {
 }
 
 impl Peer {
-    pub(crate) fn new(name: String, url: String, capacity: usize) -> Self {
+    pub(crate) fn new(name: String, url: String, capacity: usize, usage_keys: usize) -> Self {
         Self {
             name,
             url,
             queue: Queue::new(capacity),
+            usage: Backlog::new(usage_keys),
+            usage_seq: AtomicU64::new(0),
+            usage_counters: UsageCounters::default(),
+            usage_seen: Seen::default(),
             connected: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -153,6 +165,18 @@ impl Peer {
             restarts: self.restarts.load(Ordering::Relaxed),
             adopted: self.adopted.load(Ordering::Relaxed),
             released: self.released.load(Ordering::Relaxed),
+            usage_backlog: self.usage.len(),
+            usage_sent: self.usage_counters.sent.load(Ordering::Relaxed),
+            usage_dropped: self.usage.dropped.load(Ordering::Relaxed),
+            usage_failed: self.usage_counters.failed.load(Ordering::Relaxed),
+            usage_received: self.usage_counters.received.load(Ordering::Relaxed),
+            usage_refused: self.usage_counters.refused.load(Ordering::Relaxed),
+            usage_last_error: self
+                .usage_counters
+                .last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -196,7 +220,7 @@ impl Peer {
 /// `s` as one line of at most [`MAX_ERROR_CHARS`] characters: control,
 /// bidi and zero-width characters become spaces. Error answers of a peer
 /// are not signed, and this text reaches the log and the status page.
-fn clip(s: &str) -> String {
+pub(crate) fn clip(s: &str) -> String {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(
@@ -235,7 +259,7 @@ fn chain(e: &dyn std::error::Error) -> String {
 }
 
 #[derive(Debug)]
-enum CallError {
+pub(crate) enum CallError {
     /// Connect / TLS / timeout / I/O: retried.
     Transport(String),
     /// The peer answered with an error status.
@@ -246,11 +270,11 @@ enum CallError {
 
 impl CallError {
     /// The peer refused the content itself: sending it again cannot help.
-    fn permanent(&self) -> bool {
+    pub(crate) fn permanent(&self) -> bool {
         matches!(self, CallError::Status(400 | 404 | 413 | 422, _))
     }
 
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             CallError::Transport(m) | CallError::Response(m) => m.clone(),
             CallError::Status(s, m) if m.is_empty() => format!("HTTP {s}"),
@@ -261,7 +285,12 @@ impl CallError {
 
 /// One signed `POST` to `peer`; the response is size-limited and its
 /// signature checked.
-async fn call(link: &Link, peer: &Peer, path: &str, body: Vec<u8>) -> Result<Bytes, CallError> {
+pub(crate) async fn call(
+    link: &Link,
+    peer: &Peer,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<Bytes, CallError> {
     let signed = link.signer.sign_request(&link.node, "POST", path, &body);
     let mut headers = http::HeaderMap::new();
     write_signed(&mut headers, &signed);
@@ -337,13 +366,13 @@ fn encode_batch(batch: &[Arc<Change>]) -> (Vec<u8>, usize) {
 pub(crate) type Stop = watch::Receiver<Option<Instant>>;
 
 /// Shutdown was asked for, or every handle is gone.
-fn stopping(stop: &Stop) -> bool {
+pub(crate) fn stopping(stop: &Stop) -> bool {
     stop.borrow().is_some() || stop.has_changed().is_err()
 }
 
 /// Resolves at the shutdown deadline (or shortly after the last handle
 /// went away without a shutdown).
-async fn deadline(mut stop: Stop) {
+pub(crate) async fn deadline(mut stop: Stop) {
     loop {
         let at = *stop.borrow_and_update();
         match at {
@@ -582,7 +611,7 @@ mod tests {
     /// the log is one line of printable text, at most 200 characters.
     #[test]
     fn peer_errors_are_one_printable_line() {
-        let p = Peer::new("b".into(), "http://127.0.0.1:1".into(), 4);
+        let p = Peer::new("b".into(), "http://127.0.0.1:1".into(), 4, 4);
         p.down(
             "send",
             "HTTP 500: denied\n2026-12-01T00:00:00Z ERROR forged line\r\u{1b}[31m\u{202e}x",

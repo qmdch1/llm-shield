@@ -44,6 +44,7 @@ mod responses_sse;
 mod responses_store;
 mod risk;
 mod server;
+pub mod share;
 pub mod sse;
 mod state;
 mod state_file;

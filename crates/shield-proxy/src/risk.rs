@@ -130,6 +130,18 @@
 //! a restart; a tracker that was off at startup keeps its state in memory
 //! only until a restart, so an existing state file is never overwritten.
 //!
+//! # Cluster
+//!
+//! With `cluster.share.risk` every counted contribution is also reported
+//! to the peers, with the fingerprints of the content it counted
+//! ([`RiskTracker::apply_shared`] adds theirs here, decayed for the time
+//! it took to arrive). A principal's score is then the sum over every
+//! instance and trips wherever it reaches `block_threshold`; content
+//! already counted here (same fingerprint) is not counted again when a
+//! peer reports it. Oracle fingerprints of blocked prompts and the trip
+//! release stay per instance (a release through the block list reaches
+//! every instance through the cluster's release replication).
+//!
 //! Memory is bounded: at most `max_principals` entries (least recently
 //! seen evicted, in batches), `oracle_ring` compact sketches of
 //! `2 * SKETCH_BUCKETS` 16-bit words plus [`MAX_UNITS`] unit hashes each,
@@ -154,6 +166,7 @@ use shield_config::{Config, RiskConfig};
 use shield_core::{Action, Category, Finding, InspectCtx, PolicyEngine, Source, Stage, Thresholds};
 
 use crate::pipeline::FreshContent;
+use crate::share::{Share, SharedRisk};
 use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
 #[cfg(test)]
 use crate::state_file::{write_atomic_with, BACKOFF_AFTER, MAX_SAVE_BACKOFF};
@@ -697,6 +710,8 @@ pub(crate) struct RiskCore {
     save_lock: Mutex<()>,
     /// Write failure streak and back-off (log once, not every minute).
     save_backoff: SaveBackoff,
+    /// Usage shared with the cluster's peers (`cluster.share.risk`).
+    share: OnceLock<Arc<Share>>,
 }
 
 impl RiskTracker {
@@ -731,6 +746,7 @@ impl RiskTracker {
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
             save_backoff: SaveBackoff::default(),
+            share: OnceLock::new(),
         };
         let restored = core.state_path.clone().and_then(|path| {
             let removed = sweep_stale_tmp(&path);
@@ -990,6 +1006,8 @@ impl RiskTracker {
     fn record_fresh_at(&self, principal: &str, candidates: &[(u64, f32)], now: Instant) -> bool {
         let threshold = self.threshold();
         let mut changed = false;
+        let mut counted = Vec::new();
+        let mut added = 0.0f64;
         let tripped = self.with_entry(principal, now, |e| {
             let mut best = 0.0f32;
             for &(fp, score) in candidates {
@@ -1000,13 +1018,15 @@ impl RiskTracker {
                     e.counted.pop_front();
                 }
                 e.counted.push_back((now, fp));
+                counted.push(fp);
                 best = best.max(score);
                 changed = true;
             }
             if best <= 0.0 || !best.is_finite() {
                 return false;
             }
-            e.score += self.contribution(best);
+            added = self.contribution(best);
+            e.score += added;
             if !e.tripped && e.score >= threshold {
                 e.tripped = true;
                 return true;
@@ -1015,6 +1035,17 @@ impl RiskTracker {
         });
         if changed {
             self.core.dirty.store(true, Ordering::Release);
+            if let Some(share) = self.core.share.get().filter(|s| s.risk_on()) {
+                if added > 0.0 {
+                    share.record_risk(SharedRisk {
+                        principal: principal.to_string(),
+                        add: added,
+                        at: now,
+                        window: self.cfg.window.0,
+                        fingerprints: counted,
+                    });
+                }
+            }
         } else {
             // Nothing new: drop an entry this lookup created for nothing.
             let mut map = self.shard(principal).lock();
@@ -1023,6 +1054,67 @@ impl RiskTracker {
             }
         }
         tripped
+    }
+
+    /// Adds contributions counted on the cluster's peers
+    /// (`cluster.share.risk`): each decayed for its age, skipped when every
+    /// fingerprint it carries was already counted here (the same content
+    /// reached this instance too), and tripping the principal when the
+    /// sum reaches `block_threshold`. Returns (applied, dropped).
+    pub(crate) fn apply_shared(&self, entries: &[SharedRisk]) -> (u32, u32) {
+        if !self.cfg.enabled {
+            return (0, entries.len() as u32);
+        }
+        let now = Instant::now();
+        let threshold = self.threshold();
+        let window = self.cfg.window.0;
+        let (mut applied, mut dropped) = (0u32, 0u32);
+        for r in entries {
+            let age = now.saturating_duration_since(r.at).as_secs_f64();
+            let add = r.add * (-age / window.as_secs_f64().max(1e-3)).exp();
+            if !(add.is_finite() && add >= NEGLIGIBLE) {
+                dropped += 1;
+                continue;
+            }
+            let tripped = self.with_entry(&r.principal, now, |e| {
+                let known = !r.fingerprints.is_empty()
+                    && r.fingerprints
+                        .iter()
+                        .all(|fp| e.counted.iter().any(|(_, c)| c == fp));
+                if known {
+                    return None;
+                }
+                for &fp in &r.fingerprints {
+                    if e.counted.iter().any(|(_, c)| *c == fp) {
+                        continue;
+                    }
+                    while e.counted.len() >= MAX_COUNTED {
+                        e.counted.pop_front();
+                    }
+                    e.counted.push_back((now, fp));
+                }
+                e.score += add;
+                Some(if !e.tripped && e.score >= threshold {
+                    e.tripped = true;
+                    true
+                } else {
+                    false
+                })
+            });
+            match tripped {
+                None => dropped += 1,
+                Some(t) => {
+                    applied += 1;
+                    if t {
+                        tracing::info!(target: "shield::risk", principal = %r.principal, "cumulative risk threshold reached (with usage reported by cluster peers)");
+                    }
+                }
+            }
+        }
+        if applied > 0 {
+            self.core.dirty.store(true, Ordering::Release);
+        }
+        (applied, dropped)
     }
 
     /// Adds one alert-level score without the fresh-content bookkeeping
@@ -1327,6 +1419,11 @@ impl RiskTracker {
 }
 
 impl RiskCore {
+    /// Reports counted contributions to `share` (when it shares risk).
+    pub(crate) fn set_share(&self, share: Arc<Share>) {
+        let _ = self.share.set(share);
+    }
+
     /// Clears every principal `matches` accepts (score, trip, fingerprints,
     /// counted content). Returns how many were removed. For an admin
     /// release; see [`forgive_key`](Self::forgive_key) and friends.
@@ -1595,6 +1692,47 @@ mod tests {
         e.refresh(now + Duration::from_secs(100_000), t.cfg.window.0, 1.0);
         assert!(e.blocked.is_empty());
         assert!(e.template.is_empty());
+    }
+
+    /// Contributions counted on a peer add up here and trip the
+    /// principal; content already counted here does not count twice.
+    #[test]
+    fn peer_contributions_add_up_and_trip() {
+        let c = cfg();
+        let share = Arc::new(Share::default());
+        share.enable(&shield_config::ClusterShareConfig::default(), 1);
+        let a = tracker(&c);
+        a.core().set_share(share.clone());
+        let b = tracker(&c);
+        let p = "ip:192.0.2.9";
+        let t0 = Instant::now();
+        // Two near-misses on a, two on b: neither trips alone.
+        assert!(!a.record_fresh_at(p, &[(1, 0.6)], t0));
+        assert!(!a.record_fresh_at(p, &[(2, 0.6)], t0));
+        let u = share.drain();
+        assert_eq!(u.risk.len(), 1);
+        assert!((u.risk[0].add - 2.0).abs() < 1e-6, "{}", u.risk[0].add);
+        assert_eq!(u.risk[0].fingerprints, [1, 2]);
+        assert!(!b.record_fresh_at(p, &[(3, 0.6)], t0));
+        assert_eq!(b.apply_shared(&u.risk), (1, 0));
+        assert!(b.assess(p, None).cumulative.is_some(), "the sum trips b");
+        // The same content reported again is not counted twice.
+        let c2 = tracker(&c);
+        assert!(!c2.record_fresh_at(p, &[(1, 0.6)], t0));
+        assert!(!c2.record_fresh_at(p, &[(2, 0.6)], t0));
+        assert_eq!(c2.apply_shared(&u.risk), (0, 1));
+        assert!(c2.assess(p, None).cumulative.is_none());
+        // Decayed for its age; disabled tracking takes nothing.
+        let old = SharedRisk {
+            at: t0.checked_sub(c.window.0 * 20).unwrap_or(t0),
+            ..u.risk[0].clone()
+        };
+        assert_eq!(tracker(&c).apply_shared(&[old]), (0, 1));
+        let off = tracker(&RiskConfig {
+            enabled: false,
+            ..cfg()
+        });
+        assert_eq!(off.apply_shared(&u.risk), (0, 1));
     }
 
     #[test]

@@ -99,6 +99,10 @@ pub(crate) struct Inner {
     /// Requests being handled, for their access records (shared by every
     /// snapshot: a request that started before a reload finishes after it).
     pub access: Arc<crate::access::AccessTable>,
+    /// Usage shared with the other instances of a cluster
+    /// (`cluster.share`; off until [`AppState::share_enable`]). Shared by
+    /// every snapshot.
+    pub share: Arc<crate::share::Share>,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -181,6 +185,7 @@ impl AppState {
         // so the table listens to them. Only when someone records (a
         // reload carries this sink over with the others).
         let access = Arc::new(crate::access::AccessTable::default());
+        let share = Arc::new(crate::share::Share::default());
         let registry = if registry.recorders.is_empty() {
             registry
         } else {
@@ -190,18 +195,22 @@ impl AppState {
             inner: Arc::new(Inner {
                 access,
                 auth: Authenticator::from_config(&config.auth),
-                limits: Limits::new(&config.inbound.rate_limit),
+                limits: Limits::with_share(&config.inbound.rate_limit, Some(share.clone())),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
                 concurrency: Arc::new(Semaphore::new(crate::clock::permits(
                     config.inbound.http.max_concurrent_requests,
                 ))),
                 connections,
                 inflight,
-                quota: QuotaTracker::with_state_path(
-                    sqlite_dir(&config.history.url)
-                        .filter(|_| config.inbound.quota.persist)
-                        .map(|d| d.join(crate::quota::STATE_FILE)),
-                ),
+                quota: {
+                    let q = QuotaTracker::with_state_path(
+                        sqlite_dir(&config.history.url)
+                            .filter(|_| config.inbound.quota.persist)
+                            .map(|d| d.join(crate::quota::STATE_FILE)),
+                    );
+                    q.set_share(share.clone());
+                    q
+                },
                 integrity,
                 cache_salt: Arc::new(CacheSalter::new(
                     config.upstream.cache_isolation,
@@ -210,11 +219,16 @@ impl AppState {
                 tool_pins: Arc::new(DefinitionPins::default()),
                 jwt,
                 event_gate: Arc::new(EventGate::new()),
-                risk: Arc::new(RiskTracker::new(
-                    &config.inbound.risk,
-                    config.inbound.thresholds,
-                    sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
-                )),
+                risk: {
+                    let r = RiskTracker::new(
+                        &config.inbound.risk,
+                        config.inbound.thresholds,
+                        sqlite_dir(&config.history.url).map(|d| d.join(crate::risk::STATE_FILE)),
+                    );
+                    r.core().set_share(share.clone());
+                    Arc::new(r)
+                },
+                share,
                 response_budget,
                 responses: crate::responses_store::Store::new(
                     &config.inbound.responses_api,
@@ -334,6 +348,7 @@ impl AppState {
                 media: old.media.clone(),
                 inspect_gate: old.inspect_gate.clone(),
                 access: old.access.clone(),
+                share: old.share.clone(),
                 registry,
                 config,
             }),
@@ -564,6 +579,68 @@ impl AppState {
                 Err(_) => inner.quota.persist(false),
             }
         }
+    }
+
+    /// Starts sharing usage with the other instances of a cluster: the
+    /// kinds `cfg` turns on are recorded for [`share_drain`](Self::share_drain)
+    /// and taken from [`share_apply`](Self::share_apply), in a cluster of
+    /// `peers` other instances. Holds for every later snapshot.
+    pub fn share_enable(&self, cfg: &shield_config::ClusterShareConfig, peers: usize) {
+        self.inner.share.enable(cfg, peers);
+    }
+
+    /// The usage this instance recorded since the last call (for the
+    /// cluster's peers).
+    pub fn share_drain(&self) -> crate::share::SharedUsage {
+        self.inner.share.drain()
+    }
+
+    /// Applies usage a cluster peer reported: rate-limit usage to the
+    /// current limiters, tokens to the quota counters, contributions to the
+    /// risk scores. Kinds this instance does not share are not taken.
+    pub fn share_apply(&self, usage: &crate::share::SharedUsage) -> crate::share::SharedApplied {
+        use crate::ratelimit::Charged;
+        let share = &self.inner.share;
+        let max_keys = share.max_keys();
+        let mut out = crate::share::SharedApplied::default();
+        if share.rates_on() {
+            let now = std::time::Instant::now();
+            let instances = share.instances();
+            for r in &usage.rates {
+                match self.inner.limits.charge(r, now, instances, max_keys) {
+                    Some(Charged::Applied) => out.applied += 1,
+                    Some(Charged::Full) | None => out.dropped += 1,
+                }
+            }
+        } else {
+            out.dropped += usage.rates.len() as u32;
+        }
+        if share.quotas_on() {
+            let (a, d) = self.inner.quota.apply_shared(&usage.tokens, max_keys);
+            out.applied += a;
+            out.dropped += d;
+        } else {
+            out.dropped += usage.tokens.len() as u32;
+        }
+        if share.risk_on() {
+            let (a, d) = self.inner.risk.apply_shared(&usage.risk);
+            out.applied += a;
+            out.dropped += d;
+        } else {
+            out.dropped += usage.risk.len() as u32;
+        }
+        share
+            .applied
+            .fetch_add(u64::from(out.applied), std::sync::atomic::Ordering::Relaxed);
+        share
+            .refused
+            .fetch_add(u64::from(out.dropped), std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    /// Counters of the usage sharing (`/admin/status`).
+    pub fn share_stats(&self) -> crate::share::ShareStats {
+        self.inner.share.stats()
     }
 
     /// Forgets the cumulative risk state (scores, trips, oracle

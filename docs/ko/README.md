@@ -136,7 +136,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 - 관리자 2단계 인증은 TOTP 일회용 코드, SSO 는 사내 인증 서버가 발급한 JWT 를 받는 방식입니다. SAML, LDAP·AD 직접 연동, 로그인 리다이렉트 화면, FIDO2 보안 키는 없습니다. SSO 토큰의 만료 전 차단은 설정 파일의 목록으로 하며 인증 서버의 폐기 상태를 조회하지 않습니다([admin-security.md 12장](admin-security.md#12-한계)).
 - TLS 인증서 서명에 양자내성(PQC) 방식이 없습니다. 키 교환은 양자내성 하이브리드 X25519MLKEM768 을 우선하고 지원하지 않는 상대와는 ECDHE(X25519, P-256, P-384)를 쓰며, 암호 스위트는 AEAD 만 사용합니다([compliance.md 5장](compliance.md#5-보유하지-않은-인증과-제약)).
 - 형식이 없는 개인정보는 일부만 찾습니다. 요청·응답 DLP 는 정해진 형식의 값(주민등록번호, 카드번호 등), 한국 주소, 라벨이 붙은 성명(`성명: 홍길동`), 지정 키워드를 대상으로 하며, 라벨 없이 문장 속에 쓰인 이름은 찾지 못합니다([data-protection.md 9장](data-protection.md#9-한계)).
-- 인스턴스 사이에 공유되는 것은 차단 상태(차단·해제·위반 횟수)뿐이며 `cluster` 설정이 필요합니다. 속도 제한 카운터, 할당량, 위험 점수, 이력 DB 는 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
+- 인스턴스 사이에 공유되는 것은 차단 상태(차단·해제·위반 횟수)와 사용량(속도 제한 카운터, 할당량, 위험 점수. 정해진 초과 폭 안의 최종 일관성)이며 `cluster` 설정이 필요합니다. 이력 DB 와 감사 체인은 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.
 - `history.driver: postgres` 는 아직 구현되지 않았습니다. SQLite 를 사용하십시오.
 - ONNX 분류기(`inbound.detectors.classifier`)는 아직 구현 예정입니다. 외부 가드 모델 연동(`guard`)은 별도 서버가 필요합니다.
