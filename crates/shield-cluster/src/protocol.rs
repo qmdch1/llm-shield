@@ -21,6 +21,9 @@ pub const VERSION: u32 = 1;
 pub const CHANGES_PATH: &str = "/cluster/v1/changes";
 /// Periodic comparison (`POST`, [`BlocksRequest`] → [`BlocksResponse`]).
 pub const BLOCKS_PATH: &str = "/cluster/v1/blocks";
+/// Usage shared between instances (`POST`, [`UsageRequest`] →
+/// [`UsageResponse`]).
+pub const USAGE_PATH: &str = "/cluster/v1/usage";
 
 /// The sender's `cluster.node` name.
 pub const HEADER_NODE: &str = "x-shield-cluster-node";
@@ -747,6 +750,168 @@ pub fn digest(s: &ReplicationSnapshot) -> String {
     tombs.sort();
     let bytes = serde_json::to_vec(&(blocks, tombs)).unwrap_or_default();
     hex::encode(Sha256::digest(&bytes))
+}
+
+// ------------------------------------------------------------- usage
+
+/// Most usage entries (rate, token and risk entries together) per request.
+pub const MAX_USAGE_ENTRIES: usize = 4096;
+/// Most parts of a rate-limit bucket key.
+pub const MAX_KEY_PARTS: usize = 4;
+/// Longest rate-limiter name.
+const MAX_LIMITER: usize = 32;
+/// Most content fingerprints per risk entry.
+pub const MAX_FINGERPRINTS: usize = 64;
+/// A rate entry's virtual arrival time may lie at most this far from the
+/// moment it is sent (a bucket key whose requests ended earlier has no
+/// outstanding usage; later is impossible for a bucket of a sane rate).
+pub const MAX_RATE_OFFSET: Duration = Duration::from_secs(3600);
+/// Largest risk contribution of one entry (a single verdict adds at most
+/// 2; entries of one principal are summed while a peer is unreachable).
+pub const MAX_RISK_ADD: f64 = 1000.0;
+
+/// `POST /cluster/v1/usage`: usage of the sender since its last
+/// acknowledged request. `boot` names the sender's process (random at
+/// start) and `seq` grows by one per new request of that process to this
+/// peer: a request is retried with the same `seq` until acknowledged, and
+/// the receiver applies a `(boot, seq)` only once (see the crate docs,
+/// "Shared usage").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageRequest {
+    pub v: u32,
+    pub boot: Uuid,
+    pub seq: u64,
+    #[serde(default)]
+    pub rates: Vec<WireRate>,
+    #[serde(default)]
+    pub tokens: Vec<WireTokens>,
+    #[serde(default)]
+    pub risk: Vec<WireRisk>,
+}
+
+impl UsageRequest {
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.rates.len() + self.tokens.len() + self.risk.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Requests served from one rate-limit bucket: `n` requests whose
+/// virtual arrival time (the theoretical arrival time a bucket that saw
+/// only them would have, GCRA) lies `v_us` microseconds after the moment
+/// the request was encoded (negative: in the past). `cell_us` is the
+/// sender's emission interval of that bucket (informational; the receiver
+/// uses its own).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRate {
+    pub limiter: String,
+    pub key: Vec<String>,
+    pub n: u32,
+    pub v_us: i64,
+    pub cell_us: u64,
+}
+
+/// Tokens charged to a quota bucket on a UTC day (`YYYY-MM-DD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTokens {
+    pub bucket: String,
+    pub day: String,
+    pub tokens: u64,
+}
+
+/// A risk contribution: `add` as counted on the sender `age_ms` before
+/// the request was encoded (the receiver decays it for that age),
+/// `window_ms` the sender's decay time constant, `fp` the fingerprints of
+/// the content counted (so the same content sent to two instances counts
+/// once).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRisk {
+    pub principal: String,
+    pub add: f64,
+    pub age_ms: u64,
+    pub window_ms: u64,
+    #[serde(default)]
+    pub fp: Vec<u64>,
+}
+
+/// Outcome of a [`UsageRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageResponse {
+    pub v: u32,
+    /// Entries applied.
+    pub applied: u32,
+    /// Entries this instance did not take (kind not shared here, table
+    /// full, too old).
+    pub dropped: u32,
+    /// Entries that could not be read (skipped).
+    pub invalid: u32,
+    /// The request was applied before (a retry): nothing was applied now.
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+impl WireRate {
+    /// Why the entry cannot be used, if it cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if self.limiter.is_empty() || self.limiter.len() > MAX_LIMITER {
+            return Err("limiter name".into());
+        }
+        if self.key.is_empty() || self.key.len() > MAX_KEY_PARTS {
+            return Err(format!("a bucket key has 1..={MAX_KEY_PARTS} parts"));
+        }
+        for k in &self.key {
+            field(k, "bucket key")?;
+        }
+        if self.n == 0 || self.cell_us == 0 {
+            return Err("empty rate entry".into());
+        }
+        let limit = i64::try_from(MAX_RATE_OFFSET.as_micros()).unwrap_or(i64::MAX);
+        if self.v_us.unsigned_abs() > limit.unsigned_abs() {
+            return Err("virtual arrival time out of range".into());
+        }
+        Ok(())
+    }
+}
+
+/// `true` for `YYYY-MM-DD` (digits and dashes in place; the receiver
+/// parses the date itself).
+pub fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+impl WireTokens {
+    pub fn check(&self) -> Result<(), String> {
+        field(&self.bucket, "quota bucket")?;
+        if self.bucket.is_empty() || self.tokens == 0 || !valid_day(&self.day) {
+            return Err("token entry".into());
+        }
+        Ok(())
+    }
+}
+
+impl WireRisk {
+    pub fn check(&self) -> Result<(), String> {
+        field(&self.principal, "risk principal")?;
+        if self.principal.is_empty()
+            || !self.add.is_finite()
+            || self.add <= 0.0
+            || self.add > MAX_RISK_ADD
+            || self.window_ms == 0
+            || self.fp.len() > MAX_FINGERPRINTS
+        {
+            return Err("risk entry".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

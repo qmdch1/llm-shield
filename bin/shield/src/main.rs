@@ -7,6 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod admin_ops;
 mod admin_sso;
+mod cluster_share;
 mod compliance;
 mod doctor;
 mod fdlimit;
@@ -151,6 +152,9 @@ struct Services {
     /// Block-state replication between instances (`cluster`), when peers
     /// are configured.
     cluster: Option<shield_cluster::Cluster>,
+    /// The live proxy state once it exists, for the usage counters in the
+    /// `cluster` status (`cluster.share`).
+    share_live: Arc<std::sync::OnceLock<shield_proxy::LiveState>>,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -222,6 +226,7 @@ async fn build_registry(
     // certificate that cannot be used leaves it off and this instance
     // keeps its own block list. An unreachable peer is not an error. After
     // the restore, so the first comparison offers the restored blocks.
+    let share_live: Arc<std::sync::OnceLock<shield_proxy::LiveState>> = Arc::default();
     let cluster = if pf.is_disabled(CLUSTER) {
         None
     } else {
@@ -412,9 +417,13 @@ async fn build_registry(
                     }
                     if let Some(c) = &cluster {
                         let c = c.clone();
+                        let live = share_live.clone();
                         state = state.with_status_source(
                             "cluster",
-                            Arc::new(move || cluster_status(&c.stats())),
+                            Arc::new(move || {
+                                let share = live.get().map(|l| l.state().share_stats());
+                                cluster_status(&c.stats(), share.as_ref())
+                            }),
                         );
                     }
                     Some(state)
@@ -444,14 +453,29 @@ async fn build_registry(
             guard,
             siem,
             cluster,
+            share_live,
         },
     ))
 }
 
 /// `cluster` of `/admin/status` and `/admin/metrics`: this node, its
-/// listener and one object per peer.
-fn cluster_status(s: &shield_cluster::ClusterStats) -> serde_json::Value {
+/// listener, the usage sharing (`cluster.share`) and one object per peer.
+fn cluster_status(
+    s: &shield_cluster::ClusterStats,
+    share: Option<&shield_proxy::share::ShareStats>,
+) -> serde_json::Value {
+    let share = share.cloned().unwrap_or_default();
     serde_json::json!({
+        "share": {
+            "running": s.sharing,
+            "rate_limits": share.rate_limits,
+            "quotas": share.quotas,
+            "risk": share.risk,
+            "pending": share.pending,
+            "dropped": share.dropped,
+            "applied": share.applied,
+            "refused": share.refused,
+        },
         "node": s.node,
         "listen": s.listen.map(|a| a.to_string()),
         "tls": s.tls,
@@ -474,6 +498,13 @@ fn cluster_status(s: &shield_cluster::ClusterStats) -> serde_json::Value {
             "restarts": p.restarts,
             "adopted": p.adopted,
             "released": p.released,
+            "usage_backlog": p.usage_backlog,
+            "usage_sent": p.usage_sent,
+            "usage_dropped": p.usage_dropped,
+            "usage_failed": p.usage_failed,
+            "usage_last_error": p.usage_last_error,
+            "usage_received": p.usage_received,
+            "usage_refused": p.usage_refused,
         })).collect::<Vec<_>>(),
     })
 }
@@ -999,6 +1030,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         guard,
         siem,
         cluster,
+        share_live,
     } = services;
     // Optional components that are not running or run degraded, for
     // `/admin/status` (`components`, and `ok: false`) and the
@@ -1104,6 +1136,13 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         _ => None,
     };
     let live = shield_proxy::LiveState::new(state.clone());
+    // Usage sharing with the cluster's peers (`cluster.share`): rate
+    // limits, quotas and risk scores count what every instance served.
+    // Never waits for a peer; local limits apply whatever the peers do.
+    let _ = share_live.set(live.clone());
+    if let Some(c) = &cluster {
+        cluster_share::start(c, &live).await;
+    }
     let reloads = Arc::new(reload::Controller::new(reload::Parts {
         path: path.to_path_buf(),
         config: config.clone(),

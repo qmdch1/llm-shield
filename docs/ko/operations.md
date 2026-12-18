@@ -113,7 +113,7 @@ curl -sS -H @<(AUTH_AUDITOR) http://127.0.0.1:9000/admin/status
 | `siem[]` | 수집기별 `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error` (`siem` 설정 시) |
 | `inspect_cache` | 검사 결과 캐시의 `hits`, `misses`, `evictions`, `bytes`, `capacity_bytes` |
 | `access_records.suppressed_refused_total` | 상한을 넘어 기록하지 않은 거부 요청의 수([5.2](#52-접속기록-shield-requests-읽기)) |
-| `cluster` | 차단 상태 공유의 상태: 동료별 `connected`, `queued`, `dropped`, `failed`, `last_sync` 등(`cluster` 설정 시. [deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)) |
+| `cluster` | 차단 상태 공유의 상태: 동료별 `connected`, `queued`, `dropped`, `failed`, `last_sync` 등(`cluster` 설정 시. [deployment-ha.md 3.1](deployment-ha.md#31-차단-상태-공유-cluster)), 사용량 공유의 상태: `share`, 동료별 `usage_backlog`, `usage_dropped`, `usage_last_error` 등([deployment-ha.md 3.2](deployment-ha.md#32-사용량-공유-clustershare)) |
 
 `ok: false` 이면 `components` 와 `history` 를 확인하십시오. 예를 들어 검사 모델이 없으면 다음과 같이 표시됩니다.
 

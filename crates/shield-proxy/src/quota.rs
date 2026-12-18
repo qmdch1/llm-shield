@@ -19,12 +19,19 @@
 //! ended while the proxy was down are dropped on load; a missing, oversized
 //! ([`MAX_STATE_READ`]), corrupt or foreign file is logged and ignored.
 //! In-flight reservations are not persisted.
+//!
+//! In a cluster (`cluster.share.quotas`) the settled charges of every
+//! instance are added to every instance's counters
+//! ([`QuotaTracker::apply_shared`]): a bucket's budget covers the tokens
+//! charged on all instances, up to the charges of the last hand-over
+//! interval and the reservations in flight on the other instances. Charges
+//! from a peer are persisted with the local ones.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +39,7 @@ use shield_config::QuotaConfig;
 use shield_core::datetime::{Date, Month, UtcDateTime};
 
 use crate::auth::KeyEntry;
+use crate::share::{Share, SharedTokens};
 use crate::state_file::{sweep_stale_tmp, write_atomic, FailureLog, SaveBackoff};
 
 /// Name of the persisted state file (next to the history database).
@@ -58,6 +66,8 @@ pub struct QuotaTracker {
     /// Write failure streak and back-off (log once, not every minute).
     save_backoff: SaveBackoff,
     save_lock: Mutex<()>,
+    /// Usage shared with the cluster's peers (`cluster.share.quotas`).
+    share: OnceLock<Arc<Share>>,
 }
 
 /// One quota bucket and its budgets (`None` = unlimited for that period).
@@ -202,7 +212,48 @@ impl QuotaTracker {
             dirty: AtomicBool::new(false),
             save_backoff: SaveBackoff::default(),
             save_lock: Mutex::new(()),
+            share: OnceLock::new(),
         })
+    }
+
+    /// Reports settled charges to `share` (when it shares quotas).
+    pub(crate) fn set_share(&self, share: Arc<Share>) {
+        let _ = self.share.set(share);
+    }
+
+    /// Adds tokens a peer charged (`cluster.share.quotas`): to the day's
+    /// counter when it is today here, to the month's when it is this
+    /// month. Returns how many entries were taken; a bucket new here is
+    /// not added beyond `max_keys` buckets.
+    pub(crate) fn apply_shared(&self, entries: &[SharedTokens], max_keys: usize) -> (u32, u32) {
+        let (mut applied, mut dropped) = (0u32, 0u32);
+        let day = today();
+        let month = month_of(day);
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for t in entries {
+            let this_day = t.day == day;
+            let this_month = month_of(t.day) == month;
+            if !this_month || t.tokens == 0 {
+                // A charge of an earlier month no longer counts anywhere.
+                dropped += 1;
+                continue;
+            }
+            if !map.contains_key(&t.bucket) && map.len() >= max_keys {
+                dropped += 1;
+                continue;
+            }
+            let u = Self::entry(&mut map, &t.bucket, day);
+            if this_day {
+                u.used = u.used.saturating_add(t.tokens);
+            }
+            u.month_used = u.month_used.saturating_add(t.tokens);
+            applied += 1;
+        }
+        drop(map);
+        if applied > 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
+        (applied, dropped)
     }
 
     #[cfg(test)]
@@ -323,8 +374,14 @@ impl QuotaTracker {
             u.used = u.used.saturating_add(charge);
             u.month_used = u.month_used.saturating_add(charge);
         }
+        drop(map);
         if charge > 0 {
             self.dirty.store(true, Ordering::Release);
+            if let Some(share) = self.share.get().filter(|s| s.quotas_on()) {
+                for key in keys {
+                    share.record_tokens(key, day, charge);
+                }
+            }
         }
     }
 
@@ -566,6 +623,62 @@ impl Drop for StreamMeter {
             });
             r.settle(actual);
         }
+    }
+}
+
+/// Charges shared between instances (`cluster.share.quotas`).
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn settled_charges_reach_the_peer_and_count_there() {
+        let share = Arc::new(Share::default());
+        share.enable(&shield_config::ClusterShareConfig::default(), 1);
+        let a = QuotaTracker::new();
+        a.set_share(share.clone());
+        let b = QuotaTracker::new();
+        let r = a.reserve("k", 100, 1000).unwrap();
+        r.settle(60);
+        let r = a.reserve("k", 100, 1000).unwrap();
+        r.release();
+        let u = share.drain();
+        assert_eq!(u.tokens.len(), 1);
+        assert_eq!((u.tokens[0].tokens, u.tokens[0].day), (60, today()));
+        assert_eq!(b.apply_shared(&u.tokens, 100), (1, 0));
+        assert_eq!((b.used("k"), b.used_month("k")), (60, 60));
+        // The budget covers both instances' charges.
+        assert!(b.reserve("k", 941, 1000).is_none());
+        assert!(b.reserve("k", 940, 1000).is_some());
+        // Applied charges are not reported again (no echo).
+        assert!(share.drain().is_empty());
+    }
+
+    #[test]
+    fn other_days_months_and_full_tables() {
+        let b = QuotaTracker::new();
+        let day = today();
+        let entry = |bucket: &str, day: Date, tokens| SharedTokens {
+            bucket: bucket.into(),
+            day,
+            tokens,
+        };
+        let yesterday = day.previous_day().unwrap_or(day);
+        let old = Date::from_calendar_date(2000, Month::January, 1).unwrap();
+        let (a, d) = b.apply_shared(
+            &[
+                entry("x", yesterday, 5),
+                entry("x", old, 5),
+                entry("y", day, 7),
+                entry("z", day, 7),
+            ],
+            2,
+        );
+        assert_eq!((a, d), (2, 2), "an old month and a third bucket");
+        if month_of(yesterday) == month_of(day) {
+            assert_eq!((b.used("x"), b.used_month("x")), (0, 5));
+        }
+        assert_eq!(b.used("y"), 7);
     }
 }
 

@@ -276,6 +276,9 @@ pub(crate) struct Limits {
     /// (`inbound.max_buffered_request_mb`, restart-required): the first
     /// limiters, so a reload never creates a second budget.
     budget: Arc<RateLimits>,
+    /// Usage shared with the cluster's peers (`cluster.share`); every set
+    /// of limiters reports to it while it is the current one.
+    share: Option<Arc<crate::share::Share>>,
 }
 
 struct Previous {
@@ -284,13 +287,35 @@ struct Previous {
 }
 
 impl Limits {
+    #[cfg(test)]
     pub(crate) fn new(cfg: &RateLimitConfig) -> Self {
-        let current = Arc::new(RateLimits::new(cfg));
+        Self::with_share(cfg, None)
+    }
+
+    /// Limiters that report their usage to `share` (`cluster.share`).
+    pub(crate) fn with_share(
+        cfg: &RateLimitConfig,
+        share: Option<Arc<crate::share::Share>>,
+    ) -> Self {
+        let current = Arc::new(RateLimits::with_share(cfg, share.clone()));
         Self {
             budget: current.clone(),
             current,
             previous: None,
+            share,
         }
+    }
+
+    /// Adds a peer's usage to the current limiters (the previous ones of
+    /// a transition end soon and only ever see this instance's requests).
+    pub(crate) fn charge(
+        &self,
+        r: &crate::share::SharedRate,
+        now: Instant,
+        instances: usize,
+        max_keys: usize,
+    ) -> Option<crate::ratelimit::Charged> {
+        self.current.charge(r, now, instances, max_keys)
     }
 
     /// The limiters for a snapshot whose rate limits are `new` (this one's
@@ -301,13 +326,16 @@ impl Limits {
         }
         let now = Instant::now();
         let until = now + refill_time(old).max(refill_time(new));
+        // The new limiters report from now on; the old ones only enforce.
+        self.current.stop_reporting();
         Self {
-            current: Arc::new(RateLimits::new(new)),
+            current: Arc::new(RateLimits::with_share(new, self.share.clone())),
             previous: Some(Arc::new(Previous {
                 limits: self.pruned(now, MAX_PREVIOUS - 1),
                 until,
             })),
             budget: self.budget.clone(),
+            share: self.share.clone(),
         }
     }
 
@@ -333,6 +361,7 @@ impl Limits {
             current: self.current.clone(),
             previous,
             budget: self.budget.clone(),
+            share: self.share.clone(),
         }
     }
 

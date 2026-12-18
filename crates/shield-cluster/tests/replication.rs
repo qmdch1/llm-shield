@@ -125,6 +125,7 @@ impl Net {
                 .collect(),
             sync_interval: DurationSpec(self.sync),
             queue_size: self.queue,
+            share: Default::default(),
         }
     }
 

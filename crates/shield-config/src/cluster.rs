@@ -5,8 +5,12 @@
 //! blocked on all of them and cannot collect its strikes on one instance
 //! at a time.
 //!
-//! What is not shared: rate-limit counters, token quotas, the history
-//! database and the audit chain stay per instance.
+//! With `cluster.share` (on by default) the instances also share their
+//! usage: rate-limit counters, token quotas and cumulative risk scores add
+//! up across the instances, within a stated bound (see
+//! [`ClusterShareConfig`]). What is not shared: the history database and
+//! the audit chain (tamper evidence is per host; the SIEM holds the shared
+//! copy).
 //!
 //! Field names below are a contract: add fields freely, do not rename or
 //! remove them.
@@ -64,6 +68,67 @@ pub struct ClusterConfig {
     /// Must be > 0.
     #[serde(default = "d_queue_size")]
     pub queue_size: usize,
+    /// Sharing of usage counters between the instances (rate limits,
+    /// token quotas, risk scores).
+    #[serde(default)]
+    pub share: ClusterShareConfig,
+}
+
+/// Usage shared between the instances (`cluster.share`). The request path
+/// never waits for a peer: each instance decides with what it knows (its
+/// own usage and what the peers reported so far) and reports its own
+/// usage every `interval_ms`. Limits are therefore enforced on the
+/// combined usage with a bounded overshoot (the usage of the last
+/// interval plus the link latency on the other instances, and, during a
+/// partition, each side's own allowance); the `shield-cluster` crate
+/// documents the bound. Every instance must run the same
+/// `inbound.rate_limit`, `inbound.quota` and `inbound.risk` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterShareConfig {
+    /// Rate-limit buckets (`inbound.rate_limit`: per IP, key, user, JWT
+    /// user and organisation) count the requests served by every instance.
+    #[serde(default = "d_true")]
+    pub rate_limits: bool,
+    /// Token quotas (`inbound.quota`) count the tokens charged on every
+    /// instance (settled charges; reservations in flight stay local).
+    #[serde(default = "d_true")]
+    pub quotas: bool,
+    /// Cumulative risk scores (`inbound.risk`) add the contributions
+    /// counted on every instance (oracle fingerprints stay local).
+    #[serde(default = "d_true")]
+    pub risk: bool,
+    /// How often an instance sends its usage to the peers, in
+    /// milliseconds (50..=10000). Shorter means a smaller overshoot and
+    /// more messages.
+    #[serde(default = "d_share_interval_ms")]
+    pub interval_ms: u64,
+    /// Most distinct client keys of each kind (rate-limit buckets, quota
+    /// buckets, risk principals) waiting to be sent, per peer, and most
+    /// client keys a peer may add to this instance's tables. Beyond it the
+    /// usage of new keys is dropped and counted (never the local limits).
+    /// Must be > 0.
+    #[serde(default = "d_share_max_keys")]
+    pub max_keys: usize,
+}
+
+impl Default for ClusterShareConfig {
+    fn default() -> Self {
+        Self {
+            rate_limits: true,
+            quotas: true,
+            risk: true,
+            interval_ms: d_share_interval_ms(),
+            max_keys: d_share_max_keys(),
+        }
+    }
+}
+
+impl ClusterShareConfig {
+    /// Something is shared.
+    pub fn any(&self) -> bool {
+        self.rate_limits || self.quotas || self.risk
+    }
 }
 
 /// TLS of the peer link (`cluster.tls`).
@@ -101,6 +166,7 @@ impl Default for ClusterConfig {
             peers: Vec::new(),
             sync_interval: d_sync_interval(),
             queue_size: d_queue_size(),
+            share: ClusterShareConfig::default(),
         }
     }
 }
@@ -149,6 +215,15 @@ fn d_sync_interval() -> DurationSpec {
 fn d_queue_size() -> usize {
     10_000
 }
+fn d_true() -> bool {
+    true
+}
+fn d_share_interval_ms() -> u64 {
+    250
+}
+fn d_share_max_keys() -> usize {
+    100_000
+}
 
 /// Configuration errors of the `cluster` section. Problems that only show
 /// at start-up (an unreadable secret or certificate) are not errors: the
@@ -162,6 +237,12 @@ pub(crate) fn validate(cfg: &ClusterConfig, errors: &mut Vec<String>) {
     }
     if cfg.sync_interval.0 < std::time::Duration::from_secs(5) {
         errors.push("cluster.sync_interval must be at least 5s".into());
+    }
+    if !(50..=10_000).contains(&cfg.share.interval_ms) {
+        errors.push("cluster.share.interval_ms must be 50..=10000".into());
+    }
+    if cfg.share.max_keys == 0 {
+        errors.push("cluster.share.max_keys must be > 0".into());
     }
     if cfg.listen.is_none() {
         errors.push(
@@ -318,5 +399,33 @@ mod tests {
         assert!(super::loopback_http("http://[::1]"));
         assert!(!super::loopback_http("https://127.0.0.1:1"));
         assert!(!super::loopback_http("http://10.0.0.1:1"));
+    }
+
+    #[test]
+    fn usage_sharing_is_on_by_default_and_validated() {
+        let base =
+            "listen: '127.0.0.1:9443', secret_file: /k, peers: [ { name: b, url: 'https://b:1' } ]";
+        let c = load(&format!("cluster: {{ {base} }}\n")).unwrap();
+        let s = &c.cluster.share;
+        assert!(s.rate_limits && s.quotas && s.risk && s.any());
+        assert_eq!((s.interval_ms, s.max_keys), (250, 100_000));
+        let c = load(&format!(
+            "cluster: {{ {base}, share: {{ rate_limits: false, quotas: false, risk: false, interval_ms: 50, max_keys: 1 }} }}\n"
+        ))
+        .unwrap();
+        assert!(!c.cluster.share.any());
+        for (bad, want) in [
+            ("share: { interval_ms: 49 }", "cluster.share.interval_ms"),
+            ("share: { interval_ms: 10001 }", "cluster.share.interval_ms"),
+            ("share: { max_keys: 0 }", "cluster.share.max_keys"),
+            ("share: { rate_limit: true }", "unknown field"),
+        ] {
+            let err = load(&format!("cluster: {{ {base}, {bad} }}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{bad}: {err}");
+        }
+        // Not validated while the cluster is off.
+        load("cluster: { share: { interval_ms: 1 } }\n").unwrap();
     }
 }

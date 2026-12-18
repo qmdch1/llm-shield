@@ -2,7 +2,10 @@
 //! the configuration): blocks, releases, forgiven principals, strikes and
 //! failed authentications are sent to the other instances (the peers), so
 //! a client blocked on one instance is blocked on all of them and cannot
-//! collect its strikes on one instance at a time.
+//! collect its strikes on one instance at a time. With `cluster.share`
+//! (on by default) the instances also share their usage: rate-limit
+//! counters, token quotas and cumulative risk scores count what every
+//! instance served (see "Shared usage").
 //!
 //! Entry point: [`start`] (after the block list was restored from the
 //! history store). It registers a change hook on the
@@ -24,10 +27,11 @@
 //!   counted but never blocks by itself: the instance that sees the
 //!   violation reaching the threshold blocks, and its block is replicated.
 //!
-//! Not shared: rate-limit counters, token quotas, risk scores, the history
-//! database and the audit chain. Peers must run the same `auto_block`
-//! settings (thresholds, escalation, window, identity priority, IPv6
-//! prefix): the instance that sees a violation decides with its own.
+//! Not shared: the history database and the audit chain (see "Shared
+//! usage", "What stays per instance"). Peers must run the same
+//! `auto_block` settings (thresholds, escalation, window, identity
+//! priority, IPv6 prefix): the instance that sees a violation decides with
+//! its own.
 //!
 //! # Protocol (version 1)
 //!
@@ -40,6 +44,10 @@
 //! - `POST /cluster/v1/blocks`: the caller sends the digest of its active
 //!   blocks and tombstones; the peer answers `same`, or with its full
 //!   lists ([`protocol::BlocksResponse`]), which the caller merges.
+//! - `POST /cluster/v1/usage`: usage of the caller since its last
+//!   acknowledged request ([`protocol::UsageRequest`], at most 4096
+//!   entries); the peer answers with what it applied
+//!   ([`protocol::UsageResponse`]).
 //!
 //! Every request carries the sender's node name, a millisecond timestamp,
 //! a random nonce and `HMAC-SHA256(secret, timestamp, nonce, node, method,
@@ -142,6 +150,151 @@
 //! else the operating system's trust store) protects confidentiality and
 //! the connection; the HMAC authenticates each message on top of it.
 //!
+//! # Shared usage
+//!
+//! `cluster.share` (`rate_limits`, `quotas`, `risk`, each on by default)
+//! makes the limits that count a client's usage count it on every
+//! instance. The request path never waits for a peer: it decides with
+//! what this instance knows (its own usage and what the peers reported so
+//! far) and records its own usage in memory (`shield_proxy::share`, one
+//! short lock). Every `cluster.share.interval_ms` (default 250 ms) that
+//! usage is handed to every peer's backlog and sent to the peer by that
+//! peer's usage sender, a task apart from the block-change sender so a
+//! burst of usage never delays a block.
+//!
+//! ## What is sent
+//!
+//! Deltas, never the full state and never per request:
+//!
+//! - **Rate limits**: per bucket (limiter and key: IP or IPv6 prefix,
+//!   key, (key, user), (key, JWT user), JWT organisation) the number of
+//!   requests `n` served since the last report and their *virtual arrival
+//!   time* `v`, the GCRA theoretical arrival time of a bucket that saw
+//!   only them, sent relative to the moment of sending (no wall clock
+//!   involved). The receiver moves its bucket to `max(TAT + n * cell, v)`:
+//!   exactly the arrival time the bucket would have had, had it served
+//!   those requests after its own. A bucket's debt is capped at every
+//!   instance using its full burst (`instances * burst * cell` ahead), so
+//!   a wrong report cannot lock a client out for longer.
+//! - **Token quotas**: per quota bucket and UTC day, the tokens settled
+//!   (the upstream's `usage.total_tokens`, or the full reservation). The
+//!   receiver adds them to the day's counter when the day is today there
+//!   and to the month's counter when it is the same month, and persists
+//!   them with its own (`inbound.quota.persist`). Reservations in flight
+//!   stay local.
+//! - **Risk scores**: per principal, the contribution counted, its age
+//!   (decayed by the receiver with its `inbound.risk.window`) and the
+//!   fingerprints of the content counted. The receiver adds it and trips
+//!   the principal when the sum reaches `block_threshold`; when every
+//!   fingerprint was already counted there (the client sent the same
+//!   content to both instances) it adds nothing. Oracle fingerprints of
+//!   blocked prompts stay per instance.
+//!
+//! Usage of one key reported several times while a peer is slow or
+//! unreachable is merged in the peer's backlog (rate entries with the
+//! GCRA fold, tokens summed, risk decayed and summed), so the backlog
+//! grows with the number of distinct keys, not with time. Rate entries
+//! whose virtual arrival time lies more than 60 s in the past carry no
+//! usage that still matters and are pruned (by the sender, and refused by
+//! the receiver); tokens are kept until delivered.
+//!
+//! ## Consistency and the overshoot bound
+//!
+//! Eventually consistent. An instance admits a request on the usage it
+//! knows; the usage the other instances served within the last
+//! `d = interval_ms + link latency` (plus the retry back-off while a link
+//! fails) is not known yet. With `N` instances, over any period:
+//!
+//! - **Rate limits**: combined admitted requests <= what one instance
+//!   would admit + `(N - 1) * (burst + rate * d)`. The `burst` term is
+//!   every instance spending a full bucket at the same moment; it is
+//!   repaid (the buckets go into debt), so over longer periods the
+//!   combined rate converges to the configured rate. Defaults (250 ms,
+//!   two instances, 600 rpm, burst 600): at most one burst plus about 3
+//!   requests on top.
+//! - **Token quotas**: combined charges <= budget + the tokens the other
+//!   instances settled within `d` + the reservations in flight on them at
+//!   that moment (each at most `input estimate + max_tokens * n`).
+//! - **Risk scores**: a principal trips on an instance at most `d` after
+//!   the combined score crossed `block_threshold` (one or a few more
+//!   requests than on a single instance).
+//!
+//! ## Peers down, partitions
+//!
+//! Local limits always apply: an instance that hears nothing from its
+//! peers enforces every limit on its own usage and what it received
+//! before (never fail-open). During a partition each side enforces its
+//! own combined count, so the client can use each side's allowance (with
+//! two sides: up to twice the limit while it lasts). The usage each side
+//! kept for the other is delivered when the link returns (within
+//! `max_keys` keys per kind and peer; rate usage older than 60 s is
+//! dropped as stale), and the counters converge; a client that used both
+//! sides then waits for the debt, at most every instance's full burst. A
+//! restarted instance loses the usage it had not sent yet (at most one
+//! interval) and the rate buckets it held (they are not persisted); quota
+//! counters and risk scores come back from its state files, with what it
+//! had received.
+//!
+//! ## Replays, retries and ordering
+//!
+//! Usage requests are signed and checked like every other message
+//! (HMAC, timestamp window, single-use nonce, known sender): a recorded
+//! request cannot be replayed. A request whose answer was lost is sent
+//! again; it carries the sender's `boot` (random per process start) and a
+//! sequence number that grows by one per new request to that peer, and
+//! the receiver applies a `(boot, seq)` only when it is newer than the
+//! last it applied from that peer, so a retry is acknowledged without
+//! being counted twice. One request per peer is in flight at a time, in
+//! order. Usage is additive, so later requests never undo earlier ones;
+//! the rate fold treats a peer's requests as served after this instance's
+//! own, which can only charge a little more (at most the requests of one
+//! interval `d`), never less.
+//!
+//! ## Memory
+//!
+//! Bounded by `cluster.share.max_keys` (default 100 000): distinct keys of
+//! each kind waiting to be handed over, per peer backlog, and keys a peer
+//! may add to this instance's rate-limit and quota tables. Beyond it the
+//! usage of new keys is dropped and counted (`dropped`, `usage_dropped`,
+//! `usage_refused`), which can only make the combined count lower (an
+//! overshoot), never a local limit weaker. Risk principals added by peers
+//! count against `inbound.risk.max_principals` like local ones.
+//!
+//! ## Status and metrics
+//!
+//! `/admin/status` `cluster.share` (`running`, the kinds shared, `pending`
+//! keys, local `dropped`, peers' entries `applied` / `refused`) and per
+//! peer `usage_backlog`, `usage_sent`, `usage_dropped`, `usage_failed`,
+//! `usage_last_error`, `usage_received`, `usage_refused`.
+//!
+//! ## Requirements
+//!
+//! Every instance must run the same `inbound.rate_limit`, `inbound.quota`
+//! and `inbound.risk` settings (and `inbound.thresholds`): the receiver
+//! applies a peer's usage with its own rates, budgets and decay. The
+//! risk fingerprints are compared only between instances of the same
+//! Shield version.
+//!
+//! ## What stays per instance
+//!
+//! The history database and the audit chain. Their value is tamper
+//! evidence: each instance's chain is signed with that host's keys and
+//! verified on that host, and merging another host's records into it
+//! would make the chain attest to events this host never saw. The SIEM
+//! (`siem`) is the shared copy: every instance forwards its records there
+//! with its node name. Responses API state, inspection caches and admin
+//! sessions stay per instance too.
+//!
+//! ## Peer discovery
+//!
+//! Peers are a static list (`cluster.peers`, node name and URL). Discovery
+//! through DNS (SRV / A records re-resolved periodically) is not offered:
+//! a peer's node name is its identity in every signed message and record,
+//! and a name taken from DNS would let whoever controls the zone add a
+//! sender the configuration never named; the shared secret alone would
+//! still authenticate it, but the list of who may report usage and blocks
+//! would no longer be reviewable in the configuration.
+//!
 //! # Optional component
 //!
 //! [`start`] fails only for problems no retry can fix (unreadable secret,
@@ -156,6 +309,7 @@ mod queue;
 mod server;
 mod setup;
 mod supervise;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -164,7 +318,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shield_block::{AutoBlock, Change, ChangeHookId};
-use shield_config::ClusterConfig;
+use shield_config::{ClusterConfig, ClusterShareConfig};
 use shield_core::datetime::UtcDateTime;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -173,6 +327,7 @@ use tokio::time::Instant;
 use crate::peer::{Link, Peer};
 use crate::protocol::Signer;
 use crate::server::Server;
+pub use crate::usage::{RateUsage, RiskUsage, TokenUsage, Usage, UsageApplied, UsageExchange};
 
 /// What the binary knows and the `cluster` section does not.
 #[derive(Debug, Clone)]
@@ -279,6 +434,19 @@ pub struct PeerStats {
     pub adopted: u64,
     /// Local blocks removed by this peer's tombstones in comparisons.
     pub released: u64,
+    /// Shared usage (`cluster.share`): entries waiting to be sent to this
+    /// peer (merged per key), acknowledged, dropped (backlog full at
+    /// `cluster.share.max_keys`, or refused by the peer for good), failed
+    /// requests and the latest failure.
+    pub usage_backlog: usize,
+    pub usage_sent: u64,
+    pub usage_dropped: u64,
+    pub usage_failed: u64,
+    pub usage_last_error: Option<String>,
+    /// Usage entries received from this peer and applied here, and those
+    /// not taken (kind not shared here, table full, unreadable).
+    pub usage_received: u64,
+    pub usage_refused: u64,
 }
 
 /// State of the replication, for status / metrics.
@@ -298,6 +466,9 @@ pub struct ClusterStats {
     /// Restarts of the peer listener after a panic, and the latest reason.
     pub listener_restarts: u64,
     pub listener_error: Option<String>,
+    /// Usage sharing is running ([`Cluster::share_usage`] was called and
+    /// `cluster.share` shares something).
+    pub sharing: bool,
     pub peers: Vec<PeerStats>,
 }
 
@@ -327,6 +498,9 @@ struct Inner {
     node: String,
     listen: Option<SocketAddr>,
     tls: bool,
+    share: ClusterShareConfig,
+    link: Arc<Link>,
+    stop_rx: watch::Receiver<Option<Instant>>,
     peers: Vec<Arc<Peer>>,
     server: Arc<Server>,
     blocks: Arc<AutoBlock>,
@@ -427,7 +601,14 @@ pub async fn start_with_listener(
     let peers: Vec<Arc<Peer>> = common
         .peers
         .iter()
-        .map(|p| Arc::new(Peer::new(p.name.clone(), p.url.clone(), cfg.queue_size)))
+        .map(|p| {
+            Arc::new(Peer::new(
+                p.name.clone(),
+                p.url.clone(),
+                cfg.queue_size,
+                cfg.share.max_keys,
+            ))
+        })
         .collect();
     let link = Arc::new(Link {
         node: node.clone(),
@@ -439,7 +620,13 @@ pub async fn start_with_listener(
     });
     let by_name: HashMap<String, Arc<Peer>> =
         peers.iter().map(|p| (p.name.clone(), p.clone())).collect();
-    let server = Arc::new(Server::new(node.clone(), signer, blocks.clone(), by_name));
+    let server = Arc::new(Server::new(
+        node.clone(),
+        signer,
+        blocks.clone(),
+        by_name,
+        cfg.share.any(),
+    ));
 
     let (stop, stop_rx) = watch::channel(None);
     let mut tasks = Vec::with_capacity(1 + 2 * peers.len());
@@ -525,6 +712,9 @@ pub async fn start_with_listener(
             node,
             listen: local,
             tls,
+            share: cfg.share.clone(),
+            link,
+            stop_rx,
             peers,
             server,
             blocks,
@@ -557,8 +747,84 @@ impl Cluster {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            sharing: i.server.usage.get().is_some(),
             peers: i.peers.iter().map(|p| p.stats()).collect(),
         }
+    }
+
+    /// The shared `cluster.share` settings.
+    pub fn share_config(&self) -> &ClusterShareConfig {
+        &self.inner.share
+    }
+
+    /// Starts sharing usage with the peers through `exchange` (the proxy's
+    /// rate limits, quotas and risk scores): every
+    /// `cluster.share.interval_ms` the usage recorded since the last time
+    /// is handed to every peer's backlog and sent; usage the peers report
+    /// is applied through it. Until this is called the listener answers
+    /// usage requests with 503 (the peers retry). Returns `false` (and
+    /// does nothing) when `cluster.share` shares nothing or it was called
+    /// before.
+    pub async fn share_usage(&self, exchange: Arc<dyn UsageExchange>) -> bool {
+        let i = &self.inner;
+        if !i.share.any() || i.server.usage.set(exchange.clone()).is_err() {
+            return false;
+        }
+        // Names this process in its usage requests (random per start).
+        let boot = uuid::Uuid::from_bytes(rand::random());
+        let interval = Duration::from_millis(i.share.interval_ms.max(1));
+        let mut tasks = i.tasks.lock().await;
+        tasks.push(tokio::spawn({
+            let (peers, stop) = (i.peers.clone(), i.stop_rx.clone());
+            let on_panic = {
+                let server = i.server.clone();
+                move |why: &str| {
+                    server.restarts.fetch_add(1, Ordering::Relaxed);
+                    *server
+                        .last_task_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("usage task panicked ({why}); restarted"));
+                }
+            };
+            supervise::supervise(
+                "cluster usage hand-over".into(),
+                stop.clone(),
+                move || usage::run_flusher(exchange.clone(), peers.clone(), interval, stop.clone()),
+                on_panic,
+            )
+        }));
+        for p in &i.peers {
+            tasks.push(tokio::spawn({
+                let (link, peer, stop) = (i.link.clone(), p.clone(), i.stop_rx.clone());
+                let on_panic = {
+                    let peer = peer.clone();
+                    move |why: &str| {
+                        peer.restarts.fetch_add(1, Ordering::Relaxed);
+                        *peer
+                            .usage_counters
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("usage sender task panicked ({why}); restarted"));
+                    }
+                };
+                supervise::supervise(
+                    format!("cluster usage sender to {}", p.name),
+                    stop.clone(),
+                    move || usage::run_usage_sender(link.clone(), peer.clone(), boot, stop.clone()),
+                    on_panic,
+                )
+            }));
+        }
+        tracing::info!(
+            rate_limits = i.share.rate_limits,
+            quotas = i.share.quotas,
+            risk = i.share.risk,
+            interval_ms = i.share.interval_ms,
+            "cluster usage sharing started"
+        );
+        true
     }
 
     /// Debug builds only: makes one background task panic (supervision

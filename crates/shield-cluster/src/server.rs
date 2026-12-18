@@ -1,12 +1,13 @@
-//! The peer listener: serves only `POST /cluster/v1/changes` and
-//! `POST /cluster/v1/blocks`, each request authenticated (signature,
-//! timestamp window, nonce, known sender) before its body is used.
+//! The peer listener: serves only `POST /cluster/v1/changes`,
+//! `POST /cluster/v1/blocks` and `POST /cluster/v1/usage`, each request
+//! authenticated (signature, timestamp window, nonce, known sender) before
+//! its body is used.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,9 +24,11 @@ use tokio_rustls::TlsAcceptor;
 use crate::peer::{Peer, Stop};
 use crate::protocol::{
     digest, read_signed, unix_ms_now, wire_snapshot, write_signed, AuthError, BlocksRequest,
-    BlocksResponse, ChangesRequest, ChangesResponse, Signer, BLOCKS_PATH, CHANGES_PATH, MAX_BATCH,
-    MAX_REQUEST_BODY, MAX_SKEW, VERSION,
+    BlocksResponse, ChangesRequest, ChangesResponse, Signer, UsageRequest, UsageResponse,
+    BLOCKS_PATH, CHANGES_PATH, MAX_BATCH, MAX_REQUEST_BODY, MAX_SKEW, MAX_USAGE_ENTRIES,
+    USAGE_PATH, VERSION,
 };
+use crate::usage::{decode, UsageExchange};
 
 /// Open connections in total / per address.
 const MAX_CONNECTIONS: usize = 64;
@@ -57,6 +60,11 @@ pub(crate) struct Server {
     pub(crate) signer: Signer,
     pub(crate) blocks: Arc<AutoBlock>,
     pub(crate) peers: HashMap<String, Arc<Peer>>,
+    /// `cluster.share` shares something.
+    pub(crate) share: bool,
+    /// The proxy's side of shared usage, once attached
+    /// ([`crate::Cluster::share_usage`]).
+    pub(crate) usage: OnceLock<Arc<dyn UsageExchange>>,
     nonces: Mutex<NonceCache>,
     pub(crate) rejected: AtomicU64,
     pub(crate) last_rejection: Mutex<Option<String>>,
@@ -131,12 +139,15 @@ impl Server {
         signer: Signer,
         blocks: Arc<AutoBlock>,
         peers: HashMap<String, Arc<Peer>>,
+        share: bool,
     ) -> Self {
         Self {
             node,
             signer,
             blocks,
             peers,
+            share,
+            usage: OnceLock::new(),
             nonces: Mutex::new(NonceCache::default()),
             rejected: AtomicU64::new(0),
             last_rejection: Mutex::new(None),
@@ -190,7 +201,9 @@ impl Server {
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many refused requests");
         }
         let path = req.uri().path().to_string();
-        if req.method() != Method::POST || (path != CHANGES_PATH && path != BLOCKS_PATH) {
+        if req.method() != Method::POST
+            || (path != CHANGES_PATH && path != BLOCKS_PATH && path != USAGE_PATH)
+        {
             return self.refuse(ip, StatusCode::NOT_FOUND, "not found");
         }
         let too_long = req
@@ -245,6 +258,16 @@ impl Server {
         }
         let result = if path == CHANGES_PATH {
             self.changes(&peer, &body)
+        } else if path == USAGE_PATH {
+            if !self.share {
+                // Permanent for the sender: this instance shares no usage.
+                return plain(StatusCode::NOT_FOUND, "usage sharing is off here");
+            }
+            let Some(exchange) = self.usage.get().cloned() else {
+                // The proxy is still starting: the sender retries soon.
+                return plain(StatusCode::SERVICE_UNAVAILABLE, "usage sharing not ready");
+            };
+            self.usage(&peer, exchange.as_ref(), &body)
         } else {
             self.block_list(&body)
         };
@@ -299,6 +322,46 @@ impl Server {
             .fetch_add(u64::from(out.applied), Ordering::Relaxed);
         peer.stale
             .fetch_add(u64::from(out.stale), Ordering::Relaxed);
+        Ok(serde_json::to_vec(&out).unwrap_or_default())
+    }
+
+    fn usage(
+        &self,
+        peer: &Peer,
+        exchange: &dyn UsageExchange,
+        body: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let req: UsageRequest = serde_json::from_slice(body).map_err(|_| "unreadable usage")?;
+        if req.v != VERSION {
+            return Err("unsupported protocol version");
+        }
+        if req.len() > MAX_USAGE_ENTRIES {
+            return Err("too many usage entries in one request");
+        }
+        let mut out = UsageResponse {
+            v: VERSION,
+            ..Default::default()
+        };
+        // A retry of a request applied before (its answer was lost) is
+        // acknowledged without counting the usage twice.
+        if !peer.usage_seen.fresh(req.boot, req.seq) {
+            out.duplicate = true;
+            return Ok(serde_json::to_vec(&out).unwrap_or_default());
+        }
+        let (usage, invalid) = decode(&req, Instant::now());
+        out.invalid = invalid;
+        if invalid > 0 {
+            tracing::warn!(cluster_peer = %peer.name, invalid, "cluster usage entries from a peer refused");
+        }
+        let done = exchange.apply(&peer.name, usage);
+        out.applied = done.applied;
+        out.dropped = done.dropped;
+        peer.usage_counters
+            .received
+            .fetch_add(u64::from(done.applied), Ordering::Relaxed);
+        peer.usage_counters
+            .refused
+            .fetch_add(u64::from(done.dropped + invalid), Ordering::Relaxed);
         Ok(serde_json::to_vec(&out).unwrap_or_default())
     }
 
@@ -545,7 +608,7 @@ mod tests {
             Default::default(),
         ));
         let signer = Signer::new(Secret::new(vec![7u8; 32]).unwrap());
-        Server::new("a".into(), signer, blocks, HashMap::new())
+        Server::new("a".into(), signer, blocks, HashMap::new(), true)
     }
 
     fn tracked(s: &Server) -> usize {
