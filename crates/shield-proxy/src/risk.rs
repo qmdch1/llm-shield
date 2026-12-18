@@ -143,7 +143,9 @@
 //! every instance through the cluster's release replication).
 //!
 //! Memory is bounded: at most `max_principals` entries (least recently
-//! seen evicted, in batches), `oracle_ring` compact sketches of
+//! seen evicted, in batches, to make room for a local entry; a peer's
+//! contribution for a principal new here is dropped and counted when its
+//! shard is full, so peers never push local entries out), `oracle_ring` compact sketches of
 //! `2 * SKETCH_BUCKETS` 16-bit words plus [`MAX_UNITS`] unit hashes each,
 //! and [`MAX_COUNTED`] content hashes. Benign traffic never creates an
 //! entry. Sketching is O(text) with the text capped at [`MAX_SKETCH_CHARS`].
@@ -1076,7 +1078,7 @@ impl RiskTracker {
                 dropped += 1;
                 continue;
             }
-            let tripped = self.with_entry(&r.principal, now, |e| {
+            let tripped = self.with_shared_entry(&r.principal, now, |e| {
                 let known = !r.fingerprints.is_empty()
                     && r.fingerprints
                         .iter()
@@ -1101,7 +1103,9 @@ impl RiskTracker {
                     false
                 })
             });
-            match tripped {
+            // `None`: a new principal and its shard is full, or the content
+            // was counted here already.
+            match tripped.flatten() {
                 None => dropped += 1,
                 Some(t) => {
                     applied += 1;
@@ -1160,6 +1164,32 @@ impl RiskTracker {
         });
     }
 
+    /// [`Self::with_entry`] for a peer's contribution: a principal new here
+    /// is added only while its shard has room (after dropping idle
+    /// entries), never by evicting a local entry, which could be a tripped
+    /// principal. `None` when there is no room (counted as refused, like
+    /// `cluster.share.max_keys` for rates and quotas).
+    fn with_shared_entry<R>(
+        &self,
+        principal: &str,
+        now: Instant,
+        f: impl FnOnce(&mut Entry) -> R,
+    ) -> Option<R> {
+        let mut map = self.shard(principal).lock();
+        if !map.contains_key(principal) && map.len() >= self.core.shard_cap {
+            self.drop_idle(&mut map, now);
+            if map.len() >= self.core.shard_cap {
+                return None;
+            }
+        }
+        let e = map
+            .entry(principal.to_string())
+            .or_insert_with(|| Entry::new(now));
+        e.refresh(now, self.cfg.window.0, self.threshold());
+        e.seen = now;
+        Some(f(e))
+    }
+
     fn with_entry<R>(&self, principal: &str, now: Instant, f: impl FnOnce(&mut Entry) -> R) -> R {
         let mut map = self.shard(principal).lock();
         if !map.contains_key(principal) && map.len() >= self.core.shard_cap {
@@ -1176,11 +1206,7 @@ impl RiskTracker {
     /// Drops idle entries, then (if still full) the least recently seen
     /// eighth of the shard, so eviction is amortized O(1) per insert.
     fn evict(&self, map: &mut HashMap<String, Entry>, now: Instant) {
-        let (window, threshold) = (self.cfg.window.0, self.threshold());
-        map.retain(|_, e| {
-            e.refresh(now, window, threshold);
-            !e.is_idle()
-        });
+        self.drop_idle(map, now);
         if map.len() < self.core.shard_cap {
             return;
         }
@@ -1196,6 +1222,15 @@ impl RiskTracker {
             } else {
                 true
             }
+        });
+    }
+
+    /// Drops the entries of `map` that decayed to nothing.
+    fn drop_idle(&self, map: &mut HashMap<String, Entry>, now: Instant) {
+        let (window, threshold) = (self.cfg.window.0, self.threshold());
+        map.retain(|_, e| {
+            e.refresh(now, window, threshold);
+            !e.is_idle()
         });
     }
 
@@ -1733,6 +1768,45 @@ mod tests {
             ..cfg()
         });
         assert_eq!(off.apply_shared(&u.risk), (0, 1));
+    }
+
+    /// Peers cannot push local principals out of a full table: their new
+    /// principals are dropped and counted, local ones stay (a tripped one
+    /// stays tripped); idle entries make room.
+    #[test]
+    fn peer_contributions_never_evict_local_principals() {
+        let c = RiskConfig {
+            max_principals: 1,
+            ..cfg()
+        };
+        let t = tracker(&c);
+        let now = Instant::now();
+        assert!((0..50).any(|_| t.record_alert_at("ip:192.0.2.1", 1.0, now)));
+        assert!(t.assess("ip:192.0.2.1", None).cumulative.is_some());
+        let peer = |p: &str, add: f64| SharedRisk {
+            principal: p.into(),
+            add,
+            at: now,
+            window: c.window.0,
+            fingerprints: vec![],
+        };
+        let entries: Vec<SharedRisk> = (0..50)
+            .map(|i| peer(&format!("ip:198.51.100.{i}"), 0.5))
+            .collect();
+        assert_eq!(t.apply_shared(&entries), (0, 50));
+        assert!(
+            t.assess("ip:192.0.2.1", None).cumulative.is_some(),
+            "the local trip stays"
+        );
+        // The principal already tracked here still takes peers' scores.
+        assert_eq!(t.apply_shared(&[peer("ip:192.0.2.1", 0.5)]), (1, 0));
+        // A local principal still makes room for itself.
+        let later = now + c.window.0 * 100;
+        assert!(!t.record_alert_at("ip:203.0.113.5", 0.1, later));
+        // Once the old entry decayed to nothing, a peer's principal fits.
+        let u = RiskTracker::seeded(&c, 7);
+        u.with_entry("ip:192.0.2.2", now, |_| ());
+        assert_eq!(u.apply_shared(&[peer("ip:198.51.100.9", 0.5)]), (1, 0));
     }
 
     #[test]

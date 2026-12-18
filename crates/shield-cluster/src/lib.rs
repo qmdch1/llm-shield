@@ -262,7 +262,9 @@
 //! usage of new keys is dropped and counted (`dropped`, `usage_dropped`,
 //! `usage_refused`), which can only make the combined count lower (an
 //! overshoot), never a local limit weaker. Risk principals added by peers
-//! count against `inbound.risk.max_principals` like local ones.
+//! count against `inbound.risk.max_principals` like local ones, but never
+//! push a local one out: when the table has no room, a peer's
+//! contribution for a principal new there is dropped and counted.
 //!
 //! ## Status and metrics
 //!
