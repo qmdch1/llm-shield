@@ -86,6 +86,11 @@ MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# pidfd_open: the runtime waits for the `nft` processes of
+# auto_block.kernel_drop with it. Older systemd (RHEL 8's 239) leaves it out
+# of @system-service, and a call outside the list ends the calling thread:
+# the kernel drop then stalls without an error.
+SystemCallFilter=pidfd_open
 SystemCallFilter=~@privileged @resources
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -93,9 +98,12 @@ AmbientCapabilities=
 # kernel sets (deploy/kernel-drop/). That needs CAP_NET_ADMIN and a netlink
 # socket. Not granted by default: it lets the proxy process, which parses
 # untrusted client traffic, change the host firewall and network settings.
-# Enable only together with kernel_drop by uncommenting these three lines
-# (later assignments override the empty capability sets above and add
-# AF_NETLINK to RestrictAddressFamilies; nothing else needs to change):
+# Enable only together with kernel_drop, with these three lines in a drop-in
+# (systemctl edit shield; the rpm and the deb replace this file on upgrade)
+# or uncommented here. Later assignments override the empty capability sets
+# above and add AF_NETLINK to RestrictAddressFamilies; nothing else needs to
+# change. deploy/kernel-drop/README.md has the drop-in, which can also load
+# the nftables table before each start:
 #CapabilityBoundingSet=CAP_NET_ADMIN
 #AmbientCapabilities=CAP_NET_ADMIN
 #RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

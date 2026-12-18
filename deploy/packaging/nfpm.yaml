@@ -40,6 +40,15 @@ contents:
       mode: 0644
       owner: root
       group: root
+  # The kernel drop's table, sets and rules (auto_block.kernel_drop,
+  # deploy/kernel-drop/README.md): loaded by the operator, never by the
+  # package.
+  - src: ./root/usr/share/llm-shield/kernel-drop/shield-block.nft
+    dst: /usr/share/llm-shield/kernel-drop/shield-block.nft
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   # LICENSE, NOTICE, THIRD-PARTY-LICENSES.md, the example configuration and
   # the Markdown documentation.
   - src: ./root/usr/share/doc/llm-shield

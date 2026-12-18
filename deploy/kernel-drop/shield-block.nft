@@ -12,11 +12,16 @@
 #   ipset: "shield_block"                     -> table inet shield, sets shield_block / shield_block6
 #   ipset: "<family> <table> <set>"           -> table <family> <table>, sets <set> / <set>6
 #
+# Installed by the rpm and the deb as
+# /usr/share/llm-shield/kernel-drop/shield-block.nft; in the offline bundle
+# under kernel-drop/.
+#
 # Load (idempotent: re-running keeps the current elements):
-#   nft -c -f deploy/kernel-drop/shield-block.nft   # syntax check
-#   nft -f deploy/kernel-drop/shield-block.nft
-# Persist across reboots: install it as /etc/nftables.d/shield-block.nft (or
-# include it from /etc/nftables.conf) so it loads before shield.service.
+#   nft -c -f shield-block.nft   # syntax check
+#   nft -f shield-block.nft
+# Load it at every boot before shield.service: from a drop-in of the unit
+# (ExecStartPre=+/usr/sbin/nft -f <this file>) or from the distribution's
+# nftables service. deploy/kernel-drop/README.md, "Install", has both.
 
 table inet shield {
 	# IPv4: single addresses.

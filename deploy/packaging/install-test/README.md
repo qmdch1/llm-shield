@@ -63,7 +63,7 @@ On both paths, with systemd: `systemctl restart` returns when Shield serves (`/h
 
 ## What is not covered
 
-- The kernel of a real host: SELinux, firewalld, the nftables kernel drop (`auto_block.kernel_drop`), a reboot. A container shares the engine's kernel (or runs on a user-space one).
+- The kernel of a real host: SELinux, firewalld, the nftables kernel drop (`auto_block.kernel_drop`), a reboot. A container shares the engine's kernel (or runs on a user-space one). `in-container.sh` itself also runs on a machine with real systemd: put this directory at `/t` and the packages at `/pkg` (and the models at `/models`), then `sh /t/in-container.sh rpm|deb [setup]` as root. That is how x86_64 Rocky Linux 9 and Ubuntu 24.04 and Rocky Linux 8 (arm64 and x86_64) with systemd 239 were covered on OrbStack machines, together with checks by hand of firewalld, the kernel drop and a restart of the machine ([docs/INSTALL.md, section 8](../../../docs/INSTALL.md#8-enterprise-deployment)). SELinux was not: those machines have no SELinux.
 - Another architecture than the machine's own, unless the engine emulates it.
-- The unit's hardening and `Type=notify` under RHEL 8's systemd 239 where the engine cannot boot it.
+- The unit's hardening and `Type=notify` under RHEL 8's systemd 239 where the engine cannot boot it (covered on such a machine, see above).
 - A real model server, and the acceptance test of a delivery ([docs/ko/acceptance-test.md](../../../docs/ko/acceptance-test.md)).

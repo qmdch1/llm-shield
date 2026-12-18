@@ -130,3 +130,15 @@ from a manual install or `shield init --systemd`. Check which binary it starts;
 to use the packaged unit, remove it and run `systemctl daemon-reload`.
 MSG
 fi
+# A copy that install.sh or a manual install left in /usr/local/bin comes
+# before /usr/bin in root's PATH: `shield setup` would run that copy (0.1.0
+# has no `setup`). Not run here: only its path is named.
+if [ -e /usr/local/bin/shield ] && [ ! -L /usr/local/bin/shield ]; then
+    cat <<'MSG'
+llm-shield: WARNING: /usr/local/bin/shield is another copy of Shield, left over
+from install.sh or a manual install. It comes before /usr/bin/shield in root's
+PATH, so `shield ...` runs that copy and not this package. Remove it
+(rm /usr/local/bin/shield; then `hash -r` in an open shell), or call
+/usr/bin/shield by its full path.
+MSG
+fi

@@ -23,7 +23,7 @@
 | 항목 | 요구사항 |
 |---|---|
 | OS | RHEL / Rocky Linux 8·9, Ubuntu LTS. systemd 가 필요합니다. |
-| 아키텍처 | x86_64(amd64): 정적 바이너리로 RHEL 8 에서 실행됩니다. arm64 패키지는 glibc 2.35 이상이 필요하므로 RHEL / Rocky 8·9 에 설치할 수 없습니다. |
+| 아키텍처 | x86_64(amd64), aarch64(arm64). 패키지와 번들에는 두 아키텍처 모두 정적 바이너리가 들어 있어 RHEL / Rocky Linux 8·9·10 과 Ubuntu, Debian 에서 실행됩니다. |
 | 메모리 | 텍스트만 검사하면 유휴 약 235 MB. 기본 설정(OCR 4개 언어 + Whisper small)은 유휴 약 1.6 GB, 일반적인 부하에서 약 3.3 GB, 최악의 경우(검사기 한계 크기의 이미지 4건과 긴 녹음 2건이 동시에 들어올 때) 약 4.6 GB 입니다(검사 1건당 실측값을 더한 값). 모델 서버의 메모리는 별도입니다. 텍스트 요청이 몰릴 때는 동시에 검사하는 요청 수(기본값은 CPU 수)에 따라 더 씁니다: CPU 2개 약 0.55 GB, 4개 약 0.85 GB, 8개 약 1.35 GB, 14개 약 1.9 GB([deployment-ha.md 7장](deployment-ha.md#7-용량-산정)). |
 | CPU | 최소 사양은 정해져 있지 않습니다. 이미지 검사 1건은 CPU 코어를 점유합니다(기본 최대 4 스레드). |
 | 디스크 | 검사 모델 약 1 GB. 폐쇄망 설치 시에는 반입 파일, 압축 해제본, 설치본이 함께 놓이므로 3 GB 이상의 여유를 권장합니다. 이력 DB 공간은 별도로 필요합니다. 여유 공간이 `history.min_free_disk_mb`(기본 1024 MB) 또는 `history.min_free_disk_pct`(기본 2 %) 아래로 내려가면 중요하지 않은 기록이 중단됩니다. |
@@ -330,7 +330,7 @@ systemctl status shield --no-pager
 journalctl -u shield -n 50 --no-pager
 ```
 
-RHEL 8 의 이전 버전 systemd 는 유닛의 일부 보안 설정(`ProtectClock`, `ProtectProc` 등)을 무시한다는 메시지를 남길 수 있습니다.
+RHEL 8 의 systemd(239)는 유닛의 보안 설정 중 네 가지(`ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`, `ProtectProc`)를 알지 못해 `Unknown lvalue` 메시지를 남기고 이 설정 없이 기동합니다. 커널 로그 읽기, 시각·호스트 이름 변경은 시스템 호출 필터와 빈 권한(capability) 집합이 그대로 막습니다. `ProtectProc=invisible` 은 대신할 설정이 없어 RHEL 8 에서는 서비스가 `/proc` 에서 다른 프로세스를 볼 수 있습니다(필요하면 호스트 전체에 `/proc` 를 `hidepid=2` 로 마운트하십시오).
 
 유닛은 `Type=notify` 입니다. `systemctl start shield` 는 Shield 가 요청을 받을 준비가 된 뒤에 끝나고(모델 로딩을 포함해 최대 300초), 기동에 실패하면 그 자리에서 실패로 끝납니다. `systemctl status shield` 의 `Status:` 줄에 수신 주소, 모드, 시작하지 못한 선택 기능이 표시됩니다. 설정 오류로 기동을 거부한 경우에는 종료 코드 78 로 끝나며 자동으로 재시작하지 않습니다. 설정을 고친 뒤 `systemctl restart shield` 를 실행하십시오. 그 밖의 오류로 종료하면 5초 뒤 자동으로 재시작합니다.
 
@@ -561,6 +561,7 @@ SHIELD_API_KEY=$(cat /etc/shield/secrets/client-api-key) shield doctor --self-te
 서비스를 정지하지 않고 설치한 경우(2 의 백업을 다른 방법으로 한 경우)에도 실행 중인 서비스는 이전 바이너리로 계속 동작하므로, 점검 시간에 `shield setup --restart` 를 실행하면 됩니다.
 
 - 설치기는 설정 파일을 변경하지 않습니다. 유닛을 교체하면 기존 파일을 `shield.service.bak` 으로 저장합니다. 유닛의 로컬 변경은 `/etc/systemd/system/shield.service.d/` 에 두십시오.
+- 0.1.0 에서 올리는 경우: 0.1.0 은 바이너리를 `/usr/local/bin` 에 두고 `shield init --systemd` 로 `/etc/systemd/system/shield.service`(`Type=simple`, `TimeoutStopSec=15s`)를 만들었습니다. 설치기 방식은 이 유닛을 새 유닛으로 교체합니다(이전 파일은 `shield.service.bak`). 패키지 방식은 이 유닛과 바이너리를 그대로 두므로, 패키지를 설치한 뒤 `rm /etc/systemd/system/shield.service /usr/local/bin/shield && systemctl daemon-reload && hash -r` 를 실행하고 4 의 `shield setup --restart` 로 진행하십시오(이전 유닛에 직접 바꾼 내용은 먼저 드롭인으로 옮기십시오). `/usr/local/bin/shield` 를 지우기 전에는 root 의 `PATH` 에서 `shield` 가 0.1.0 바이너리(`setup` 명령 없음)를 가리킵니다. 패키지는 두 파일 각각에 대해 경고를 출력합니다. 자세한 내용은 [docs/INSTALL.md 6장](../INSTALL.md#upgrading-from-010)(영문)을 보십시오.
 - 패키지 업그레이드는 서비스를 자동으로 재시작하지 않습니다.
 - 변경된 기본값과 동작은 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)(영문)에서 확인하십시오. 이번 버전에서 업그레이드 직후 눈에 띄는 것은 다음과 같습니다.
   - 무결성 점검(`integrity_probe`)을 켠 경우, 첫 기동 때 이전 버전의 기준선 파일이 `integrity-baseline.json.rejected.<시각>` 으로 옮겨지고 높음 등급 이벤트(`integrity.state_rejected`)가 한 번 발생하며 기준선을 다시 학습합니다. 정상 동작이며, 이후에 같은 이벤트가 다시 나오면 파일이 외부에서 변경된 것입니다.

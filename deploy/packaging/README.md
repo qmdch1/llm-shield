@@ -234,6 +234,13 @@ each both step by step and with `shield setup`, the bare binary with
 install.sh and `shield setup`,
 on Rocky Linux 8 without systemd, and with the offline installer in a
 container that has no network. Run them before a release. They were last
-run on arm64 packages; they do not cover a real host's kernel (SELinux,
-firewalld, the nftables kernel drop, a reboot). The exact wording of `rpm`
-and `debsig-verify` messages can differ between releases.
+run on arm64 packages in containers. The same scripts were then run on
+OrbStack machines (system containers with real systemd on the kernel of a
+Linux VM) with x86_64 packages on Rocky Linux 9 and Ubuntu 24.04 (x86_64
+user space through Rosetta) and on Rocky Linux 8 with its systemd 239 as
+PID 1 (arm64 on both paths, x86_64 with `shield setup`); there the upgrade from the 0.1.0
+release, firewalld, the nftables kernel drop and a restart of the machine
+were checked by hand (docs/INSTALL.md, section 8). Not covered: SELinux
+(those machines have none), a reboot of the kernel itself and physical
+x86_64 hardware. The exact wording of `rpm` and `debsig-verify` messages
+can differ between releases.

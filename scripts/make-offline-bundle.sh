@@ -111,7 +111,7 @@ sha256_file() {
 SRC=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md config/shield.example.yaml \
     deploy/systemd/shield.service deploy/offline/install-offline.sh deploy/offline/README.md \
-    deploy/packaging/README.md; do
+    deploy/packaging/README.md deploy/kernel-drop/shield-block.nft deploy/kernel-drop/README.md; do
     [ -f "$SRC/$f" ] || die "missing file in the source tree: $f"
 done
 
@@ -159,7 +159,7 @@ if [ -n "$SIGN_KEY" ]; then
         die "the trial signature of the key in $SIGN_KEY does not verify"
 fi
 
-mkdir "$B" "$B/models" "$B/systemd" "$B/config" "$B/docs"
+mkdir "$B" "$B/models" "$B/systemd" "$B/config" "$B/docs" "$B/kernel-drop"
 cp "$BINARY" "$B/shield"
 chmod 755 "$B/shield"
 cp "$SRC/deploy/offline/install-offline.sh" "$B/"
@@ -168,6 +168,7 @@ cp "$SRC/deploy/offline/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/THIRD-PART
 # What changed in this release, with the upgrade notes, when the tree has it.
 [ ! -f "$SRC/CHANGELOG.md" ] || cp "$SRC/CHANGELOG.md" "$B/"
 cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"
+cp "$SRC/deploy/kernel-drop/shield-block.nft" "$SRC/deploy/kernel-drop/README.md" "$B/kernel-drop/"
 cp "$SRC/config/shield.example.yaml" "$B/config/"
 cp "$SRC"/docs/*.md "$B/docs/"
 # The Korean operator guides, when the tree has them.
