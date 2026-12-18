@@ -212,6 +212,30 @@ fn d_idle_minutes() -> u32 {
     10
 }
 
+/// Token management and configuration editing through the admin API and
+/// the console (`admin.manage`). Off by default: the lists and settings
+/// can be read, every change is refused with 403 `management_disabled`.
+/// On, each change still needs a request that passed a second factor (a
+/// token with `totp_secret_file`, or single sign-on with
+/// `admin.jwt.require_amr`); a request without one is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminManageConfig {
+    /// Allow `POST /admin/tokens...` and `POST /admin/config`. Needs a
+    /// restart.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl crate::schema::AdminConfig {
+    /// Some identity can pass a second factor: an admin token with
+    /// `totp_secret_file`, or single sign-on with `admin.jwt.require_amr`.
+    pub fn second_factor_configured(&self) -> bool {
+        self.tokens.iter().any(|t| t.totp_secret_file.is_some())
+            || self.jwt.as_ref().is_some_and(|j| !j.require_amr.is_empty())
+    }
+}
+
 /// Largest `admin.console.notice`, in characters.
 pub const CONSOLE_NOTICE_MAX_CHARS: usize = 2000;
 /// Largest `admin.jwt.revoked` list.

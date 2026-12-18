@@ -616,7 +616,8 @@ impl AppState {
             out.dropped += usage.rates.len() as u32;
         }
         if share.quotas_on() {
-            let (a, d) = self.inner.quota.apply_shared(&usage.tokens, max_keys);
+            let cap = crate::quota::peer_cap(&self.inner.config, share.instances());
+            let (a, d) = self.inner.quota.apply_shared(&usage.tokens, max_keys, cap);
             out.applied += a;
             out.dropped += d;
         } else {

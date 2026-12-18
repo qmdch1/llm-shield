@@ -769,6 +769,10 @@ pub const MAX_RATE_OFFSET: Duration = Duration::from_secs(3600);
 /// Largest risk contribution of one entry (a single verdict adds at most
 /// 2; entries of one principal are summed while a peer is unreachable).
 pub const MAX_RISK_ADD: f64 = 1000.0;
+/// Most tokens of one quota entry (2^40, far above any day's charges of
+/// one bucket; the sender sums an entry only up to it). The receiver also
+/// caps what an entry counts by its own budgets.
+pub const MAX_TOKENS: u64 = 1 << 40;
 
 /// `POST /cluster/v1/usage`: usage of the sender since its last
 /// acknowledged request. `boot` names the sender's process (random at
@@ -891,7 +895,11 @@ pub fn valid_day(day: &str) -> bool {
 impl WireTokens {
     pub fn check(&self) -> Result<(), String> {
         field(&self.bucket, "quota bucket")?;
-        if self.bucket.is_empty() || self.tokens == 0 || !valid_day(&self.day) {
+        if self.bucket.is_empty()
+            || self.tokens == 0
+            || self.tokens > MAX_TOKENS
+            || !valid_day(&self.day)
+        {
             return Err("token entry".into());
         }
         Ok(())

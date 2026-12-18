@@ -873,6 +873,9 @@ pub struct AdminState {
     config_file: Option<Arc<dyn manage::ConfigFile>>,
     /// Changes of the configuration file run one at a time.
     config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `admin.manage.enabled`: token and configuration changes are
+    /// allowed (see [`manage`], "Guards"). Off: they are refused.
+    manage_enabled: bool,
 }
 
 /// Key of the status source that lists the optional components that are
@@ -910,6 +913,7 @@ impl AdminState {
             console_idle: Arc::new(Mutex::new(idle::IdleTable::default())),
             config_file: None,
             config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            manage_enabled: false,
         }
     }
 
@@ -1035,21 +1039,21 @@ impl AdminState {
         self
     }
 
-    /// Token management through the configuration file `file`
-    /// ([`manage`]); needs the reloader too ([`AdminState::with_reloader`]).
+    /// Token management and configuration editing through the
+    /// configuration file `file` ([`manage`]); needs the reloader too
+    /// ([`AdminState::with_reloader`]). Without
+    /// [`AdminState::with_manage`] the lists and settings can be read and
+    /// every change is refused.
     pub fn with_config_file(mut self, file: Arc<dyn manage::ConfigFile>) -> Self {
         self.config_file = Some(file);
         self
     }
 
-    /// Any running admin token has a TOTP second factor (also one that
-    /// cannot be used): token changes then need a request that passed one.
-    fn second_factor_configured(&self) -> bool {
-        self.access
-            .0
-            .load()
-            .tokens()
-            .any(|t| matches!(t.factor, Factor::Totp(_) | Factor::Unusable(_)))
+    /// `admin.manage.enabled`: allows token and configuration changes
+    /// (each still needs a request that passed a second factor).
+    pub fn with_manage(mut self, enabled: bool) -> Self {
+        self.manage_enabled = enabled;
+        self
     }
 
     /// Sends one [`AdminAuditRecord`] per admin request to `sink`, after

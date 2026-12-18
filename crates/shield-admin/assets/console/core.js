@@ -446,7 +446,8 @@
           ip_not_allowed: 'err.ip_not_allowed',
           browser_request: 'err.browser_request',
           host_not_allowed: 'err.host_not_allowed',
-          second_factor_required: 'err.second_factor_required'
+          second_factor_required: 'err.second_factor_required',
+          management_disabled: 'err.management_disabled'
         };
         const r = typeof body.reason === 'string' ? body.reason : '';
         out.key = Object.prototype.hasOwnProperty.call(reasons, r) ? reasons[r] : 'err.forbidden';
@@ -467,7 +468,8 @@
         const conflicts = {
           config_changed: 'err.config_changed',
           own_token: 'err.own_token',
-          exists: 'err.exists'
+          exists: 'err.exists',
+          upstream_credentials: 'err.upstream_credentials'
         };
         const e = typeof body.error === 'string' ? body.error : '';
         out.key = Object.prototype.hasOwnProperty.call(conflicts, e) ? conflicts[e] : 'err.http';
@@ -927,6 +929,20 @@
     return { body: body };
   }
 
+  /**
+   * Why the caller cannot change tokens or settings, from the answer of
+   * `GET /admin/tokens` or `GET /admin/config`: a message key, or null when
+   * changes are possible. Changes need `changes_enabled`
+   * (`admin.manage.enabled`) and a request that passed a second factor
+   * (`second_factor`); anything else, a missing field included, is read
+   * only (the server refuses the change anyway).
+   */
+  function changeBlock(data) {
+    if (!data || data.changes_enabled !== true) return 'tk.changes_off';
+    if (data.second_factor !== true) return 'tk.needs_factor';
+    return null;
+  }
+
   /** The lines of a change preview (`diff`), as text lines only. */
   function diffLines(data) {
     const lines = data && Array.isArray(data.diff) ? data.diff : [];
@@ -942,6 +958,7 @@
     splitList: splitList,
     tokenPath: tokenPath,
     diffLines: diffLines,
+    changeBlock: changeBlock,
     CONFIG_SETTINGS: CONFIG_SETTINGS,
     CONFIG_CHOICES: CONFIG_CHOICES,
     SEVERITY_NAMES: SEVERITY_NAMES,

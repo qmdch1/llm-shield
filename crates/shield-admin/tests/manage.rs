@@ -2,8 +2,8 @@
 //! (`shield_admin::manage`): token management (`/admin/tokens...`) and
 //! configuration editing (`/admin/config`). The role matrix, refusals, the
 //! secret shown once, changes taking effect through the reload, the
-//! rollback of a refused reload, the second-factor rule and the audit
-//! trail. The configuration file and the reload are fakes that behave like
+//! rollback of a refused reload, the switch (`admin.manage.enabled`), the
+//! second-factor rule, the upstream credential guard and the audit trail. The configuration file and the reload are fakes that behave like
 //! the binary's: settings are made on the YAML tree, the reload installs
 //! the file's `admin.tokens`.
 
@@ -33,6 +33,10 @@ const OPERATOR: &str = "tokens-operator-token-0123456789";
 const AUDITOR: &str = "tokens-auditor-token-0123456789";
 const OLD: &str = "tokens-old-admin-token-0123456789";
 const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+/// The second factor of `BOSS`: changes need one.
+const BOSS_SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+/// An admin token without a second factor.
+const PLAIN: &str = "tokens-plain-admin-token-0123456789";
 
 fn sha(s: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -133,6 +137,9 @@ struct FakeReloader {
     access: Mutex<Option<AdminAccessHandle>>,
     reject: AtomicBool,
     calls: AtomicUsize,
+    /// Written to the file during a reload (someone else changing it
+    /// meanwhile).
+    meanwhile: Mutex<Option<String>>,
 }
 
 impl FakeReloader {
@@ -147,6 +154,9 @@ impl FakeReloader {
 impl Reloader for FakeReloader {
     fn reload(&self, trigger: String) -> Pin<Box<dyn Future<Output = ReloadReport> + Send>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(text) = self.meanwhile.lock().unwrap().take() {
+            *self.file.text.lock().unwrap() = text;
+        }
         let rejected = self.reject.load(Ordering::SeqCst);
         let outcome = if rejected {
             ReloadOutcome::Rejected
@@ -213,7 +223,41 @@ async fn history() -> (tempfile::TempDir, Arc<HistorySink>, HistoryHandle) {
     (dir, sink, handle)
 }
 
+/// The current code of `secret` on the history clock of `e`.
+fn code(e: &Env, secret: &str) -> String {
+    let unix = u64::try_from(datetime::unix_millis(e.sink.store().now()) / 1000).unwrap();
+    TotpSecret::from_base32(secret).unwrap().code_at(unix)
+}
+
+/// Changes on (`admin.manage.enabled`), `BOSS` with a second factor whose
+/// session is open from the tests' address, and `PLAIN` without one.
 async fn env_with(extra: impl FnOnce(AdminState) -> AdminState) -> Env {
+    let e = env_bare(|s| {
+        extra(
+            s.with_manage(true)
+                .with_admin_token(
+                    AdminToken::from_plain("boss", BOSS)
+                        .with_totp(TotpSecret::from_base32(BOSS_SECRET).unwrap()),
+                )
+                .with_token("plain", PLAIN),
+        )
+    })
+    .await;
+    let otp = code(&e, BOSS_SECRET);
+    let (st, me) = send(
+        &e.app,
+        Method::GET,
+        "/admin/whoami",
+        Some(BOSS),
+        None,
+        &[("x-shield-otp", otp)],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    e
+}
+
+async fn env_bare(extra: impl FnOnce(AdminState) -> AdminState) -> Env {
     let (dir, sink, handle) = history().await;
     let file = Arc::new(FakeFile {
         text: Mutex::new(initial_file()),
@@ -224,10 +268,10 @@ async fn env_with(extra: impl FnOnce(AdminState) -> AdminState) -> Env {
         access: Mutex::new(None),
         reject: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
+        meanwhile: Mutex::new(None),
     });
     let state = extra(
         AdminState::new(sink.clone())
-            .with_token("boss", BOSS)
             .with_reloader(reloader.clone())
             .with_config_file(file.clone()),
     );
@@ -377,7 +421,9 @@ async fn the_list_never_shows_secrets_or_hashes() {
     let (st, l) = get(&e.app, "/admin/tokens", BOSS).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(l["you"], "boss");
-    assert_eq!(l["second_factor_required"], false);
+    assert_eq!(l["second_factor_required"], true);
+    assert_eq!(l["changes_enabled"], true);
+    assert_eq!(l["second_factor"], true);
     let ids: Vec<&str> = l["admin"]
         .as_array()
         .unwrap()
@@ -702,6 +748,7 @@ async fn a_change_the_reload_refuses_is_written_back() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(b["error"], "reload_rejected");
     assert_eq!(b["reload"]["outcome"], "rejected");
+    assert_eq!(b["written_back"], true);
     assert_eq!(e.text(), before);
     // Written, then written back.
     assert_eq!(e.file.writes.load(Ordering::SeqCst), 2);
@@ -713,8 +760,39 @@ async fn a_change_the_reload_refuses_is_written_back() {
         && *st == Some(422)));
 }
 
+/// A file changed by someone else while the refused reload ran is left
+/// as they wrote it, not replaced by the text from before the change.
 #[tokio::test]
-async fn with_a_second_factor_configured_only_a_request_that_passed_one_may_change_tokens() {
+async fn a_file_changed_meanwhile_is_not_written_back() {
+    let e = env().await;
+    let base = e.base().await;
+    e.reloader.reject.store(true, Ordering::SeqCst);
+    let theirs = format!("{}mode: shadow\n", initial_file());
+    *e.reloader.meanwhile.lock().unwrap() = Some(theirs.clone());
+    let (st, b) = post(
+        &e.app,
+        "/admin/tokens/admin/old/revoke",
+        BOSS,
+        json!({"base": base}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(b["error"], "reload_rejected");
+    assert_eq!(b["written_back"], false);
+    assert_eq!(e.text(), theirs);
+    // Written once (the change), never back.
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 1);
+    let audit = e.audit().await;
+    assert!(
+        audit.iter().any(|(_, _, q, st)| q.as_deref()
+            == Some("token revoked kind=admin id=old; refused by reload; file not written back")
+            && *st == Some(422)),
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn only_a_request_that_passed_a_second_factor_may_change_tokens() {
     let e = env_with(|s| {
         s.with_admin_token(
             AdminToken::from_plain("kim", "tokens-kim-token-0123456789abcdef")
@@ -723,23 +801,98 @@ async fn with_a_second_factor_configured_only_a_request_that_passed_one_may_chan
         )
     })
     .await;
-    let (st, b) = get(&e.app, "/admin/tokens", BOSS).await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
-    assert_eq!(b["reason"], "second_factor_required");
-    let unix = u64::try_from(datetime::unix_millis(e.sink.store().now()) / 1000).unwrap();
-    let code = TotpSecret::from_base32(SECRET).unwrap().code_at(unix);
+    // Without a second factor the list can be read, nothing changed.
+    let (st, l) = get(&e.app, "/admin/tokens", PLAIN).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!(l["second_factor"], false);
+    let base = l["base"].as_str().unwrap().to_string();
+    for (uri, body) in [
+        (
+            "/admin/tokens",
+            json!({"kind": "admin", "id": "x", "role": "auditor", "base": base, "dry_run": true}),
+        ),
+        (
+            "/admin/tokens/admin/old",
+            json!({"role": "auditor", "base": base}),
+        ),
+        ("/admin/tokens/admin/old/revoke", json!({"base": base})),
+    ] {
+        let (st, b) = post(&e.app, uri, PLAIN, body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {b}");
+        assert_eq!(b["reason"], "second_factor_required", "{uri}");
+    }
+    // With one (a code, then the session it opened), changes go through.
+    let otp = code(&e, SECRET);
     let (st, l) = send(
         &e.app,
         Method::GET,
         "/admin/tokens",
         Some("tokens-kim-token-0123456789abcdef"),
         None,
-        &[("x-shield-otp", code)],
+        &[("x-shield-otp", otp)],
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{l}");
     assert_eq!(l["second_factor_required"], true);
+    assert_eq!(l["second_factor"], true);
     assert_eq!(l["you"], "kim");
+    let (st, b) = post(
+        &e.app,
+        "/admin/tokens/admin/old",
+        "tokens-kim-token-0123456789abcdef",
+        json!({"role": "auditor", "base": base}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 1);
+}
+
+/// `admin.manage.enabled` off (the default): everything can be read,
+/// every change is refused, also previews and with a second factor.
+#[tokio::test]
+async fn changes_are_refused_unless_turned_on() {
+    let e = env_with(|s| s.with_manage(false)).await;
+    let (st, l) = get(&e.app, "/admin/tokens", BOSS).await;
+    assert_eq!(st, StatusCode::OK, "{l}");
+    assert_eq!(l["changes_enabled"], false);
+    let base = l["base"].as_str().unwrap().to_string();
+    let (st, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["changes_enabled"], false);
+    let cbase = c["base"].as_str().unwrap().to_string();
+    for (uri, body) in [
+        (
+            "/admin/tokens",
+            json!({"kind": "admin", "id": "x", "role": "auditor", "base": base, "dry_run": true}),
+        ),
+        (
+            "/admin/tokens",
+            json!({"kind": "api", "id": "x", "base": base}),
+        ),
+        (
+            "/admin/tokens/admin/old",
+            json!({"role": "auditor", "base": base}),
+        ),
+        ("/admin/tokens/admin/old/revoke", json!({"base": base})),
+        (
+            "/admin/config",
+            json!({"setting": "mode", "value": "shadow", "base": cbase, "dry_run": true}),
+        ),
+        (
+            "/admin/config",
+            json!({"setting": "mode", "value": "shadow", "base": cbase}),
+        ),
+    ] {
+        for token in [BOSS, PLAIN] {
+            let (st, b) = post(&e.app, uri, token, body.clone()).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {b}");
+            assert_eq!(b["reason"], "management_disabled", "{uri}: {b}");
+        }
+    }
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.reloader.calls.load(Ordering::SeqCst), 0);
+    let (st, me) = get(&e.app, "/admin/whoami", OLD).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
 }
 
 // ------------------------------------------------------------ configuration editing
@@ -881,24 +1034,82 @@ async fn bad_settings_are_refused_before_anything_changes() {
 }
 
 #[tokio::test]
-async fn configuration_editing_needs_a_second_factor_when_one_is_configured() {
-    let e = env_with(|s| {
-        s.with_admin_token(
-            AdminToken::from_plain("kim", "tokens-kim-token-0123456789abcdef")
-                .with_role(AdminRole::Admin)
-                .with_totp(TotpSecret::from_base32(SECRET).unwrap()),
-        )
-    })
+async fn configuration_editing_needs_a_second_factor() {
+    let e = env().await;
+    let (st, c) = get(&e.app, "/admin/config", PLAIN).await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["second_factor"], false);
+    let (st, b) = post(
+        &e.app,
+        "/admin/config",
+        PLAIN,
+        json!({"setting": "mode", "value": "shadow", "base": c["base"], "dry_run": true}),
+    )
     .await;
-    let (st, b) = get(&e.app, "/admin/config", BOSS).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(b["reason"], "second_factor_required");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+}
+
+/// The upstream cannot be moved to another address through the API while
+/// the file sets `upstream.api_key`.
+#[tokio::test]
+async fn an_upstream_with_a_credential_is_moved_in_the_file_only() {
+    let e = env().await;
+    let with_key = |url: &str| {
+        format!(
+            "{}upstream:\n  url: {url}\n  api_key: upstream-key-for-the-test\n",
+            initial_file()
+        )
+    };
+    *e.file.text.lock().unwrap() = with_key("http://10.0.0.5:8000");
+    for (url, want) in [
+        ("http://evil.example:8000", 409),
+        ("https://10.0.0.5:8000", 409),
+        ("http://10.0.0.5:8001", 409),
+        ("http://u@10.0.0.6:8000/v1", 409),
+        // Same scheme, host and port: the change goes on (the fake file
+        // refuses it later, as not part of these tests).
+        ("http://10.0.0.5:8000/v1", 422),
+        ("HTTP://10.0.0.5:8000", 422),
+    ] {
+        let base = config_base(&e).await;
+        let (st, b) = post(
+            &e.app,
+            "/admin/config",
+            BOSS,
+            json!({"setting": "upstream", "value": url, "base": base, "dry_run": true}),
+        )
+        .await;
+        assert_eq!(st.as_u16(), want, "{url}: {b}");
+        if want == 409 {
+            assert_eq!(b["error"], "upstream_credentials", "{url}");
+            assert!(!b.to_string().contains("upstream-key-for-the-test"));
+        }
+    }
+    // An address that cannot be read (an environment reference) counts as
+    // another address.
+    *e.file.text.lock().unwrap() = with_key("${UPSTREAM_URL}");
+    let base = config_base(&e).await;
     let (st, b) = post(
         &e.app,
         "/admin/config",
         BOSS,
-        json!({"setting": "mode", "value": "shadow", "base": "x"}),
+        json!({"setting": "upstream", "value": "http://10.0.0.5:8000", "base": base, "dry_run": true}),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(st, StatusCode::CONFLICT, "{b}");
+    // Without a credential the check does not apply.
+    *e.file.text.lock().unwrap() =
+        format!("{}upstream:\n  url: http://10.0.0.5:8000\n", initial_file());
+    let base = config_base(&e).await;
+    let (st, b) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "upstream", "value": "http://evil.example:8000", "base": base, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
 }

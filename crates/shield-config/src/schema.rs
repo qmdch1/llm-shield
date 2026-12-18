@@ -217,6 +217,10 @@ pub struct AdminConfig {
     /// Web console — see `admin_auth.rs`. Default: off.
     #[serde(default)]
     pub console: crate::AdminConsoleConfig,
+    /// Token and configuration changes through the admin API — see
+    /// `admin_auth.rs`. Default: off.
+    #[serde(default)]
+    pub manage: crate::AdminManageConfig,
 }
 
 impl Default for AdminConfig {
@@ -232,6 +236,7 @@ impl Default for AdminConfig {
             mfa: crate::AdminMfaConfig::default(),
             jwt: None,
             console: crate::AdminConsoleConfig::default(),
+            manage: crate::AdminManageConfig::default(),
         }
     }
 }

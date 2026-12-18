@@ -248,8 +248,8 @@ POST /admin/blocks/{target}/forgive           # reset strikes and level of a pri
 GET  /admin/status                            # degraded components, history mode, notify state, siem, cluster, inspect_cache, access_records (`ok` is false when anything is degraded)
 GET  /admin/metrics                           # JSON; Prometheus text with ?format=prometheus (see INSTALL.md)
 POST /admin/reload                            # re-read the config file: 200 applied, 422 rejected, 503 unavailable
-GET  /admin/tokens                            # admin role: token management (INSTALL.md), also POST /admin/tokens[/{kind}/{id}[/revoke]]
-GET  /admin/config                            # admin role: the settings of `shield set`, changed one at a time with POST /admin/config (INSTALL.md)
+GET  /admin/tokens                            # admin role: token management (INSTALL.md), also POST /admin/tokens[/{kind}/{id}[/revoke]] with admin.manage.enabled and a second factor
+GET  /admin/config                            # admin role: the settings of `shield set`, changed one at a time with POST /admin/config (same conditions, INSTALL.md)
 ```
 
 `POST /admin/blocks/{target}/release` also clears the principal's strikes, escalation level and risk score ([06](06-auto-block.md)).

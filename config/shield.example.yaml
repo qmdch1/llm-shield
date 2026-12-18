@@ -302,6 +302,8 @@ admin:
     idle_minutes: 10             # the console signs out by itself after this many minutes without keyboard, pointer or touch input, and ends the second-factor session (1..=720; 0 = never: the compliance check ADM-07 then fails)
     # notice: |                  # plain text shown on the sign-in page before anyone signs in (an access warning); at most 2000 characters
     #   This system is for authorised administrators only. Access is recorded.
+  manage:
+    enabled: false               # true: admin tokens, API keys and the settings of `shield set` can be changed through the admin API and the console (role admin). Every change also needs a request that passed a second factor (totp_secret_file, or admin.jwt.require_amr); without one it is refused. Off: they can be read, every change is refused (403 management_disabled). Needs a restart
 
 # Syslog forwarding to a SIEM / log collector: every security event and (admin_audit) one message per admin API
 # request. Messages are queued per target and sent in the background; the request path never waits for a collector.

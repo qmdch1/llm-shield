@@ -25,6 +25,15 @@ use std::time::{Duration, Instant};
 
 use shield_core::datetime::Date;
 
+/// Most tokens one peer quota entry can count, whatever the budgets (the
+/// cluster protocol refuses larger entries, `shield_cluster::protocol::
+/// MAX_TOKENS`, and the binary checks that both are the same).
+pub const MAX_PEER_TOKENS: u64 = 1 << 40;
+/// Largest risk contribution of one entry, summed only up to it (the
+/// cluster protocol refuses larger ones, `shield_cluster::protocol::
+/// MAX_RISK_ADD`, so a larger sum would never reach the peers).
+pub const MAX_RISK_ADD: f64 = 1000.0;
+
 /// Lock stripes of the pending rate usage (recorded on every request).
 const RATE_SHARDS: usize = 16;
 
@@ -300,7 +309,7 @@ impl Share {
                 // Expressed at the later time (decay applied once).
                 let dt = r.at.saturating_duration_since(e.at).as_secs_f64();
                 let w = r.window.as_secs_f64().max(1e-3);
-                e.add = e.add * (-dt / w).exp() + r.add;
+                e.add = (e.add * (-dt / w).exp() + r.add).min(MAX_RISK_ADD);
                 e.at = e.at.max(r.at);
                 e.window = r.window;
                 for fp in r.fingerprints {
@@ -311,7 +320,8 @@ impl Share {
             }
             None => {
                 if !self.full(len) {
-                    m.insert(r.principal.clone(), r);
+                    let add = r.add.min(MAX_RISK_ADD);
+                    m.insert(r.principal.clone(), SharedRisk { add, ..r });
                 }
             }
         }
@@ -440,6 +450,12 @@ mod tests {
         let want = 0.5 + (-1.0f64).exp();
         assert!((u.risk[0].add - want).abs() < 1e-9);
         assert_eq!(u.risk[0].fingerprints, [1, 2]);
+        // Large sums are kept within what a peer accepts.
+        s.record_risk(r(MAX_RISK_ADD * 2.0, t0, 3));
+        assert_eq!(s.drain().risk[0].add, MAX_RISK_ADD);
+        s.record_risk(r(MAX_RISK_ADD - 1.0, t0, 4));
+        s.record_risk(r(MAX_RISK_ADD - 1.0, t0, 5));
+        assert_eq!(s.drain().risk[0].add, MAX_RISK_ADD);
     }
 
     #[test]
