@@ -229,6 +229,15 @@ shield models verify --dir /var/lib/shield/models
 
 종료 코드가 0 이면 정상입니다. 누락되거나 변경된 파일이 있으면 1 로 끝나고 파일 이름을 출력합니다. 모델이 없어도 텍스트 요청은 처리하지만, 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` 로 거부합니다.
 
+프롬프트 인젝션 분류기(`inbound.detectors.classifier`, 기본 꺼짐)를 켜는 경우에는 분류기 모델 파일 2개(`prompt-injection-guard-small.onnx`, `prompt-injection-guard-small.tokenizer.json`, 약 290 MB)가 같은 모델 디렉터리에 있어야 합니다. 번들에는 들어 있지 않으므로 인터넷이 되는 PC 에서 내려받아(`shield models verify --classifier --json` 이 URL 과 SHA-256 을 보여 줍니다) 반입한 뒤 설치합니다.
+
+```sh
+shield models fetch --dir /var/lib/shield/models --classifier --from /media/usb/models
+shield models verify --dir /var/lib/shield/models --classifier
+```
+
+분류기를 켠 상태에서 파일이 없거나 변경되었거나 읽을 수 없으면 Shield 가 기동하지 않습니다(종료 코드 78, `shield --check` 와 `shield doctor` 가 파일과 조치를 알려 줍니다). 메모리는 약 0.9 GB 더 필요하고, 판정하는 메시지마다 512 토큰 창 하나에 CPU 코어 1개로 약 110 ms 가 걸립니다. 공격처럼 보이는 정상 문장을 자주 탐지하므로 처음에는 `action: alert` 로 확인하십시오. 자세한 내용은 [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)을 참조하십시오.
+
 ### 5.6 TLS 인증서 배치 [root · 변경]
 
 ```sh

@@ -159,3 +159,43 @@ Apache License 2.0)
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
+
+Prompt-injection classifier (Apache License 2.0; base model MIT License)
+
+  prompt-injection-guard-small.onnx, prompt-injection-guard-small.tokenizer.json
+
+  prompt-injection-guard-small: Copyright 2026 Horizon Labs,
+  https://huggingface.co/Horizon-Labs/prompt-injection-guard-small (revision
+  e06f9626dc214338093993e1ac7a6bc687b1a555, v2.7.2; onnx/model_quantized.onnx
+  and tokenizer.json, renamed), Apache License 2.0. Downloaded by
+  `shield models fetch` only when inbound.detectors.classifier is enabled or
+  with --classifier (shield_guard::classifier::files::MODELS lists URL, size
+  and SHA-256); not in the container image or the offline bundle. The Apache
+  License 2.0 text is in the LICENSE file of this repository. The model's
+  NOTICE file states that it is a fine-tuned version of mmBERT-small
+  (https://huggingface.co/jhu-clsp/mmBERT-small, MIT License), that its
+  weights and tokenizer derive from it, and that the training data sources
+  and their licences are listed in the model card. The MIT notice of the
+  base model follows:
+
+  MIT License
+
+  Copyright (c) the mmBERT authors (Johns Hopkins University CLSP)
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
