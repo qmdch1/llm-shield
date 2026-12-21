@@ -604,6 +604,43 @@ async fn a_new_block_ends_the_clients_answers_in_flight() {
     assert!(more.is_some());
 }
 
+/// With `auth.required: false`, a request without credentials is named by
+/// its address: a new block of that address ends its answer in flight,
+/// as it refuses the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_address_block_ends_anonymous_answers_in_flight() {
+    let (up, slow) = start_slow().await;
+    let h = halts();
+    let blocks = Arc::new(TestBlockList::default());
+    let (reg, bl) = (h.clone(), blocks.clone());
+    let route = to(up);
+    let s = start(
+        move |y| route(y).replace("auth:\n  keys:", "auth:\n  required: false\n  keys:"),
+        move |r: Registry| r.with_halts(reg).with_blocklist(bl),
+    )
+    .await;
+
+    let mut r = s
+        .client
+        .post(format!("{}/v1/chat/completions", s.url))
+        .json(&chat_body("hello", true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    first_chunk(&mut r).await;
+    *blocks.blocked_ip.lock().unwrap() = Some("127.0.0.1".parse().unwrap());
+    h.wake();
+    let tail = rest(&mut r, Duration::from_secs(2)).await;
+    assert!(tail.contains("request_blocked"), "{tail}");
+    eventually(
+        "upstream connection dropped",
+        Duration::from_secs(2),
+        || slow.dropped.load(Ordering::SeqCst),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_halt_stays_across_a_reload() {
     let h = halts();

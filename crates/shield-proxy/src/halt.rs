@@ -11,7 +11,8 @@
 //! one entry per request, shared by every configuration snapshot). When
 //! the halt state changes, or a block is applied (the binary wakes the
 //! switch then), one task sweeps the table: every request that a halt now
-//! covers, or whose principal is now blocked, is told to stop. Its
+//! covers, or whose principal is now blocked (an anonymous request's
+//! principal is its address), is told to stop. Its
 //! handler stops wherever it waits ([`RequestScope::race`]: in the
 //! inspection queue, during inspection, while the upstream answers or the
 //! answer is read), which drops the upstream connection so the model
@@ -258,11 +259,10 @@ impl Inflight {
         if let Some(hit) = halts.check(&HaltSubject::of(source), agentic) {
             return Some(Stop::Halted(hit));
         }
-        // Like the block check of a new request (step 6): only requests
-        // with an identity; address blocks of anonymous requests are
-        // checked before authentication.
-        let identified = source.key_id.is_some() || source.user_id.is_some();
-        if identified && blocklist.is_blocked(source).await.is_some() {
+        // Like the block checks of a new request: a request with an
+        // identity by that identity (step 6), an anonymous one by its
+        // address (as before authentication).
+        if blocklist.is_blocked(source).await.is_some() {
             return Some(Stop::Blocked);
         }
         None
