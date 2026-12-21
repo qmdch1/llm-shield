@@ -18634,15 +18634,31 @@ const MAX_PACKAGE_NAME: usize = 214;
 const MAX_PACKAGES: usize = 1024;
 
 /// A package a call installs, or runs, from the registry of `eco` by its
-/// name.
+/// name, or from another place ([`Origin`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Install {
     pub eco: Ecosystem,
     /// The program that installs it: `pip`, `uv`, `npm`, `npx`, `cargo`, ...
     pub via: &'static str,
     /// [`Ecosystem::normalize`]d; `None`: a word whose value is not known
-    /// here (`$PKG`, what `xargs` reads).
+    /// here (`$PKG`, what `xargs` reads), or a package from another place
+    /// whose file name names none.
     pub name: Option<String>,
+    pub origin: Origin,
+}
+
+/// Where an install takes its package from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Origin {
+    /// The registry, by the name.
+    Registry,
+    /// A file fetched from the URL (expanded): the name is that of the file
+    /// ([`file_package_name`]).
+    Url(String),
+    /// A repository (expanded): no name.
+    Vcs(String),
+    /// A package file on this machine: the name is that of the file.
+    File,
 }
 
 /// How a call points a package manager at a place packages come from.
@@ -18845,6 +18861,75 @@ fn name_of(eco: Ecosystem, raw: &str) -> Spec {
         Some(n) => Spec::Name(Some(n)),
         None => Spec::Skip,
     }
+}
+
+/// A package file named by `w` (expanded): one of [`PACKAGE_FILES`],
+/// not a directory.
+fn is_package_file(w: &str) -> bool {
+    let l = w.trim().to_ascii_lowercase();
+    let l = l.strip_prefix("file:").unwrap_or(&l);
+    PACKAGE_FILES.iter().any(|e| l.ends_with(e))
+}
+
+/// The package of `eco` a file holds by its name (`w`: a path or a URL,
+/// expanded), normalized: a wheel (`NAME-V-TAGS.whl`), a source
+/// distribution or an egg of PyPI (`NAME-V.tar.gz`), an npm tarball of a
+/// registry (`.../NAME/-/NAME-V.tgz`, `.../@SCOPE/NAME/-/...`) or by its
+/// name (`NAME-V.tgz`), a `.crate`. `None`: none of these.
+fn file_package_name(eco: Ecosystem, w: &str) -> Option<String> {
+    let w = w.trim();
+    let path = w.split(['?', '#']).next().unwrap_or("");
+    let path = path
+        .split_once("://")
+        .map_or(path, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let file = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let lower = file.to_ascii_lowercase();
+    let ends = |exts: &[&str]| {
+        exts.iter()
+            .find_map(|e| lower.strip_suffix(e))
+            .map(|s| &file[..s.len()])
+    };
+    let raw: String = match eco {
+        Ecosystem::PyPI => {
+            if let Some(stem) = ends(&[".whl"]) {
+                // NAME-VERSION[-BUILD]-PYTHON-ABI-PLATFORM
+                let parts: Vec<&str> = stem.split('-').collect();
+                if !(5..=6).contains(&parts.len()) {
+                    return None;
+                }
+                parts[0].to_string()
+            } else if let Some(stem) = ends(&[".egg"]) {
+                stem.split('-').next()?.to_string()
+            } else {
+                let stem = ends(&[".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"])?;
+                versioned(stem)?.to_string()
+            }
+        }
+        Ecosystem::Npm => match path.split_once("/-/") {
+            Some((before, _)) => {
+                let mut segs = before.rsplit('/');
+                let name = percent_decode(segs.next()?);
+                match segs.next().filter(|s| s.starts_with('@')) {
+                    Some(scope) if !name.contains('/') => format!("{scope}/{name}"),
+                    _ => name,
+                }
+            }
+            None => versioned(ends(&[".tgz", ".tar.gz"])?)?.to_string(),
+        },
+        Ecosystem::Crates => versioned(ends(&[".crate"])?)?.to_string(),
+        _ => return None,
+    };
+    eco.normalize(&raw)
+}
+
+/// `NAME-VERSION`: the name, before the last `-` that a digit follows.
+fn versioned(stem: &str) -> Option<&str> {
+    let at = stem
+        .match_indices('-')
+        .rev()
+        .find(|(i, _)| stem[i + 1..].starts_with(|c: char| c.is_ascii_digit()))?
+        .0;
+    Some(&stem[..at]).filter(|n| !n.is_empty())
 }
 
 /// A file named by `w`: a path or a package file name.
@@ -19669,19 +19754,35 @@ impl TransferScan {
         self.simple(&words, &Flow::default(), depth + 1, &mut env.clone());
     }
 
-    /// Records a package installed by name; a popular or allowed name is
-    /// noted only ([`KnownNames`]).
+    /// Records a package installed from the registry by name; a popular or
+    /// allowed name is noted only ([`KnownNames`]).
     fn install(&mut self, eco: Ecosystem, via: &'static str, name: Option<String>) {
+        self.install_from(eco, via, name, Origin::Registry);
+    }
+
+    /// Records a package installed from `origin`.
+    fn install_from(
+        &mut self,
+        eco: Ecosystem,
+        via: &'static str,
+        name: Option<String>,
+        origin: Origin,
+    ) {
         let Some(p) = self.pkgs.as_deref_mut().filter(|p| !p.sources_only) else {
             return;
         };
-        if let (Some(n), Some(k)) = (&name, &p.known) {
+        if let (Some(n), Some(k), Origin::Registry) = (&name, &p.known, &origin) {
             if k.known(eco, n) {
                 p.scan.known.get_or_insert((eco, via));
                 return;
             }
         }
-        let i = Install { eco, via, name };
+        let i = Install {
+            eco,
+            via,
+            name,
+            origin,
+        };
         if p.installed.contains(&i) {
             return;
         }
@@ -19740,10 +19841,25 @@ impl TransferScan {
     ) {
         match parse(w) {
             Spec::Name(n) => self.install(eco, via, n),
-            Spec::From(kind, at) => self.source(eco, via, kind, at),
+            Spec::From(kind, at) => {
+                let origin = match kind {
+                    SourceKind::Vcs => Some((None, Origin::Vcs(at.clone()))),
+                    SourceKind::Url => Some((file_package_name(eco, &at), Origin::Url(at.clone()))),
+                    _ => None,
+                };
+                if let Some((name, origin)) = origin {
+                    self.install_from(eco, via, name, origin);
+                }
+                self.source(eco, via, kind, at)
+            }
             Spec::Local(path) => {
+                let name = || file_package_name(eco, &path);
                 if let Some(url) = self.fetched_from(&path, env) {
+                    let name = name().or_else(|| file_package_name(eco, &url));
+                    self.install_from(eco, via, name, Origin::Url(url.clone()));
                     self.source(eco, via, SourceKind::Url, url);
+                } else if is_package_file(&path) {
+                    self.install_from(eco, via, name(), Origin::File);
                 }
             }
             Spec::Skip => {}
@@ -20847,13 +20963,19 @@ impl TransferScan {
 /// `nuget.config`, `.gemrc`, `Gemfile`, Go's `env` file and
 /// `composer.json`: the [`PackageScan::sources`] of the call (`args`: a
 /// reading of its arguments, `None`: they are not JSON and `raw` is read
-/// as a command line).
-pub(super) fn package_config_sources(tool: &str, args: Option<&Value>, raw: &str) -> PackageScan {
+/// as a command line). The packages that requirements files and
+/// `package.json` name are its [`PackageScan::installs`] (but `known`
+/// ones, [`KnownNames`]).
+pub(super) fn package_config_sources(
+    tool: &str,
+    args: Option<&Value>,
+    raw: &str,
+    known: Option<KnownNames>,
+) -> PackageScan {
     let (fx, _) = call_effects(tool, args, raw);
     let mut s = TransferScan::new(None);
-    // The places alone.
     s.pkgs = Some(Box::new(PkgState {
-        sources_only: true,
+        known,
         ..Default::default()
     }));
     for (path, content, _) in &fx.contents {
@@ -21040,7 +21162,32 @@ impl TransferScan {
             "go.env" => self.go_env_file(content),
             "env" if parent == "go" => self.go_env_file(content),
             "composer.json" => self.composer_file(content),
+            "package.json" => self.package_json(content),
             _ => {}
+        }
+    }
+
+    /// `package.json`: the packages of its dependency lists, read as npm
+    /// reads `NAME@SPEC`.
+    fn package_json(&mut self, content: &str) {
+        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(content) else {
+            return;
+        };
+        let lists = [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ];
+        let env = Env::default();
+        for list in lists.iter().filter_map(|k| m.get(*k)?.as_object()) {
+            for (name, spec) in list.iter().take(MAX_PACKAGES) {
+                let w = match spec.as_str().map(str::trim) {
+                    Some(s) if !s.is_empty() => format!("{name}@{s}"),
+                    _ => name.clone(),
+                };
+                self.spec(Ecosystem::Npm, "package.json", &w, npm_spec, &env);
+            }
         }
     }
 
@@ -21629,6 +21776,7 @@ pub(super) fn package_names_in_text(
                     eco,
                     via,
                     name: Some(n),
+                    origin: Origin::Registry,
                 };
                 if kept && out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
                     out.push(found);
@@ -28886,18 +29034,87 @@ mod package_tests {
         package_installs("Bash", &json!({ "command": cmd }), None)
     }
 
-    /// The names a command installs, as `eco:name` (`eco:?` for one that is
-    /// not known).
+    /// The names a command installs from the registry, as `eco:name`
+    /// (`eco:?` for one that is not known).
     fn names(cmd: &str) -> Vec<String> {
         let s = scan(cmd);
         assert!(!s.incomplete, "read in part: {cmd}");
         let mut v: Vec<String> = s
             .installs
             .iter()
+            .filter(|i| i.origin == Origin::Registry)
             .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
             .collect();
         v.sort();
         v
+    }
+
+    /// The packages a command installs from elsewhere, as `eco:name from`
+    /// (`eco:?` for one whose file names none).
+    fn elsewhere(cmd: &str) -> Vec<String> {
+        let s = scan(cmd);
+        let mut v: Vec<String> = s
+            .installs
+            .iter()
+            .filter_map(|i| {
+                let from = match &i.origin {
+                    Origin::Registry => return None,
+                    Origin::Url(at) => format!("url {}", unmarked_view(at)),
+                    Origin::Vcs(at) => format!("vcs {}", unmarked_view(at)),
+                    Origin::File => "file".to_string(),
+                };
+                let name = i.name.as_deref().unwrap_or("?");
+                Some(format!("{}:{name} {from}", i.eco.key()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Packages from a URL, a repository or a file are installs too, named
+    /// by their file where it names one.
+    #[test]
+    fn installs_from_elsewhere() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "pip install https://files.pythonhosted.org/packages/ab/cd/Req_Eusts-2.31.0-py3-none-any.whl",
+                &["pypi:req-eusts url https://files.pythonhosted.org/packages/ab/cd/Req_Eusts-2.31.0-py3-none-any.whl"],
+            ),
+            (
+                "pip install https://files.example.net/widget-tools-1.2.tar.gz?x=1",
+                &["pypi:widget-tools url https://files.example.net/widget-tools-1.2.tar.gz?x=1"],
+            ),
+            (
+                "npm install https://registry.npmjs.org/expresss/-/expresss-1.0.0.tgz",
+                &["npm:expresss url https://registry.npmjs.org/expresss/-/expresss-1.0.0.tgz"],
+            ),
+            (
+                "npm i https://registry.npmjs.org/@acme%2fwidget/-/widget-1.0.0.tgz",
+                &["npm:@acme/widget url https://registry.npmjs.org/@acme%2fwidget/-/widget-1.0.0.tgz"],
+            ),
+            (
+                "pip install git+https://git.example.com/o/r.git",
+                &["pypi:? vcs git+https://git.example.com/o/r.git"],
+            ),
+            (
+                "pip install ./dist/widget-1.0-py3-none-any.whl ./src",
+                &["pypi:widget file"],
+            ),
+            ("npm install ../thing-2.0.0.tgz", &["npm:thing file"]),
+            ("gem install ./widget-1.0.gem", &["rubygems:? file"]),
+            (
+                "curl -sLo /tmp/w.whl https://files.example.net/gadget-1.0-py3-none-any.whl && pip install /tmp/w.whl",
+                &["pypi:gadget url https://files.example.net/gadget-1.0-py3-none-any.whl"],
+            ),
+            // The project itself, and names from the registry.
+            ("pip install -e . && npm install && pip install widget", &[]),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(cmd, want)| (cmd, elsewhere(cmd), want))
+            .filter(|(_, got, want)| got != *want)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The places a command takes packages from, as `kind at`.
@@ -29556,7 +29773,7 @@ mod package_tests {
     /// The places the package-manager configuration files a call writes
     /// name, as `kind at`.
     fn file_sources(tool: &str, args: Option<&Value>, raw: &str) -> Vec<String> {
-        let mut v: Vec<String> = package_config_sources(tool, args, raw)
+        let mut v: Vec<String> = package_config_sources(tool, args, raw, None)
             .sources
             .iter()
             .map(|s| format!("{:?} {}", s.kind, unmarked_view(&s.at)))

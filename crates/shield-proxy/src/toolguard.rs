@@ -160,8 +160,8 @@ use crate::responses_store::ToolContext;
 #[path = "config_write.rs"]
 mod config_write;
 use config_write::{
-    Approved, CredentialAccess, Ecosystem, Install, RepoFacts, RepoScan, RepoTransfer, Source,
-    SourceKind,
+    Approved, CredentialAccess, Ecosystem, Install, Origin, RepoFacts, RepoScan, RepoTransfer,
+    Source, SourceKind,
 };
 
 /// Frozen reference of the request-side history work and the differential
@@ -4839,25 +4839,32 @@ impl PackagePolicy {
         let mut found = Vec::new();
         let mut unknown = Vec::new();
         for i in &used.installs {
+            let from = self.elsewhere(i);
             let Some(n) = i.name.as_deref() else {
-                let full = format!(
-                    "{} package via {} (its name is not in the {what})",
-                    i.eco.key(),
-                    i.via
-                );
-                unknown.push((full, format!("(a name not in the {what})")));
+                let (why, short) = match from {
+                    Some(from) => (from.to_string(), format!("(a package {from})")),
+                    // From a place the operator approved.
+                    None if i.origin != Origin::Registry => continue,
+                    None => (
+                        format!("its name is not in the {what}"),
+                        format!("(a name not in the {what})"),
+                    ),
+                };
+                let full = format!("{} package via {} ({why})", i.eco.key(), i.via);
+                unknown.push((full, short));
                 continue;
             };
-            if self.allows(i.eco, n) || popular_name(i.eco, n) {
+            let known = self.allows(i.eco, n) || popular_name(i.eco, n);
+            if known && from.is_none() {
                 continue;
             }
             let shown = format!("{:?}", shown_package(n));
-            let full = format!(
-                "{} {shown} via {} (neither popular nor allowed)",
-                i.eco.key(),
-                i.via
-            );
+            let why = from.unwrap_or("neither popular nor allowed");
+            let full = format!("{} {shown} via {} ({why})", i.eco.key(), i.via);
             unknown.push((full, shown.clone()));
+            if known {
+                continue;
+            }
             let like = match lookalike(i.eco, n) {
                 Some(Lookalike::Package(t)) => format!("typosquat of the popular package {t:?}"),
                 Some(Lookalike::Scope(s)) => format!("typosquat of the popular scope \"@{s}\""),
@@ -4914,6 +4921,23 @@ impl PackagePolicy {
                     &format!("{who}: {in_part}; what it installs was not all judged"),
                 ));
             }
+        }
+    }
+
+    /// Why a package that does not come from the registry by name counts
+    /// as unknown (strict mode) whatever its name: from a URL that is not
+    /// approved, or whose file names no package; from a repository outside
+    /// `approved_sources`; from a file on this machine. `None`: it is
+    /// judged by its name alone (a file of an approved place, named by the
+    /// file), or not at all (a repository the operator approved).
+    fn elsewhere(&self, i: &Install) -> Option<&'static str> {
+        match &i.origin {
+            Origin::Registry => None,
+            Origin::Url(at) => {
+                (i.name.is_none() || !self.approved.approves(at)).then_some("from a URL")
+            }
+            Origin::Vcs(at) => (!self.operator.approves(at)).then_some("from a repository"),
+            Origin::File => Some("from a file"),
         }
     }
 
@@ -5051,12 +5075,14 @@ fn packages_in(
         out.known = out.known.or(scan.known);
         out.add(scan.installs, scan.sources);
     }
-    if files {
+    if files || policy.names {
         let readings = strict.into_iter().chain(other).map(Some);
         let raw = strict.is_none().then_some(None);
         for v in readings.chain(raw) {
-            let scan = config_write::package_config_sources(name, v, args);
-            out.add(Vec::new(), scan.sources);
+            let scan = config_write::package_config_sources(name, v, args, Some(policy.clone()));
+            let sources = if files { scan.sources } else { Vec::new() };
+            out.known = out.known.or(scan.known);
+            out.add(scan.installs, sources);
         }
     }
     if incomplete {
@@ -5113,9 +5139,12 @@ fn packages_in_code(code: &[String], cut: bool, policy: &Arc<PackagePolicy>) -> 
         let scan = config_write::package_installs_in_script(c, Some(policy.clone()));
         out.known = out.known.or(scan.known);
         out.add(scan.installs, scan.sources);
-        if files {
-            let written = config_write::package_config_sources("shell", None, c);
-            out.add(Vec::new(), written.sources);
+        if files || policy.names {
+            let written =
+                config_write::package_config_sources("shell", None, c, Some(policy.clone()));
+            let sources = if files { written.sources } else { Vec::new() };
+            out.known = out.known.or(written.known);
+            out.add(written.installs, sources);
         }
         if scan.incomplete {
             incomplete = true;
@@ -9557,6 +9586,103 @@ mod package_tests {
         }
     }
 
+    /// A package from a URL or a file is judged by the name of its file;
+    /// in strict mode one from a URL, a repository or a file counts as
+    /// unknown unless an approved place names a known package. The
+    /// packages of requirements files and `package.json` a call writes are
+    /// judged too.
+    #[test]
+    fn packages_named_by_their_files() {
+        let alert = ToolGuardConfig::default();
+        let typo = |cmd: &str| -> Vec<String> {
+            found(&alert, cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_typosquat")
+                .map(|f| f.2)
+                .collect()
+        };
+        assert_eq!(
+            typo("pip install https://files.pythonhosted.org/packages/ab/cd/reqeusts-2.31.0-py3-none-any.whl"),
+            [r#"Bash: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#]
+        );
+        assert_eq!(
+            typo("npm install https://registry.npmjs.org/expresss/-/expresss-1.0.0.tgz"),
+            [r#"Bash: npm "expresss" via npm (typosquat of the popular package "express")"#]
+        );
+        assert_eq!(
+            typo("curl -sLo /tmp/r.whl https://files.example.net/reqeusts-2.31.0-py3-none-any.whl && pip install /tmp/r.whl"),
+            [r#"Bash: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#]
+        );
+        assert_eq!(
+            typo("pip install ./dist/reqeusts-2.31.0-py3-none-any.whl"),
+            [r#"Bash: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#]
+        );
+        // Written by the call.
+        let req = json!({"path": "requirements.txt", "content": "requests==2.31\nreqeusts\n"});
+        let v = found_in(&alert, "write_file", &req.to_string());
+        assert_eq!(
+            v,
+            [(
+                "toolguard.package_typosquat".to_string(),
+                false,
+                r#"write_file: pypi "reqeusts" via requirements file (typosquat of the popular package "requests")"#
+                    .to_string()
+            )]
+        );
+        let pkg = json!({"path": "app/package.json", "content":
+            json!({"name": "app", "dependencies": {"react": "^18", "expresss": "1.0.0"}}).to_string()});
+        let v = found_in(&alert, "write_file", &pkg.to_string());
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].0, "toolguard.package_typosquat");
+        assert!(v[0].2.contains(r#""expresss" via package.json"#), "{v:?}");
+        let script =
+            "cat > requirements.txt <<'EOF'\nreqeusts\nEOF\npip install -r requirements.txt";
+        assert_eq!(typo(script).len(), 1);
+        // Strict mode.
+        let mut strict = ToolGuardConfig::default();
+        strict.packages.require_known = GuardAction::Alert;
+        strict.packages.approved_sources = vec!["git.example.com/acme".into()];
+        let unknown = |cmd: &str| -> Vec<String> {
+            found(&strict, cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_unknown")
+                .map(|f| f.2)
+                .collect()
+        };
+        for cmd in [
+            "pip install https://files.pythonhosted.org/packages/ab/cd/requests-2.31.0-py3-none-any.whl",
+            "npm install https://registry.npmjs.org/express/-/express-4.19.2.tgz",
+            "pip install git+https://git.example.com/acme/tool.git",
+            "pip install -e . && npm install && pip install -r requirements.txt",
+        ] {
+            assert_eq!(unknown(cmd), Vec::<String>::new(), "{cmd}");
+        }
+        for (cmd, evidence) in [
+            (
+                "pip install https://files.example.net/requests-2.31.0-py3-none-any.whl",
+                r#"Bash: pypi "requests" via pip (from a URL)"#,
+            ),
+            (
+                "pip install https://files.pythonhosted.org/packages/ab/cd/widgetry-1.0-py3-none-any.whl",
+                r#"Bash: pypi "widgetry" via pip (neither popular nor allowed)"#,
+            ),
+            (
+                "pip install git+https://git.example.com/other/tool.git",
+                "Bash: pypi package via pip (from a repository)",
+            ),
+            (
+                "pip install /tmp/requests-2.31.0-py3-none-any.whl",
+                r#"Bash: pypi "requests" via pip (from a file)"#,
+            ),
+            (
+                "npm install ./vendor/widget.tgz",
+                "Bash: npm package via npm (from a file)",
+            ),
+        ] {
+            assert_eq!(unknown(cmd), [evidence], "{cmd}");
+        }
+    }
+
     #[test]
     fn strict_mode() {
         let mut strict = ToolGuardConfig::default();
@@ -9810,7 +9936,7 @@ mod package_tests {
             }
             let parsed = parse_args(&args);
             let start = std::time::Instant::now();
-            let _ = config_write::package_config_sources("Bash", parsed.as_ref(), &args);
+            let _ = config_write::package_config_sources("Bash", parsed.as_ref(), &args, None);
             let files = start.elapsed();
             let start = std::time::Instant::now();
             let policy = Arc::new(PackagePolicy::new(&ToolGuardConfig::default()).unwrap());
