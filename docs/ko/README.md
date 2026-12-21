@@ -83,6 +83,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | 문서 | 내용 |
 |---|---|
 | [install.md](install.md) | 설치(폐쇄망 포함), TLS 인증서, 우회 차단, 업그레이드·제거, 문제 해결 |
+| [deployment-recipes.md](deployment-recipes.md) | 웹서버·CDN·로드밸런서 뒤 배치(nginx, Apache httpd, Tomcat, Cloudflare, HAProxy, Caddy, Traefik, Kubernetes, AWS ALB)와 공통 점검 항목 |
 | [operations.md](operations.md) | 기동·정지, 상태 확인, 차단 해제, 이력·로그, 백업, 키·토큰 교체, 정기 점검 |
 | [acceptance-test.md](acceptance-test.md) | 설치 검수(인수 시험) 절차서 |
 | [admin-security.md](admin-security.md) | 관리자 계정·권한 |
@@ -91,6 +92,8 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | [compliance.md](compliance.md) | 컴플라이언스 대응 |
 | [finance-ai-agent.md](finance-ai-agent.md) | 금융권 AI 에이전트 보안 평가기준 대응 |
 | [deployment-ha.md](deployment-ha.md) | 구성·이중화·용량 |
+
+설정 순서: [install.md](install.md) 로 Shield 를 설치한 뒤, 앞에 웹서버나 CDN 을 두거나 Tomcat 의 업무 시스템을 연결하려면 [deployment-recipes.md](deployment-recipes.md) 의 "방법 선택" 표에서 해당 절을 따르십시오. 프록시를 두는 경우에는 Shield 의 `auto_block.trusted_proxies` 에 프록시 주소를 등록해야 클라이언트 주소가 올바르게 기록됩니다. 예제 설정 파일은 [deploy/proxy/](../../deploy/proxy/README.md)에 있습니다.
 
 영문 원문은 [docs/INSTALL.md](../INSTALL.md), [docs/01](../01-overview-architecture.md) ~ [docs/10](../10-guard-model.md), 설정 전체 목록은 [config/shield.example.yaml](../../config/shield.example.yaml) 입니다. 설정 키는 이 파일에 있는 이름을 그대로 사용하십시오.
 

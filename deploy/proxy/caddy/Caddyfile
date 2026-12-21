@@ -1,0 +1,30 @@
+# LLM Shield behind Caddy (TLS to clients ends here).
+# Install: /etc/caddy/Caddyfile; check with `caddy validate --config <file>`.
+# Guide: docs/DEPLOYMENT.md#caddy
+
+llm.example.com {
+	# Your own certificate. Without this line Caddy obtains one from a public
+	# CA, which needs the name to resolve to this host from the internet.
+	tls /etc/caddy/tls/llm.example.com.crt /etc/caddy/tls/llm.example.com.key
+
+	# Images and files travel base64 inside JSON; Shield takes up to
+	# inbound.media.max_body_kb (32 MiB).
+	request_body {
+		max_size 32MiB
+	}
+
+	# Caddy sets X-Forwarded-For itself and flushes event streams at once, so
+	# no flush_interval is needed. On the same host: http://127.0.0.1:8443.
+	reverse_proxy http://shield.example.net:8443 {
+		transport http {
+			# Shield closes an idle connection after 10 s
+			# (inbound.http.header_read_timeout_s): drop it here first.
+			keepalive 5s
+			# Longest silence from Shield (default: none).
+			read_timeout 600s
+			# Shield serves HTTPS itself (tls.enabled: true): change http://
+			# to https:// above and remove "#tls " below.
+			#tls tls_trust_pool file /etc/caddy/tls/shield-ca.crt
+		}
+	}
+}
