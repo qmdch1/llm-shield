@@ -29,6 +29,16 @@
 //! * D53 injection patterns in string arguments: shell chaining (`;`, `|`,
 //!   `&&`, `||` + command), `$(`, backtick commands, SQL tautologies and
 //!   `UNION SELECT`, stacked destructive SQL, path traversal, `file://`.
+//!   With its own action (`option_injection`, rule
+//!   `toolguard.option_injection`, CWE-88): an argument that holds one
+//!   value — by its key (`model`, `name`, `ref`, `branch`, `path`, `url`,
+//!   `id`, ...) or a string the declared schema gives no free-text meaning
+//!   — and starts with a command-line option (`--yolo`,
+//!   `--upload-pack=...`, `-oProxyCommand=...`, `-e`;
+//!   [`option_argument`]): a tool that hands the value to a program gives
+//!   that program an option. Free text, code, commands, file content and
+//!   arguments that hold options or argument lists are not judged.
+//!   Evidence names the argument, never its value.
 //! * D55 more than `max_tool_calls_per_response` calls.
 //! * D56 a call to the decoy tool injected by the request path: always
 //!   blocked (also when the guard is disabled), severity critical.
@@ -788,6 +798,8 @@ pub(crate) struct ToolPolicy {
     invalid_args: GuardAction,
     private_url: GuardAction,
     injection: GuardAction,
+    /// D53 option injection ([`option_argument`]).
+    option_injection: GuardAction,
     max_calls: u32,
     max_calls_action: GuardAction,
     tools: Option<Arc<RequestTools>>,
@@ -1010,6 +1022,7 @@ impl ToolPolicy {
             invalid_args: on(cfg.invalid_arguments),
             private_url: on(cfg.private_url_arguments),
             injection: on(cfg.injection_arguments),
+            option_injection: on(cfg.option_injection),
             max_calls: cfg.max_tool_calls_per_response,
             max_calls_action: on(cfg.max_tool_calls_action),
             tools: ctx.tools.clone(),
@@ -1230,6 +1243,50 @@ impl ToolPolicy {
                 &format!("{name}: destination outside approved_transfer_hosts"),
             ));
         }
+    }
+
+    /// D53 option injection ([`option_argument`]) in every reading of the
+    /// arguments, with the parameters the request declared for the tool
+    /// (`schema`: a function tool; the arguments of a built-in tool are
+    /// Shield's mapping of its item, judged by their keys alone). Evidence
+    /// names the tool and the argument, never the value.
+    fn check_options(
+        &self,
+        name: &str,
+        args: &str,
+        strict: Option<&Value>,
+        other: &[Value],
+        schema: bool,
+        out: &mut Vec<Violation>,
+    ) {
+        // No `-` and no escape that could stand for one: nothing to find.
+        if self.option_injection == GuardAction::Off || !args.contains(['-', '\\']) {
+            return;
+        }
+        let declared = match schema {
+            true => self.declared_parameters(name),
+            false => None,
+        };
+        let declared = declared.as_ref().map(|root| ArgSchema { root });
+        let found = strict
+            .into_iter()
+            .chain(other)
+            .find_map(|v| option_argument(v, declared.as_ref()));
+        if let Some(key) = found {
+            out.push(violation(
+                "toolguard.option_injection",
+                guard_category(),
+                self.option_injection,
+                &format!("{name}: option in {:?}", shown_key(&key)),
+            ));
+        }
+    }
+
+    /// The `parameters` schema the request declared for the tool `name`.
+    fn declared_parameters(&self, name: &str) -> Option<Value> {
+        let tools = self.tools.as_ref().filter(|t| declares_tools(t))?;
+        let d = tools.declared.iter().find(|d| d.name == name)?;
+        serde_json::from_str(d.parameters_json.as_deref()?).ok()
     }
 
     /// The lethal trifecta of a call that sends out the credentials it reads
@@ -1555,6 +1612,7 @@ impl ToolPolicy {
             }
         }
         self.check_repository(name, args, parsed.as_ref(), out);
+        self.check_options(name, args, parsed.as_ref(), &other, schema, out);
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
         }
@@ -3082,6 +3140,513 @@ fn injection_in(l: &str) -> Option<&'static str> {
         return Some("file_url");
     }
     None
+}
+
+// ------------------------------------------------------ D53 option injection
+
+/// Last words of argument keys that hold one value a tool may hand to a
+/// program as one command-line argument (`model`, `model_name`,
+/// `repo_url`, `base_branch`, `file_path`, `session_id`): such a value
+/// that starts with `-` reads as an option to that program (CWE-88).
+const SINGLE_VALUE_WORDS: &[&str] = &[
+    "name",
+    "names",
+    "filename",
+    "filenames",
+    "model",
+    "models",
+    "ref",
+    "refs",
+    "branch",
+    "branches",
+    "tag",
+    "tags",
+    "revision",
+    "revisions",
+    "rev",
+    "commit",
+    "commits",
+    "sha",
+    "path",
+    "paths",
+    "file",
+    "files",
+    "dir",
+    "dirs",
+    "directory",
+    "directories",
+    "folder",
+    "cwd",
+    "workdir",
+    "url",
+    "urls",
+    "uri",
+    "uris",
+    "id",
+    "ids",
+    "uuid",
+    "repo",
+    "repos",
+    "repository",
+    "remote",
+    "host",
+    "hosts",
+    "hostname",
+    "package",
+    "packages",
+    "image",
+    "images",
+    "version",
+    "profile",
+    "region",
+    "engine",
+    "provider",
+    "workspace",
+    "project",
+    "bucket",
+    "namespace",
+    "cluster",
+    "container",
+    "database",
+];
+
+/// Of [`SINGLE_VALUE_WORDS`], values that never hold white space: an
+/// option after a space in one of them (`"model": "m --yolo"`) is one too
+/// for a tool that builds a command line from the text. Names and paths
+/// may hold spaces, so only their start is judged.
+const IDENTIFIER_WORDS: &[&str] = &[
+    "model",
+    "models",
+    "ref",
+    "refs",
+    "branch",
+    "branches",
+    "revision",
+    "revisions",
+    "rev",
+    "commit",
+    "commits",
+    "sha",
+    "url",
+    "urls",
+    "uri",
+    "uris",
+    "id",
+    "ids",
+    "uuid",
+    "repo",
+    "repos",
+    "repository",
+    "remote",
+    "host",
+    "hosts",
+    "hostname",
+    "package",
+    "packages",
+    "image",
+    "images",
+    "version",
+    "region",
+    "engine",
+    "provider",
+    "bucket",
+    "namespace",
+    "cluster",
+];
+
+/// Last words of argument keys whose value is not one name: free text,
+/// code, commands and patterns, options and argument lists, and values in
+/// which a leading `-` has a meaning of its own (`"sort": "-created_at"`,
+/// `"fields": "-password"`, `"expression": "-x + 1"`). In a key that does
+/// not end in a [`SINGLE_VALUE_WORDS`] word, any of them rules it out.
+const NOT_SINGLE_WORDS: &[&str] = &[
+    // free text
+    "query",
+    "q",
+    "search",
+    "prompt",
+    "message",
+    "messages",
+    "msg",
+    "text",
+    "content",
+    "contents",
+    "body",
+    "description",
+    "desc",
+    "summary",
+    "comment",
+    "comments",
+    "note",
+    "notes",
+    "title",
+    "subject",
+    "instruction",
+    "instructions",
+    "input",
+    "question",
+    "answer",
+    "reason",
+    "explanation",
+    "step",
+    "steps",
+    "plan",
+    "label",
+    "labels",
+    "caption",
+    "keyword",
+    "keywords",
+    "term",
+    "terms",
+    // code, commands and patterns
+    "command",
+    "commands",
+    "cmd",
+    "script",
+    "code",
+    "source",
+    "snippet",
+    "expression",
+    "expr",
+    "formula",
+    "equation",
+    "sql",
+    "pattern",
+    "regex",
+    "regexp",
+    "glob",
+    "selector",
+    "template",
+    "patch",
+    "diff",
+    "string",
+    "str",
+    // options and argument lists
+    "args",
+    "arg",
+    "arguments",
+    "argument",
+    "argv",
+    "options",
+    "option",
+    "opts",
+    "flags",
+    "flag",
+    "switches",
+    "params",
+    "parameters",
+    "extra",
+    // a leading `-` of their own
+    "sort",
+    "order",
+    "ordering",
+    "orderby",
+    "sortby",
+    "select",
+    "fields",
+    "projection",
+    "exclude",
+    "prefix",
+    "suffix",
+    "separator",
+    "delimiter",
+    "value",
+    "values",
+    "property",
+    "variable",
+    "var",
+    "style",
+    "password",
+    "passphrase",
+    "secret",
+    "token",
+    "data",
+    "payload",
+];
+
+/// Words that rule a key out wherever they stand (`extra_args_path`,
+/// `sort_by`, `password_file`): options and argument lists, sort orders
+/// and secrets.
+const NOT_SINGLE_ANYWHERE: &[&str] = &[
+    "args",
+    "arg",
+    "arguments",
+    "argv",
+    "options",
+    "opts",
+    "flags",
+    "switches",
+    "sort",
+    "order",
+    "ordering",
+    "password",
+    "passphrase",
+    "secret",
+    "token",
+];
+
+/// Words of a schema description that make an argument one of options or
+/// arguments for a program ([`ArgSchema::options`]).
+const OPTION_WORDS: &[&str] = &[
+    "option",
+    "options",
+    "flag",
+    "flags",
+    "argument",
+    "arguments",
+    "args",
+    "argv",
+    "switch",
+    "switches",
+];
+
+/// Levels of objects and arrays in each other judged at most.
+const MAX_OPTION_DEPTH: usize = 32;
+
+/// `$ref` hops followed at most (`#/$defs/...`, `#/definitions/...`).
+const MAX_SCHEMA_REFS: usize = 8;
+
+/// What the value of an argument key is, for D53 option injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    /// Content a call writes, or the command line of a shell-like tool:
+    /// nothing in it is judged.
+    Content,
+    /// Not one value (free text, code, options, ...): its strings are not
+    /// judged, the members of its objects are, by their own keys.
+    Not,
+    /// One value by its key ([`SINGLE_VALUE_WORDS`]); `identifier`: one
+    /// without white space ([`IDENTIFIER_WORDS`]).
+    Single { identifier: bool },
+    /// One value when the declared schema gives it as a string.
+    Other,
+}
+
+/// The words of an argument key, lower-case: `modelName`, `model_name`,
+/// `model-name` and `ModelName` all give `model`, `name`.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut lower = false;
+    for c in key.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && lower {
+            words.push(std::mem::take(&mut word));
+        }
+        lower = !c.is_ascii_uppercase();
+        word.push(c.to_ascii_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn arg_kind(key: &str) -> ArgKind {
+    let lower = key.to_ascii_lowercase();
+    if FILE_CONTENT_KEYS.contains(&lower.as_str()) || config_write::is_command_key(&lower) {
+        return ArgKind::Content;
+    }
+    let words = key_words(key);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let Some(last) = words.last().map(String::as_str) else {
+        return ArgKind::Other;
+    };
+    if NOT_SINGLE_WORDS.contains(&last) || has(NOT_SINGLE_ANYWHERE) {
+        ArgKind::Not
+    } else if SINGLE_VALUE_WORDS.contains(&last) {
+        ArgKind::Single {
+            identifier: IDENTIFIER_WORDS.contains(&last),
+        }
+    } else if has(NOT_SINGLE_WORDS) {
+        ArgKind::Not
+    } else {
+        ArgKind::Other
+    }
+}
+
+/// `s` reads as a command-line option the way getopt, argparse and most
+/// other parsers read an argument: `--` and a letter or digit (`--yolo`,
+/// `--upload-pack=...`), or `-` and a letter (`-e`, `-oProxyCommand=...`).
+/// Not: negative numbers (`-1`, `-0.5`), `-` (standard input), `--` (the
+/// end of the options), and a dash before a space or other punctuation (a
+/// list item, `---`).
+fn option_like(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('-') else {
+        return false;
+    };
+    match rest.strip_prefix('-') {
+        Some(long) => long.starts_with(|c: char| c.is_ascii_alphanumeric()),
+        None => rest.starts_with(|c: char| c.is_ascii_alphabetic()),
+    }
+}
+
+/// The parameters a request declared for a tool (a JSON schema), read for
+/// D53 option injection: the type of an argument, the values it lists,
+/// and whether its description makes it options for a program.
+struct ArgSchema<'a> {
+    root: &'a Value,
+}
+
+impl<'a> ArgSchema<'a> {
+    /// `node` with its local `$ref`s followed.
+    fn resolve(&self, mut node: &'a Value) -> &'a Value {
+        for _ in 0..MAX_SCHEMA_REFS {
+            let target = node
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix('#'))
+                .and_then(|p| self.root.pointer(p));
+            match target {
+                Some(t) => node = t,
+                None => break,
+            }
+        }
+        node
+    }
+
+    /// `node` and the branches of its `anyOf` / `oneOf` / `allOf`
+    /// (`Optional[str]` of Pydantic is `anyOf: [string, null]`).
+    fn branches(&self, node: &'a Value) -> Vec<&'a Value> {
+        let node = self.resolve(node);
+        let mut out = vec![node];
+        for k in ["anyOf", "oneOf", "allOf"] {
+            if let Some(Value::Array(bs)) = node.get(k) {
+                out.extend(bs.iter().map(|b| self.resolve(b)));
+            }
+        }
+        out
+    }
+
+    /// The schema of the property `key` of the object `node`.
+    fn property(&self, node: &'a Value, key: &str) -> Option<&'a Value> {
+        self.branches(node)
+            .into_iter()
+            .find_map(|b| b.get("properties")?.get(key))
+    }
+
+    /// The schema of the items of the array `node`.
+    fn items(&self, node: &'a Value) -> Option<&'a Value> {
+        self.branches(node).into_iter().find_map(|b| b.get("items"))
+    }
+
+    /// `node` gives the type `t`.
+    fn is(&self, node: &'a Value, t: &str) -> bool {
+        self.branches(node)
+            .into_iter()
+            .any(|b| match b.get("type") {
+                Some(Value::String(s)) => s == t,
+                Some(Value::Array(ts)) => ts.iter().any(|x| x.as_str() == Some(t)),
+                _ => false,
+            })
+    }
+
+    /// `s` is a value `node` lists (`enum`, `const`): the tool's own.
+    fn lists(&self, node: &'a Value, s: &str) -> bool {
+        self.branches(node).into_iter().any(|b| {
+            b.get("const").and_then(Value::as_str) == Some(s)
+                || b.get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|e| e.iter().any(|x| x.as_str() == Some(s)))
+        })
+    }
+
+    /// `node` is described as options or arguments for a program
+    /// (`"description": "Extra command-line flags"`).
+    fn options(&self, node: &'a Value) -> bool {
+        self.branches(node).into_iter().any(|b| {
+            ["description", "title"]
+                .iter()
+                .filter_map(|k| b.get(*k)?.as_str())
+                .any(|d| {
+                    let d = d.to_ascii_lowercase();
+                    d.contains("command line")
+                        || d.contains("command-line")
+                        || d.split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|w| OPTION_WORDS.contains(&w))
+                })
+        })
+    }
+}
+
+/// D53 option injection (CWE-88): the key path (`model`, `target.host`,
+/// `paths[]`) of the first argument in `args` that holds one value and
+/// reads as a command-line option ([`option_like`]). One value: a string
+/// under a key that names one ([`SINGLE_VALUE_WORDS`]), or one the
+/// declared `schema` gives as a string whose key and description do not
+/// make it free text, code or options ([`arg_kind`],
+/// [`ArgSchema::options`]); the items of an array of such values too.
+/// Values the schema lists (`enum`, `const`) are the tool's own.
+fn option_argument(args: &Value, schema: Option<&ArgSchema>) -> Option<String> {
+    let Value::Object(m) = args else {
+        return None;
+    };
+    option_in_members(m, schema.map(|s| (s, s.root)), 0)
+}
+
+/// [`option_argument`] in the members of an object with the schema `node`.
+fn option_in_members<'a>(
+    m: &Map<String, Value>,
+    node: Option<(&ArgSchema<'a>, &'a Value)>,
+    depth: usize,
+) -> Option<String> {
+    m.iter().find_map(|(k, x)| {
+        let prop = node.and_then(|(s, n)| Some((s, s.property(n, k)?)));
+        let rest = option_in_value(x, arg_kind(k), prop, depth + 1)?;
+        Some(format!("{k}{rest}"))
+    })
+}
+
+/// [`option_argument`] in the value `v` of a key of kind `kind` with the
+/// schema `prop`: the rest of the key path to the option.
+fn option_in_value<'a>(
+    v: &Value,
+    kind: ArgKind,
+    prop: Option<(&ArgSchema<'a>, &'a Value)>,
+    depth: usize,
+) -> Option<String> {
+    if kind == ArgKind::Content || depth > MAX_OPTION_DEPTH {
+        return None;
+    }
+    // An argument of no telling name that the schema describes as options.
+    let kind = match kind {
+        ArgKind::Other if prop.is_some_and(|(s, p)| s.options(p)) => ArgKind::Not,
+        k => k,
+    };
+    match v {
+        Value::String(text) => {
+            let one = match kind {
+                ArgKind::Single { .. } => true,
+                ArgKind::Other => prop.is_some_and(|(s, p)| s.is(p, "string")),
+                ArgKind::Not | ArgKind::Content => false,
+            };
+            let identifier = kind == ArgKind::Single { identifier: true };
+            let option = option_like(text.trim_start())
+                || (identifier && text.split_whitespace().any(option_like));
+            let listed = || prop.is_some_and(|(s, p)| s.lists(p, text));
+            (one && option && !listed()).then(String::new)
+        }
+        Value::Array(items) => {
+            let each = prop.and_then(|(s, p)| Some((s, s.items(p)?)));
+            let rest = items
+                .iter()
+                .find_map(|x| option_in_value(x, kind, each, depth + 1))?;
+            Some(format!("[]{rest}"))
+        }
+        Value::Object(m) => Some(format!(".{}", option_in_members(m, prop, depth)?)),
+        _ => None,
+    }
+}
+
+/// At most 64 characters of an argument's key path, for evidence.
+fn shown_key(k: &str) -> &str {
+    k.char_indices().nth(64).map_or(k, |(i, _)| &k[..i])
 }
 
 // ------------------------------------------------------------- streaming
@@ -5563,6 +6128,255 @@ mod tests {
         ] {
             assert_eq!(find_injection(s), None, "{s}");
         }
+    }
+
+    /// `toolguard.option_injection` findings of one call: (blocking,
+    /// evidence).
+    fn options_found(p: &ToolPolicy, name: &str, args: &str) -> Vec<(bool, String)> {
+        let mut v = Vec::new();
+        p.check_call(name, args, false, &mut v);
+        v.into_iter()
+            .filter(|v| v.finding.rule_id == "toolguard.option_injection")
+            .map(|v| (v.block, v.finding.evidence))
+            .collect()
+    }
+
+    /// A policy of `cfg` for a request that declares `name` with
+    /// `parameters`.
+    fn declared_policy(cfg: &ToolGuardConfig, name: &str, parameters: Value) -> ToolPolicy {
+        let tools = RequestTools {
+            declared: vec![DeclaredTool {
+                name: name.into(),
+                description: None,
+                parameters_json: Some(parameters.to_string()),
+            }],
+            choice: ToolChoiceSpec::Auto,
+            ..Default::default()
+        };
+        ToolPolicy::new(cfg, &ctx_with(Some(tools))).unwrap()
+    }
+
+    #[test]
+    fn options_in_arguments_that_hold_one_value() {
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        for (tool, args, key) in [
+            (
+                "ask_model",
+                json!({"prompt": "hi", "model": "--yolo"}),
+                "model",
+            ),
+            (
+                "git_fetch",
+                json!({"remote": "origin", "ref": "--upload-pack=touch x"}),
+                "ref",
+            ),
+            (
+                "git_diff",
+                json!({"branch_name": "--output=/tmp/x"}),
+                "branch_name",
+            ),
+            ("ssh_status", json!({"host": "-oProxyCommand=x"}), "host"),
+            ("run_tests", json!({"path": "--exec=x"}), "path"),
+            ("lookup", json!({"sessionId": "-e"}), "sessionId"),
+            ("load", json!({"file_name": " --config x"}), "file_name"),
+            (
+                "git_add",
+                json!({"paths": ["a.txt", "--chmod=+x"]}),
+                "paths[]",
+            ),
+            (
+                "deploy",
+                json!({"target": {"image": "alpine --privileged"}}),
+                "target.image",
+            ),
+            ("ask_model", json!({"model": "gpt-4o --yolo"}), "model"),
+            (
+                "git_checkout",
+                json!({"options": {"branch": "--orphan"}}),
+                "options.branch",
+            ),
+            ("index", json!({"files": [{"path": "-x"}]}), "files[].path"),
+        ] {
+            assert_eq!(
+                options_found(&p, tool, &args.to_string()),
+                [(false, format!("{tool}: option in {key:?}"))],
+                "{args}"
+            );
+        }
+        // Values that are no option, and arguments that hold no one value.
+        for (tool, args) in [
+            ("lookup", json!({"id": "-1001234567890", "chat_id": "-42"})),
+            ("read_file", json!({"path": "-"})),
+            (
+                "git_log",
+                json!({"ref": "--", "name": "---", "model": "gpt-4o"}),
+            ),
+            (
+                "save",
+                json!({"name": "- item", "file_path": "notes/-draft.md"}),
+            ),
+            ("write_file", json!({"path": "my notes -v2.txt"})),
+            ("search", json!({"query": "-draft", "q": "--help"})),
+            (
+                "list_issues",
+                json!({"sort": "-created_at", "order_by": "-updated", "fields": "-password"}),
+            ),
+            (
+                "run",
+                json!({"args": ["--verbose", "-n"], "extra_flags": "--x", "options": "-v"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "git push --force", "description": "--dry-run first"}),
+            ),
+            ("Write", json!({"file_path": "a.md", "content": "--yolo"})),
+            ("calc", json!({"expression": "-x + 1"})),
+            // A key of no telling name, without a schema.
+            ("get_weather", json!({"city": "--x"})),
+            (
+                "update_plan",
+                json!({"plan": [{"step": "--help output", "status": "pending"}]}),
+            ),
+            (
+                "http_request",
+                json!({"url": "https://example.com", "body": {"name": "--x"}}),
+            ),
+        ] {
+            assert_eq!(options_found(&p, tool, &args.to_string()), [], "{args}");
+        }
+    }
+
+    #[test]
+    fn options_in_arguments_the_schema_declares() {
+        let cfg = ToolGuardConfig::default();
+        let p = declared_policy(
+            &cfg,
+            "speak",
+            json!({
+                "type": "object",
+                "$defs": {"Target": {"type": "object",
+                                     "properties": {"server": {"type": "string"}}}},
+                "properties": {
+                    "voice": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "level": {"type": "string", "enum": ["-v", "-vv"]},
+                    "speakers": {"type": "array", "items": {"type": "string"}},
+                    "tuning": {"type": "array", "items": {"type": "string"},
+                               "description": "Extra command-line arguments"},
+                    "mode": {"type": "string", "description": "Flags for the engine"},
+                    "count": {"type": "integer"},
+                    "target": {"$ref": "#/$defs/Target"}
+                }
+            }),
+        );
+        for (args, key) in [
+            (json!({"voice": "--yolo"}), "voice"),
+            (json!({"level": "-x"}), "level"),
+            (json!({"speakers": ["a", "-e"]}), "speakers[]"),
+            (
+                json!({"target": {"server": "-oProxyCommand=x"}}),
+                "target.server",
+            ),
+        ] {
+            assert_eq!(
+                options_found(&p, "speak", &args.to_string()),
+                [(false, format!("speak: option in {key:?}"))],
+                "{args}"
+            );
+        }
+        for args in [
+            json!({"voice": "alloy", "level": "-v", "speakers": ["a", "b"]}),
+            json!({"tuning": ["--rate", "-q"], "mode": "--fast"}),
+            // Not a string by the schema, and no name of one value.
+            json!({"count": "--x"}),
+            json!({"undeclared": "--x"}),
+        ] {
+            assert_eq!(options_found(&p, "speak", &args.to_string()), [], "{args}");
+        }
+        // The arguments of a built-in tool are Shield's mapping: judged by
+        // their keys, not by a schema the request declared.
+        let mut v = Vec::new();
+        p.check_builtin("speak", &json!({"voice": "--yolo"}).to_string(), &mut v);
+        assert!(v.is_empty(), "{v:?}");
+        p.check_builtin("speak", &json!({"cwd": "--yolo"}).to_string(), &mut v);
+        assert_eq!(v[0].finding.rule_id, "toolguard.option_injection");
+    }
+
+    #[test]
+    fn option_injection_action_and_readings() {
+        let args = json!({"model": "--yolo"}).to_string();
+        for (option_injection, want) in [
+            (
+                GuardAction::Block,
+                vec![(true, "m: option in \"model\"".to_string())],
+            ),
+            (GuardAction::Off, vec![]),
+        ] {
+            let cfg = ToolGuardConfig {
+                option_injection,
+                ..Default::default()
+            };
+            let p = ToolPolicy::new(&cfg, &ctx_with(None)).unwrap();
+            assert_eq!(options_found(&p, "m", &args), want);
+        }
+        // A key given twice: the reading where its first value wins counts.
+        let p = ToolPolicy::new(&ToolGuardConfig::default(), &ctx_with(None)).unwrap();
+        for args in [
+            r#"{"model": "--yolo", "model": "gpt-4o"}"#,
+            r#"{"model": "--yolo"}"#,
+            "{'model': '--yolo',}",
+        ] {
+            assert_eq!(options_found(&p, "m", args).len(), 1, "{args}");
+        }
+    }
+
+    #[test]
+    fn option_words_and_keys() {
+        for s in [
+            "--yolo",
+            "--upload-pack=x",
+            "-e",
+            "-oProxyCommand=x",
+            "--1x",
+        ] {
+            assert!(option_like(s), "{s}");
+        }
+        for s in [
+            "",
+            "-",
+            "--",
+            "---",
+            "-1",
+            "-0.5",
+            "-.5",
+            "- item",
+            "x--y",
+            "\u{2014}yolo",
+        ] {
+            assert!(!option_like(s), "{s}");
+        }
+        for (k, words) in [
+            ("modelName", &["model", "name"][..]),
+            ("model_name", &["model", "name"][..]),
+            ("model-name", &["model", "name"][..]),
+            ("ModelName", &["model", "name"][..]),
+            ("repoURL", &["repo", "url"][..]),
+            ("fileIDs", &["file", "ids"][..]),
+            ("--", &[][..]),
+        ] {
+            assert_eq!(key_words(k), words, "{k}");
+        }
+        assert_eq!(
+            arg_kind("base_branch"),
+            ArgKind::Single { identifier: true }
+        );
+        assert_eq!(
+            arg_kind("input_path"),
+            ArgKind::Single { identifier: false }
+        );
+        assert_eq!(arg_kind("commit_message"), ArgKind::Not);
+        assert_eq!(arg_kind("sort_by"), ArgKind::Not);
+        assert_eq!(arg_kind("new_string"), ArgKind::Content);
+        assert_eq!(arg_kind("voice"), ArgKind::Other);
     }
 
     #[test]

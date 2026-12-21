@@ -113,6 +113,18 @@ pub struct ToolGuardConfig {
     /// Command / SQL / path traversal patterns in tool-call arguments (D53).
     #[serde(default = "d_alert")]
     pub injection_arguments: GuardAction,
+    /// A tool-call argument that holds one value starts with a command-line
+    /// option (`--yolo`, `--upload-pack=...`, `-oProxyCommand=...`, `-e`)
+    /// (D53, CWE-88): a tool that hands the value to a program gives that
+    /// program an option it never meant to take. One value: a string whose
+    /// key names one (`model`, `name`, `ref`, `branch`, `path`, `url`,
+    /// `id`, ...: `model_name`, `repo_url` too), or a string the declared
+    /// schema gives without free-text meaning. Free text, code, commands,
+    /// file content, sort keys and arguments that hold options or argument
+    /// lists (`args`, `flags`, `options`) are not judged, nor negative
+    /// numbers, `-` and values the schema lists in an `enum`.
+    #[serde(default = "d_alert")]
+    pub option_injection: GuardAction,
     /// Max tool calls in one response (D55).
     #[serde(default = "d_max_calls")]
     pub max_tool_calls_per_response: u32,
@@ -1069,6 +1081,7 @@ impl Default for ToolGuardConfig {
             invalid_arguments: GuardAction::Alert,
             private_url_arguments: GuardAction::Alert,
             injection_arguments: GuardAction::Alert,
+            option_injection: GuardAction::Alert,
             max_tool_calls_per_response: d_max_calls(),
             max_tool_calls_action: GuardAction::Block,
             require_declared_tools: false,
@@ -1647,6 +1660,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn option_injection_setting() {
+        assert_eq!(
+            ToolGuardConfig::default().option_injection,
+            GuardAction::Alert
+        );
+        for (yaml, want) in [
+            ("option_injection: block\n", GuardAction::Block),
+            ("option_injection: off\n", GuardAction::Off),
+        ] {
+            let c: ToolGuardConfig = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(c.option_injection, want);
+            assert!(c.validate().is_empty() && c.warnings().is_empty());
+        }
     }
 
     #[test]
