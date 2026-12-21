@@ -14,6 +14,11 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+/// Mode of an installed model file: the user Shield runs as must be able
+/// to read what root fetched, whatever the umask.
+#[cfg(unix)]
+const INSTALLED_MODE: u32 = 0o644;
+
 /// One pinned file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
@@ -319,16 +324,19 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
 /// Creates the partial file of a fetch. Whatever is at `tmp` (a leftover,
 /// or a file or symbolic link someone else put there: the name is
 /// predictable) is removed, never written through, and the file is created
-/// anew (`create_new`, which does not follow a symbolic link).
+/// anew (`create_new`, which does not follow a symbolic link). Only its
+/// owner can read or write it until it has been verified.
 fn create_partial(tmp: &Path) -> Result<fs::File, String> {
     match fs::remove_file(tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", tmp.display())),
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
         .open(tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))
 }
@@ -461,6 +469,10 @@ fn finish(out: fs::File, hasher: Sha256, n: u64, tmp: &Path, m: &ModelFile) -> R
             m.file, m.sha256
         ));
     }
+    // Verified: now the service account may read it.
+    #[cfg(unix)]
+    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(INSTALLED_MODE))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     out.sync_all()
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     Ok(())
@@ -573,6 +585,31 @@ mod tests {
         f.write_all(b"new").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&tmp).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_files_are_private_and_installed_files_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(".x.partial");
+        drop(create_partial(&tmp).unwrap());
+        assert_eq!(mode(&tmp), 0o600);
+
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let spec = test_spec(b"onnx-bytes", b"tok");
+        fs::write(src.join(spec.onnx.file), b"onnx-bytes").unwrap();
+        fs::write(src.join(spec.tokenizer.file), b"tok").unwrap();
+        fetch(&dst, &spec, &Source::Dir(src)).await.unwrap();
+        for m in spec.files() {
+            assert_eq!(mode(&dst.join(m.file)), INSTALLED_MODE, "{}", m.file);
+        }
     }
 
     #[cfg(unix)]

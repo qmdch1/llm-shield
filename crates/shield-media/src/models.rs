@@ -789,6 +789,11 @@ pub fn load(models_dir: &Path, languages: &[OcrLanguage]) -> Result<LoadedModels
     })
 }
 
+/// Mode of an installed model file: the user Shield runs as must be able
+/// to read what root fetched, whatever the umask.
+#[cfg(unix)]
+const INSTALLED_MODE: u32 = 0o644;
+
 /// Where [`fetch`] gets the files from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSource {
@@ -861,18 +866,19 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FetchError + '_ {
 /// leftover of an interrupted fetch, or a file or symlink someone else put
 /// there: the name is predictable) is removed, never written through, and
 /// the file is created anew (`O_CREAT|O_EXCL`, which does not follow a
-/// symlink), so a link planted at this path cannot redirect the write.
+/// symlink), so a link planted at this path cannot redirect the write. Only
+/// its owner can read or write it until it has been verified.
 fn create_partial(tmp: &Path) -> Result<fs::File, FetchError> {
     match fs::remove_file(tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_err(tmp)(e)),
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)
-        .map_err(io_err(tmp))
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(tmp).map_err(io_err(tmp))
 }
 
 /// The first of `names` that exists below `src`. It must be a regular
@@ -1115,6 +1121,10 @@ fn finish(
             actual: got,
         });
     }
+    // Verified: now the service account may read it.
+    #[cfg(unix)]
+    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(INSTALLED_MODE))
+        .map_err(io_err(tmp))?;
     out.sync_all().map_err(io_err(tmp))?;
     Ok(())
 }
@@ -1155,6 +1165,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
     /// A pinned entry for a small test file.
     #[cfg(unix)]
     fn test_file(data: &[u8]) -> &'static ModelFile {
@@ -1169,6 +1185,23 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_files_are_private_and_installed_files_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(".x.partial");
+        drop(create_partial(&tmp).unwrap());
+        assert_eq!(mode(&tmp), 0o600);
+
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let m = test_file(b"model bytes");
+        fs::write(src.join(m.file), b"model bytes").unwrap();
+        rt().block_on(fetch_only(&dst, &ModelSource::Dir(src), &[m]))
+            .unwrap();
+        assert_eq!(mode(&dst.join(m.file)), INSTALLED_MODE);
     }
 
     #[cfg(unix)]
