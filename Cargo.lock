@@ -3014,9 +3014,12 @@ dependencies = [
 name = "shield-guard"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "axum",
  "futures",
+ "hex",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
@@ -3025,9 +3028,12 @@ dependencies = [
  "shield-config",
  "shield-core",
  "shield-tls",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "tract-onnx",
+ "unicode-normalization",
  "uuid",
 ]
 

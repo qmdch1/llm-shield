@@ -240,6 +240,149 @@ impl GuardConfig {
     }
 }
 
+/// Key of the in-process classifier under `inbound.detectors`.
+pub const CLASSIFIER_KEY: &str = "classifier";
+
+/// Models the in-process classifier can load (`inbound.detectors.classifier.model`).
+/// Each one is pinned (files, sizes, SHA-256) in `shield_guard::classifier`.
+pub const CLASSIFIER_MODELS: &[&str] = &["prompt-injection-guard-small"];
+
+/// Most 512-token windows one text may need (`max_windows` above it is an
+/// error): at about 0.1 to 0.5 s of CPU per window, more would hold an
+/// inspection slot for minutes.
+pub const CLASSIFIER_MAX_WINDOWS: usize = 128;
+
+/// What a positive verdict of the in-process classifier does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierAction {
+    /// A block-level finding (the model's probability, at least 0.7): it
+    /// blocks on its own under the default thresholds.
+    #[default]
+    Block,
+    /// An alert-level finding (0.45): recorded, and counted with the other
+    /// findings of the request; it blocks only together with them.
+    Alert,
+}
+
+impl ClassifierAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClassifierAction::Block => "block",
+            ClassifierAction::Alert => "alert",
+        }
+    }
+}
+
+/// `inbound.detectors.classifier`: the prompt-injection classifier that runs
+/// inside Shield on the CPU (D40), next to `enabled` and `weight`. Off by
+/// default. The model files come from the models directory
+/// ([`crate::Config::media_models_dir`], filled by `shield models fetch`); a
+/// file that is missing or fails its SHA-256 check stops Shield from
+/// starting while the classifier is enabled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierConfig {
+    /// One of [`CLASSIFIER_MODELS`].
+    #[serde(default = "d_classifier_model")]
+    pub model: String,
+    /// Minimum probability of the injection label for a finding.
+    #[serde(default = "d_threshold")]
+    pub threshold: f32,
+    /// Most 512-token windows judged per text: a longer text is judged on
+    /// its first `max_windows - 1` windows and its last one.
+    #[serde(default = "d_classifier_windows")]
+    pub max_windows: usize,
+    #[serde(default)]
+    pub action: ClassifierAction,
+    /// Deadline of the classifier for one request (all its texts). Past
+    /// it the request fails like a timed-out detector (`failure_policy`).
+    #[serde(default = "d_classifier_timeout")]
+    pub timeout: DurationSpec,
+    /// Stages judged: user prompts (`request_prompt`), tool results and
+    /// retrieved documents.
+    #[serde(default = "d_stages")]
+    pub stages: Vec<Stage>,
+}
+
+impl Default for ClassifierConfig {
+    fn default() -> Self {
+        Self {
+            model: d_classifier_model(),
+            threshold: d_threshold(),
+            max_windows: d_classifier_windows(),
+            action: ClassifierAction::default(),
+            timeout: d_classifier_timeout(),
+            stages: d_stages(),
+        }
+    }
+}
+
+impl ClassifierConfig {
+    /// The settings of `inbound.detectors.classifier` when it is enabled
+    /// (`Ok(None)`: absent or disabled). `Err`: keys that do not parse.
+    pub fn from_detectors(
+        detectors: &std::collections::BTreeMap<String, crate::DetectorConfig>,
+    ) -> Result<Option<Self>, String> {
+        match detectors.get(CLASSIFIER_KEY) {
+            Some(d) if d.enabled => d
+                .settings::<Self>()
+                .map(Some)
+                .map_err(|e| format!("inbound.detectors.{CLASSIFIER_KEY}: {e}")),
+            _ => Ok(None),
+        }
+    }
+
+    /// Deadline of the classifier pass (`None`: the classifier is off or
+    /// its settings do not parse, which a loaded configuration excludes).
+    pub fn pass_timeout(cfg: &crate::Config) -> Option<Duration> {
+        Self::from_detectors(&cfg.inbound.detectors)
+            .ok()
+            .flatten()
+            .map(|c| c.timeout.0)
+    }
+
+    /// Fatal errors of enabled settings.
+    pub fn validate(&self) -> Vec<String> {
+        let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
+        let mut e = Vec::new();
+        if !CLASSIFIER_MODELS.contains(&self.model.as_str()) {
+            e.push(format!(
+                "{p}.model {:?} is not a known model (known: {})",
+                self.model,
+                CLASSIFIER_MODELS.join(", ")
+            ));
+        }
+        if !(self.threshold > 0.0 && self.threshold <= 1.0) {
+            e.push(format!("{p}.threshold must be in (0, 1]"));
+        }
+        if self.max_windows == 0 || self.max_windows > CLASSIFIER_MAX_WINDOWS {
+            e.push(format!(
+                "{p}.max_windows must be between 1 and {CLASSIFIER_MAX_WINDOWS}"
+            ));
+        }
+        if self.timeout.0 == Duration::ZERO {
+            e.push(format!("{p}.timeout must be > 0"));
+        }
+        if self.stages.is_empty() {
+            e.push(format!("{p}.stages must not be empty"));
+        }
+        for s in &self.stages {
+            if !matches!(
+                s,
+                Stage::RequestPrompt | Stage::ToolResult | Stage::RagContext
+            ) {
+                e.push(format!(
+                    "{p}.stages: {} is not an inbound text stage (request_prompt, tool_result, \
+                     rag_context)",
+                    s.as_str()
+                ));
+            }
+        }
+        e
+    }
+}
+
 fn is_code(s: &str) -> bool {
     let s = s.trim();
     s.len() >= 2
@@ -302,6 +445,15 @@ fn d_cache_ttl() -> DurationSpec {
 fn d_conc() -> usize {
     8
 }
+fn d_classifier_model() -> String {
+    CLASSIFIER_MODELS[0].into()
+}
+fn d_classifier_windows() -> usize {
+    16
+}
+fn d_classifier_timeout() -> DurationSpec {
+    DurationSpec(Duration::from_secs(10))
+}
 
 #[cfg(test)]
 mod tests {
@@ -337,6 +489,67 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.validate().len(), 1);
+    }
+
+    fn detectors(yaml: &str) -> std::collections::BTreeMap<String, crate::DetectorConfig> {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn classifier_is_read_only_when_enabled() {
+        assert_eq!(
+            ClassifierConfig::from_detectors(&detectors("{}")).unwrap(),
+            None
+        );
+        // The settings of a disabled classifier are not read at all.
+        let off = detectors("classifier: { enabled: false, model: models/x.onnx, bogus: 1 }");
+        assert_eq!(ClassifierConfig::from_detectors(&off).unwrap(), None);
+        let on = detectors("classifier: { weight: 1.2 }");
+        let c = ClassifierConfig::from_detectors(&on).unwrap().unwrap();
+        assert_eq!(c, ClassifierConfig::default());
+        assert_eq!(c.model, "prompt-injection-guard-small");
+        assert_eq!(c.action, ClassifierAction::Block);
+        assert_eq!(c.timeout.0, Duration::from_secs(10));
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn classifier_settings_parse_and_validate() {
+        let c = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, threshold: 0.9, max_windows: 4, action: alert, \
+             timeout: 3s, stages: [tool_result] }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.threshold, 0.9);
+        assert_eq!(c.max_windows, 4);
+        assert_eq!(c.action, ClassifierAction::Alert);
+        assert_eq!(c.timeout.0, Duration::from_secs(3));
+        assert_eq!(c.stages, vec![Stage::ToolResult]);
+        assert!(c.validate().is_empty());
+        // A misspelt key is an error, not a silently ignored setting.
+        let e = ClassifierConfig::from_detectors(&detectors("classifier: { treshold: 0.9 }"))
+            .unwrap_err();
+        assert!(
+            e.contains("inbound.detectors.classifier") && e.contains("treshold"),
+            "{e}"
+        );
+        let bad = ClassifierConfig {
+            model: "models/prompt_guard.onnx".into(),
+            threshold: 0.0,
+            max_windows: CLASSIFIER_MAX_WINDOWS + 1,
+            timeout: DurationSpec(Duration::ZERO),
+            stages: vec![Stage::ResponseFinal],
+            ..Default::default()
+        };
+        let e = bad.validate();
+        assert_eq!(e.len(), 5, "{e:?}");
+        assert!(e[0].contains("prompt-injection-guard-small"), "{e:?}");
+        let none = ClassifierConfig {
+            stages: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(none.validate().len(), 1);
     }
 
     #[test]

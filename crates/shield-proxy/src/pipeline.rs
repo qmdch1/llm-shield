@@ -1,5 +1,6 @@
 //! Inbound detector pipeline: normalize -> cheap detectors (parallel) ->
-//! expensive detectors (only if not already blocking).
+//! local model detectors -> remote expensive detectors (each only if the
+//! findings so far do not already block).
 //!
 //! Besides one job per segment, *joined* jobs scan text concatenated with
 //! whitespace collapsed, so a payload split across lines, content parts or
@@ -23,14 +24,20 @@
 //! [`offload`]; normalization and the cheap pass share one hop) under a
 //! hard deadline, so CPU work that does not yield cannot hold the request
 //! past its budget (it is reported as timed out). Cheap work (normalizer,
-//! rule detectors) uses `inbound.detector_timeout_ms`; the expensive pass
-//! (guard model) uses its own timeout (`guard.timeout`), see
-//! [`PassTimeouts`]. Failures of the expensive pass follow
-//! `guard.failure_policy` (default `open`), not the global one: with `open`
-//! they go to [`InboundResult::degraded`] (the request is judged by the
-//! cheap detectors alone) and a `system.degraded` event is published,
-//! except for fail-fast calls while the circuit breaker is open, which are
-//! announced once per open window.
+//! rule detectors) uses `inbound.detector_timeout_ms`; the expensive passes
+//! have their own deadlines, see [`PassTimeouts`]:
+//!
+//! * The local model pass (the in-process classifier,
+//!   `inbound.detectors.classifier`, D40) is CPU work on this host like the
+//!   cheap pass: it uses the classifier's `timeout` and its failures follow
+//!   the global `failure_policy`.
+//! * The remote pass (guard model servers) uses `guard.timeout`, and its
+//!   failures follow `guard.failure_policy` (default `open`), not the
+//!   global one: with `open` they go to [`InboundResult::degraded`] (the
+//!   request is judged by the other detectors alone) and a
+//!   `system.degraded` event is published, except for fail-fast calls
+//!   while the circuit breaker is open, which are announced once per open
+//!   window.
 //!
 //! The request task cannot stop a job it stopped waiting for, so each job
 //! also runs inside a detection budget ([`shield_core::budget`], D114): the
@@ -59,11 +66,12 @@
 //! nothing changes. Details: [`crate::inspect_cache`].
 //!
 //! At most `inbound.inspect_concurrency` requests are inspected at the same
-//! time: each hop of the cheap pass (normalization with the detectors, the
-//! raw-text fallback) takes a slot of the [`crate::inspect_gate`] before
-//! its deadlines start and holds it until the job ends. A request that gets
-//! none within its wait limit is not inspected at all ([`Busy`]). The
-//! expensive pass waits for the network and takes no slot.
+//! time: each CPU-bound hop (normalization with the cheap detectors, the
+//! raw-text fallback, the local model pass) takes a slot of the
+//! [`crate::inspect_gate`] before its deadlines start and holds it until
+//! the job ends. A request that gets none within its wait limit is not
+//! inspected at all ([`Busy`]). The remote pass waits for the network and
+//! takes no slot.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -106,8 +114,12 @@ const JOIN_EDGE_BYTES: usize = 4 * 1024;
 pub struct PassTimeouts {
     /// Normalizer and cheap detectors (`inbound.detector_timeout_ms`).
     pub cheap: Duration,
-    /// Expensive detectors such as the guard model (`guard.timeout`).
+    /// Remote expensive detectors such as the guard model (`guard.timeout`).
     pub expensive: Duration,
+    /// Local model detectors, the in-process classifier
+    /// (`inbound.detectors.classifier.timeout`; `expensive` unless set with
+    /// [`PassTimeouts::with_model`]).
+    pub model: Duration,
     /// Bytes of normalized text (all jobs, variants included) the detectors
     /// may scan for one request (`inbound.detect_budget_bytes`, D114).
     pub budget_bytes: usize,
@@ -159,9 +171,39 @@ impl From<(Duration, Duration, usize, FailurePolicy)> for PassTimeouts {
         Self {
             cheap,
             expensive,
+            model: expensive,
             budget_bytes,
             expensive_failure,
         }
+    }
+}
+
+impl PassTimeouts {
+    /// Sets the deadline of the local model pass.
+    pub fn with_model(mut self, model: Duration) -> Self {
+        self.model = model;
+        self
+    }
+}
+
+/// The pass a detector runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Cheap,
+    /// A model run on this host's CPU (the in-process classifier).
+    Local,
+    /// Expensive detectors that wait for the network (guard model servers).
+    Remote,
+}
+
+/// The in-process classifier is the one expensive detector that computes
+/// on this host; its id is its `inbound.detectors` key (the id
+/// `shield_guard::classifier::DETECTOR_ID` uses).
+fn pass_of(det: &dyn Detector) -> Pass {
+    match det.cost() {
+        Cost::Cheap => Pass::Cheap,
+        Cost::Expensive if det.id() == shield_config::CLASSIFIER_KEY => Pass::Local,
+        Cost::Expensive => Pass::Remote,
     }
 }
 
@@ -737,12 +779,12 @@ pub(crate) mod offload {
     }
 }
 
-/// Detectors of one cost class.
-fn detectors_of(registry: &Registry, cost: Cost) -> Vec<Arc<dyn Detector>> {
+/// Detectors of one pass.
+fn detectors_of(registry: &Registry, pass: Pass) -> Vec<Arc<dyn Detector>> {
     registry
         .detectors
         .iter()
-        .filter(|d| d.cost() == cost)
+        .filter(|d| pass_of(d.as_ref()) == pass)
         .cloned()
         .collect()
 }
@@ -876,7 +918,7 @@ async fn prepare_and_cheap_pass(
     cheap: &mut InboundResult,
 ) -> Result<(Prepared, Arc<Vec<Job>>), (DetectorError, Vec<Finding>)> {
     let normalizer = registry.normalizer.clone();
-    let dets = detectors_of(registry, Cost::Cheap);
+    let dets = detectors_of(registry, Pass::Cheap);
     let collected: Arc<Mutex<Vec<Outcome>>> = Arc::default();
     let (tx, rx) = tokio::sync::oneshot::channel::<PrepMsg>();
     let cache = RequestCache::new(registry, base, &dets);
@@ -990,9 +1032,10 @@ async fn take_slot(slots: Option<&Admission<'_>>) -> Result<Option<Slot>, Busy> 
 
 /// Runs the inbound pipeline. `timeouts` is either one [`Duration`] for
 /// every pass or `(cheap, expensive)`, see [`PassTimeouts`]. With `slots`,
-/// each hop of the cheap pass first takes an inspection slot; [`Busy`]: one
-/// did not come free in time, nothing more was run and the request must not
-/// count as inspected.
+/// each CPU-bound hop (the cheap pass and its raw-text fallback, the local
+/// model pass) first takes an inspection slot; [`Busy`]: one did not come
+/// free in time, nothing more was run and the request must not count as
+/// inspected.
 pub(crate) async fn run_inbound_gated(
     registry: &Registry,
     base: &InspectCtx,
@@ -1034,7 +1077,7 @@ pub(crate) async fn run_inbound_gated(
             run_pass(
                 registry,
                 &jobs,
-                Cost::Cheap,
+                Pass::Cheap,
                 timeouts.cheap,
                 slot,
                 &mut cheap,
@@ -1053,40 +1096,61 @@ pub(crate) async fn run_inbound_gated(
         push_failure(&mut result, id, e);
     }
 
-    let has_expensive = registry
-        .detectors
-        .iter()
-        .any(|d| d.cost() == Cost::Expensive);
-    if has_expensive {
-        let decided_block = registry.policy.decide(base, &result.findings).is_blocking();
-        if !decided_block {
-            let mut expensive = InboundResult::default();
-            let opened = run_pass(
-                registry,
-                &jobs,
-                Cost::Expensive,
-                timeouts.expensive,
-                None,
-                &mut expensive,
-            )
-            .await;
-            result.findings.extend(expensive.findings);
-            result.job_findings.extend(expensive.job_findings);
-            for id in &opened {
-                announce_guard_outage(registry, base, id, timeouts.expensive_failure).await;
+    let has = |pass| {
+        registry
+            .detectors
+            .iter()
+            .any(|d| pass_of(d.as_ref()) == pass)
+    };
+    let decided_block =
+        |result: &InboundResult| registry.policy.decide(base, &result.findings).is_blocking();
+    // The local model is CPU work: it takes a slot like the cheap pass,
+    // and its failures follow the global failure policy.
+    if has(Pass::Local) && !decided_block(&result) {
+        let slot = take_slot(slots).await?;
+        let mut local = InboundResult::default();
+        run_pass(
+            registry,
+            &jobs,
+            Pass::Local,
+            timeouts.model,
+            slot,
+            &mut local,
+        )
+        .await;
+        result.findings.extend(local.findings);
+        result.job_findings.extend(local.job_findings);
+        for (id, e) in local.failures {
+            push_failure(&mut result, id, e);
+        }
+    }
+    if has(Pass::Remote) && !decided_block(&result) {
+        let mut expensive = InboundResult::default();
+        let opened = run_pass(
+            registry,
+            &jobs,
+            Pass::Remote,
+            timeouts.expensive,
+            None,
+            &mut expensive,
+        )
+        .await;
+        result.findings.extend(expensive.findings);
+        result.job_findings.extend(expensive.job_findings);
+        for id in &opened {
+            announce_guard_outage(registry, base, id, timeouts.expensive_failure).await;
+        }
+        match timeouts.expensive_failure {
+            FailurePolicy::Closed => {
+                for (id, e) in expensive.failures {
+                    push_failure(&mut result, id, e);
+                }
             }
-            match timeouts.expensive_failure {
-                FailurePolicy::Closed => {
-                    for (id, e) in expensive.failures {
-                        push_failure(&mut result, id, e);
-                    }
+            FailurePolicy::Open => {
+                if !expensive.failures.is_empty() {
+                    guard_degraded(registry, base, &expensive.failures, &opened).await;
                 }
-                FailurePolicy::Open => {
-                    if !expensive.failures.is_empty() {
-                        guard_degraded(registry, base, &expensive.failures, &opened).await;
-                    }
-                    result.degraded = expensive.failures;
-                }
+                result.degraded = expensive.failures;
             }
         }
     }
@@ -1300,12 +1364,12 @@ impl Outcome {
 async fn run_pass(
     registry: &Registry,
     jobs: &Arc<Vec<Job>>,
-    cost: Cost,
+    pass: Pass,
     timeout: Duration,
     slot: Option<Slot>,
     result: &mut InboundResult,
 ) -> Vec<&'static str> {
-    let dets = detectors_of(registry, cost);
+    let dets = detectors_of(registry, pass);
     let expected = expected_results(&dets, jobs);
     if expected.is_empty() {
         return Vec::new();
@@ -1652,6 +1716,10 @@ mod tests {
         );
         let t = PassTimeouts::from((d, d, 1 << 20));
         assert_eq!(t.budget_bytes, 1 << 20);
+        // The local model pass has the expensive deadline unless set.
+        let t = PassTimeouts::from((d, Duration::from_secs(10)));
+        assert_eq!(t.model, Duration::from_secs(10));
+        assert_eq!(t.with_model(d).model, d);
     }
 
     /// Spins on texts containing "slow" until the detection budget runs out
@@ -2082,3 +2150,6 @@ mod fresh_tests;
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod model_tests;

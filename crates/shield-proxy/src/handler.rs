@@ -97,7 +97,7 @@ use crate::error::ApiError;
 use crate::origin::{BrowserGuard, Rejection};
 
 use crate::inspect_gate::{Admission, Busy};
-use crate::pipeline::{inbound_raw_text, inbound_text_only, run_inbound_gated};
+use crate::pipeline::{inbound_raw_text, inbound_text_only, run_inbound_gated, PassTimeouts};
 use crate::quota::{Reservation, StreamMeter};
 use crate::ratelimit::CounterGuard;
 use crate::request::{prepare_with, Endpoint, Limits};
@@ -1982,16 +1982,21 @@ async fn handle_inner(
     let result = if skip_detectors {
         Default::default()
     } else if inbound_on {
+        let timeouts = PassTimeouts::from((
+            timeout,
+            cfg.guard.timeout.0,
+            budget_bytes,
+            cfg.guard.failure_policy,
+        ));
+        let timeouts = match state.classifier_timeout() {
+            Some(t) => timeouts.with_model(t),
+            None => timeouts,
+        };
         let inspected = run_inbound_gated(
             state.registry(),
             &ictx,
             &prepared.segments,
-            (
-                timeout,
-                cfg.guard.timeout.0,
-                budget_bytes,
-                cfg.guard.failure_policy,
-            ),
+            timeouts,
             Some(&cx.inspection_slots()),
         )
         .await;

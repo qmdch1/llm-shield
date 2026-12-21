@@ -1,4 +1,5 @@
-//! `shield models fetch | verify`: the media inspection models.
+//! `shield models fetch | verify`: the media inspection models and the
+//! prompt-injection classifier model.
 //!
 //! Every image, audio clip and file is inspected inside Shield before it is
 //! forwarded; the models (pinned PaddleOCR and Whisper files, see
@@ -24,6 +25,13 @@
 //! documents but refuses the kinds that need them (503
 //! `media_inspection_unavailable`).
 //!
+//! The in-process prompt-injection classifier (`inbound.detectors.classifier`,
+//! D40; pinned in `shield_guard::classifier::files::MODELS`, about 300 MB)
+//! is part of the set when the configuration enables it, or with
+//! `--classifier` (`--all` takes the media files only). Shield does not
+//! start while the classifier is enabled and its files are missing or do
+//! not verify.
+//!
 //! The directory defaults to what the proxy will use:
 //! `inbound.media.inspect.models_dir`, else `$SHIELD_MODELS_DIR`, else
 //! `models/` next to a file-backed SQLite history database, else
@@ -35,6 +43,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::json;
+use shield_guard::classifier::files as classifier;
 use shield_media::models::{self, ModelFile, ModelSource};
 use shield_media::{Availability, EngineStatus, InspectConfig, OcrLanguage};
 
@@ -46,11 +55,11 @@ pub struct ModelsArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ModelsCommand {
-    /// Download (or copy) the media inspection models the configuration needs and verify their
-    /// SHA-256.
+    /// Download (or copy) the media inspection models the configuration needs, and the
+    /// prompt-injection classifier when it is enabled, and verify their SHA-256.
     Fetch(FetchArgs),
     /// Check that the models the configuration needs are installed and intact, per media kind
-    /// (exit 1 if not).
+    /// and for the classifier (exit 1 if not).
     Verify(VerifyArgs),
 }
 
@@ -63,10 +72,14 @@ pub struct DirArgs {
     /// $SHIELD_CONFIG, /etc/shield/shield.yaml, ./shield.yaml; default settings without one).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
-    /// Every model file of the registry (both Whisper sizes and every OCR recogniser, including
-    /// the opt-in scripts, ~1.4 GB) instead of the ones the configuration needs.
+    /// Every media model file of the registry (both Whisper sizes and every OCR recogniser,
+    /// including the opt-in scripts, ~1.4 GB) instead of the ones the configuration needs.
     #[arg(long)]
     pub all: bool,
+    /// Also the prompt-injection classifier model (inbound.detectors.classifier, ~300 MB), which
+    /// is otherwise included only when the configuration enables the classifier.
+    #[arg(long)]
+    pub classifier: bool,
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,
@@ -88,7 +101,11 @@ pub struct VerifyArgs {
                   verified (size and SHA-256) and renamed into place. With --from DIR the directory holds the files under their \
                   registry names (`shield models verify --all` lists them with their URLs), or \
                   the Whisper files in the Hugging Face layout (DIR/whisper-small/model.safetensors, \
-                  config.json, tokenizer.json). Restart Shield afterwards so it loads the models."
+                  config.json, tokenizer.json). The prompt-injection classifier (2 files, about 300 MB) \
+                  joins the set when inbound.detectors.classifier is enabled, or with --classifier; \
+                  --from also takes its files in the Hugging Face layout \
+                  (DIR/prompt-injection-guard-small/onnx/model_quantized.onnx, tokenizer.json). \
+                  Restart Shield afterwards so it loads the models."
 )]
 pub struct FetchArgs {
     #[command(flatten)]
@@ -115,6 +132,9 @@ struct Target {
     origin: String,
     /// The files to fetch / verify.
     files: Vec<&'static ModelFile>,
+    /// The classifier model to fetch / verify: enabled in the
+    /// configuration, or `--classifier`.
+    classifier: Option<&'static classifier::ModelSpec>,
 }
 
 /// Decimal size for messages (`988 MB`, `1.3 GB`, `47 KB`).
@@ -177,13 +197,39 @@ fn target(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<Target
     } else {
         models::required_for(&inspect)
     };
+    // The model the configuration names when it enables the classifier
+    // (its settings were validated when it loaded).
+    let configured = cfg
+        .as_ref()
+        .and_then(|c| {
+            shield_config::ClassifierConfig::from_detectors(&c.inbound.detectors)
+                .ok()
+                .flatten()
+        })
+        .and_then(|c| classifier::spec(&c.model));
+    let classifier = configured.or_else(|| args.classifier.then(|| &classifier::MODELS[0]));
     Ok(Target {
         dir,
         inspect,
         media_enabled,
         origin,
         files,
+        classifier,
     })
+}
+
+/// The classifier's files in `dir`, one problem per bad file.
+fn classifier_problems(dir: &Path, spec: &classifier::ModelSpec) -> Vec<String> {
+    classifier::verify(dir, spec).err().unwrap_or_default()
+}
+
+/// `inbound.detectors.classifier` source for [`classifier::fetch`].
+fn classifier_source(source: &ModelSource) -> classifier::Source {
+    match source {
+        ModelSource::Dir(d) => classifier::Source::Dir(d.clone()),
+        ModelSource::Mirror(m) => classifier::Source::Mirror(m.clone()),
+        ModelSource::Default => classifier::Source::Default,
+    }
 }
 
 /// `shield models ...`. Returns the exit code.
@@ -283,25 +329,39 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     let total = models::total_size(&t.files);
     // Files already installed with the right size are probably kept (the
     // fetch verifies their SHA-256).
+    let missing = |file: &str, size: u64| {
+        std::fs::metadata(t.dir.join(file)).map(|md| md.len()).ok() != Some(size)
+    };
     let todo: u64 = t
         .files
         .iter()
-        .filter(|m| {
-            std::fs::metadata(t.dir.join(m.file))
-                .map(|md| md.len())
-                .ok()
-                != Some(m.size)
-        })
+        .filter(|m| missing(m.file, m.size))
         .map(|m| m.size)
-        .sum();
+        .sum::<u64>()
+        + t.classifier.map_or(0, |c| {
+            c.files()
+                .iter()
+                .filter(|m| missing(m.file, m.size))
+                .map(|m| m.size)
+                .sum()
+        });
     if !args.target.json {
         let verb = match &source {
             ModelSource::Dir(d) => format!("Copying from {}", d.display()),
             ModelSource::Mirror(m) => format!("Downloading from {m}"),
             _ => "Downloading (pinned revisions)".to_string(),
         };
+        let classifier = match t.classifier {
+            Some(c) => format!(
+                ", and the prompt-injection classifier {} (2 files, {}, {})",
+                c.name,
+                human_size(c.total_size()),
+                classifier_reason(&t, &args.target)
+            ),
+            None => String::new(),
+        };
         println!(
-            "{verb} into {}: {} files, {} ({}); about {} to {}.",
+            "{verb} into {}: {} files, {} ({}){classifier}; about {} to {}.",
             t.dir.display(),
             t.files.len(),
             human_size(total),
@@ -323,7 +383,14 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let report = match fetch_files(&rt, &t.dir, &source, &t.files) {
+    let fetched = fetch_files(&rt, &t.dir, &source, &t.files).and_then(|media| {
+        let cls = match t.classifier {
+            Some(spec) => Some(fetch_classifier(&rt, &t.dir, &source, spec)?),
+            None => None,
+        };
+        Ok((media, cls))
+    });
+    let (report, cls_report) = match fetched {
         Ok(r) => r,
         Err(e) => {
             if args.target.json {
@@ -345,6 +412,16 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     let results: Vec<_> = t.files.iter().map(|&m| (m, None)).collect();
     let avail = availability(&t, &results);
     if args.target.json {
+        let classifier = match (t.classifier, &cls_report) {
+            (Some(c), Some(r)) => json!({
+                "model": c.name,
+                "source": c.source,
+                "bytes": c.total_size(),
+                "fetched": r.fetched,
+                "present": r.present,
+            }),
+            _ => serde_json::Value::Null,
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -355,6 +432,7 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                 "availability": avail.summary(),
                 "fetched": report.fetched,
                 "present": report.present,
+                "classifier": classifier,
             }))?
         );
     } else {
@@ -379,14 +457,44 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                 m.license
             );
         }
+        if let (Some(c), Some(r)) = (t.classifier, &cls_report) {
+            for m in c.files() {
+                let state = if r.fetched.contains(&m.file) {
+                    "installed"
+                } else {
+                    "already present"
+                };
+                println!(
+                    "  {state:<15} {} ({}, {}, sha256 {}..., {})",
+                    m.file,
+                    m.name,
+                    human_size(m.size),
+                    &m.sha256[..12],
+                    m.license
+                );
+            }
+        }
+        let classifier = match t.classifier {
+            Some(c) => format!("; prompt-injection classifier: {}", c.name),
+            None => String::new(),
+        };
         println!(
-            "Models ready in {} (SHA-256 verified): {}. Restart Shield to load them; make sure \
-             the user Shield runs as can read this directory.",
+            "Models ready in {} (SHA-256 verified): {}{classifier}. Restart Shield to load them; \
+             make sure the user Shield runs as can read this directory.",
             t.dir.display(),
             avail.summary()
         );
     }
     Ok(0)
+}
+
+/// Why the classifier model is in the set, for messages.
+fn classifier_reason(t: &Target, args: &DirArgs) -> &'static str {
+    match t.classifier {
+        Some(_) if args.classifier => "--classifier",
+        Some(_) => "inbound.detectors.classifier is enabled",
+        None => "",
+    }
 }
 
 /// The models directory, created when missing and opened, so the fetch
@@ -446,6 +554,28 @@ pub fn fetch_files(
         })
 }
 
+/// Fetches the classifier model `spec` into `dir` (see [`PinnedDir`]);
+/// errors name `dir`.
+fn fetch_classifier(
+    rt: &tokio::runtime::Runtime,
+    dir: &Path,
+    source: &ModelSource,
+    spec: &'static classifier::ModelSpec,
+) -> Result<classifier::FetchReport, String> {
+    let pinned = pin_dir(dir)?;
+    rt.block_on(classifier::fetch(
+        &pinned.path,
+        spec,
+        &classifier_source(source),
+    ))
+    .map_err(|e| {
+        e.replace(
+            &pinned.path.display().to_string(),
+            &dir.display().to_string(),
+        )
+    })
+}
+
 fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     let t = target(args, global_config)?;
     let results: Vec<(&'static ModelFile, Option<String>)> = t
@@ -460,11 +590,20 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
         .collect();
     let avail = availability(&t, &results);
     let problems: Vec<&str> = results.iter().filter_map(|(_, p)| p.as_deref()).collect();
+    let cls_problems: Vec<String> = t
+        .classifier
+        .map(|c| classifier_problems(&t.dir, c))
+        .unwrap_or_default();
     let fix = format!(
         "{} --dir {}{}",
         shield_proxy::FETCH_COMMAND,
         t.dir.display(),
         if args.all { " --all" } else { "" }
+    );
+    let cls_fix = format!(
+        "{} --dir {} --classifier",
+        shield_proxy::FETCH_COMMAND,
+        t.dir.display()
     );
     if args.json {
         let files: Vec<_> = results
@@ -479,10 +618,25 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                        "ocr_languages": langs, "source_names": models::source_names(m)})
             })
             .collect();
+        let classifier = match t.classifier {
+            Some(c) => json!({
+                "model": c.name,
+                "source": c.source,
+                "reason": classifier_reason(&t, args),
+                "ok": cls_problems.is_empty(),
+                "problems": cls_problems,
+                "files": c.files().iter().map(|m| json!({
+                    "file": m.file, "name": m.name, "sha256": m.sha256, "size": m.size,
+                    "url": m.url, "license": m.license,
+                    "source_names": classifier::source_names(c, m),
+                })).collect::<Vec<_>>(),
+            }),
+            None => serde_json::Value::Null,
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "ok": problems.is_empty(),
+                "ok": problems.is_empty() && cls_problems.is_empty(),
                 "dir": t.dir,
                 "all": args.all,
                 "settings": t.origin,
@@ -499,9 +653,12 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                 "ocr_languages": t.inspect.ocr.languages.iter().map(|l| l.name()).collect::<Vec<_>>(),
                 "problems": problems,
                 "files": files,
+                "classifier": classifier,
             }))?
         );
-    } else if problems.is_empty() {
+        return Ok(i32::from(!problems.is_empty() || !cls_problems.is_empty()));
+    }
+    if problems.is_empty() {
         println!(
             "Media inspection models OK in {} ({} files, {}, SHA-256 verified; {}): {}.",
             t.dir.display(),
@@ -537,7 +694,38 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
             eprintln!("  {}  {}  {}", m.file, m.sha256, m.url);
         }
     }
-    Ok(i32::from(!problems.is_empty()))
+    if let Some(c) = t.classifier {
+        if cls_problems.is_empty() {
+            println!(
+                "Prompt-injection classifier model OK in {} ({}, {}, SHA-256 verified; {}).",
+                t.dir.display(),
+                c.name,
+                human_size(c.total_size()),
+                classifier_reason(&t, args)
+            );
+        } else {
+            eprintln!(
+                "The prompt-injection classifier model {} is not installed or not intact in {} \
+                 ({}; Shield does not start while it is enabled):",
+                c.name,
+                t.dir.display(),
+                classifier_reason(&t, args)
+            );
+            for p in &cls_problems {
+                eprintln!("  {p}");
+            }
+            eprintln!("Fix: {cls_fix}");
+            eprintln!(
+                "Files (air-gapped hosts: download, then `--from DIR`; the upstream layout \
+                 {}/{} is accepted too):",
+                c.name, c.onnx.repo_path
+            );
+            for m in c.files() {
+                eprintln!("  {}  {}  {}", m.file, m.sha256, m.url);
+            }
+        }
+    }
+    Ok(i32::from(!problems.is_empty() || !cls_problems.is_empty()))
 }
 
 #[cfg(test)]
@@ -549,6 +737,7 @@ mod tests {
             dir: dir.map(PathBuf::from),
             config: Some(cfg.to_path_buf()),
             all,
+            classifier: false,
             json: false,
         }
     }
@@ -739,6 +928,7 @@ mod tests {
                 dir: Some(svc.join("models")),
                 config: Some(dir.path().join("absent.yaml")),
                 all: false,
+                classifier: false,
                 json: true,
             },
             from: Some(src.clone()),
@@ -779,5 +969,55 @@ mod tests {
         let ok: Vec<_> = tg.files.iter().map(|&m| (m, None)).collect();
         assert!(availability(&tg, &ok).complete());
         let _ = std::fs::remove_dir_all(t);
+    }
+
+    /// The classifier model joins the set when the configuration enables
+    /// the classifier or with --classifier (--all alone is the media
+    /// registry); verify fails while its files are missing.
+    #[test]
+    fn the_classifier_model_joins_the_set_when_enabled_or_asked() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("shield.yaml");
+        let models_dir = t.path().join("models");
+        let write = |detectors: &str| {
+            std::fs::write(
+                &cfg,
+                format!(
+                    "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: s }} ] }}\n\
+                     inbound: {{ media: {{ inspect: {{ models_dir: {models_dir:?} }} }}, \
+                     detectors: {{ {detectors} }} }}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("classifier: { enabled: false, weight: 1.2 }");
+        assert!(target(&args(None, &cfg, false), None)
+            .unwrap()
+            .classifier
+            .is_none());
+        let mut asked = args(None, &cfg, false);
+        asked.classifier = true;
+        let tg = target(&asked, None).unwrap();
+        assert_eq!(tg.classifier.unwrap().name, "prompt-injection-guard-small");
+        assert_eq!(classifier_reason(&tg, &asked), "--classifier");
+        write("classifier: { enabled: true, weight: 1.2 }");
+        let plain = args(None, &cfg, false);
+        let tg = target(&plain, None).unwrap();
+        let spec = tg.classifier.unwrap();
+        assert_eq!(
+            classifier_reason(&tg, &plain),
+            "inbound.detectors.classifier is enabled"
+        );
+        assert!((300_000_000..310_000_000).contains(&spec.total_size()));
+        assert_eq!(classifier_problems(&models_dir, spec).len(), 2);
+        // --dir --all does not read the configuration: media files only.
+        let d = models_dir.to_string_lossy().to_string();
+        assert!(target(&args(Some(&d), &cfg, true), None)
+            .unwrap()
+            .classifier
+            .is_none());
+        let mut json = args(Some(&d), &cfg, false);
+        json.json = true;
+        assert_eq!(verify(&json, None).unwrap(), 1);
     }
 }

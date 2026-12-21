@@ -622,6 +622,34 @@ pub fn check_media(cfg: &Config) -> Check {
     }
 }
 
+/// The in-process prompt-injection classifier (`inbound.detectors.classifier`):
+/// off (info), its model installed and verified (ok), or missing or damaged
+/// (fail: Shield does not start while the classifier is enabled).
+pub fn check_classifier(cfg: &Config) -> Check {
+    match shield_guard::classifier::check(cfg) {
+        Ok(None) => check(
+            "classifier",
+            Status::Info,
+            "the in-process prompt-injection classifier is off (inbound.detectors.classifier)",
+        ),
+        Ok(Some(spec)) => check(
+            "classifier",
+            Status::Ok,
+            format!(
+                "{} (model verified in {}): user prompts, tool results and documents are judged \
+                 on this host's CPU",
+                spec.name,
+                cfg.media_models_dir().display()
+            ),
+        ),
+        Err(e) => check(
+            "classifier",
+            Status::Fail,
+            format!("{e}; Shield does not start while inbound.detectors.classifier is enabled"),
+        ),
+    }
+}
+
 /// Admin listener exposure: loopback is fine; a non-loopback listener is
 /// fine with `admin.tls` (mTLS noted) and a warning without (the token
 /// travels in clear text). Without `admin.allow_non_loopback` it is not
@@ -1217,6 +1245,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
             checks.push(check("service.stop_timeout", Status::Warn, w));
         }
         checks.push(check_media(cfg));
+        checks.push(check_classifier(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in
@@ -1334,6 +1363,34 @@ mod tests {
                 "{}",
                 c.message
             );
+        }
+    }
+
+    /// `shield doctor` reports the classifier: off (info), its model
+    /// missing (fail naming the fix), verified (ok, with
+    /// SHIELD_CLASSIFIER_MODELS).
+    #[test]
+    fn classifier_check_reports_its_model() {
+        let c = check_classifier(&cfg_with(""));
+        assert_eq!(c.status, Status::Info);
+        let dir = tempfile::tempdir().unwrap();
+        let on = |dir: &std::path::Path| {
+            cfg_with(&format!(
+                "inbound: {{ media: {{ inspect: {{ models_dir: {dir:?} }} }}, detectors: {{ \
+                 classifier: {{ enabled: true, weight: 1.2 }} }} }}\n"
+            ))
+        };
+        let c = check_classifier(&on(dir.path()));
+        assert_eq!(c.status, Status::Fail);
+        assert!(
+            c.message.contains("prompt-injection-guard-small")
+                && c.message.contains("shield models fetch"),
+            "{}",
+            c.message
+        );
+        if let Some(m) = std::env::var_os("SHIELD_CLASSIFIER_MODELS") {
+            let c = check_classifier(&on(std::path::Path::new(&m)));
+            assert_eq!(c.status, Status::Ok, "{}", c.message);
         }
     }
 

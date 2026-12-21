@@ -21,11 +21,20 @@ async-trait.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
+hex.workspace = true
+# The in-process classifier (`classifier`): the ONNX runtime the media
+# models already use, and what its tokenizer.json needs (regex and NFKC
+# normalizers, added-token matching).
+tract-onnx.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

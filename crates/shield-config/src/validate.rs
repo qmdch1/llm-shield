@@ -415,6 +415,13 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             e.push(format!("inbound.detectors.{name}.weight must be >= 0"));
         }
     }
+    // The in-process classifier (D40): its settings are checked only while
+    // it is enabled (the example lists it disabled with an old file path).
+    match crate::ClassifierConfig::from_detectors(&ib.detectors) {
+        Ok(Some(c)) => e.extend(c.validate()),
+        Ok(None) => {}
+        Err(msg) => e.push(msg),
+    }
     if let Some(he) = &cfg.response_dlp.secrets_high_entropy {
         if he.min_len < 16 {
             e.push("response_dlp.secrets_high_entropy.min_len must be >= 16".into());
@@ -959,14 +966,16 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 .into(),
         );
     }
-    // Nothing reads `inbound.detectors.classifier` (the example lists it
-    // disabled); turning it on must not look like a running classifier.
-    if ib.detectors.get("classifier").is_some_and(|d| d.enabled) {
-        w.push(
-            "inbound.detectors.classifier is not implemented: no classifier runs, whatever its \
-             settings; for a classifier model use the guard section (kind: tei_classifier)"
-                .into(),
-        );
+    // The in-process classifier runs but its findings would count for
+    // nothing: it only costs CPU.
+    if let Some(d) = ib.detectors.get(crate::CLASSIFIER_KEY) {
+        if d.enabled && d.weight == 0.0 {
+            w.push(
+                "inbound.detectors.classifier.weight is 0: the classifier runs on every \
+                 request but its findings do not count; disable it instead"
+                    .into(),
+            );
+        }
     }
     // Per-user limits need an end-user identity: a JWT, a client
     // certificate used as the user, or a signed user header.
