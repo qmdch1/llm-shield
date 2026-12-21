@@ -527,6 +527,15 @@ impl StreamInspector {
 
     /// Feeds every upstream chunk to `meter`; strips `usage` from the
     /// client stream unless `client_usage`.
+    /// Adds up the tool calls this stream counts for the autonomy budget
+    /// with those `other` counts for the same response.
+    pub(crate) fn counting_calls_with(mut self, total: Option<crate::autonomy::CallTotal>) -> Self {
+        if let (Some(m), Some(t)) = (self.budget.as_mut(), total) {
+            m.count_with(t);
+        }
+        self
+    }
+
     pub(crate) fn with_meter(mut self, meter: StreamMeter, client_usage: bool) -> Self {
         self.meter = Some(meter);
         self.client_usage = client_usage;

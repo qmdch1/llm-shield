@@ -74,6 +74,9 @@ pub(crate) enum Stop {
     Budget {
         retry_after_s: u64,
     },
+    /// Its answer has more tool calls than a cap of the autonomy budget
+    /// allows at once: it never fits.
+    TooManyCalls,
 }
 
 impl Stop {
@@ -83,6 +86,7 @@ impl Stop {
             Self::Halted(hit) => refusal(hit, messages),
             Self::Blocked => ApiError::blocked(messages),
             Self::Budget { retry_after_s } => crate::autonomy::exceeded(*retry_after_s),
+            Self::TooManyCalls => crate::autonomy::too_many_calls(),
         }
     }
 
@@ -630,6 +634,11 @@ mod tests {
                 crate::autonomy::BUDGET_EXCEEDED,
                 Some(7)
             )
+        );
+        let over = Stop::TooManyCalls.error(&m);
+        assert_eq!(
+            (over.status, over.code, over.retry_after_s),
+            (StatusCode::FORBIDDEN, crate::autonomy::TOO_MANY_CALLS, None)
         );
     }
 
