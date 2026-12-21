@@ -583,6 +583,27 @@ tool_guard:
     routine_action: alert        # routine project files (AGENTS.md, CLAUDE.md, CI workflows, .husky, .npmrc, launch.json, ...): alert | block | off
     extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
     allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it, ["etc/systemd/system/nginx*"] where it may enable that unit
+  # D97: packages a tool call installs or runs from a registry by name (pip, uv, poetry, pipx,
+  # npm / pnpm / yarn / bun, npx, cargo, go, gem, composer, dotnet), in command lines, behind
+  # wrappers and in code the call runs. Evidence names the registry, the program and the package,
+  # never the command or the place packages come from.
+  packages:
+    typosquat: alert             # a name close to a popular PyPI / npm / crates.io package (reqeusts, @typess/node): off | alert | block
+    # From a URL, a repository, a downloaded file or another index or registry (options, variables,
+    # config commands, a written .npmrc / pip.conf / pyproject.toml / requirements file / ...), or
+    # with TLS or checksum verification off. An extra index gets a dependency-confusion note.
+    source: alert                # off | alert | block
+    approved_sources: []         # mirrors and repositories besides the official registries, e.g. ["pypi.example.com", "*.npm.example.com", "github.com/acme"]
+    require_known: off           # strict mode: every package neither popular nor in `allowed`: off | alert | block
+    answers: alert               # the same checks on install commands in the code of a text answer, reported only: alert | off
+    allowed:                     # never judged: names, globs, npm scopes, Go module path prefixes
+      pypi: []                   # e.g. ["acme-*"]
+      npm: []                    # e.g. ["@acme/*"]
+      crates: []
+      go: []                     # e.g. ["example.com/acme/*"]
+      rubygems: []
+      packagist: []
+      nuget: []
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so

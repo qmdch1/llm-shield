@@ -10,8 +10,8 @@ SPDX expression the crate declares; the licence texts and copyright notices are 
 each crate's source at the version shown.
 
 This list covers crates only. [NOTICE](NOTICE) has the notices for the data embedded
-in the binary (Adobe CMap tables) and for the media inspection model files, which
-are not part of the binary.
+in the binary (Adobe CMap tables, popular package lists) and for the model files
+(media inspection, prompt-injection classifier), which are not part of the binary.
 
 ## Summary by licence
 
