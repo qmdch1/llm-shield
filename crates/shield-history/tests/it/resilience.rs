@@ -909,6 +909,8 @@ async fn checkpoint_file_slightly_ahead_recovers_after_one_alert() {
 
 // ------------------------------------------------------------ item 13
 
+// The panic hook exists in debug builds only (`panic_writer_for_tests`).
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn writer_panic_is_supervised_and_restarted() {
     let e = env();
