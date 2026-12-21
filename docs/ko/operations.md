@@ -220,6 +220,87 @@ shield block key:<KEY_ID> --reason "<사유>"          # 기간을 지정하지 
 - 인증 실패는 `auth_failure_threshold`(10회) 에서 IP 를 차단합니다. 업무 시스템에 잘못된 키가 설정되면 이 차단이 발생합니다. 유효한 키를 가진 요청은 통과합니다.
 - 모의해킹 등 승인된 시험은 사전에 `auto_block.never_block_ip`, `never_block_keys`, `never_block_users` 에 등록하고 시험 후 삭제합니다. 이 세 항목은 **재시작해야 반영**됩니다.
 
+### 4.6 긴급 정지(킬 스위치)와 재개
+
+AI 에이전트가 오동작하거나 사고가 의심되면 Shield 프로세스를 내리지 않고 서비스 전체나 한 클라이언트의 요청을 즉시 멈춥니다. 정지 상태는 재시작한 뒤에도 유지되고 클러스터의 다른 인스턴스에도 전달됩니다.
+
+#### 4.6.1 대상과 범위 정하기
+
+| 대상 | 의미 |
+|---|---|
+| `global` | 서비스 전체 |
+| `key:<KEY_ID>` | API 키 하나(`auth.keys[].id`). SSO 조직은 조직에 연결된 정책 키를 지정합니다 |
+| `user:<USER_ID>` | 서명된 사용자 한 명 |
+| `ip:<주소>` 또는 주소 | 클라이언트 주소 하나(IPv6 는 차단과 같은 접두사 단위) |
+
+| 범위(`--scope`) | 거부되는 요청 |
+|---|---|
+| `all`(기본) | 모든 API 요청 |
+| `agents` | 에이전트 요청만 거부합니다. 도구를 선언했거나, 도구 호출·도구 결과가 들어 있거나, Responses 기본 제공 도구를 쓰는 요청과 egress 연결이 해당합니다. 도구를 쓰지 않는 일반 대화는 계속됩니다 |
+
+원인이 에이전트(도구 사용)로 좁혀지면 `agents` 를 쓰고, 데이터 유출이 의심되거나 원인을 모르면 `all` 을 씁니다.
+
+#### 4.6.2 정지 [operator 이상 · 변경]
+
+```sh
+shield halt global --note "<사고번호와 사유>"                       # 서비스 전체, 해제할 때까지
+shield halt global --scope agents --note "<사고번호와 사유>"        # 에이전트 요청만
+shield halt key:<KEY_ID> --for 2h --note "<사유>"                   # 키 하나, 2시간
+shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --note "<사유>"
+```
+
+- `--note` 는 필수이며 감사 추적에 기록됩니다. 기간(`--for`, `--until`)을 지정하지 않으면 해제할 때까지 유지됩니다.
+- 정지는 즉시 적용됩니다.
+  - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
+  - 검사를 기다리던 요청은 거부됩니다.
+  - 진행 중인 응답은 1초 안에 끝납니다. 스트림은 오류 이벤트를 보낸 뒤 종료되고, 일반 응답은 정지 오류로 바뀝니다. 모델 서버와의 연결도 끊어 생성을 멈춥니다.
+  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다.
+- 사용자에게 보이는 문구는 `messages.halted`, `messages.agents_halted` 로 바꿀 수 있습니다. `messages.language: ko` 이면 한국어 기본 문구를 씁니다.
+- 웹 콘솔을 쓰는 경우 차단 화면의 "긴급 정지"에서 같은 작업을 할 수 있으며, 실행 전에 확인 단계를 거칩니다.
+- 클라이언트는 403 응답을 자동으로 재시도하지 않습니다. 사용자에게 정지 사실과 예상 해제 시각을 따로 공지하십시오.
+- 감사 DB 장애 중에도 정지는 실행됩니다. 해제는 감사 기록을 남길 수 있을 때만 됩니다.
+
+#### 4.6.3 확인 [읽기]
+
+```sh
+shield halt                 # 정지 목록(또는 shield halt status, --json)
+shield doctor               # halt 항목: 정지 상태, 정지 기록 파일 이상 여부
+shield events --since 1h --type system.halted
+```
+
+- 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다.
+- Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}` 입니다.
+- 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
+
+#### 4.6.4 재개 [operator 이상 · 변경]
+
+```sh
+shield resume global --note "<사고번호> 종료"
+shield resume key:<KEY_ID> --note "<확인 결과>"
+```
+
+- 지정한 대상의 정지만 해제합니다. 차단, 위반 횟수(strike), 위험 점수는 바뀌지 않습니다. 차단도 풀어야 하면 `shield unblock` 을 따로 실행합니다.
+- `--for`, `--until` 로 건 정지는 그 시각에 자동으로 풀리고 `system.resumed` 이벤트가 남습니다.
+
+#### 4.6.5 정지 기록 파일이 손상된 경우
+
+- 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다.
+- 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
+- 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
+- 손상 전에 걸려 있던 대상별 정지는 복구되지 않습니다. 필요하면 다시 겁니다.
+
+#### 4.6.6 자동 정지
+
+- **서킷 브레이커**(`halt.auto`, 기본 꺼짐)
+  - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다.
+  - 기본으로 세는 탐지는 `lethal_trifecta`, 미끼 도구 호출, 에이전트 설정 파일 쓰기, 유출 링크입니다.
+  - `shield halt` 목록에 "by the circuit breaker" 로 표시되며, 해제 방법은 수동 정지와 같습니다.
+- **자율 실행 예산**(`halt.budget`, 기본 꺼짐)
+  - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다.
+  - `action: block`(기본)이면 상한을 넘는 응답과 그 뒤의 에이전트 요청이 429 `tool_call_budget_exceeded` 로 거부됩니다. 응답의 `Retry-After` 시간이 지나 예산이 다시 차면 자동으로 풀립니다.
+  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시). `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
+- 두 기능 모두 `shield reload` 로 켜고 끌 수 있습니다. 켜져 있으면 `shield doctor` 가 설정을 보여 줍니다.
+
 ## 5. 이벤트와 접속기록 조회
 
 ### 5.1 보안 이벤트 (`shield events`) [읽기]

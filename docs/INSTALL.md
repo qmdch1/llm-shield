@@ -544,6 +544,12 @@ Checks for agent attacks reported in December 2026 ([docs/05, section Z](05-defe
 | **Install sources.** Installing from a URL, a repository or a downloaded file, pointing a package manager at another index or registry (option, variable, config command, or a written `.npmrc`, `pip.conf`, `pyproject.toml`, requirements file, `.cargo/config.toml`, `nuget.config`, ...), or turning TLS or checksum verification off raises `toolguard.package_source` (alert). Evidence names the registry, the kind of place and the program, never the place; an extra index adds a dependency-confusion note | List mirrors and repositories: `tool_guard.packages.approved_sources: ["pypi.example.com", "*.npm.example.com", "github.com/acme"]` (as `approved_transfer_hosts` takes them). Verification off is approved only for hosts of this list. To block: `tool_guard.packages.source: block` |
 | **Strict package mode (opt-in).** `tool_guard.packages.require_known: alert` or `block` raises `toolguard.package_unknown` for every package neither on the bundled lists nor in `allowed` | List your packages per registry: `allowed: { pypi: [acme-*], npm: ["@acme/*"], go: [example.com/acme/*], rubygems: [...], packagist: [...], nuget: [...] }`; Go, RubyGems, Packagist and NuGet have no bundled list |
 | **Install commands in answers.** Install commands in the code of a model's text answer are judged the same way and reported (`answer: ...`), never blocked | `tool_guard.packages.answers: off` to stop |
+| New kill switch (`shield halt`, `/admin/halts`). Halts are kept in `halt-state.json` next to the history database, sealed with a key derived from `history.raw_encryption_key_file` or, if that is not set, from `responses-state.key` in the same directory (created by the first halt). If the file cannot be read or verified at startup, every request is refused until `shield resume global` | Back up `halt-state.json` with the other state files. Alert on `shield_halt_global` and `shield_halt_failsafe` |
+| New error codes: 403 `service_halted`, 403 `agents_halted`, 429 `tool_call_budget_exceeded`. New event types: `system.halted` and `system.resumed` | Add them to client error handling and SIEM rules if you match on codes or types |
+| A manual block now also ends the blocked client's answers that are in flight | Nothing |
+| Cluster: halts are replicated over the new route `/cluster/v1/halts`. An instance running an older build answers 404 and does not take halts | Upgrade every instance before you rely on a halt across the cluster. Until then, halt each old instance by itself |
+| Cluster: with `halt.budget` and `cluster.share.rate_limits`, budget usage is sent under the limiter names `tool_calls_minute` and `tool_calls_day`. Older instances drop those entries | Upgrade every instance before you rely on a shared budget |
+| New optional section `halt` (`auto`, `budget`), off by default and reloadable. New `messages` keys `halted` and `agents_halted` | Nothing |
 | **Prompt-injection classifier** (`inbound.detectors.classifier`, off by default). The key was accepted but did nothing before. With `enabled: true` it now loads its model, and a configuration that still names a file (`model: models/prompt_guard.onnx`) is refused | Set `model: prompt-injection-guard-small` and run `shield models fetch` ("Media inspection models" in section 1), or keep `enabled: false`. It flags about three in ten benign texts that read like attacks: start with `action: alert` or `mode: shadow` and measure on your own traffic |
 
 ### Upgrading from 0.1.0
@@ -981,6 +987,45 @@ cluster:
 - Every message is authenticated with the shared secret (HMAC-SHA256 over timestamp, nonce, sender, method, path, body); wrong signatures, clocks more than 30 s apart, replays and unknown senders are refused. Whoever holds the secret can block or unblock anyone on every instance: protect it like the history keys and firewall the listener to the peers.
 - A replicated block is recorded on the receiving instance with actor `peer:<node>` (`shield why` explains it) and survives a restart; only the originating instance publishes the security event.
 - A cluster that cannot start (unreadable secret or certificate, bind error) leaves each instance with its own block list and never stops the proxy (component `cluster`). The section needs a restart. State: `cluster` in `/admin/status` (per peer: `connected`, `queued`, `sent`, `dropped`, `failed`, `last_error`, `last_sync`, `received`, `adopted`, `released`, and for usage `usage_backlog`, `usage_sent`, `usage_dropped`, `usage_failed`, `usage_last_error`, `usage_received`, `usage_refused`; `rejected` for refused messages; `share` with `running`, the kinds shared, `pending`, `dropped`, `applied`, `refused`).
+
+### Kill switch (`shield halt`)
+
+`shield halt` stops the whole service or one client at once, without restarting Shield:
+
+```sh
+shield halt                                                # what is halted (also --json)
+shield halt global --note "incident 12"                    # every API request is refused
+shield halt global --scope agents --note "incident 12"     # agent traffic only; plain chat goes on
+shield halt key:team-a --for 2h --note "key leaked"        # one client: key:, user:, ip: or an address
+shield resume global --note "incident 12 closed"
+```
+
+- **Effect.** New requests get 403 `service_halted` (scope `all`) or 403 `agents_halted` (scope `agents`). The client texts come from `messages.halted` and `messages.agents_halted` (English or Korean by `messages.language`). Requests waiting for an inspection slot are refused. Answers in flight end within a second: a stream ends with an error event, and a buffered answer is replaced by the refusal. The connection to the model server is closed, so it stops generating. The egress proxy refuses new connections of the halted client (all clients for `global`) and closes its open tunnels. A manual block (`shield block`) now also ends the blocked client's answers in flight.
+- **Agent traffic** (scope `agents`) means requests that declare tools, carry tool calls or tool results, or use Responses built-in tools, plus egress connections.
+- **Roles.** `GET /admin/halts`: auditor. `POST /admin/halts`, `POST /admin/halts/{target}/release` and `DELETE /admin/halts/{target}`: operator, like blocks. `--note` is required. Every change is in the admin audit trail. A halt is still applied when the audit database cannot take the row; a release is refused then.
+- **Web console.** The blocks page has a kill switch with a confirmation step. A global halt shows a warning that says what will stop.
+- **Events and monitoring.** Each change is reported as `system.halted` / `system.resumed` through the history, SIEM and notifications; a global halt is Critical. `/admin/status` has a `halt` object. Prometheus gauges and counters: `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe` and `shield_halt_refused_total{halt}`. `shield doctor` reports what is halted and whether the halt record can be read.
+- **Persistence.** Halts are kept in `halt-state.json` in the directory of the history database. The file is sealed with a key derived from `history.raw_encryption_key_file` if that is set, or else from `responses-state.key` in the same directory, which the first halt creates. With an in-memory history, halts end at a restart. If the file cannot be read or verified at startup, Shield refuses every request (fail closed) and reports a Critical event. The bad file is kept as `halt-state.json.rejected.<time>`. To lift this fail-safe halt, release `global` after checking the file.
+- **Cluster.** Halts and releases go to every peer over the authenticated cluster link (`/cluster/v1/halts`). They are sent when they change and compared periodically, so an instance that starts later also takes them.
+
+Automatic halts (both off by default, reloadable):
+
+```yaml
+halt:
+  auto:                       # circuit breaker
+    enabled: false
+    threshold: 3              # critical agent findings of one client ...
+    window: 10m               # ... within this time halt its agent traffic
+    duration: 0s              # 0s = until released; else 1m to 30d
+    rules: [lethal_trifecta, decoy_tool_called, "toolguard.config_write.*", "dlp.exfil.*"]
+  budget:                     # autonomy budget: tool calls in model responses, per client
+    tool_calls_per_minute: 0  # 0 = no cap
+    tool_calls_per_day: 0
+    action: block             # alert | block (429 tool_call_budget_exceeded, Retry-After) | halt
+    duration: 0s              # action halt: 0s = until released; else 1m to 30d
+```
+
+The budget names a client the same way automatic blocks do (`auto_block.identity_priority`). Each cap refills continuously at its rate. With `cluster.share.rate_limits` the counts are shared with the peers. `/admin/status` has an `autonomy` object. The Prometheus metrics are `shield_halt_breaker_halts_total`, `shield_halt_breaker_clients`, `shield_tool_calls_total`, `shield_tool_budget_refused_total` and `shield_tool_budget_halts_total`.
 
 ### High availability and sizing
 

@@ -350,6 +350,8 @@ admin:
 #   blocked: null                         # replaces the text of a blocked request (must not say why it was blocked)
 #   response_blocked: null                # replaces the text shown instead of a blocked response
 #   sensitive_data_blocked: null          # replaces the first sentence of a request refused by inbound.dlp (the kinds found are appended)
+#   halted: null                          # replaces the text of 403 service_halted (the service or the client is halted)
+#   agents_halted: null                   # replaces the text of 403 agents_halted (agent traffic is halted; plain chat still works)
 #   contact: "문의: 정보보호팀 (내선 1234)"   # appended to every block notice
 #   stream_notice: false                  # true: a streamed /v1/chat/completions or /v1/completions response that is blocked mid-stream carries the response_blocked text as its last content (default: it only ends with finish_reason content_filter)
 
@@ -411,6 +413,19 @@ auto_block:
   # from the admin API or attack evidence where the client IP is the TCP peer.
   # kernel_drop runs `nft -f -` (needs CAP_NET_ADMIN, AF_NETLINK and deploy/kernel-drop/shield-block.nft: deploy/kernel-drop/README.md); qualifying automatic IP blocks keep it after a restart.
   kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3, resync_interval: 5m }   # resync_interval: periodic nft flush + re-add (0s = off)
+
+halt:                              # kill switch, automatic part (manual halts: shield halt / shield resume)
+  auto:                            # circuit breaker: halts a client's agent traffic (scope agents)
+    enabled: false
+    threshold: 3                   # critical agent findings of one client ...
+    window: 10m                    # ... within this time
+    duration: 0s                   # 0s = until an operator releases it; else 1m to 30d
+    rules: [lethal_trifecta, decoy_tool_called, "toolguard.config_write.*", "dlp.exfil.*"]   # exact ids or prefixes ending in *
+  budget:                          # autonomy budget: tool calls in model responses, per client (named like auto_block)
+    tool_calls_per_minute: 0       # 0 = no cap
+    tool_calls_per_day: 0          # 0 = no cap
+    action: block                  # alert | block (429 tool_call_budget_exceeded with Retry-After) | halt (agent traffic halted)
+    duration: 0s                   # action halt: 0s = until released; else 1m to 30d
 
 notify:
   dedup_window_s: 300
