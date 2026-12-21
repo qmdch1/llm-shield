@@ -13818,8 +13818,10 @@ fn remote_path(w: &str) -> Option<bool> {
         None => w.find(':')?,
     };
     let host = w.get(..colon).filter(|_| w[colon..].starts_with(':'))?;
-    // `C:\dir`, `./a:b`
-    if host.len() < 2 || host.contains(['/', '\\']) {
+    // `C:\dir`, `./a:b`, `.\a:b`; a host with a user is read the way ssh
+    // reads it.
+    let user_at = host.rfind('@').is_some_and(|at| host[..at].contains('\\'));
+    if host.len() < 2 || host.contains('/') || (host.contains('\\') && !user_at) {
         return None;
     }
     Some(!local_host(host.rsplit('@').next().unwrap_or(host)))
@@ -16406,7 +16408,8 @@ impl Approved {
     /// Whether an entry without a port or a path covers the host `h`
     /// (`[user@]host`).
     pub(super) fn approves_host(&self, h: &str) -> bool {
-        if self.0.is_empty() || unknown_text(h) {
+        // Hosts are read the way package tools read them ([`place`]).
+        if self.0.is_empty() || unknown_text(h) || h.contains('\\') {
             return false;
         }
         let host = super::host_of(h);
@@ -16434,6 +16437,9 @@ struct Place {
 /// Where the destination `w` (expanded) is: the host, the port and the
 /// path of a URL, of `[user@]host:path` or of `host::module`. `None`: on
 /// this machine (a path, a local URL).
+///
+/// Hosts are read the way package tools and clients read them: an
+/// authority they may read differently has no known host.
 fn place(w: &str) -> Option<Place> {
     let w = w.trim();
     if let Some((scheme, rest)) = w.split_once("://") {
@@ -16444,7 +16450,10 @@ fn place(w: &str) -> Option<Place> {
         let (authority, tail) = rest.split_at(end);
         let path = tail.split(['?', '#']).next().unwrap_or("");
         let host = super::host_of(authority);
-        let known = !unknown_text(scheme) && !unknown_text(authority) && !host.is_empty();
+        let known = !unknown_text(scheme)
+            && !unknown_text(authority)
+            && !authority.contains('\\')
+            && !host.is_empty();
         return Some(Place {
             port: port_of(authority),
             path: percent_decode(path).replace('\\', "/"),
@@ -16466,7 +16475,7 @@ fn place(w: &str) -> Option<Place> {
     let path = path.strip_prefix(':').unwrap_or(path);
     let host = super::host_of(authority);
     Some(Place {
-        host_known: !unknown_text(authority) && !host.is_empty(),
+        host_known: !unknown_text(authority) && !authority.contains('\\') && !host.is_empty(),
         host,
         port: None,
         path: percent_decode(path).replace('\\', "/"),
