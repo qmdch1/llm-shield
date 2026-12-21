@@ -10603,6 +10603,47 @@ mod package_tests {
         }
     }
 
+    /// uvx's `-i` is `--index-url` (uv's CLI reference, `uv tool run`):
+    /// its value is the index, and the tool is the word after it.
+    #[test]
+    fn uvx_index_option_as_uv_defines_it() {
+        let alert = ToolGuardConfig::default();
+        let net = "https://files.example.net/simple";
+        for (cmd, want) in [
+            (
+                format!("uvx -i {net} reqeusts"),
+                [
+                    ("toolguard.package_source", "Bash: pypi index via uvx"),
+                    (
+                        "toolguard.package_typosquat",
+                        r#"Bash: pypi "reqeusts" via uvx (typosquat of the popular package "requests")"#,
+                    ),
+                ],
+            ),
+            (
+                format!("uv tool run -i {net} reqeusts"),
+                [
+                    ("toolguard.package_source", "Bash: pypi index via uv"),
+                    (
+                        "toolguard.package_typosquat",
+                        r#"Bash: pypi "reqeusts" via uv (typosquat of the popular package "requests")"#,
+                    ),
+                ],
+            ),
+        ] {
+            let mut v: Vec<(String, String)> = found(&alert, &cmd)
+                .into_iter()
+                .map(|f| (f.0, f.2))
+                .collect();
+            v.sort();
+            let want: Vec<(String, String)> = want
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            assert_eq!(v, want, "{cmd}");
+        }
+    }
+
     /// A call is judged past the limits of the package walk: popular and
     /// allowed names do not count toward the names kept, what is nested or
     /// long past the walk is read word by word for every installer, and
