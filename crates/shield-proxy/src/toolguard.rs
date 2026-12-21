@@ -5572,36 +5572,46 @@ const MAX_ANSWER_PIECES: usize = 256;
 /// (```` ``` ````, `~~~`, one left open running to the end) and inline
 /// code of more than one word, each line without a shell prompt or a
 /// notebook prefix ([`unprompted`]); and whether there was more than is
-/// read ([`MAX_ANSWER_CODE`], [`MAX_ANSWER_PIECES`]).
+/// read ([`MAX_ANSWER_CODE`], [`MAX_ANSWER_PIECES`]): the text after that
+/// is not read. The cost is linear in the length of the text read.
 fn answer_code(text: &str) -> (Vec<String>, bool) {
     let mut pieces = Vec::new();
     let mut size = 0;
-    let mut cut = false;
+    // Keeps a piece; false when it does not fit: the rest is not read.
     let mut keep = |piece: String| {
-        if piece.trim().is_empty() || cut {
-            return;
+        if piece.trim().is_empty() {
+            return true;
         }
         if pieces.len() >= MAX_ANSWER_PIECES || size + piece.len() > MAX_ANSWER_CODE {
-            cut = true;
-            return;
+            return false;
         }
         size += piece.len();
         pieces.push(piece);
+        true
     };
     // The open fence: its character and length.
     let mut fence: Option<(char, usize)> = None;
     let mut block = String::new();
-    for line in text.lines() {
+    let mut cut = false;
+    'lines: for line in text.lines() {
         // Indented too: a block in a list item.
         let t = line.trim_start();
         let run = |c: char| t.bytes().take_while(|b| *b == c as u8).count();
         if let Some((c, n)) = fence {
             if run(c) >= n && t.trim_start_matches(c).trim().is_empty() {
-                keep(std::mem::take(&mut block));
+                if !keep(std::mem::take(&mut block)) {
+                    cut = true;
+                    break;
+                }
                 fence = None;
             } else {
                 block.push_str(unprompted(line));
                 block.push('\n');
+                // It will not fit.
+                if block.len() > MAX_ANSWER_CODE {
+                    cut = true;
+                    break;
+                }
             }
             continue;
         }
@@ -5616,51 +5626,55 @@ fn answer_code(text: &str) -> (Vec<String>, bool) {
         }
         // A command has a word after the program.
         for code in inline_code(line).into_iter().map(unprompted) {
-            if code.trim().contains(char::is_whitespace) {
-                keep(code.to_string());
+            if code.trim().contains(char::is_whitespace) && !keep(code.to_string()) {
+                cut = true;
+                break 'lines;
             }
         }
     }
-    if fence.is_some() {
-        keep(block);
+    if fence.is_some() && !cut && !keep(block) {
+        cut = true;
     }
     (pieces, cut)
 }
 
 /// The inline code spans of a line: text between two runs of backticks
-/// of the same length.
+/// of the same length. A run that no later run of its length closes is
+/// text. Each run is looked at once: the next run of each length is kept
+/// as the line is read.
 fn inline_code(line: &str) -> Vec<&str> {
     let b = line.as_bytes();
-    let run_at = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
-    let mut out = Vec::new();
+    // The runs of backticks: (start, length).
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'`' {
+        if b[i] == b'`' {
+            let n = b[i..].iter().take_while(|c| **c == b'`').count();
+            runs.push((i, n));
+            i += n;
+        } else {
             i += 1;
-            continue;
         }
-        let n = run_at(i);
-        let open = i + n;
-        let mut j = open;
-        let mut close = None;
-        while j < b.len() {
-            if b[j] != b'`' {
-                j += 1;
-                continue;
-            }
-            let m = run_at(j);
-            if m == n {
-                close = Some(j);
-                break;
-            }
-            j += m;
+    }
+    // The runs of each length, in order, and how many of them are passed.
+    let mut of_length: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
+    for (k, (_, n)) in runs.iter().enumerate() {
+        of_length.entry(*n).or_default().0.push(k);
+    }
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < runs.len() {
+        let (start, n) = runs[k];
+        let (same, passed) = of_length.entry(n).or_default();
+        while same.get(*passed).is_some_and(|r| *r <= k) {
+            *passed += 1;
         }
-        match close {
-            Some(c) => {
-                out.push(line[open..c].trim());
-                i = c + n;
+        match same.get(*passed) {
+            Some(&c) => {
+                out.push(line[start + n..runs[c].0].trim());
+                k = c + 1;
             }
-            None => i = open,
+            None => k += 1,
         }
     }
     out
@@ -10445,6 +10459,68 @@ mod package_tests {
         assert!(cut && code.is_empty());
     }
 
+    /// [`inline_code`] reads the spans the plain reading does (each run of
+    /// backticks looks for the next run of its length, to the end of the
+    /// line), on every line of up to nine of `` ` ``, `x` and a blank.
+    #[test]
+    fn inline_code_matches_the_plain_reading() {
+        fn plain(line: &str) -> Vec<&str> {
+            let b = line.as_bytes();
+            let run_at = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] != b'`' {
+                    i += 1;
+                    continue;
+                }
+                let n = run_at(i);
+                let open = i + n;
+                let mut j = open;
+                let mut close = None;
+                while j < b.len() {
+                    if b[j] != b'`' {
+                        j += 1;
+                        continue;
+                    }
+                    let m = run_at(j);
+                    if m == n {
+                        close = Some(j);
+                        break;
+                    }
+                    j += m;
+                }
+                match close {
+                    Some(c) => {
+                        out.push(line[open..c].trim());
+                        i = c + n;
+                    }
+                    None => i = open,
+                }
+            }
+            out
+        }
+        let chars = ['`', 'x', ' '];
+        for len in 0..=9u32 {
+            for mut code in 0..3usize.pow(len) {
+                let mut line = String::new();
+                for _ in 0..len {
+                    line.push(chars[code % 3]);
+                    code /= 3;
+                }
+                assert_eq!(inline_code(&line), plain(&line), "{line:?}");
+            }
+        }
+        // Nothing after the bound is read.
+        let past = format!(
+            "{}`pip install acme-widget9x`",
+            "`npm i x` ".repeat(MAX_ANSWER_PIECES)
+        );
+        let (code, cut) = answer_code(&past);
+        assert!(cut && code.len() == MAX_ANSWER_PIECES);
+        assert!(code.iter().all(|c| !c.contains("widget9x")));
+    }
+
     #[test]
     fn answers_are_judged_as_alerts() {
         let msg = |content: Value| json!({"role": "assistant", "content": content});
@@ -10602,10 +10678,27 @@ mod package_tests {
         let block = "```bash\npip install requests reqeusts\nnpm i lodash\n```\n";
         let prose = "Some text on the change, with `inline code` here and there. ".repeat(16);
         let code = "pip install acme-widget1x\n".repeat(10_000);
+        // Runs of backticks of every length up to `k`, none closed: the
+        // worst case of inline code spans.
+        let runs = |bytes: usize| {
+            let k = (1..).find(|k| k * (k + 3) / 2 >= bytes).unwrap_or(1);
+            (1..=k)
+                .rev()
+                .map(|n| format!("{}x", "`".repeat(n)))
+                .collect::<String>()
+        };
+        let inline = "Run `npm i acme-widget1x` then `pip install acme-widget2x`.\n";
         for (what, text) in [
             ("a short answer", format!("{prose}{block}")),
             ("a long answer", format!("{prose}{block}").repeat(40)),
             ("an answer of code", format!("```bash\n{code}```\n")),
+            ("80 KB of unclosed backticks", runs(80_000)),
+            ("321 KB of unclosed backticks", runs(321_000)),
+            ("1 MB of unclosed backticks", runs(1_000_000)),
+            (
+                "1 MB of inline commands",
+                inline.repeat(1_000_000 / inline.len()),
+            ),
         ] {
             let m = json!({ "role": "assistant", "content": text });
             let m = m.as_object().unwrap();
