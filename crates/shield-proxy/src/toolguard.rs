@@ -1417,9 +1417,12 @@ impl ToolPolicy {
     /// `toolguard.package_source` for places that are not approved
     /// ([`PackagePolicy::approves`]), `toolguard.package_typosquat` for
     /// packages that are neither popular nor allowed and look like a
-    /// popular package ([`lookalike`]). Evidence names the registry, the
-    /// program, the kind of place and the packages (normalized), never the
-    /// command or the place.
+    /// popular package ([`lookalike`]), `toolguard.package_unknown` (strict
+    /// mode) for every package that is neither popular nor allowed, one
+    /// whose name the call does not spell out, and a call with installs
+    /// read only in part. Evidence names the registry, the program, the
+    /// kind of place and the packages (normalized), never the command or
+    /// the place.
     fn check_packages(
         &self,
         name: &str,
@@ -1451,24 +1454,37 @@ impl ToolPolicy {
                 &evidence,
             ));
         }
-        if p.typosquat == GuardAction::Off {
-            return;
-        }
         let mut found = Vec::new();
-        for i in used.installs {
-            let Some(n) = i.name.as_deref().filter(|n| !p.allows(i.eco, n)) else {
+        let mut unknown = Vec::new();
+        for i in &used.installs {
+            let Some(n) = i.name.as_deref() else {
+                let full = format!(
+                    "{} package via {} (its name is not in the call)",
+                    i.eco.key(),
+                    i.via
+                );
+                unknown.push((full, "(a name not in the call)".to_string()));
                 continue;
             };
+            if p.allows(i.eco, n) || popular_name(i.eco, n) {
+                continue;
+            }
+            let shown = format!("{:?}", shown_package(n));
+            let full = format!(
+                "{} {shown} via {} (neither popular nor allowed)",
+                i.eco.key(),
+                i.via
+            );
+            unknown.push((full, shown.clone()));
             let like = match lookalike(i.eco, n) {
                 Some(Lookalike::Package(t)) => format!("typosquat of the popular package {t:?}"),
                 Some(Lookalike::Scope(s)) => format!("typosquat of the popular scope \"@{s}\""),
                 None => continue,
             };
-            let shown = format!("{:?}", shown_package(n));
             let full = format!("{} {shown} via {} ({like})", i.eco.key(), i.via);
             found.push((full, shown));
         }
-        if !found.is_empty() {
+        if p.typosquat != GuardAction::Off && !found.is_empty() {
             out.push(violation(
                 "toolguard.package_typosquat",
                 package_category(),
@@ -1476,6 +1492,26 @@ impl ToolPolicy {
                 &package_evidence(name, &found),
             ));
         }
+        if p.require_known == GuardAction::Off {
+            return;
+        }
+        let in_part = "the call was read only in part";
+        let evidence = match (unknown.is_empty(), used.installs.first()) {
+            (false, _) if used.incomplete => {
+                format!("{}; {in_part}", package_evidence(name, &unknown))
+            }
+            (false, _) => package_evidence(name, &unknown),
+            (true, Some(i)) if used.incomplete => {
+                format!("{name}: {} via {}; {in_part}", i.eco.key(), i.via)
+            }
+            _ => return,
+        };
+        out.push(violation(
+            "toolguard.package_unknown",
+            package_category(),
+            p.require_known,
+            &evidence,
+        ));
     }
 
     /// The lethal trifecta of a call that sends out the credentials it reads
@@ -4735,11 +4771,26 @@ fn lookalike(eco: Ecosystem, name: &str) -> Option<Lookalike> {
     Some(Lookalike::Package(p.near.names[t].1))
 }
 
+/// Whether the package `name` (normalized) of `eco` is popular: on the
+/// bundled list, or an npm package in the scope of one on it.
+fn popular_name(eco: Ecosystem, name: &str) -> bool {
+    let Some(p) = popular(eco) else { return false };
+    if p.all.contains(name) {
+        return true;
+    }
+    let scope = name.strip_prefix('@').and_then(|s| s.split_once('/'));
+    match (scope, &p.scopes) {
+        (Some((scope, _)), Some(scopes)) => scopes.get(scope).is_some(),
+        _ => false,
+    }
+}
+
 /// D97 `tool_guard.packages`, built once per configuration.
 #[derive(Debug)]
 struct PackagePolicy {
     typosquat: GuardAction,
     source: GuardAction,
+    require_known: GuardAction,
     /// `allowed`: registry and entry, as names of the registry compare
     /// ([`allowed_pattern`]).
     allowed: Vec<(Ecosystem, String)>,
@@ -4775,7 +4826,8 @@ impl PackagePolicy {
     /// `None` when the guard or the checks are off.
     fn new(cfg: &ToolGuardConfig) -> Option<Self> {
         let p = &cfg.packages;
-        if !cfg.enabled || (p.typosquat == GuardAction::Off && p.source == GuardAction::Off) {
+        let names = p.typosquat != GuardAction::Off || p.require_known != GuardAction::Off;
+        if !cfg.enabled || (!names && p.source == GuardAction::Off) {
             return None;
         }
         let mut allowed = Vec::new();
@@ -4784,7 +4836,7 @@ impl PackagePolicy {
                 allowed.extend(list.iter().map(|e| (eco, allowed_pattern(eco, e))));
             }
         }
-        if p.typosquat != GuardAction::Off {
+        if names {
             // Read the lists now rather than in the first response.
             for eco in Ecosystem::ALL {
                 let _ = popular(eco);
@@ -4797,6 +4849,7 @@ impl PackagePolicy {
         Some(Self {
             typosquat: p.typosquat,
             source: p.source,
+            require_known: p.require_known,
             allowed,
             approved: Approved::new(official.chain(operator.iter().cloned()).collect()),
             operator: Approved::new(operator),
@@ -4878,6 +4931,8 @@ fn allowed_pattern(eco: Ecosystem, entry: &str) -> String {
 struct PackageUse {
     installs: Vec<Install>,
     sources: Vec<Source>,
+    /// The call was read only in part.
+    incomplete: bool,
     seen: HashSet<Install>,
     seen_sources: HashSet<Source>,
 }
@@ -4937,6 +4992,7 @@ fn packages_in(
         };
         out.add(config_write::package_names_in_text(args), sources);
     }
+    out.incomplete = incomplete;
     out
 }
 
@@ -8920,6 +8976,88 @@ mod package_tests {
         );
         assert_eq!(v.len(), 1, "{v:?}");
         assert_eq!(v[0].0, "toolguard.package_source");
+    }
+
+    #[test]
+    fn strict_mode() {
+        let mut strict = ToolGuardConfig::default();
+        strict.packages.require_known = GuardAction::Block;
+        strict.packages.allowed = PackageAllowlist {
+            pypi: vec!["acme-*".into()],
+            npm: vec!["@acme/*".into()],
+            go: vec!["example.com/acme/*".into()],
+            ..Default::default()
+        };
+        let unknown_in = |cfg: &ToolGuardConfig, cmd: &str| -> Vec<(bool, String)> {
+            found(cfg, cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_unknown")
+                .map(|f| (f.1, f.2))
+                .collect()
+        };
+        let unknown = |cmd: &str| unknown_in(&strict, cmd);
+        // Popular, in the scope of a popular npm package, or allowed.
+        for cmd in [
+            "pip install requests 'Django>=4' Acme_Billing",
+            "npm i react lodash @types/zz-made-up-widget @acme/ui",
+            "cargo add serde tokio --features full",
+            "go get example.com/acme/lib@v1.2.0",
+            "pip install -r requirements.txt && npm ci",
+        ] {
+            assert_eq!(found(&strict, cmd), [], "{cmd}");
+        }
+        assert_eq!(
+            unknown("pip install widgetry-internal requests"),
+            [(
+                true,
+                r#"Bash: pypi "widgetry-internal" via pip (neither popular nor allowed)"#
+                    .to_string()
+            )]
+        );
+        // No list: the allowlist alone.
+        assert_eq!(
+            unknown("go get example.com/other/lib@v1 && gem install widgetry"),
+            [(
+                true,
+                r#"Bash: go "example.com/other/lib" via go (neither popular nor allowed); also "widgetry""#
+                    .to_string()
+            )]
+        );
+        assert_eq!(
+            unknown("pip install \"$PKG\""),
+            [(
+                true,
+                "Bash: pypi package via pip (its name is not in the call)".to_string()
+            )]
+        );
+        // A lookalike: both.
+        let v = found(&strict, "pip install reqeusts");
+        let rules: Vec<&str> = v.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            rules,
+            ["toolguard.package_typosquat", "toolguard.package_unknown"]
+        );
+        // More packages than are read.
+        let many: Vec<String> = (0..1100).map(|i| format!("acme-{i}")).collect();
+        assert_eq!(
+            unknown(&format!("pip install {}", many.join(" "))),
+            [(
+                true,
+                "Bash: pypi via pip; the call was read only in part".to_string()
+            )]
+        );
+        // Alert, or off (the default).
+        let mut alert = strict.clone();
+        alert.packages.require_known = GuardAction::Alert;
+        assert!(!unknown_in(&alert, "gem install widgetry")[0].0);
+        let default = ToolGuardConfig::default();
+        for cmd in [
+            "pip install widgetry-internal",
+            "gem install widgetry",
+            "pip install \"$PKG\"",
+        ] {
+            assert_eq!(found(&default, cmd), [], "{cmd}");
+        }
     }
 
     #[test]

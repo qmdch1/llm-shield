@@ -246,3 +246,28 @@ async fn packages_from_unapproved_places_are_flagged() {
     let (finish, found) = judge(approved, &commands).await;
     assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
 }
+
+#[tokio::test]
+async fn strict_mode_flags_packages_that_are_not_known() {
+    let strict = "tool_guard:
+  packages:
+    require_known: block
+    allowed:
+      pypi: [acme-*]
+      npm: ['@acme/*']
+";
+    let (finish, found) = judge(strict, &["pip install widgetry-internal requests"]).await;
+    assert_eq!(finish, "content_filter");
+    assert_eq!(
+        found,
+        [
+            r#"toolguard.package_unknown Bash: pypi "widgetry-internal" via pip (neither popular nor allowed)"#
+        ]
+    );
+    let known = ["pip install requests Acme_Billing", "npm i @acme/ui react"];
+    let (finish, found) = judge(strict, &known).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+    // Off by default.
+    let (finish, found) = judge("", &["pip install widgetry-internal"]).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+}

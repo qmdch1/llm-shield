@@ -18703,9 +18703,7 @@ struct PkgState {
 /// their configuration commands (`npm config set registry`, `pip config set
 /// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
 /// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
-/// repositories.*`, `dotnet nuget add source`). Packages a manifest or a
-/// lockfile names (`npm install`, `pip install -r F`) are not read, nor
-/// operating-system package managers.
+/// repositories.*`, `dotnet nuget add source`).
 pub(super) fn package_installs(tool: &str, args: &Value) -> PackageScan {
     package_walk(taken(tool, args))
 }

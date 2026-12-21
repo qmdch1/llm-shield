@@ -94,13 +94,14 @@ impl Default for ConfigWriteGuardConfig {
 /// `bunx`, `uvx`, `cargo add|install`, `go get|install`, `gem install`,
 /// `composer require`, `dotnet add package`, ... in a command line, in
 /// code the call runs and behind wrappers (`sudo`, `env`, `sh -c`,
-/// `docker exec`, `xargs`). Packages a manifest or a lockfile names are
-/// not read, nor operating-system package managers.
+/// `docker exec`, `xargs`).
 ///
 /// Names are compared with bundled lists of the most downloaded packages
 /// of PyPI, npm and crates.io (`crates/shield-proxy/data/`); Go modules,
-/// RubyGems, Packagist and NuGet have no list here. Popular is not
-/// vetted: a popular package is only never taken for a lookalike.
+/// RubyGems, Packagist and NuGet have no list here, and for them only
+/// `allowed` makes a package known (`require_known`). Popular is not
+/// vetted: a popular package is only never taken for a lookalike, and
+/// counts as known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageTrustConfig {
@@ -142,6 +143,16 @@ pub struct PackageTrustConfig {
     /// verification off is approved for the hosts of this list alone.
     #[serde(default)]
     pub approved_sources: Vec<String>,
+    /// Strict mode, off by default: a package installed by name that is
+    /// neither among the popular packages of its registry (an npm package
+    /// in the scope of a popular one counts as popular) nor in `allowed`
+    /// (`toolguard.package_unknown`, any session), lookalike or not. So
+    /// is one whose name the call does not spell out (`pip install
+    /// "$PKG"`), and a call with installs that is longer or more deeply
+    /// nested than is read. Evidence names the registry, the program and
+    /// the packages, never the command.
+    #[serde(default = "d_off")]
+    pub require_known: GuardAction,
     /// Packages never judged, per registry: names or globs (`*`, `?`),
     /// npm scopes (`@acme/*`), Go module path prefixes
     /// (`example.com/acme/*`). Compared as the registry compares names:
@@ -157,6 +168,7 @@ impl Default for PackageTrustConfig {
             typosquat: GuardAction::Alert,
             source: GuardAction::Alert,
             approved_sources: Vec::new(),
+            require_known: GuardAction::Off,
             allowed: PackageAllowlist::default(),
         }
     }
@@ -1292,6 +1304,9 @@ fn d_block() -> GuardAction {
 fn d_alert() -> GuardAction {
     GuardAction::Alert
 }
+fn d_off() -> GuardAction {
+    GuardAction::Off
+}
 /// Agents read many files in parallel; a runaway loop emits far more.
 fn d_max_calls() -> u32 {
     64
@@ -1444,8 +1459,12 @@ impl ToolGuardConfig {
             );
         }
         let p = &self.packages;
-        if self.enabled && p.typosquat == GuardAction::Off && !p.allowed.is_empty() {
-            w.push("tool_guard.packages: typosquat is off, allowed is unused".to_string());
+        let names_off = p.typosquat == GuardAction::Off && p.require_known == GuardAction::Off;
+        if self.enabled && names_off && !p.allowed.is_empty() {
+            w.push(
+                "tool_guard.packages: typosquat and require_known are off, allowed is unused"
+                    .to_string(),
+            );
         }
         if self.enabled && p.source == GuardAction::Off && !p.approved_sources.is_empty() {
             w.push("tool_guard.packages: source is off, approved_sources is unused".to_string());
@@ -1914,6 +1933,32 @@ mod tests {
                 .unwrap();
         assert_eq!(c.warnings().len(), 1);
         assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn package_strict_settings() {
+        assert_eq!(
+            PackageTrustConfig::default().require_known,
+            GuardAction::Off
+        );
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages: { require_known: block, typosquat: off, allowed: { go: [example.com/acme/*] } }",
+        )
+        .unwrap();
+        assert_eq!(c.packages.require_known, GuardAction::Block);
+        // The list serves the strict mode too.
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages: { typosquat: off, allowed: { go: [example.com/acme/*] } }",
+        )
+        .unwrap();
+        assert_eq!(
+            c.warnings(),
+            ["tool_guard.packages: typosquat and require_known are off, allowed is unused"]
+        );
+        assert!(
+            serde_yaml::from_str::<ToolGuardConfig>("packages: { require_known: maybe }").is_err()
+        );
     }
 
     #[test]
