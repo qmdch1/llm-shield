@@ -1,0 +1,18 @@
+# LLM Shield behind Traefik v3: static configuration.
+# Install: /etc/traefik/traefik.yml (with shield.yml beside it).
+# Guide: docs/DEPLOYMENT.md#traefik
+
+entryPoints:
+  websecure:
+    address: ":443"
+    transport:
+      respondingTimeouts:
+        # Time to read a whole request, uploads included (default 60s).
+        readTimeout: 600s
+    # Only when another proxy or CDN sits in front of Traefik:
+    # forwardedHeaders:
+    #   trustedIPs: ["192.0.2.0/24"]
+
+providers:
+  file:
+    filename: /etc/traefik/shield.yml

@@ -1,0 +1,29 @@
+# LLM Shield behind Cloudflare Tunnel (locally managed tunnel).
+# Install: /etc/cloudflared/config.yml on the Shield host; check with
+# `cloudflared tunnel ingress validate`. No inbound port is opened.
+# Clients now have public addresses: check Shield's inbound.ip_allow.
+# Guide: docs/DEPLOYMENT.md#cloudflare-tunnel
+
+# Replace with the id and credentials file of your tunnel.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  - hostname: llm.example.com
+    # Shield's API listener (listen.api). Never the admin listener.
+    service: http://127.0.0.1:8443
+    originRequest:
+      # Shield closes an idle connection after 10 s
+      # (inbound.http.header_read_timeout_s): drop it here first.
+      keepAliveTimeout: 5s
+      # Shield serves HTTPS itself: change http:// to https:// above and
+      # remove "#tls " below.
+      #tls originServerName: shield.example.net
+      #tls caPool: /etc/cloudflared/shield-ca.pem
+      # With a Cloudflare Access application on this hostname, cloudflared
+      # can also refuse requests that carry no valid Access token:
+      # access:
+      #   required: true
+      #   teamName: your-team-name
+      #   audTag: ["your-access-application-aud-tag"]
+  - service: http_status:404
