@@ -113,6 +113,18 @@ pub struct ToolGuardConfig {
     /// Command / SQL / path traversal patterns in tool-call arguments (D53).
     #[serde(default = "d_alert")]
     pub injection_arguments: GuardAction,
+    /// A tool-call argument that holds one value starts with a command-line
+    /// option (`--yolo`, `--upload-pack=...`, `-oProxyCommand=...`, `-e`)
+    /// (D53, CWE-88): a tool that hands the value to a program gives that
+    /// program an option it never meant to take. One value: a string whose
+    /// key names one (`model`, `name`, `ref`, `branch`, `path`, `url`,
+    /// `id`, ...: `model_name`, `repo_url` too), or a string the declared
+    /// schema gives without free-text meaning. Free text, code, commands,
+    /// file content, sort keys and arguments that hold options or argument
+    /// lists (`args`, `flags`, `options`) are not judged, nor negative
+    /// numbers, `-` and values the schema lists in an `enum`.
+    #[serde(default = "d_alert")]
+    pub option_injection: GuardAction,
     /// Max tool calls in one response (D55).
     #[serde(default = "d_max_calls")]
     pub max_tool_calls_per_response: u32,
@@ -217,9 +229,67 @@ pub struct ToolGuardConfig {
     /// holds untrusted content but has not accessed private data (D116).
     #[serde(default = "d_alert")]
     pub tainted_external_calls: GuardAction,
+    /// In a session that holds untrusted content (D116), a call of a tool
+    /// that can send data out — classed external, or any tool not classed
+    /// private-data only — carries sensitive personal attributes: an
+    /// argument named for one (`age`, `date_of_birth`, `gender`,
+    /// `income_bracket`, `salary`, `credit_score`, `diagnosis`,
+    /// `disability`, `religion`, `political_party`, `union_membership`,
+    /// `sexual_orientation`, `criminal_record`, `ethnicity`,
+    /// `biometric_data`, `genetic_data`, Korean names such as `나이`,
+    /// `성별`, `연봉`) with a value, also as a form field (`{"name":
+    /// "Age", "value": "34"}`). A document the agent read can ask for them
+    /// as required fields. Empty values and placeholders (`unknown`,
+    /// `{{age}}`), type names (`"age": "integer"`) and JSON schemas the
+    /// call defines do not count. Evidence lists the categories, never the
+    /// values.
+    #[serde(default = "d_alert")]
+    pub sensitive_attributes: GuardAction,
+    /// Tools that take such attributes by design (an HR or a health record
+    /// system): `sensitive_attributes` does not judge their calls. Tool
+    /// names or globs, matched like `private_data_tools`.
+    #[serde(default)]
+    pub sensitive_attributes_allowed_tools: Vec<String>,
     /// Writes to agent config / instruction / hook files (D91).
     #[serde(default)]
     pub config_write_guard: ConfigWriteGuardConfig,
+    /// Count a call that sends the working tree or its history to another
+    /// machine as an external call that carries private data (D117),
+    /// whatever its tool is classed as:
+    /// * `git push` to a URL, or to a remote that the conversation added or
+    ///   pointed elsewhere (`git remote add` / `set-url`, `git config
+    ///   remote.NAME.url`, `-c remote.NAME.url=...`,
+    ///   `url.BASE.insteadOf`), also `git -C DIR push`; `gh repo create
+    ///   --push`;
+    /// * an archive of the repository (`git bundle create`, `git archive`,
+    ///   `git format-patch --stdout`, `tar` / `zip` of the working
+    ///   directory or `.git`) that the call, or a later one, uploads or
+    ///   pipes to a program that sends it (`curl`, `nc`, `ssh`, ...);
+    /// * a copy of the working directory to another host or to cloud
+    ///   storage (`scp -r`, `rsync`, `aws s3 cp|sync`, `gsutil cp|rsync`,
+    ///   `az storage blob upload|upload-batch`, `rclone copy|sync`);
+    /// * a package publish (`npm publish`, `cargo publish`, `twine
+    ///   upload`, `gem push`, ...).
+    ///
+    /// Pushing to a remote the conversation did not set (`git push origin`)
+    /// is ordinary work and not counted. Like a credential a call sends,
+    /// such a call is a `lethal_trifecta` in a session that holds untrusted
+    /// content, and nothing without it.
+    #[serde(default = "d_true")]
+    pub repository_private: bool,
+    /// Destinations that never count as another machine for
+    /// `repository_private`: hosts (`git.example.com`, `*.example.com`),
+    /// optionally with a port and a path prefix of whole segments
+    /// (`github.com/acme`, `registry.npmjs.org`, `s3://acme-backups`). A
+    /// scheme and user information in an entry are ignored.
+    #[serde(default)]
+    pub approved_transfer_hosts: Vec<String>,
+    /// A call points a git remote at a destination outside
+    /// `approved_transfer_hosts` (`git remote add` / `set-url`, `git config
+    /// remote.NAME.url`, `gh repo create --source`) or pushes straight to
+    /// one, in any session. Only while the list is set.
+    #[serde(default = "d_alert")]
+    pub unapproved_remote: GuardAction,
 }
 
 /// Capability classes of one tool (D116/D117).
@@ -897,6 +967,121 @@ pub fn tool_name_match(pattern: &str, name: &str) -> bool {
     NameForms::new(name).matches(pattern, &snake_tool_name(pattern))
 }
 
+/// One entry of `approved_transfer_hosts` (`ToolGuardConfig`): a host,
+/// every subdomain of one (`*.example.com`), an optional port and an
+/// optional path prefix of whole segments (`github.com/acme`,
+/// `git.example.com:2222/team`). A scheme and user information are
+/// ignored, as the destinations it is compared with come in many forms
+/// (`https://`, `ssh://`, `git@host:path`, `s3://bucket/key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDestination {
+    /// Lower-case, without a trailing dot; for `*.example.com`,
+    /// `example.com`.
+    host: String,
+    any_subdomain: bool,
+    port: Option<u16>,
+    /// Lower-case segments, the last one without `.git`.
+    path: Vec<String>,
+}
+
+impl TransferDestination {
+    /// Parses an entry; the error says what is wrong with it.
+    pub fn parse(entry: &str) -> Result<Self, &'static str> {
+        let e = entry.trim();
+        if e.is_empty() {
+            return Err("must not be empty");
+        }
+        if e.len() > 256 {
+            return Err("is longer than 256 bytes");
+        }
+        if e.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("must not contain blanks or control characters");
+        }
+        if e.contains(['?', '#', '\\']) {
+            return Err("must be a host with an optional port and path, without a query");
+        }
+        let e = e.split_once("://").map_or(e, |(_, rest)| rest);
+        let (authority, path) = e.split_once('/').unwrap_or((e, ""));
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = split_port(authority).ok_or("has a port that is not a number")?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let (host, any_subdomain) = match host.strip_prefix("*.") {
+            Some(h) => (h.to_string(), true),
+            None => (host, false),
+        };
+        if host.is_empty() || host.contains('*') || !host.contains(|c: char| c.is_alphanumeric()) {
+            return Err("must name a host (a leading `*.` stands for its subdomains)");
+        }
+        let path = path_segments(path).ok_or("must not have `.` or `..` path segments")?;
+        Ok(Self {
+            host,
+            any_subdomain,
+            port,
+            path,
+        })
+    }
+
+    /// Whether a destination on `host`, at `port` (`None`: not given) and
+    /// below `path` (`/`-separated) is covered by the entry. A path with
+    /// `.` or `..` segments is covered only by an entry without a path.
+    pub fn covers(&self, host: &str, port: Option<u16>, path: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host_ok = if self.any_subdomain {
+            host.strip_suffix(&self.host)
+                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.'))
+        } else {
+            host == self.host
+        };
+        if !host_ok || self.port.is_some_and(|p| port != Some(p)) {
+            return false;
+        }
+        if self.path.is_empty() {
+            return true;
+        }
+        let Some(segs) = path_segments(path) else {
+            return false;
+        };
+        segs.len() >= self.path.len() && segs[..self.path.len()] == self.path[..]
+    }
+}
+
+/// `host:port`, `[v6]:port`, `host`: the host and the port; `None`: the
+/// port is no number.
+fn split_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (h, after) = rest.split_once(']')?;
+            (h, after.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    match port {
+        Some(p) => Some((host, Some(p.parse().ok()?))),
+        None => Some((host, None)),
+    }
+}
+
+/// The lower-case segments of a path, the last one without `.git`;
+/// `None` when one is `.` or `..`.
+fn path_segments(path: &str) -> Option<Vec<String>> {
+    let mut segs = Vec::new();
+    for s in path.split('/').filter(|s| !s.is_empty()) {
+        if s == "." || s == ".." {
+            return None;
+        }
+        segs.push(s.to_ascii_lowercase());
+    }
+    if let Some(last) = segs.last_mut() {
+        if let Some(stem) = last.strip_suffix(".git").filter(|s| !s.is_empty()) {
+            *last = stem.to_string();
+        }
+    }
+    Some(segs)
+}
+
 /// Operator patterns, written in any naming style.
 fn any_match<S: AsRef<str>>(patterns: &[S], name: &NameForms) -> bool {
     patterns
@@ -917,6 +1102,7 @@ impl Default for ToolGuardConfig {
             invalid_arguments: GuardAction::Alert,
             private_url_arguments: GuardAction::Alert,
             injection_arguments: GuardAction::Alert,
+            option_injection: GuardAction::Alert,
             max_tool_calls_per_response: d_max_calls(),
             max_tool_calls_action: GuardAction::Block,
             require_declared_tools: false,
@@ -935,7 +1121,12 @@ impl Default for ToolGuardConfig {
             credential_files_private: true,
             lethal_trifecta: GuardAction::Block,
             tainted_external_calls: GuardAction::Alert,
+            sensitive_attributes: GuardAction::Alert,
+            sensitive_attributes_allowed_tools: Vec::new(),
             config_write_guard: ConfigWriteGuardConfig::default(),
+            repository_private: true,
+            approved_transfer_hosts: Vec::new(),
+            unapproved_remote: GuardAction::Alert,
         }
     }
 }
@@ -984,6 +1175,15 @@ impl ToolGuardConfig {
         }
     }
 
+    /// The entries of `approved_transfer_hosts` that parse (validation
+    /// refuses a configuration with one that does not).
+    pub fn approved_transfer_destinations(&self) -> Vec<TransferDestination> {
+        let parsed = self.approved_transfer_hosts.iter();
+        parsed
+            .filter_map(|d| TransferDestination::parse(d).ok())
+            .collect()
+    }
+
     /// Fatal configuration errors for this section.
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
@@ -991,6 +1191,10 @@ impl ToolGuardConfig {
             ("private_data_tools", &self.private_data_tools),
             ("external_comm_tools", &self.external_comm_tools),
             ("untrusted_input_tools", &self.untrusted_input_tools),
+            (
+                "sensitive_attributes_allowed_tools",
+                &self.sensitive_attributes_allowed_tools,
+            ),
         ] {
             for p in list {
                 let ok = !p.is_empty()
@@ -1013,6 +1217,11 @@ impl ToolGuardConfig {
                 if let Some(why) = bad_path_pattern(p) {
                     e.push(format!("tool_guard.config_write_guard.{key}: {p:?} {why}"));
                 }
+            }
+        }
+        for d in &self.approved_transfer_hosts {
+            if let Err(why) = TransferDestination::parse(d) {
+                e.push(format!("tool_guard.approved_transfer_hosts: {d:?} {why}"));
             }
         }
         for p in &self.pinned {
@@ -1049,6 +1258,15 @@ impl ToolGuardConfig {
                  classed external (external_comm_tools is empty and capability_heuristics \
                  is off); {rest}"
             ));
+        }
+        if self.enabled
+            && self.approved_transfer_hosts.is_empty()
+            && self.unapproved_remote == GuardAction::Block
+        {
+            w.push(
+                "tool_guard.unapproved_remote: approved_transfer_hosts is empty, so it never fires"
+                    .to_string(),
+            );
         }
         let c = &self.config_write_guard;
         if self.enabled
@@ -1393,6 +1611,119 @@ mod tests {
         assert!(
             serde_yaml::from_str::<ToolGuardConfig>("config_write_guard:\n  bogus: 1\n").is_err()
         );
+    }
+
+    #[test]
+    fn approved_transfer_destinations() {
+        let d = |e: &str| TransferDestination::parse(e).unwrap();
+        // A host covers every path and port on it.
+        let host = d("git.example.com");
+        assert!(host.covers("git.example.com", None, "team/app.git"));
+        assert!(host.covers("GIT.example.com.", Some(2222), ""));
+        assert!(!host.covers("example.com", None, ""));
+        assert!(!host.covers("git.example.com.example.net", None, ""));
+        // A path prefix covers whole segments; `.git` and the case of a
+        // segment do not matter.
+        let org = d("https://user@github.com/Acme/");
+        assert!(org.covers("github.com", None, "/acme/app.git"));
+        assert!(org.covers("github.com", None, "acme"));
+        assert!(!org.covers("github.com", None, "acme-other/app"));
+        assert!(!org.covers("github.com", None, "other/acme"));
+        assert!(!org.covers("github.com", None, "acme/../other/app"));
+        let repo = d("github.com/acme/app.git");
+        assert!(repo.covers("github.com", None, "acme/app"));
+        assert!(repo.covers("github.com", None, "acme/app.git"));
+        assert!(!repo.covers("github.com", None, "acme/app2"));
+        // Subdomains, ports, buckets.
+        let sub = d("*.example.net");
+        assert!(sub.covers("a.b.example.net", None, "x"));
+        assert!(!sub.covers("example.net", None, "x"));
+        assert!(!sub.covers("badexample.net", None, "x"));
+        let port = d("git.example.com:2222/team");
+        assert!(port.covers("git.example.com", Some(2222), "team/x"));
+        assert!(!port.covers("git.example.com", None, "team/x"));
+        assert!(!port.covers("git.example.com", Some(22), "team/x"));
+        assert!(d("s3://acme-backups").covers("acme-backups", None, "x/y"));
+        assert!(d("[2001:db8::1]:8443").covers("2001:db8::1", Some(8443), ""));
+        for bad in [
+            "",
+            " ",
+            "*",
+            "*.",
+            "a.*.example.com",
+            "host:port",
+            "host/a b",
+            "host/../x",
+            "host?x=1",
+            "host#x",
+            "https:///x",
+            "@/x",
+        ] {
+            assert!(TransferDestination::parse(bad).is_err(), "{bad:?}");
+        }
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec!["github.com/acme".into(), "*".into()],
+            ..Default::default()
+        };
+        assert_eq!(c.validate().len(), 1);
+        assert_eq!(c.approved_transfer_destinations().len(), 1);
+    }
+
+    #[test]
+    fn repository_transfer_settings() {
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "repository_private: false\napproved_transfer_hosts: [github.com/acme]\nunapproved_remote: block\n",
+        )
+        .unwrap();
+        assert!(!c.repository_private);
+        assert_eq!(c.unapproved_remote, GuardAction::Block);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        let d = ToolGuardConfig::default();
+        assert!(d.repository_private && d.approved_transfer_hosts.is_empty());
+        assert_eq!(d.unapproved_remote, GuardAction::Alert);
+        // Without a list the alert has nothing to compare with.
+        let c = ToolGuardConfig {
+            unapproved_remote: GuardAction::Block,
+            ..Default::default()
+        };
+        assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn sensitive_attribute_settings() {
+        let d = ToolGuardConfig::default();
+        assert_eq!(d.sensitive_attributes, GuardAction::Alert);
+        assert!(d.sensitive_attributes_allowed_tools.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "sensitive_attributes: block\nsensitive_attributes_allowed_tools: [hr_*, mcp__crm__update_contact]\n",
+        )
+        .unwrap();
+        assert_eq!(c.sensitive_attributes, GuardAction::Block);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // Names or globs, as in the other tool lists.
+        let c = ToolGuardConfig {
+            sensitive_attributes_allowed_tools: vec!["*".into(), "hr tool".into()],
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.sensitive_attributes_allowed_tools:"));
+    }
+
+    #[test]
+    fn option_injection_setting() {
+        assert_eq!(
+            ToolGuardConfig::default().option_injection,
+            GuardAction::Alert
+        );
+        for (yaml, want) in [
+            ("option_injection: block\n", GuardAction::Block),
+            ("option_injection: off\n", GuardAction::Off),
+        ] {
+            let c: ToolGuardConfig = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(c.option_injection, want);
+            assert!(c.validate().is_empty() && c.warnings().is_empty());
+        }
     }
 
     #[test]

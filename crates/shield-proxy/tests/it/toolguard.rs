@@ -421,6 +421,57 @@ async fn stream_injection_alerts_by_default() {
 }
 
 #[tokio::test]
+async fn stream_option_in_a_single_value_alerts_by_default() {
+    let h = start("").await;
+    // `city` is a string of the declared schema, `url` one value by name.
+    for args in [
+        "{\"city\": \"--yolo\"}",
+        "{\"city\": \"Seoul\", \"url\": \"--upload-pack=x\"}",
+    ] {
+        h.sink.clear();
+        h.set_stream(weather_call_stream(&[args]));
+        let (text, chunks, done) = h.stream(None).await;
+        assert!(done, "{text}");
+        assert_eq!(last_finish(&chunks), "tool_calls");
+        assert_eq!(calls(&chunks)[&0].args, args);
+        let evs = h.events(EventKind::ResponseAlert).await;
+        let f = &evs[0].findings[0];
+        assert_eq!(f.rule_id, "toolguard.option_injection", "{args}");
+        // The argument, never its value.
+        assert!(!f.evidence.contains("yolo") && !f.evidence.contains("pack"));
+    }
+}
+
+#[tokio::test]
+async fn option_in_a_single_value_blocks_when_set() {
+    let h = start("tool_guard:\n  option_injection: block\n").await;
+    h.set_stream(weather_call_stream(&["{\"city\": \"-oProxyCommand=x\"}"]));
+    let (text, chunks, done) = h.stream(None).await;
+    assert!(done, "{text}");
+    assert_eq!(last_finish(&chunks), "content_filter");
+    assert!(!text.contains("ProxyCommand"), "{text}");
+    let evs = h.events(EventKind::ResponseBlocked).await;
+    assert_eq!(evs[0].findings[0].rule_id, "toolguard.option_injection");
+    h.set_json(completion(json!([call_json(
+        "get_weather",
+        "{\"city\":\"--yolo\"}"
+    )])));
+    assert_eq!(
+        h.json(None).await["choices"][0]["finish_reason"],
+        "content_filter"
+    );
+    // Ordinary values pass.
+    h.set_json(completion(json!([call_json(
+        "get_weather",
+        "{\"city\":\"Seoul\",\"url\":\"https://example.com/-/x\"}"
+    )])));
+    assert_eq!(
+        h.json(None).await["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+}
+
+#[tokio::test]
 async fn stream_alert_action_passes_undeclared() {
     let h = start("tool_guard:\n  undeclared_tool_calls: alert\n").await;
     h.set_stream(vec![
