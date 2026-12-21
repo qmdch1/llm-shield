@@ -145,11 +145,17 @@ pub(crate) async fn create(
         note,
     };
     let audited = audit.is_none();
-    let r = if audited {
-        board.engage(req)
-    } else {
-        board.engage_unless_weaker(req)
-    }
+    // Engaging writes the halt record: off the async workers.
+    let b = board.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        if audited {
+            b.engage(req)
+        } else {
+            b.engage_unless_weaker(req)
+        }
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
     .map_err(|e: HaltError| match e {
         HaltError::Weaker => ApiError::Unavailable(
             "admin audit log unavailable; only a halt at least as strict as the one in effect \
@@ -193,8 +199,11 @@ pub(crate) async fn release(
     let board = board(&st)?;
     let note = check_note(body.and_then(|b| b.0.note))?;
     let target: HaltTarget = target.parse().map_err(ApiError::BadRequest)?;
-    let r = board
-        .release(&target, &admin.0, note)
+    // Releasing writes the halt record: off the async workers.
+    let (b, t, actor) = (board.clone(), target.clone(), admin.0.clone());
+    let r = tokio::task::spawn_blocking(move || b.release(&t, &actor, note))
+        .await
+        .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::NotFound)?;
     let released: Vec<Value> = r.records.iter().map(record_json).collect();
     let mut doc = json!({

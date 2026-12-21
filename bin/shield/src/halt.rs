@@ -223,7 +223,8 @@ pub(crate) fn start(
         loop {
             tick.tick().await;
             let Some(b) = board.upgrade() else { return };
-            b.expire();
+            // Expiry writes the halt record: off the async workers.
+            let _ = tokio::task::spawn_blocking(move || b.expire()).await;
         }
     });
 }

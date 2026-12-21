@@ -644,7 +644,7 @@ pub(crate) async fn run_halts(
         if stopping(&stop) {
             return;
         }
-        let wait = match halts_once(&link, &peer, &board).await {
+        let wait = match halts_once(&link, &peer, board.clone()).await {
             Ok(n) => {
                 peer.halts_received.fetch_add(n as u64, Ordering::Relaxed);
                 backoff.reset();
@@ -669,7 +669,7 @@ pub(crate) async fn run_halts(
 
 /// One exchange: sends this instance's halts, merges the peer's answer.
 /// The number of changes taken from the answer.
-async fn halts_once(link: &Link, peer: &Peer, board: &HaltBoard) -> Result<usize, CallError> {
+async fn halts_once(link: &Link, peer: &Peer, board: Arc<HaltBoard>) -> Result<usize, CallError> {
     let body = halts_request(&board.replication_snapshot());
     let bytes = call(link, peer, HALTS_PATH, body).await?;
     let resp: HaltsResponse = serde_json::from_slice(&bytes)
@@ -693,7 +693,11 @@ async fn halts_once(link: &Link, peer: &Peer, board: &HaltBoard) -> Result<usize
     if bad > 0 {
         tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
     }
-    Ok(board.merge_remote(&remote, &peer.name))
+    // Taking halts writes the halt record: off the async workers.
+    let name = peer.name.clone();
+    tokio::task::spawn_blocking(move || board.merge_remote(&remote, &name))
+        .await
+        .map_err(|e| CallError::Response(format!("halts not taken: {e}")))
 }
 
 /// Merges a peer's list a chunk at a time, so the block list lock is never

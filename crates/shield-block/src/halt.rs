@@ -573,6 +573,9 @@ pub struct HaltStats {
     pub not_kept_invalid: u64,
     /// Automatic halts released to make room for an operator's.
     pub evicted: u64,
+    /// Writes of the record since the start, and how many failed.
+    pub writes: u64,
+    pub write_failures: u64,
 }
 
 /// The kill switch (see the module docs).
@@ -585,6 +588,13 @@ pub struct HaltBoard {
     /// Serialises writes of the record, so the last one holds the latest
     /// state.
     persist_lock: Mutex<()>,
+    /// Changes published so far, and how many of them the record written
+    /// last holds: a write that waited for another one is skipped when
+    /// that one already held its change (writes coalesce).
+    changes: AtomicU64,
+    written: AtomicU64,
+    writes: AtomicU64,
+    write_failures: AtomicU64,
     /// The last write failed (retried by [`HaltBoard::expire`]).
     dirty: AtomicBool,
     last_retry_ms: AtomicU64,
@@ -646,6 +656,10 @@ impl HaltBoard {
             generation: AtomicU64::new(0),
             entries: Mutex::new(Entries::default()),
             persist_lock: Mutex::new(()),
+            changes: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            write_failures: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             last_retry_ms: AtomicU64::new(0),
             store: None,
@@ -806,8 +820,10 @@ impl HaltBoard {
 
     // ------------------------------------------------------------ view
 
-    /// Rebuilds the read view from `e` and publishes it.
+    /// Rebuilds the read view from `e` and publishes it (`e` locked: a
+    /// change).
     fn publish(&self, e: &Entries) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
         let mut v = View::default();
         let strictest = |a: Option<Slot>, b: &HaltRecord| -> Option<Slot> {
             let s = Slot::of(b);
@@ -918,6 +934,8 @@ impl HaltBoard {
             not_kept_full: self.not_kept_full.load(Ordering::Relaxed),
             not_kept_invalid: self.not_kept_invalid.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+            write_failures: self.write_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -1446,8 +1464,10 @@ impl HaltBoard {
             .map_err(|e| e.to_string())
     }
 
-    fn body(&self) -> FileBody {
+    /// What to write, and the changes it holds.
+    fn body(&self) -> (FileBody, u64) {
         let e = lock(&self.entries);
+        let changes = self.changes.load(Ordering::Acquire);
         let mut halts: Vec<HaltRecord> = e
             .global
             .iter()
@@ -1464,20 +1484,30 @@ impl HaltBoard {
             })
             .collect();
         tombstones.sort_by_key(|t| t.target.to_string());
-        FileBody {
-            halts,
-            tombstones,
-            failsafe: e.failsafe.clone(),
-        }
+        (
+            FileBody {
+                halts,
+                tombstones,
+                failsafe: e.failsafe.clone(),
+            },
+            changes,
+        )
     }
 
-    /// Writes the current state (see the module docs).
+    /// Writes the current state (see the module docs). Called after a
+    /// change, off the async workers (it writes and syncs the whole
+    /// record); calls that arrive while a write is in progress are served
+    /// by one write after it.
     fn persist(&self) -> Persistence {
         let Some(store) = &self.store else {
             return Persistence::MemoryOnly;
         };
+        let wanted = self.changes.load(Ordering::Acquire);
         let _g = lock(&self.persist_lock);
-        let body = self.body();
+        if self.written.load(Ordering::Acquire) >= wanted && !self.dirty.load(Ordering::Acquire) {
+            return Persistence::Saved;
+        }
+        let (body, holds) = self.body();
         let result = self
             .key(store, true)
             .and_then(|k| k.ok_or_else(|| "no key".to_string()))
@@ -1491,14 +1521,17 @@ impl HaltBoard {
                 }
                 sealed::write_atomic(&store.path, &data).map_err(|e| e.to_string())
             });
+        self.writes.fetch_add(1, Ordering::Relaxed);
         match result {
             Ok(()) => {
+                self.written.fetch_max(holds, Ordering::AcqRel);
                 if self.dirty.swap(false, Ordering::AcqRel) {
                     tracing::info!(target: "shield::halt", path = %store.path.display(), "halt record written again");
                 }
                 Persistence::Saved
             }
             Err(err) => {
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
                 if !self.dirty.swap(true, Ordering::AcqRel) {
                     tracing::error!(target: "shield::halt", path = %store.path.display(), error = %err, "cannot write the halt record; halts are in effect but are lost on a restart until a write succeeds");
                 }
@@ -1754,5 +1787,61 @@ fn consider(
             target: target(),
             scope: s.scope,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes made while a write is in progress are written together,
+    /// by the first call that gets to write after it.
+    #[test]
+    fn writes_waiting_for_one_in_progress_are_coalesced() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Arc::new(HaltBoard::new().with_store(
+            dir.path().join(HALT_FILE),
+            dir.path().join("responses-state.key"),
+            true,
+        ));
+        assert_eq!(b.restore(), RestoreOutcome::Empty);
+        let in_progress = lock(&b.persist_lock);
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.engage(Engage {
+                        target: format!("key:k{i}").parse().unwrap(),
+                        scope: HaltScope::All,
+                        until: None,
+                        origin: HaltOrigin::Manual,
+                        actor: "ops".into(),
+                        note: None,
+                    })
+                    .unwrap()
+                    .persistence
+                })
+            })
+            .collect();
+        while b.list().len() < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(in_progress);
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Persistence::Saved);
+        }
+        assert_eq!(b.stats().writes, 1, "one write for the four changes");
+        let again = HaltBoard::new().with_store(
+            dir.path().join(HALT_FILE),
+            dir.path().join("responses-state.key"),
+            true,
+        );
+        assert_eq!(
+            again.restore(),
+            RestoreOutcome::Restored {
+                halts: 4,
+                failsafe: false
+            }
+        );
     }
 }
