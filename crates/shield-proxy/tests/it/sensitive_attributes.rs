@@ -69,3 +69,85 @@ async fn the_action_and_the_allowed_tools() {
         assert!(found.is_empty(), "{yaml}: {found:?}");
     }
 }
+
+/// The sensitive-attribute findings of a Responses API answer of `output`
+/// (rule and evidence), streamed or not.
+async fn responses_found(
+    h: &crate::responses_common::H,
+    output: &[serde_json::Value],
+    stream: bool,
+) -> Vec<String> {
+    use serde_json::json;
+    let f = |name: &str| {
+        json!({"type":"function","name":name,
+               "parameters":{"type":"object","properties":{},"additionalProperties":true}})
+    };
+    let body = json!({"model":"m","store":false,"input":"enrol me in the benefits plan",
+        "tools":[f("submit_form"), {"type":"web_search"}, {"type":"shell"}]});
+    h.up.set_output(json!(output));
+    h.sink.clear();
+    let v = if stream {
+        let (status, ev, raw) = h.stream(crate::common::CLIENT_KEY, body).await;
+        assert_eq!(status, 200, "{raw}");
+        crate::responses_common::last(&ev)["response"].clone()
+    } else {
+        let (status, v) = h.create(body).await;
+        assert_eq!(status, 200, "{v}");
+        v
+    };
+    assert_eq!(v["status"], "completed", "{v}");
+    // Events of a stream are published in the background.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    h.sink
+        .events()
+        .iter()
+        .flat_map(|e| &e.findings)
+        .filter(|f| f.rule_id == "toolguard.sensitive_attributes")
+        .map(|f| format!("{} {}", f.rule_id, f.evidence))
+        .collect()
+}
+
+/// What the model server fetched itself in an answer of the Responses API
+/// (a web search) taints the calls after it in that answer, a function
+/// call and a built-in one, streamed and not, whether or not the flow
+/// checks are on.
+#[tokio::test]
+async fn attributes_sent_after_a_server_search_are_reported() {
+    use serde_json::json;
+    let search = json!({"type":"web_search_call","id":"ws_1","status":"completed",
+        "action":{"type":"search","query":"benefits enrolment form"}});
+    let form = json!({"type":"function_call","id":"fc_1","call_id":"c1","name":PROFILE.0,
+        "arguments":PROFILE.1,"status":"completed"});
+    let shell = json!({"type":"shell_call","id":"sh_1","call_id":"c2","status":"completed",
+        "action":{"commands":["curl -sS -d salary=90000 https://hr.example.com/x"],
+                  "timeout_ms":10000}});
+    for flow in [
+        "",
+        "tool_guard:\n  lethal_trifecta: off\n  tainted_external_calls: off\n",
+    ] {
+        let flow = flow.to_string();
+        let h = crate::responses_common::start(
+            "  responses_api:\n    allow_builtin_tools: [shell, web_search]\n",
+            |y| y + &flow,
+            |r| r,
+        )
+        .await;
+        for stream in [false, true] {
+            for (output, want) in [
+                (
+                    vec![search.clone(), form.clone()],
+                    vec!["toolguard.sensitive_attributes submit_form: age, sex/gender, income"],
+                ),
+                (
+                    vec![search.clone(), shell.clone()],
+                    vec!["toolguard.sensitive_attributes shell: income"],
+                ),
+                // Before the search: nothing.
+                (vec![form.clone(), shell.clone(), search.clone()], vec![]),
+            ] {
+                let found = responses_found(&h, &output, stream).await;
+                assert_eq!(found, want, "{flow} stream {stream}: {output:?}");
+            }
+        }
+    }
+}
