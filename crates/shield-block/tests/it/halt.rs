@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use shield_block::halt::{
     read_record, Engage, HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin, HaltRecord,
-    HaltSnapshot, Persistence, RestoreOutcome, HALT_FILE,
+    HaltSnapshot, Persistence, RestoreOutcome, EVICTION_ACTOR, HALT_FILE, MAX_HALTS,
 };
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{AutoHalt, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
@@ -898,6 +898,109 @@ fn oversized_targets_and_halts_are_refused() {
         .tombstones
         .iter()
         .all(|t| t.target != target(&long)));
+    assert_eq!(b.stats().not_kept_invalid, 2, "counted");
+}
+
+/// A halt of `key:{name}` engaged at `since_ms`, as a peer sends it.
+fn halt_of(name: &str, since_ms: i64, origin: HaltOrigin) -> HaltRecord {
+    HaltRecord {
+        target: target(&format!("key:{name}")),
+        scope: HaltScope::Agents,
+        since_ms,
+        until_ms: None,
+        origin,
+        actor: "breaker".into(),
+        note: None,
+        node: Some("b".into()),
+    }
+}
+
+/// A full halt table: an operator's halt, here or from a peer, releases
+/// the automatic halt engaged first (a release like any other, which
+/// peers take too); an automatic halt is refused and a peer's is not
+/// taken, and both are counted. With operators' halts only, an operator's
+/// halt is refused.
+#[test]
+fn a_full_table_makes_room_for_an_operators_halt() {
+    let (b, now) = board();
+    let changes = Arc::new(Mutex::new(Vec::<HaltChange>::new()));
+    let seen = changes.clone();
+    b.add_hook(Arc::new(move |c: &HaltChange| {
+        seen.lock().unwrap().push(c.clone());
+    }));
+    let snap = HaltSnapshot {
+        halts: (0..MAX_HALTS)
+            .map(|i| halt_of(&format!("k{i}"), T0 - 20_000 + i as i64, HaltOrigin::Auto))
+            .collect(),
+        tombstones: vec![],
+    };
+    assert_eq!(b.merge_remote(&snap, "b"), MAX_HALTS);
+    changes.lock().unwrap().clear();
+
+    let mut auto = engage(HaltScope::Agents, "key:new");
+    auto.origin = HaltOrigin::Auto;
+    assert_eq!(b.engage(auto).unwrap_err(), HaltError::TooMany);
+    let peer_auto = HaltSnapshot {
+        halts: vec![halt_of("peer-auto", T0, HaltOrigin::Auto)],
+        tombstones: vec![],
+    };
+    assert_eq!(b.merge_remote(&peer_auto, "b"), 0);
+    assert_eq!(b.stats().not_kept_full, 2);
+    assert_eq!(b.stats().evicted, 0);
+
+    now.fetch_add(1_000, Ordering::SeqCst);
+    let e = b.engage(engage(HaltScope::All, "key:ops")).unwrap();
+    assert!(e.changed);
+    assert_eq!(b.list().len(), MAX_HALTS);
+    assert_eq!(b.stats().evicted, 1);
+    let w = |k: &'static str| who("192.0.2.1", Some(k), None);
+    assert!(b.check(&w("k0"), true).is_none(), "the oldest is released");
+    assert!(b.check(&w("k1"), true).is_some());
+    assert!(b.check(&w("ops"), false).is_some());
+    {
+        let seen = changes.lock().unwrap();
+        let kinds: Vec<_> = seen
+            .iter()
+            .map(|c| (c.kind, c.record.target.to_string()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (HaltChangeKind::Released, "key:k0".to_string()),
+                (HaltChangeKind::Engaged, "key:ops".to_string())
+            ]
+        );
+        assert_eq!(seen[0].actor, EVICTION_ACTOR);
+        assert!(seen[0].note.as_deref().unwrap().contains("operator"));
+    }
+    assert!(b
+        .replication_snapshot()
+        .tombstones
+        .iter()
+        .any(|t| t.target == target("key:k0")));
+
+    let peer_ops = HaltSnapshot {
+        halts: vec![halt_of("peer-ops", T0, HaltOrigin::Manual)],
+        tombstones: vec![],
+    };
+    assert_eq!(b.merge_remote(&peer_ops, "b"), 2, "k1 released, then taken");
+    assert!(b.check(&w("k1"), true).is_none());
+    assert!(b.check(&w("peer-ops"), true).is_some());
+    assert_eq!(b.stats().evicted, 2);
+
+    let (full, _) = board();
+    let snap = HaltSnapshot {
+        halts: (0..MAX_HALTS)
+            .map(|i| halt_of(&format!("k{i}"), T0 - 20_000, HaltOrigin::Manual))
+            .collect(),
+        tombstones: vec![],
+    };
+    assert_eq!(full.merge_remote(&snap, "b"), MAX_HALTS);
+    assert_eq!(
+        full.engage(engage(HaltScope::All, "key:ops")).unwrap_err(),
+        HaltError::TooMany
+    );
+    assert_eq!(full.stats().evicted, 0);
 }
 
 /// Setting `history.raw_encryption_key_file` after install changes the

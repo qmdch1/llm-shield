@@ -82,9 +82,15 @@ use crate::{aggregate_ip, AutoBlock, DEFAULT_IPV6_PREFIX};
 pub const HALT_FILE: &str = "halt-state.json";
 /// Label the halt record's key is derived under.
 const SEAL_LABEL: &str = "halt-state";
-/// Principal halts kept at most (the global halt always fits). Engaging
-/// more is refused; a peer's beyond it are not taken.
+/// Principal halts kept at most (the global halt always fits). When that
+/// many are in effect, an operator's halt (here or from a peer) releases
+/// the oldest automatic one to make room; an automatic halt is refused
+/// (here) or not taken (from a peer), counted and logged.
 pub const MAX_HALTS: usize = 10_000;
+/// Who releases an automatic halt to make room for an operator's.
+pub const EVICTION_ACTOR: &str = "shield";
+/// Between two warnings about a full halt table.
+const FULL_WARNING_INTERVAL_MS: u64 = 60_000;
 /// Release tombstones kept at most.
 const MAX_TOMBSTONES: usize = 20_000;
 /// Longest id of a `key:` or `user:` target, in characters (the proxy
@@ -249,7 +255,11 @@ impl std::fmt::Display for HaltError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InPast => f.write_str("the halt would end in the past"),
-            Self::TooMany => write!(f, "too many halts (at most {MAX_HALTS} principals)"),
+            Self::TooMany => write!(
+                f,
+                "too many halts (at most {MAX_HALTS} principals): release halts that are no \
+                 longer needed"
+            ),
             Self::NoteTooLong => write!(f, "the note is longer than {MAX_NOTE_CHARS} characters"),
             Self::InvalidTarget => write!(
                 f,
@@ -554,6 +564,14 @@ pub struct HaltStats {
     /// Where the record is kept: `saved`, `failed` (last write failed) or
     /// `memory_only`.
     pub persistence: Persistence,
+    /// Halts not kept because [`MAX_HALTS`] principals were halted
+    /// (automatic ones refused here, a peer's not taken).
+    pub not_kept_full: u64,
+    /// A peer's halts and releases not taken because this board would not
+    /// keep them (target, note or halt too large).
+    pub not_kept_invalid: u64,
+    /// Automatic halts released to make room for an operator's.
+    pub evicted: u64,
 }
 
 /// The kill switch (see the module docs).
@@ -584,6 +602,13 @@ pub struct HaltBoard {
     agent_principals: Vec<AgentPrincipal>,
     /// Names the targets of automatic halts ([`Self::name_automatic_halts`]).
     automatic_names: OnceLock<Weak<AutoBlock>>,
+    /// See [`HaltStats::not_kept_full`], [`HaltStats::not_kept_invalid`]
+    /// and [`HaltStats::evicted`].
+    not_kept_full: AtomicU64,
+    not_kept_invalid: AtomicU64,
+    evicted: AtomicU64,
+    /// When the last "halt table full" warning was logged (Unix ms).
+    full_warned_ms: AtomicU64,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -632,6 +657,10 @@ impl HaltBoard {
             egress_warning: None,
             agent_principals: Vec::new(),
             automatic_names: OnceLock::new(),
+            not_kept_full: AtomicU64::new(0),
+            not_kept_invalid: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            full_warned_ms: AtomicU64::new(0),
             clock: Arc::new(system_now_ms),
         }
     }
@@ -885,7 +914,73 @@ impl HaltBoard {
             refused_principal_all: self.refusals.principal_all.load(Ordering::Relaxed),
             refused_principal_agents: self.refusals.principal_agents.load(Ordering::Relaxed),
             persistence,
+            not_kept_full: self.not_kept_full.load(Ordering::Relaxed),
+            not_kept_invalid: self.not_kept_invalid.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a halt not kept because the table is full (an automatic one
+    /// here, or a peer's with no automatic halt to release), with a warning
+    /// at most once a minute.
+    fn full(&self, target: &HaltTarget, from: Option<&str>) {
+        self.not_kept_full.fetch_add(1, Ordering::Relaxed);
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let last = self.full_warned_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= FULL_WARNING_INTERVAL_MS
+            && self
+                .full_warned_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                target: "shield::halt",
+                halted = %target,
+                peer = from.unwrap_or(""),
+                max = MAX_HALTS,
+                "halt table full: a halt is not kept (release halts that are no longer needed)"
+            );
+        }
+    }
+
+    /// Releases the automatic principal halt engaged first, to make room
+    /// for an operator's (a release like any other: a tombstone that peers
+    /// take too). `None` when every halt is an operator's.
+    fn evict_automatic(&self, e: &mut Entries, now: i64) -> Option<HaltChange> {
+        let p = e
+            .principals
+            .iter()
+            .filter(|(_, r)| r.origin == HaltOrigin::Auto)
+            .min_by_key(|(_, r)| r.since_ms)
+            .map(|(p, _)| p.clone())?;
+        let r = e.principals.remove(&p)?;
+        let target = HaltTarget::Principal(p);
+        let at = e
+            .tombstones
+            .get(&target)
+            .map(|t| t + 1)
+            .into_iter()
+            .fold(now.max(r.since_ms), i64::max);
+        Self::remember_tombstone(e, target, at, now);
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            target: "shield::halt",
+            released = %r.target,
+            max = MAX_HALTS,
+            "halt table full: the oldest automatic halt is released to make room for an \
+             operator's"
+        );
+        Some(HaltChange {
+            kind: HaltChangeKind::Released,
+            record: r,
+            replaced: None,
+            actor: EVICTION_ACTOR.into(),
+            note: Some(format!(
+                "released to make room for an operator's halt (at most {MAX_HALTS} principal \
+                 halts)"
+            )),
+            remote: None,
+        })
     }
 
     // ------------------------------------------------------------ write
@@ -927,7 +1022,7 @@ impl HaltBoard {
         if !target_ok(&target) {
             return Err(HaltError::InvalidTarget);
         }
-        let (record, replaced, changed) = {
+        let (record, replaced, evicted) = {
             let mut e = lock(&self.entries);
             let current = match &target {
                 HaltTarget::Global => e.global.clone(),
@@ -958,14 +1053,6 @@ impl HaltBoard {
                     }
                 }
             }
-            if let HaltTarget::Principal(p) = &target {
-                if !e.principals.contains_key(p) {
-                    Self::prune_expired(&mut e, now);
-                    if e.principals.len() >= MAX_HALTS {
-                        return Err(HaltError::TooMany);
-                    }
-                }
-            }
             let mut since = now;
             if let Some(t) = e.tombstones.get(&target) {
                 since = since.max(t + 1);
@@ -989,6 +1076,24 @@ impl HaltBoard {
             if record_len(&record) > MAX_RECORD_BYTES {
                 return Err(HaltError::TooLarge);
             }
+            let mut evicted = None;
+            if let HaltTarget::Principal(p) = &target {
+                if !e.principals.contains_key(p) {
+                    Self::prune_expired(&mut e, now);
+                    if e.principals.len() >= MAX_HALTS {
+                        if req.origin == HaltOrigin::Auto {
+                            drop(e);
+                            self.full(&target, None);
+                            return Err(HaltError::TooMany);
+                        }
+                        // An operator's halt releases the oldest automatic one.
+                        evicted = Some(
+                            self.evict_automatic(&mut e, now)
+                                .ok_or(HaltError::TooMany)?,
+                        );
+                    }
+                }
+            }
             match &target {
                 HaltTarget::Global => e.global = Some(record.clone()),
                 HaltTarget::Principal(p) => {
@@ -996,22 +1101,23 @@ impl HaltBoard {
                 }
             }
             self.publish(&e);
-            (record, current, true)
+            (record, current, evicted)
         };
         self.kick();
         let persistence = self.persist();
-        self.report(&[HaltChange {
+        let engaged = HaltChange {
             kind: HaltChangeKind::Engaged,
             record: record.clone(),
             replaced: replaced.clone(),
             actor: record.actor.clone(),
             note: record.note.clone(),
             remote: None,
-        }]);
+        };
+        self.report(&evicted.into_iter().chain([engaged]).collect::<Vec<_>>());
         Ok(Engaged {
             record,
             replaced,
-            changed,
+            changed: true,
             persistence,
         })
     }
@@ -1190,6 +1296,7 @@ impl HaltBoard {
         let now = self.now_ms();
         let mut changes = Vec::new();
         let mut skipped = 0usize;
+        let mut full = Vec::new();
         {
             let mut e = lock(&self.entries);
             for t in &snap.tombstones {
@@ -1246,7 +1353,15 @@ impl HaltBoard {
                 if !target.is_global() && current.is_none() && e.principals.len() >= MAX_HALTS {
                     Self::prune_expired(&mut e, now);
                     if e.principals.len() >= MAX_HALTS {
-                        continue;
+                        let room = match r.origin {
+                            HaltOrigin::Manual => self.evict_automatic(&mut e, now),
+                            _ => None,
+                        };
+                        let Some(ev) = room else {
+                            full.push(target.clone());
+                            continue;
+                        };
+                        changes.push(ev);
                     }
                 }
                 let mut rec = r.clone();
@@ -1271,12 +1386,17 @@ impl HaltBoard {
             }
         }
         if skipped > 0 {
+            self.not_kept_invalid
+                .fetch_add(skipped as u64, Ordering::Relaxed);
             tracing::warn!(
                 target: "shield::halt",
                 peer = %from,
                 skipped,
                 "halts or releases from a peer not taken: a target, note or halt too large to keep"
             );
+        }
+        for t in &full {
+            self.full(t, Some(from));
         }
         if !changes.is_empty() {
             self.kick();

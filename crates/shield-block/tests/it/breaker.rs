@@ -126,7 +126,11 @@ fn the_threshold_within_the_window_halts_agent_traffic() {
     assert_eq!(req.scope, HaltScope::Agents);
     assert_eq!(req.origin, HaltOrigin::Auto);
     assert_eq!(req.actor, ACTOR);
-    assert_eq!(req.until, None, "until released by default");
+    assert_eq!(
+        req.until.map(datetime::unix_millis),
+        Some(T0 + 2 * MIN + 24 * 60 * MIN),
+        "a day by default"
+    );
     let note = req.note.clone().unwrap();
     assert!(
         note.contains("lethal_trifecta") && note.contains("600s"),

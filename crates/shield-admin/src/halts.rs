@@ -57,6 +57,11 @@ pub fn stats_json(s: &HaltStats) -> Value {
             "principal_agents": s.refused_principal_agents,
         },
         "persistence": s.persistence,
+        "not_kept": {
+            "full": s.not_kept_full,
+            "invalid": s.not_kept_invalid,
+        },
+        "evicted": s.evicted,
     })
 }
 

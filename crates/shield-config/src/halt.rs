@@ -7,8 +7,8 @@
 //! its agent traffic is halted (scope `agents` by default: requests that
 //! declare tools, carry tool calls or results or use a text tool-call
 //! format, and its egress connections; `scope: all` halts all its
-//! traffic), until an operator releases it or for `duration`. Off by
-//! default. Every key is reloadable: counting goes on across a reload,
+//! traffic), for `duration` (a day by default) or, with `0s`, until an
+//! operator releases it. Off by default. Every key is reloadable: counting goes on across a reload,
 //! and a new threshold applies from the next finding.
 //!
 //! `halt.budget` is the autonomy budget: a cap on the tool calls the
@@ -260,8 +260,8 @@ pub struct ToolBudgetConfig {
     pub tool_calls_per_day: u32,
     #[serde(default)]
     pub action: BudgetAction,
-    /// `action: halt`: how long the halt lasts; `0s` (default): until an
-    /// operator releases it.
+    /// `action: halt`: how long the halt lasts, a day (`24h`) by default;
+    /// `0s`: until an operator releases it.
     #[serde(default = "d_duration")]
     pub duration: DurationSpec,
     /// `action: halt`: the halt's scope. `agents` (default): the client's
@@ -303,9 +303,10 @@ pub struct AutoHaltConfig {
     pub threshold: u32,
     #[serde(default = "d_window")]
     pub window: DurationSpec,
-    /// How long an automatic halt lasts; `0s` (default): until an
-    /// operator releases it, so that a person looks at what happened
-    /// before agents run again.
+    /// How long an automatic halt lasts: a day (`24h`) by default, time
+    /// for a person to look at what happened before agents run again,
+    /// while halts nobody releases do not pile up (at most 10000 principal
+    /// halts are kept); `0s`: until an operator releases it.
     #[serde(default = "d_duration")]
     pub duration: DurationSpec,
     /// Rule ids whose findings count: an exact id, or a prefix ending in
@@ -356,8 +357,11 @@ fn d_window() -> DurationSpec {
     DurationSpec(std::time::Duration::from_secs(600))
 }
 
+/// The default `halt.auto.duration` and `halt.budget.duration`.
+pub const DEFAULT_AUTO_HALT_DURATION_S: u64 = 86_400;
+
 fn d_duration() -> DurationSpec {
-    DurationSpec(std::time::Duration::ZERO)
+    DurationSpec(std::time::Duration::from_secs(DEFAULT_AUTO_HALT_DURATION_S))
 }
 
 fn d_scope() -> HaltScope {
@@ -455,7 +459,9 @@ mod tests {
         assert!(!c.auto.enabled);
         assert_eq!(c.auto.threshold, 3);
         assert_eq!(c.auto.window.0.as_secs(), 600);
-        assert!(c.auto.duration.0.is_zero(), "until released");
+        assert_eq!(c.auto.duration.0.as_secs(), 86_400, "a day");
+        assert!(parse("auto: { duration: 0s }").auto.duration.0.is_zero());
+        assert!(errors(&parse("auto: { duration: 0s }")).is_empty());
         assert!(errors(&c).is_empty());
         assert_eq!(parse("{}"), c);
         assert_eq!(parse("auto: { enabled: false }"), c);
@@ -578,7 +584,7 @@ mod tests {
         let c = HaltConfig::default();
         assert!(!c.budget.enabled());
         assert_eq!(c.budget.action, BudgetAction::Block);
-        assert!(c.budget.duration.0.is_zero());
+        assert_eq!(c.budget.duration.0.as_secs(), 86_400, "a day");
         let on = parse("budget: { tool_calls_per_minute: 60, action: halt, duration: 1h }");
         assert!(on.budget.enabled());
         assert_eq!(on.budget.action, BudgetAction::Halt);

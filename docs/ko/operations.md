@@ -252,7 +252,8 @@ shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --no
 ```
 
 - `--note` 는 필수이며 감사 추적에 기록됩니다(500자까지). 기간(`--for`, `--until`)을 지정하지 않으면 해제할 때까지 유지됩니다.
-- `key:`, `user:` 대상의 ID 는 128자까지이며 제어 문자를 쓸 수 없습니다(Shield 가 클라이언트를 부르는 ID 와 같은 한도). 대상별 정지는 10,000개까지 걸 수 있습니다.
+- `key:`, `user:` 대상의 ID 는 128자까지이며 제어 문자를 쓸 수 없습니다(Shield 가 클라이언트를 부르는 ID 와 같은 한도).
+- 대상별 정지는 10,000개까지 유지됩니다. 가득 찬 상태에서 운영자가 새 정지를 걸면 가장 먼저 걸린 자동 정지(4.6.6)를 해제하고 자리를 만듭니다(`system.resumed`, 해제자 `shield`). 자동 정지는 가득 차면 걸리지 않으며 로그와 `shield_halt_not_kept_total{reason="full"}` 에 남습니다. 운영자 정지만으로 가득 차면 새 정지는 거부되므로 필요 없는 정지를 해제하십시오.
 - 정지는 즉시 적용됩니다.
   - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
   - 검사를 기다리던 요청은 거부됩니다.
@@ -272,7 +273,7 @@ shield events --since 1h --type system.halted
 ```
 
 - 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다.
-- Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}` 입니다.
+- Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지) 입니다.
 - 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
 
 #### 4.6.4 재개 [operator 이상 · 변경]
@@ -299,10 +300,11 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
   - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다. `scope: all` 이면 그 클라이언트의 모든 요청을 정지합니다(기본 `agents`).
   - 기본으로 세는 탐지는 `lethal_trifecta`, 미끼 도구 호출, 에이전트 설정 파일 쓰기, 유출 링크입니다.
   - `shield halt` 목록에 "by the circuit breaker" 로 표시되며, 해제 방법은 수동 정지와 같습니다.
+  - 정지 기간은 `duration`(기본 `24h`)입니다. `0s` 이면 운영자가 해제할 때까지 유지됩니다.
 - **자율 실행 예산**(`halt.budget`, 기본 꺼짐)
   - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다. 클라이언트는 자동 차단과 같은 기준으로 구분하며, 주소로 구분할 때 IPv6 는 정지·차단과 같은 /64 단위입니다(`inbound.rate_limit.ipv6_prefix` 와 무관). API 의 도구 호출(`tool_calls`, Responses 의 `*_call` 항목)만 셉니다. 텍스트 형식으로 도구를 부르는 에이전트의 호출은 세지 않으므로, 그런 클라이언트에는 요청 속도 제한(`inbound.rate_limit`)으로 호출 횟수를 함께 제한합니다(도구 결과를 돌려줄 때마다 요청이 한 번 갑니다).
   - `action: block`(기본)이면 상한을 넘는 응답과 그 뒤의 에이전트 요청이 429 `tool_call_budget_exceeded` 로 거부됩니다. 응답의 `Retry-After` 시간이 지나 예산이 다시 차면 자동으로 풀립니다.
-  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시, `scope: all` 이면 모든 요청). 정지 대상은 서킷 브레이커와 같이 자동 차단 규칙으로 정하며, 자동 차단 예외(`never_block_*`, 신뢰 프록시 주소)에 해당하는 클라이언트는 정지하지 않고 `block` 처럼 429 로 거부합니다. `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
+  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시, `scope: all` 이면 모든 요청). 정지 대상은 서킷 브레이커와 같이 자동 차단 규칙으로 정하며, 자동 차단 예외(`never_block_*`, 신뢰 프록시 주소)에 해당하는 클라이언트는 정지하지 않고 `block` 처럼 429 로 거부합니다. 정지 기간은 `duration`(기본 `24h`, `0s` 이면 해제할 때까지)입니다. `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
 - 두 기능 모두 `shield reload` 로 켜고 끌 수 있습니다. 켜져 있으면 `shield doctor` 가 설정을 보여 줍니다.
 
 ## 5. 이벤트와 접속기록 조회

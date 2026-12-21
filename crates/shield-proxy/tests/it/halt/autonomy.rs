@@ -474,7 +474,7 @@ async fn the_halt_action_takes_the_configured_scope() {
     .await;
     let a = halts.engaged.lock().unwrap()[0].clone();
     assert_eq!(a.scope, HaltScope::All);
-    assert_eq!(a.duration, None, "until released");
+    assert_eq!(a.duration, Some(Duration::from_secs(86_400)), "a day");
     h.set_json(text());
     let r = h.call(&plain_request()).await;
     assert_eq!(r.status(), 403, "plain chat is halted too");
