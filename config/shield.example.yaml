@@ -418,17 +418,21 @@ auto_block:
   kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3, resync_interval: 5m }   # resync_interval: periodic nft flush + re-add (0s = off)
 
 halt:                              # kill switch, automatic part (manual halts: shield halt / shield resume)
-  auto:                            # circuit breaker: halts a client's agent traffic (scope agents)
+  auto:                            # circuit breaker: halts a client's agent traffic
     enabled: false
     threshold: 3                   # critical agent findings of one client ...
     window: 10m                    # ... within this time
-    duration: 0s                   # 0s = until an operator releases it; else 1m to 30d
+    scope: agents                  # agents | all (every request of the client)
+    duration: 24h                  # 0s = until an operator releases it; else 1m to 30d
     rules: [lethal_trifecta, decoy_tool_called, "toolguard.config_write.*", "dlp.exfil.*"]   # exact ids or prefixes ending in *
   budget:                          # autonomy budget: tool calls in model responses, per client (named like auto_block)
     tool_calls_per_minute: 0       # 0 = no cap
     tool_calls_per_day: 0          # 0 = no cap
-    action: block                  # alert | block (429 tool_call_budget_exceeded with Retry-After) | halt (agent traffic halted)
-    duration: 0s                   # action halt: 0s = until released; else 1m to 30d
+    action: block                  # alert | block (429 tool_call_budget_exceeded with Retry-After) | halt
+    scope: agents                  # action halt: agents | all
+    duration: 24h                  # action halt: 0s = until released; else 1m to 30d
+  agent_principals: []             # every request of these clients is agent traffic: "key:<id>", "user:<id>", "ip:<address or CIDR>" (restart, at most 1000)
+  egress_without_token: allow      # refuse: while a principal is halted, refuse egress connections without a request token (restart)
 
 notify:
   dedup_window_s: 300

@@ -282,11 +282,12 @@ siem:
 - Shield 가 하는 일
   - 긴급 정지: 서비스 전체(`global`)나 API 키·사용자·IP 하나를 즉시 멈춥니다(`shield halt`, `POST /admin/halts`, 웹 콘솔. `operator` 이상, 사유 `--note` 필수). 해제는 `shield resume` 이며, `--for`, `--until` 로 기간을 정할 수 있습니다. 운영 절차는 [operations.md 4.6](operations.md#46-긴급-정지킬-스위치와-재개)에 있습니다.
   - 범위: 모든 API 요청(`all`, 기본) 또는 에이전트 요청만(`agents`: 도구를 선언했거나 도구 호출·결과가 있거나 Responses 기본 제공 도구를 쓰는 요청, egress 연결). `agents` 이면 도구를 쓰지 않는 일반 대화는 계속됩니다.
-  - 효과: 새 요청은 403 `service_halted` 또는 `agents_halted` 로 거부하고, 검사를 기다리던 요청도 거부합니다. 진행 중인 응답은 1초 안에 끝내고 모델 서버 연결을 끊습니다. Egress Guard 를 쓰면 해당 대상의 새 연결을 거부하고 열린 터널을 닫습니다.
+  - 효과: 새 요청은 403 `service_halted` 또는 `agents_halted` 로 거부하고, 검사를 기다리던 요청도 거부합니다. 진행 중인 응답은 즉시 끝내고 모델 서버 연결을 끊습니다. Egress Guard 를 쓰면 해당 대상의 새 연결을 거부하고 열린 터널을 닫습니다. 클라이언트별 정지가 egress 연결까지 확실히 미치려면 `egress.binding: token` 을 쓰거나 `halt.egress_without_token: refuse` 를 설정하십시오(기본값 `any_active` 에서는 전체 정지만 확실히 미칩니다. `shield doctor` 가 `halt.egress` 로 알려 줍니다).
+  - 에이전트 요청(범위 `agents`): 도구를 선언하거나 도구 호출·결과를 담은 요청, 코딩 에이전트가 텍스트로 쓰는 도구 호출 형식(Cline, Roo Code, Aider, `<tool_call>` 등)을 담은 요청, `halt.agent_principals` 에 등록한 클라이언트의 모든 요청입니다. 그 밖의 방식(JSON 출력으로 다음 동작을 고르는 방식 등)으로 움직이는 에이전트는 `halt.agent_principals` 에 등록하고, 비상시에는 범위 `all`(CLI 기본값)로 정지하십시오.
   - 지속: 정지 상태를 위변조 검증 정보와 함께 파일(`halt-state.json`)에 저장해 재시작 뒤에도 유지합니다. 파일을 읽거나 검증할 수 없으면 서비스 전체가 정지된 상태로 시작합니다(fail closed). 이력을 메모리에만 두는 구성에서는 재시작하면 정지가 끝납니다. `cluster` 를 쓰면 다른 인스턴스에도 전달합니다(모든 인스턴스가 이 기능이 있는 버전이어야 합니다).
   - 기록: 정지·해제는 관리자 감사 추적과 `system.halted` / `system.resumed` 이벤트(전체 정지는 Critical)로 남고 SIEM·알림에 전달합니다. 상태는 `shield halt`, `/admin/status`, Prometheus, `shield doctor` 로 확인합니다.
-  - 자동 정지(`halt.auto`, 기본 꺼짐): 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다.
-  - 자율 실행 예산(`halt.budget`, 기본 꺼짐): 모델 응답 속 도구 호출 수를 클라이언트별 분당·일당 상한(기본 0 = 상한 없음)으로 제한합니다. 넘으면 `action` 에 따라 경보(`alert`), 429 `tool_call_budget_exceeded` 거부(`block`, 기본), 에이전트 요청 정지(`halt`) 중 하나를 합니다.
+  - 자동 정지(`halt.auto`, 기본 꺼짐): 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청(`scope: all` 이면 모든 요청)을 `duration`(기본 24시간) 동안 정지합니다. 자동 정지는 이미 걸린 정지의 범위를 좁히거나 기간을 줄이지 않습니다.
+  - 자율 실행 예산(`halt.budget`, 기본 꺼짐): 모델 응답 속 도구 호출 수를 클라이언트별 분당·일당 상한(기본 0 = 상한 없음)으로 제한합니다. 넘으면 `action` 에 따라 경보(`alert`), 429 `tool_call_budget_exceeded` 거부(`block`, 기본), 에이전트 요청 정지(`halt`) 중 하나를 합니다. 한 응답의 도구 호출 수가 상한보다 많으면 기다려도 통과할 수 없으므로 403 `too_many_tool_calls` 로 거부합니다. API 의 도구 호출 필드만 세므로, 텍스트로 도구를 부르는 에이전트는 요청 수 제한(`inbound.rate_limit`)으로 제한하십시오.
   - 대상 차단도 그대로 쓸 수 있습니다: `shield block`(진행 중인 응답도 끊음, [operations.md 4.4](operations.md#44-수동-차단)), 자동 차단(`auto_block`, D72), `auth.keys` 에서 키 삭제 후 `shield reload`.
 - 적용 범위: Shield 는 에이전트 프로세스와 이미 시작한 도구 실행을 멈추지 않습니다. Shield 를 지나지 않는 로컬 도구 실행과 네트워크 연결은 대상이 아닙니다.
 - 고객사가 할 일
