@@ -16,8 +16,9 @@
 //! comments after `stream.keepalive_s` without output.
 //!
 //! Install commands in answers (D97, `tool_guard.packages.answers`): the
-//! content of each choice is copied as it is released and judged once the
-//! choice is complete, as a buffered answer is; no text waits for it.
+//! text of each choice (`delta.content`; `text` on legacy completions) is
+//! copied as it is released and judged once the choice is complete, as a
+//! buffered answer is; no text waits for it.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -466,10 +467,9 @@ impl StreamInspector {
         let combined = CombinedScan::new(&state.registry().response_inspectors, &ctx);
         let writer = EventWriter::new(state.config().stream.padding);
         let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
-        let tool_policy = match endpoint {
-            Endpoint::Completions => None,
-            _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
-        };
+        // Legacy completions carry no calls; theirs judges the answer text.
+        let tool_policy =
+            ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy);
         let guard_cfg = &state.config().tool_guard;
         let answers = (tool_policy.is_some()
             && guard_cfg.enabled
@@ -1206,7 +1206,11 @@ impl StreamInspector {
             self.combined.feed(t, shadow, &mut self.tracker)?;
         }
         if let Some(a) = self.answers.as_mut() {
-            let content = c.get("delta").and_then(|d| d.get("content"));
+            let content = if chat {
+                c.get("delta").and_then(|d| d.get("content"))
+            } else {
+                c.get("text")
+            };
             if let Some(t) = content.and_then(Value::as_str) {
                 a.push(index, t);
             }
