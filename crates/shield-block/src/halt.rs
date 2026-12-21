@@ -355,7 +355,8 @@ pub struct Engaged {
     pub record: HaltRecord,
     /// The halt it replaced.
     pub replaced: Option<HaltRecord>,
-    /// False when an automatic halt left a stricter or longer one alone.
+    /// False when an automatic halt left one alone that covers at least
+    /// as much (scope as wide, ending no earlier).
     pub changed: bool,
     pub persistence: Persistence,
 }
@@ -986,8 +987,12 @@ impl HaltBoard {
     // ------------------------------------------------------------ write
 
     /// Engages a halt. An operator's halt replaces the target's halt in
-    /// effect (also to lower its scope); an automatic one never replaces a
-    /// stricter or longer one (`changed: false` then).
+    /// effect (also to lower its scope). An automatic one never cuts the
+    /// halt in effect short: over a halt covering at least as much (scope
+    /// as wide, ending no earlier) it changes nothing (`changed: false`),
+    /// else the halt engaged has the wider scope of the two until the
+    /// later end (an hour's `all` halt and a day's automatic `agents` one
+    /// make a day's `all` halt).
     pub fn engage(&self, req: Engage) -> Result<Engaged, HaltError> {
         self.engage_with(req, false)
     }
@@ -1036,20 +1041,27 @@ impl HaltBoard {
             {
                 return Err(HaltError::Weaker);
             }
+            let (mut scope, mut until_ms) = (req.scope, until_ms);
             if req.origin == HaltOrigin::Auto {
                 if let Some(cur) = &current {
-                    let longer = match (cur.until_ms, until_ms) {
+                    let ends_later = match (cur.until_ms, until_ms) {
                         (None, _) => true,
                         (Some(_), None) => false,
                         (Some(a), Some(b)) => a >= b,
                     };
-                    if cur.scope > req.scope || (cur.scope == req.scope && longer) {
+                    if cur.scope >= req.scope && ends_later {
                         return Ok(Engaged {
                             record: cur.clone(),
                             replaced: None,
                             changed: false,
                             persistence: self.persistence_now(),
                         });
+                    }
+                    // Neither halt is cut short: one halt with the wider
+                    // scope until the later end.
+                    scope = scope.max(cur.scope);
+                    if ends_later {
+                        until_ms = cur.until_ms;
                     }
                 }
             }
@@ -1065,7 +1077,7 @@ impl HaltBoard {
             }
             let record = HaltRecord {
                 target: target.clone(),
-                scope: req.scope,
+                scope,
                 since_ms: since,
                 until_ms,
                 origin: req.origin,

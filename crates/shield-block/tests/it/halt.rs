@@ -269,6 +269,50 @@ fn automatic_halt_never_weakens_an_operator_halt() {
     assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::Agents);
 }
 
+/// An automatic halt over one with a wider scope but an earlier end, or
+/// the other way round, makes one halt with the wider scope until the
+/// later end: neither is cut short.
+#[test]
+fn an_automatic_halt_keeps_the_wider_scope_and_the_later_end() {
+    const HOUR: i64 = 3_600_000;
+    let (b, now) = board();
+    let auto = |scope, t: &str, until: Option<i64>| Engage {
+        origin: HaltOrigin::Auto,
+        actor: "breaker".into(),
+        until: until.map(at),
+        ..engage(scope, t)
+    };
+    let mut hour = engage(HaltScope::All, "key:k");
+    hour.until = Some(at(T0 + HOUR));
+    b.engage(hour).unwrap();
+    let e = b
+        .engage(auto(HaltScope::Agents, "key:k", Some(T0 + 24 * HOUR)))
+        .unwrap();
+    assert!(e.changed);
+    assert_eq!(
+        (e.record.scope, e.record.until_ms, e.record.origin),
+        (HaltScope::All, Some(T0 + 24 * HOUR), HaltOrigin::Auto)
+    );
+    assert_eq!(e.replaced.unwrap().origin, HaltOrigin::Manual);
+    now.store(T0 + 2 * HOUR, Ordering::SeqCst);
+    b.expire();
+    let k = who("192.0.2.1", Some("k"), None);
+    assert!(b.check(&k, true).is_some(), "still halted after the hour");
+
+    // An operator's `agents` halt with no end and a day's automatic `all`.
+    b.engage(engage(HaltScope::Agents, "key:j")).unwrap();
+    let e = b
+        .engage(auto(HaltScope::All, "key:j", Some(T0 + 26 * HOUR)))
+        .unwrap();
+    assert_eq!((e.record.scope, e.record.until_ms), (HaltScope::All, None));
+
+    // Covered in both: nothing changes.
+    let e = b
+        .engage(auto(HaltScope::Agents, "key:j", Some(T0 + 3 * HOUR)))
+        .unwrap();
+    assert!(!e.changed);
+}
+
 /// `engage_unless_weaker` (the admin API without its audit log): a new
 /// halt, or one covering at least as much, is taken; a narrower scope or
 /// an earlier end is refused and changes nothing.
