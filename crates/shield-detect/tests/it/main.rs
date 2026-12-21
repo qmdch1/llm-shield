@@ -7,6 +7,7 @@ mod common;
 mod corpus;
 mod decoded;
 mod fp_r5;
+mod injection_2026_12;
 mod korean_extraction;
 mod korean_word_order;
 mod review_r3;

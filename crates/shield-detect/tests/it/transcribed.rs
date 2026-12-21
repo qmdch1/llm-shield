@@ -269,7 +269,7 @@ async fn reworded_requests_romanised_alert_and_the_gate_stays_narrow() {
     let gate = roman_gate(
         rules
             .iter()
-            .filter(|r| r.report)
+            .filter(|r| r.report && r.transcribe)
             .flat_map(|r| r.patterns.iter().map(String::as_str)),
     );
     // Opened by English words when a pattern spells the syllables out.
