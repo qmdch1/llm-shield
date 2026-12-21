@@ -523,6 +523,7 @@ curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
 - 환경 변수를 사용하는 도구: `OPENAI_BASE_URL`, `OPENAI_API_KEY`.
 - Ollama 네이티브 클라이언트: `OLLAMA_HOST=https://<SHIELD_HOST>:8443` 과 `upstream.flavor: ollama`. Ollama 클라이언트가 API 키를 보낼 수 있는지 확인하십시오. `auth.required: true` 인 상태에서 키를 보내지 않으면 401 입니다.
 - 브라우저의 JavaScript 에서 직접 호출하는 웹 화면은 `inbound.http.browser.allowed_origins` 에 출처를 등록해야 합니다. 서버에서 호출하는 방식은 해당 없습니다.
+- 웹서버·CDN·로드밸런서(nginx, Apache httpd, Cloudflare 등) 뒤에 두거나 Tomcat 의 업무 시스템에서 접속하는 방법은 [deployment-recipes.md](deployment-recipes.md)를 참조하십시오.
 
 ## 9. 업그레이드, 롤백, 제거
 

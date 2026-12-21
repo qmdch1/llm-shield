@@ -296,6 +296,7 @@ If the LLM server can be reached directly without going through Shield, there is
 - Or block the LLM port with a firewall (e.g. `ufw deny 11434/tcp`).
 - `shield doctor` emits a `bypass` warning if the upstream port is also open on a non-loopback address.
 - Exposing `0.0.0.0:8443` without TLS means plaintext HTTP. To expose it outside a trusted network, generate the config with `shield init --tls-cert/--tls-key` or use a TLS-terminating proxy.
+- To run Shield behind a web server, CDN or load balancer (nginx, Apache httpd, Cloudflare, HAProxy, Caddy, Traefik, Kubernetes, AWS ALB), or to connect Java applications on Tomcat, see the [deployment recipes](DEPLOYMENT.md).
 
 ## 5. Client Configuration
 
