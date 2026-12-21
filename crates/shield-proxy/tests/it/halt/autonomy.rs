@@ -4,7 +4,8 @@
 //! passed on), agent requests waiting while plain chat goes on and other
 //! clients are served, alerts without refusals, the halt action, counts
 //! shared with cluster peers, and the Responses API (function and
-//! built-in calls, buffered and streamed).
+//! built-in calls, buffered and streamed) and Ollama's native `/api/chat`
+//! without streaming.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,8 +27,8 @@ use shield_proxy::share::{Limiter, SharedRate, SharedUsage};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::common::{base_yaml, parse_sse, CLIENT_KEY};
-use crate::responses_common;
+use crate::common::{parse_sse, CLIENT_KEY};
+use crate::{ollama_support, responses_common};
 
 const OTHER_KEY: &str = "limited-key-456";
 
@@ -75,14 +76,23 @@ struct Harness {
 
 /// A shield with `halt.budget: <budget>` in front of a scripted upstream.
 async fn start(budget: &str, reg: impl FnOnce(Registry) -> Registry) -> Harness {
+    start_as("openai", budget, reg).await
+}
+
+/// [`start`] with `upstream.flavor: <flavor>`.
+async fn start_as(flavor: &str, budget: &str, reg: impl FnOnce(Registry) -> Registry) -> Harness {
     let script = Arc::new(Script::default());
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/api/chat", post(chat))
         .with_state(script.clone());
     let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_addr = up.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
-    let yaml = format!("{}halt:\n  budget: {budget}\n", base_yaml(up_addr));
+    let yaml = format!(
+        "{}halt:\n  budget: {budget}\n",
+        ollama_support::flavor_yaml(up_addr, flavor)
+    );
     let config = Arc::new(Config::from_yaml_str_with(&yaml, |_| None).expect("test config"));
     let sink = MemorySink::new();
     let registry = reg(Registry::new()).with_sink(Arc::new(sink.clone()));
@@ -551,4 +561,88 @@ async fn a_responses_stream_ends_at_the_builtin_call_that_does_not_fit() {
         "response.completed",
         "{raw}"
     );
+}
+
+// ------------------------------------------------------------ Ollama native
+
+/// A non-streamed `/api/chat` answer with `n` tool calls.
+fn native_calls(n: usize) -> Value {
+    let calls: Vec<Value> = (0..n)
+        .map(|_| json!({"function": {"name": "get_weather", "arguments": {"city": "Seoul"}}}))
+        .collect();
+    json!({"model": "m", "created_at": "2025-01-01T00:00:00Z", "done": true,
+        "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 5,
+        "message": {"role": "assistant", "content": "", "tool_calls": calls}})
+}
+
+impl Harness {
+    async fn native_as(&self, key: &str) -> reqwest::Response {
+        self.client
+            .post(format!("{}/api/chat", self.url))
+            .bearer_auth(key)
+            .json(&tools_request(false))
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_native_ollama_answer_over_the_budget_is_refused() {
+    let h = start_as("ollama", "{ tool_calls_per_minute: 3 }", |r| r).await;
+    h.set_json(native_calls(2));
+    assert_eq!(h.native_as(CLIENT_KEY).await.status(), 200);
+
+    let r = h.native_as(CLIENT_KEY).await;
+    assert_eq!(r.status(), 429);
+    let retry: u64 = r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry), "{retry}");
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(
+        e["code"], "tool_call_budget_exceeded",
+        "Ollama's shape: {e}"
+    );
+    assert!(
+        !e.to_string().contains("get_weather"),
+        "no call reaches the client"
+    );
+
+    // One more call fits; then agent requests wait, and the count is the
+    // client's on every API.
+    h.set_json(native_calls(1));
+    assert_eq!(h.native_as(CLIENT_KEY).await.status(), 200);
+    let hits = h.hits();
+    assert_eq!(h.native_as(CLIENT_KEY).await.status(), 429);
+    assert_eq!(h.call(&tools_request(false)).await.status(), 429);
+    assert_eq!(h.hits(), hits, "not forwarded");
+    assert_eq!(h.native_as(OTHER_KEY).await.status(), 200);
+    let st = h.state.tool_budget_stats();
+    // Calls include the two of the refused answer; one answer and two requests refused.
+    assert_eq!((st.calls, st.refused), (6, 3), "{st:?}");
+}
+
+#[tokio::test]
+async fn a_native_ollama_answer_halts_with_the_halt_action() {
+    let halts = Arc::new(RecordingHalts::default());
+    let reg = halts.clone();
+    let h = start_as(
+        "ollama",
+        "{ tool_calls_per_minute: 1, action: halt, duration: 1h }",
+        move |r| r.with_halts(reg),
+    )
+    .await;
+    h.set_json(native_calls(2));
+    let r = h.native_as(CLIENT_KEY).await;
+    assert_eq!(r.status(), 403);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["code"], "agents_halted", "{e}");
+    eventually("the halt is engaged", || {
+        !halts.engaged.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(h.native_as(CLIENT_KEY).await.status(), 403);
 }
