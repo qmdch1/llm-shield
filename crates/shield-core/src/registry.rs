@@ -7,6 +7,7 @@ use crate::active::ActiveRequestTable;
 use crate::blocklist::{BlockList, NoopBlockList};
 use crate::detector::Detector;
 use crate::event::SecurityEvent;
+use crate::halt::{HaltSwitch, NoHalt};
 use crate::inspect::ResponseInspectorFactory;
 use crate::inspect_cache::InspectCache;
 use crate::moderate::ResponseModerator;
@@ -47,6 +48,9 @@ pub struct Registry {
     /// Inbound inspection result cache (`inbound.inspect_cache_mb`), built
     /// with the normalizer and detectors it covers. `None` = no cache.
     pub inspect_cache: Option<Arc<InspectCache>>,
+    /// Kill switch (shared with the egress guard). [`NoHalt`] = never
+    /// halted.
+    pub halts: Arc<dyn HaltSwitch>,
 }
 
 impl Default for Registry {
@@ -63,6 +67,7 @@ impl Default for Registry {
             prompt_inspectors: Vec::new(),
             recorders: Vec::new(),
             inspect_cache: None,
+            halts: Arc::new(NoHalt),
         }
     }
 }
@@ -108,6 +113,11 @@ impl Registry {
 
     pub fn with_blocklist(mut self, b: Arc<dyn BlockList>) -> Self {
         self.blocklist = b;
+        self
+    }
+
+    pub fn with_halts(mut self, h: Arc<dyn HaltSwitch>) -> Self {
+        self.halts = h;
         self
     }
 

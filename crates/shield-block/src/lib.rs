@@ -148,6 +148,7 @@
 //! too), the IPv6 aggregation prefix, the map caps and `kernel_drop`.
 #![forbid(unsafe_code)]
 
+pub mod halt;
 pub mod kernel;
 mod replication;
 
@@ -287,6 +288,9 @@ const MIN_STRIKE_QUEUE: usize = 64;
 
 /// Called with the canonical principal after a release / forgive.
 pub type ReleaseHook = Arc<dyn Fn(&Principal) + Send + Sync>;
+
+/// Told that a block was applied ([`AutoBlock::add_apply_hook`]).
+pub type ApplyHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Options not (yet) present in [`AutoBlockConfig`].
 #[derive(Clone)]
@@ -521,6 +525,8 @@ pub struct AutoBlock {
     history: Option<Arc<HistorySink>>,
     kernel: Option<KernelDrop>,
     release_hooks: Mutex<Vec<ReleaseHook>>,
+    /// Told when a block was applied ([`Self::add_apply_hook`]).
+    apply_hooks: Mutex<Vec<ApplyHook>>,
     /// Cluster replication ([`Self::add_change_hook`]).
     change_hooks: Mutex<Vec<(u64, ChangeHook)>>,
     next_change_hook: AtomicU64,
@@ -784,6 +790,7 @@ impl AutoBlock {
             history,
             kernel: None,
             release_hooks: Mutex::new(Vec::new()),
+            apply_hooks: Mutex::new(Vec::new()),
             change_hooks: Mutex::new(Vec::new()),
             next_change_hook: AtomicU64::new(1),
             replicating: AtomicBool::new(false),
@@ -839,6 +846,32 @@ impl AutoBlock {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(hook);
+    }
+
+    /// Registers a callback told every time a block is applied here: a
+    /// manual or automatic block, or one taken from a peer (never in
+    /// shadow mode, which applies none). It runs with the block map
+    /// locked, on the thread that applied the block: it must not block
+    /// nor call back into the block list. The binary wakes the requests
+    /// in flight with it, so that a new block also ends the blocked
+    /// principal's responses in flight.
+    pub fn add_apply_hook(&self, hook: ApplyHook) {
+        self.apply_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    /// Tells the apply hooks that a block was applied.
+    pub(crate) fn applied(&self) {
+        for h in self
+            .apply_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            h();
+        }
     }
 
     fn run_release_hooks(&self, target: &Principal) {
@@ -1421,6 +1454,7 @@ impl AutoBlock {
         };
         let prev = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(st, &key, prev.as_ref(), Some(&block), now);
+        self.applied();
         cap_queue_map(&mut st.blocks, self.max_tracked, window_start);
         self.cap_active(st);
         let action = if prev.is_some() {
@@ -1710,6 +1744,7 @@ impl AutoBlock {
         };
         let old = st.active.insert(key.clone(), block.clone());
         self.kernel_touch(&st, &key, old.as_ref(), Some(&block), now);
+        self.applied();
         self.cap_active(&mut st);
         out.block(&key, &block, actor, note.as_deref(), false);
         tracing::warn!(target: "shield::block", principal = %target, until = ?until.map(Rfc3339), actor, "manual block");

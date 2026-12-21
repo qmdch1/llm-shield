@@ -1,7 +1,7 @@
 //! The peer listener: serves only `POST /cluster/v1/changes`,
-//! `POST /cluster/v1/blocks` and `POST /cluster/v1/usage`, each request
-//! authenticated (signature, timestamp window, nonce, known sender) before
-//! its body is used.
+//! `POST /cluster/v1/blocks`, `POST /cluster/v1/usage` and
+//! `POST /cluster/v1/halts`, each request authenticated (signature,
+//! timestamp window, nonce, known sender) before its body is used.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -15,6 +15,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use shield_block::halt::HaltBoard;
 use shield_block::{AutoBlock, RemoteOutcome};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
@@ -23,10 +24,10 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::peer::{Peer, Stop};
 use crate::protocol::{
-    digest, read_signed, unix_ms_now, wire_snapshot, write_signed, AuthError, BlocksRequest,
-    BlocksResponse, ChangesRequest, ChangesResponse, Signer, UsageRequest, UsageResponse,
-    BLOCKS_PATH, CHANGES_PATH, MAX_BATCH, MAX_REQUEST_BODY, MAX_SKEW, MAX_USAGE_ENTRIES,
-    USAGE_PATH, VERSION,
+    digest, halt_digest, read_halts_at, read_signed, unix_ms_now, wire_halts, wire_snapshot,
+    write_signed, AuthError, BlocksRequest, BlocksResponse, ChangesRequest, ChangesResponse,
+    HaltsRequest, HaltsResponse, Signer, UsageRequest, UsageResponse, BLOCKS_PATH, CHANGES_PATH,
+    HALTS_PATH, MAX_BATCH, MAX_REQUEST_BODY, MAX_SKEW, MAX_USAGE_ENTRIES, USAGE_PATH, VERSION,
 };
 use crate::usage::{decode, UsageExchange};
 
@@ -65,6 +66,8 @@ pub(crate) struct Server {
     /// The proxy's side of shared usage, once attached
     /// ([`crate::Cluster::share_usage`]).
     pub(crate) usage: OnceLock<Arc<dyn UsageExchange>>,
+    /// The kill switch, once attached ([`crate::Cluster::share_halts`]).
+    pub(crate) halts: OnceLock<Arc<HaltBoard>>,
     nonces: Mutex<NonceCache>,
     pub(crate) rejected: AtomicU64,
     pub(crate) last_rejection: Mutex<Option<String>>,
@@ -148,6 +151,7 @@ impl Server {
             peers,
             share,
             usage: OnceLock::new(),
+            halts: OnceLock::new(),
             nonces: Mutex::new(NonceCache::default()),
             rejected: AtomicU64::new(0),
             last_rejection: Mutex::new(None),
@@ -202,7 +206,10 @@ impl Server {
         }
         let path = req.uri().path().to_string();
         if req.method() != Method::POST
-            || (path != CHANGES_PATH && path != BLOCKS_PATH && path != USAGE_PATH)
+            || (path != CHANGES_PATH
+                && path != BLOCKS_PATH
+                && path != USAGE_PATH
+                && path != HALTS_PATH)
         {
             return self.refuse(ip, StatusCode::NOT_FOUND, "not found");
         }
@@ -268,6 +275,12 @@ impl Server {
                 return plain(StatusCode::SERVICE_UNAVAILABLE, "usage sharing not ready");
             };
             self.usage(&peer, exchange.as_ref(), &body)
+        } else if path == HALTS_PATH {
+            let Some(board) = self.halts.get().cloned() else {
+                // The proxy is still starting: the sender retries soon.
+                return plain(StatusCode::SERVICE_UNAVAILABLE, "halts not ready");
+            };
+            self.halt_list(&peer, &board, &body)
         } else {
             self.block_list(&body)
         };
@@ -363,6 +376,44 @@ impl Server {
             .refused
             .fetch_add(u64::from(done.dropped + invalid), Ordering::Relaxed);
         Ok(serde_json::to_vec(&out).unwrap_or_default())
+    }
+
+    /// Merges the caller's halts, then answers with this instance's (or
+    /// `same`). Merging first lets one request carry a halt both ways.
+    fn halt_list(
+        &self,
+        peer: &Peer,
+        board: &HaltBoard,
+        body: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let req: HaltsRequest = serde_json::from_slice(body).map_err(|_| "unreadable halts")?;
+        if req.v != VERSION {
+            return Err("unsupported protocol version");
+        }
+        let (remote, bad) = read_halts_at(&req.halts, &req.tombstones, unix_ms_now());
+        if bad > 0 {
+            tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
+        }
+        let applied = board.merge_remote(&remote, &peer.name);
+        peer.halts_received
+            .fetch_add(applied as u64, Ordering::Relaxed);
+        let own = board.replication_snapshot();
+        let d = halt_digest(&own);
+        let same = d == req.digest;
+        let (halts, tombstones) = if same {
+            (Vec::new(), Vec::new())
+        } else {
+            wire_halts(&own)
+        };
+        let resp = HaltsResponse {
+            v: VERSION,
+            node: self.node.clone(),
+            digest: d,
+            same,
+            halts,
+            tombstones,
+        };
+        Ok(serde_json::to_vec(&resp).unwrap_or_default())
     }
 
     fn block_list(&self, body: &[u8]) -> Result<Vec<u8>, &'static str> {

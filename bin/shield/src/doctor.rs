@@ -1217,6 +1217,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
             checks.push(check("service.stop_timeout", Status::Warn, w));
         }
         checks.push(check_media(cfg));
+        checks.push(crate::halt::doctor_check(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in

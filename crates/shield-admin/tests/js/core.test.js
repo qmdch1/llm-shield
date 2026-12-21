@@ -49,6 +49,9 @@ test('permissions decide the views and buttons', () => {
   assert.equal(auditor.can.reload, false);
   assert.equal(auditor.can.eventRaw, false);
   assert.equal(auditor.can.verify, true);
+  // The kill switch: everybody sees it, operators engage and release.
+  assert.equal(auditor.can.halts, true);
+  assert.equal(auditor.can.haltEngage || auditor.can.haltRelease, false);
 
   const operator = Core.capabilities(whoami('operator'));
   assert.deepEqual(operator.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'reload']);
@@ -56,6 +59,7 @@ test('permissions decide the views and buttons', () => {
   assert.equal(operator.can.blockRelease, true);
   assert.equal(operator.can.blockForgive, true);
   assert.equal(operator.can.eventRaw, false);
+  assert.equal(operator.can.halts && operator.can.haltEngage && operator.can.haltRelease, true);
 
   const admin = Core.capabilities(whoami('admin'));
   assert.deepEqual(admin.views, ['overview', 'events', 'requests', 'blocks', 'audit', 'export', 'tokens', 'config',
@@ -172,6 +176,14 @@ test('block targets', () => {
   for (const bad of ['', 'kim', 'host:x', 'key:', 'ip: 1', '300.1.1.1', '10.0.0', 'a:b', '1:::2']) {
     assert.equal(Core.normalizeTarget(bad), null, bad);
   }
+  // Kill switch targets: the whole service, or a block target.
+  assert.equal(Core.normalizeHaltTarget(' global '), 'global');
+  assert.equal(Core.normalizeHaltTarget('10.0.0.7'), 'ip:10.0.0.7');
+  assert.equal(Core.normalizeHaltTarget('key:billing-app'), 'key:billing-app');
+  for (const bad of ['', 'Global', 'global:x', 'all', 'kim']) {
+    assert.equal(Core.normalizeHaltTarget(bad), null, bad);
+  }
+  assert.equal(Core.normalizeTarget('global'), null, 'never a block target');
 });
 
 test('notes, tokens and codes', () => {

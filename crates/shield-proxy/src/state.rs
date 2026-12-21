@@ -103,6 +103,9 @@ pub(crate) struct Inner {
     /// (`cluster.share`; off until [`AppState::share_enable`]). Shared by
     /// every snapshot.
     pub share: Arc<crate::share::Share>,
+    /// Requests in flight, ended when a halt or a block covers them (the
+    /// kill switch, see `crate::halt`). Shared by every snapshot.
+    pub halt: Arc<crate::halt::HaltTable>,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -229,6 +232,7 @@ impl AppState {
                     Arc::new(r)
                 },
                 share,
+                halt: crate::halt::HaltTable::watching(&registry.halts, &registry.blocklist),
                 response_budget,
                 responses: crate::responses_store::Store::new(
                     &config.inbound.responses_api,
@@ -349,6 +353,7 @@ impl AppState {
                 inspect_gate: old.inspect_gate.clone(),
                 access: old.access.clone(),
                 share: old.share.clone(),
+                halt: old.halt.clone(),
                 registry,
                 config,
             }),
@@ -752,7 +757,7 @@ fn same_value<T: serde::Serialize>(a: &T, b: &T) -> bool {
 
 /// Directory of a file-backed SQLite history URL (`sqlite:///abs/h.db`,
 /// `sqlite://rel/h.db`, `sqlite:h.db`); `None` for in-memory or other drivers.
-fn sqlite_dir(url: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn sqlite_dir(url: &str) -> Option<std::path::PathBuf> {
     let rest = url
         .strip_prefix("sqlite://")
         .or_else(|| url.strip_prefix("sqlite:"))?;

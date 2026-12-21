@@ -9,7 +9,7 @@ use shield_config::{
     normalize_host, AllowEntry, DnsGuardConfig, EgressBinding, EgressConfig, EgressDefault, Host,
     HostMatch,
 };
-use shield_core::{ActiveRequest, Registry};
+use shield_core::{ActiveRequest, HaltHit, HaltSubject, Registry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -52,6 +52,9 @@ pub(crate) struct Inner {
     pub resolver: Arc<dyn Resolver>,
     pub events: Aggregator,
     pub budgets: Budgets,
+    /// Bumped after every change of the kill switch (an observer of
+    /// `registry.halts`); open connections wait on it.
+    pub halt_wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// The request a connection is attributed to (D78, EGR-1).
@@ -276,6 +279,19 @@ impl Inner {
                 candidates,
             }))
         })?;
+        // Kill switch: agent traffic of a halted service or principal
+        // gets no new connection (the lease taken above is given back when
+        // the denial is dropped).
+        if let Some(hit) = self.halt_hit(bound.as_ref()) {
+            self.registry.halts.refused(&hit);
+            return Err(AuthError::Deny(Box::new(Denial {
+                target: raw_target,
+                reason: Reason::Halted,
+                detail: format!("{} halted ({})", hit.target, hit.scope),
+                bound,
+                candidates,
+            })));
+        }
         let host = match normalize_host(raw_host) {
             Ok(h) => h,
             Err(e) => {
@@ -401,6 +417,32 @@ impl Inner {
         }
     }
 
+    /// The halt that covers a connection attributed to `bound` (every
+    /// connection is agent traffic); without a request, only a global one.
+    fn halt_hit(&self, bound: Option<&ActiveRequest>) -> Option<HaltHit> {
+        let who = bound.map_or_else(HaltSubject::default, |r| HaltSubject {
+            ip: Some(r.client_ip),
+            key_id: r.key_id.as_deref().filter(|k| !k.is_empty()),
+            user_id: r.user_id.as_deref().filter(|u| !u.is_empty()),
+        });
+        self.registry.halts.check(&who, true)
+    }
+
+    /// Resolves once a halt covers the connection: at once when one does
+    /// already, else at the change of the kill switch that brings one.
+    async fn halted(&self, auth: &Authorized) -> HaltHit {
+        let mut wake = self.halt_wake.subscribe();
+        loop {
+            if let Some(hit) = self.halt_hit(auth.bound.as_ref()) {
+                self.registry.halts.refused(&hit);
+                return hit;
+            }
+            if wake.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
     /// Resolves once the request the connection is attributed to has ended
     /// (D78: egress only while that request is in flight), with either
     /// binding. Another request still being open does not keep it alive.
@@ -487,6 +529,7 @@ impl Inner {
             End::UploadCap => Reason::UploadCap,
             End::TotalCap => Reason::TotalCap,
             End::RequestUploadCap => Reason::RequestUploadCap,
+            End::Halted => Reason::Halted,
             _ => return,
         };
         let mut detail = format!("closed after {} bytes up / {} bytes down", c.up(), c.down());
@@ -592,6 +635,17 @@ impl Inner {
                 Some(v) => v,
                 None => return,
             },
+            hit = self.halted(&auth) => {
+                tracing::info!(
+                    target: "shield::egress",
+                    %peer,
+                    dest = %target,
+                    halt = %hit.target,
+                    request_id = ?auth.bound.as_ref().map(|b| b.request_id),
+                    "egress tunnel not opened: halted"
+                );
+                return;
+            }
             _ = self.context_lost(&auth) => {
                 tracing::info!(
                     target: "shield::egress",
@@ -605,6 +659,7 @@ impl Inner {
         };
         let end = tokio::select! {
             e = splice(client, upstream, &counters, &limits) => e,
+            _ = self.halted(&auth) => End::Halted,
             _ = self.context_lost(&auth) => End::ContextEnded,
         };
         self.end_event(peer, &target, &end, &counters, &auth).await;
@@ -818,6 +873,17 @@ impl Inner {
                 Some(v) => v,
                 None => return,
             },
+            hit = self.halted(&auth) => {
+                tracing::info!(
+                    target: "shield::egress",
+                    %peer,
+                    dest = %target,
+                    halt = %hit.target,
+                    request_id = ?auth.bound.as_ref().map(|b| b.request_id),
+                    "egress request cut before it was sent: halted"
+                );
+                return;
+            }
             _ = self.context_lost(&auth) => {
                 tracing::info!(
                     target: "shield::egress",
@@ -833,6 +899,7 @@ impl Inner {
 
         let end = tokio::select! {
             e = pump(&mut upstream, &mut client, Dir::Down, &counters, &limits) => e,
+            _ = self.halted(&auth) => End::Halted,
             _ = self.context_lost(&auth) => End::ContextEnded,
         };
         self.end_event(peer, &target, &end, &counters, &auth).await;

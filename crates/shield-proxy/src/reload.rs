@@ -139,13 +139,15 @@ pub struct PreparedSnapshot(Arc<Snapshot>);
 /// A fresh registry (detectors, policy, prompt inspectors, response
 /// inspectors and moderators built from the new configuration) that keeps
 /// the block list, the event sinks (history outbox first), the access
-/// record receivers and the active request table of `old`.
+/// record receivers, the active request table and the kill switch of
+/// `old`.
 pub fn carry_registry(old: &Registry, fresh: Registry) -> Registry {
     Registry {
         blocklist: old.blocklist.clone(),
         sinks: old.sinks.clone(),
         recorders: old.recorders.clone(),
         active_requests: old.active_requests.clone(),
+        halts: old.halts.clone(),
         ..fresh
     }
 }
