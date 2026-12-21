@@ -1632,12 +1632,7 @@ impl HaltBoard {
                 // that records the fail-safe halt, so a restart stays
                 // halted. When the new file cannot be written the refused
                 // one stays in place, with the same effect.
-                let kept = {
-                    let mut p = store.path.as_os_str().to_owned();
-                    p.push(format!(".rejected.{}", now.max(0) / 1000));
-                    let p = PathBuf::from(p);
-                    std::fs::copy(&store.path, &p).ok().map(|_| p)
-                };
+                let kept = sealed::copy_aside(&store.path).ok();
                 let record = HaltRecord {
                     target: HaltTarget::Global,
                     scope: HaltScope::All,
