@@ -10521,6 +10521,88 @@ mod package_tests {
         }
     }
 
+    /// npm and npx are read as npm reads them: a one-letter option is the
+    /// option npm defines (`-f` is `--force`, npx's `-p` `--package`), a
+    /// setting with a value takes the word after it wherever it stands,
+    /// the commands go by npm's names, and the words after npx's tool are
+    /// the tool's; the options are read so word by word too, past the
+    /// walk.
+    #[test]
+    fn npm_options_as_npm_defines_them() {
+        let alert = ToolGuardConfig::default();
+        let reg = "https://registry.example.net/";
+        let pad = format!("echo {}\n", "x".repeat(1_100_000));
+        let typo = |cmd: &str| -> Vec<String> {
+            found(&alert, cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_typosquat")
+                .map(|f| f.2)
+                .collect()
+        };
+        let npm = |via: &str| {
+            format!(r#"Bash: npm "lodahs" via {via} (typosquat of the popular package "lodash")"#)
+        };
+        // The call, its tool, and whether it is read so word by word too.
+        for (cmd, via, words) in [
+            ("npx -f lodahs", "npx", true),
+            ("npx -y lodahs", "npx", true),
+            ("npx -p lodahs lodash", "npx", false),
+            ("npx --package=lodahs lodash", "npx", false),
+            ("npx --cache /tmp/npm-cache lodahs", "npx", true),
+            ("npx --loglevel silent lodahs", "npx", true),
+            ("npx -C /tmp/p lodahs", "npx", true),
+            ("npm -C /tmp/p install lodahs", "npm", true),
+            ("npm --prefix /tmp/p i lodahs", "npm", true),
+            ("npm --loglevel silent install lodahs", "npm", true),
+            ("npm -d install lodahs", "npm", true),
+            ("npm --global true install lodahs", "npm", true),
+            ("npm install -f lodahs", "npm", true),
+            ("npm exec -f lodahs", "npm", true),
+            ("npm exe lodahs", "npm", false),
+            ("npm install-te lodahs", "npm", false),
+            ("npm exec -c 'npx lodahs'", "npx", false),
+        ] {
+            assert_eq!(typo(cmd), [npm(via)], "{cmd}");
+            if words {
+                assert_eq!(
+                    typo(&format!("{pad}{cmd}")),
+                    [npm(via)],
+                    "{cmd}, word by word"
+                );
+            }
+        }
+        for (cmd, want) in [
+            (
+                format!("npx --registry {reg} cowsay"),
+                "Bash: npm registry via npx",
+            ),
+            (format!("npx cowsay --registry {reg}"), ""),
+            (
+                format!("npm --reg {reg} exec cowsay"),
+                "Bash: npm registry via npm",
+            ),
+            (
+                format!("npm exec cowsay --registry {reg}"),
+                "Bash: npm registry via npm",
+            ),
+            (format!("npm exec -- cowsay --registry {reg}"), ""),
+            (
+                format!("npm -C /tmp/p --registry={reg} install lodash"),
+                "Bash: npm registry via npm",
+            ),
+            ("npm install -f lodash".into(), ""),
+            ("npx -f cowsay".into(), ""),
+        ] {
+            let v: Vec<String> = found(&alert, &cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_source")
+                .map(|f| f.2)
+                .collect();
+            let want: Vec<&str> = [want].into_iter().filter(|w| !w.is_empty()).collect();
+            assert_eq!(v, want, "{cmd}");
+        }
+    }
+
     /// A call is judged past the limits of the package walk: popular and
     /// allowed names do not count toward the names kept, what is nested or
     /// long past the walk is read word by word for every installer, and

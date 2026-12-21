@@ -20137,10 +20137,8 @@ const PIPX_SOURCES: &[SourceOption] = &[
     ("find-links", EXACT),
     ("trusted-host", EXACT),
 ];
-/// The same of npm and npx (nopt), which take a prefix that starts
-/// several options as an unknown flag: `--reg` is the shortest that
-/// starts only this one (npm 11). pnpm is read the same way (pnpm 12
-/// reads no prefix).
+/// The same of pnpm, read as npm reads it (`--reg`, [`npm_options`]);
+/// pnpm 12 reads no prefix.
 const NODE_SOURCES: &[SourceOption] = &[("registry", 3)];
 
 /// One-letter options with a value of pipx install, inject and run (pipx
@@ -20176,9 +20174,724 @@ fn pipx_options<'a>(args: &'a [String], sources: &'static [SourceOption]) -> Opt
     o
 }
 
+/// npm's settings, and the type of the value of each, by which npm reads
+/// it (nopt 9.0.0): `b` Boolean, `s` String, `v` another type, `[` several
+/// (`B` Boolean, `S` String, `N` Number, `Z` null, `'x` the word `x`, `V`
+/// another; the addresses of `local-address` are the machine's own, and
+/// not kept). This table, [`NPM_SHORTHANDS`] and [`NPM_COMMANDS`] are npm
+/// 11.21.3's own (`@npmcli/config` 10.14.1 `lib/definitions`,
+/// `lib/utils/cmd-list.js`); the ignored test `npm_tables_are_npms` prints
+/// them from the npm on the PATH, to compare and refresh them.
+const NPM_SETTINGS: &[(&str, &str)] = &[
+    ("_auth", "[Z|S"),
+    ("access", "[Z|'restricted|'public|'private"),
+    ("all", "b"),
+    ("allow-directory", "['all|'none|'root"),
+    ("allow-file", "['all|'none|'root"),
+    ("allow-git", "['all|'none|'root"),
+    ("allow-remote", "['all|'none|'root"),
+    ("allow-same-version", "b"),
+    ("allow-scripts", "[S|V"),
+    ("allow-scripts-pending", "b"),
+    ("allow-scripts-pin", "b"),
+    ("also", "[Z|'dev|'development"),
+    ("audit", "b"),
+    (
+        "audit-level",
+        "[Z|'info|'low|'moderate|'high|'critical|'none",
+    ),
+    ("auth-type", "['legacy|'web"),
+    ("before", "[Z|V"),
+    ("bin-links", "b"),
+    ("browser", "[Z|B|S"),
+    ("bypass-2fa", "b"),
+    ("ca", "[Z|S|V"),
+    ("cache", "v"),
+    ("cache-max", "v"),
+    ("cache-min", "v"),
+    ("cafile", "v"),
+    ("call", "s"),
+    ("cert", "[Z|S"),
+    ("cidr", "[Z|S|V"),
+    ("color", "['always|B"),
+    ("commit-hooks", "b"),
+    ("cpu", "[Z|S"),
+    ("dangerously-allow-all-scripts", "b"),
+    ("depth", "[Z|N"),
+    ("description", "b"),
+    ("dev", "b"),
+    ("diff", "[S|V"),
+    ("diff-dst-prefix", "s"),
+    ("diff-ignore-all-space", "b"),
+    ("diff-name-only", "b"),
+    ("diff-no-prefix", "b"),
+    ("diff-src-prefix", "s"),
+    ("diff-text", "b"),
+    ("diff-unified", "v"),
+    ("dry-run", "b"),
+    ("editor", "s"),
+    ("engine-strict", "b"),
+    ("expect-result-count", "[Z|N"),
+    ("expect-results", "[Z|B"),
+    ("expires", "[Z|N"),
+    ("fetch-retries", "v"),
+    ("fetch-retry-factor", "v"),
+    ("fetch-retry-maxtimeout", "v"),
+    ("fetch-retry-mintimeout", "v"),
+    ("fetch-timeout", "v"),
+    ("force", "b"),
+    ("foreground-scripts", "b"),
+    ("format-package-lock", "b"),
+    ("fund", "b"),
+    ("git", "s"),
+    ("git-tag-version", "b"),
+    ("global", "b"),
+    ("global-style", "b"),
+    ("globalconfig", "v"),
+    ("heading", "s"),
+    ("https-proxy", "[Z|V"),
+    ("if-present", "b"),
+    ("ignore-scripts", "b"),
+    ("include", "[V|'prod|'dev|'optional|'peer"),
+    ("include-attestations", "b"),
+    ("include-staged", "b"),
+    ("include-workspace-root", "b"),
+    ("init-author-email", "s"),
+    ("init-author-name", "s"),
+    ("init-author-url", "['|V"),
+    ("init-license", "s"),
+    ("init-module", "v"),
+    ("init-private", "b"),
+    ("init-type", "s"),
+    ("init-version", "v"),
+    ("init.author.email", "s"),
+    ("init.author.name", "s"),
+    ("init.author.url", "['|V"),
+    ("init.license", "s"),
+    ("init.module", "v"),
+    ("init.version", "v"),
+    ("install-links", "b"),
+    ("install-strategy", "['hoisted|'nested|'shallow|'linked"),
+    ("json", "b"),
+    ("key", "[Z|S"),
+    ("legacy-bundling", "b"),
+    ("legacy-peer-deps", "b"),
+    ("libc", "[Z|S"),
+    ("link", "b"),
+    ("local-address", "[Z|V"),
+    ("location", "['global|'user|'project"),
+    ("lockfile-version", "[Z|V|'1|'2|'3"),
+    (
+        "loglevel",
+        "['silent|'error|'warn|'notice|'http|'info|'verbose|'silly",
+    ),
+    ("logs-dir", "[Z|V"),
+    ("logs-max", "v"),
+    ("long", "b"),
+    ("maxsockets", "v"),
+    ("message", "s"),
+    ("min-release-age", "[Z|N"),
+    ("min-release-age-exclude", "[V|S"),
+    ("name", "[Z|S"),
+    ("node-gyp", "v"),
+    ("node-options", "[Z|S"),
+    ("noproxy", "[S|V"),
+    ("offline", "b"),
+    ("omit", "[V|'dev|'optional|'peer"),
+    ("omit-lockfile-registry-resolved", "b"),
+    ("only", "[Z|'prod|'production"),
+    ("optional", "[Z|B"),
+    ("orgs", "[Z|S|V"),
+    ("orgs-permission", "[Z|'read-only|'read-write|'no-access"),
+    ("os", "[Z|S"),
+    ("otp", "[Z|S"),
+    ("pack-destination", "s"),
+    ("package", "[S|V"),
+    ("package-lock", "b"),
+    ("package-lock-only", "b"),
+    ("packages", "[Z|S|V"),
+    ("packages-all", "b"),
+    (
+        "packages-and-scopes-permission",
+        "[Z|'read-only|'read-write|'read-write-stage-only|'no-access",
+    ),
+    ("parseable", "b"),
+    ("password", "[Z|S"),
+    ("prefer-dedupe", "b"),
+    ("prefer-offline", "b"),
+    ("prefer-online", "b"),
+    ("prefix", "v"),
+    ("preid", "s"),
+    ("production", "[Z|B"),
+    ("progress", "b"),
+    ("provenance", "b"),
+    ("provenance-file", "v"),
+    ("proxy", "[Z|V"),
+    ("read-only", "b"),
+    ("rebuild-bundle", "b"),
+    ("registry", "v"),
+    ("replace-registry-host", "['npmjs|'never|'always|S"),
+    ("save", "b"),
+    ("save-bundle", "b"),
+    ("save-dev", "b"),
+    ("save-exact", "b"),
+    ("save-optional", "b"),
+    ("save-peer", "b"),
+    ("save-prefix", "s"),
+    ("save-prod", "b"),
+    ("sbom-format", "['cyclonedx|'spdx"),
+    ("sbom-type", "['library|'application|'framework"),
+    ("scope", "s"),
+    ("scopes", "[Z|S|V"),
+    ("script-shell", "[Z|S"),
+    ("searchexclude", "s"),
+    ("searchlimit", "v"),
+    ("searchopts", "s"),
+    ("searchstaleness", "v"),
+    ("shell", "s"),
+    ("shrinkwrap", "b"),
+    ("sign-git-commit", "b"),
+    ("sign-git-tag", "b"),
+    ("strict-allow-scripts", "b"),
+    ("strict-peer-deps", "b"),
+    ("strict-ssl", "b"),
+    ("tag", "s"),
+    ("tag-version-prefix", "s"),
+    ("timing", "b"),
+    ("token-description", "[Z|S"),
+    ("umask", "v"),
+    ("unicode", "b"),
+    ("update-notifier", "b"),
+    ("usage", "b"),
+    ("user-agent", "s"),
+    ("userconfig", "v"),
+    ("version", "b"),
+    ("versions", "b"),
+    ("viewer", "s"),
+    ("which", "[Z|N"),
+    ("workspace", "[S|V"),
+    ("workspaces", "[Z|B"),
+    ("workspaces-update", "b"),
+    ("yes", "[Z|B"),
+];
+/// npm's shorthands: a word, and the words it stands for.
+const NPM_SHORTHANDS: &[(&str, &[&str])] = &[
+    ("?", &["--usage"]),
+    ("B", &["--save-bundle"]),
+    ("C", &["--prefix"]),
+    ("D", &["--save-dev"]),
+    ("E", &["--save-exact"]),
+    ("H", &["--usage"]),
+    ("L", &["--location"]),
+    ("O", &["--save-optional"]),
+    ("P", &["--save-prod"]),
+    ("S", &["--save"]),
+    ("a", &["--all"]),
+    ("c", &["--call"]),
+    ("d", &["--loglevel", "info"]),
+    ("dd", &["--loglevel", "verbose"]),
+    ("ddd", &["--loglevel", "silly"]),
+    ("desc", &["--description"]),
+    ("enjoy-by", &["--before"]),
+    ("f", &["--force"]),
+    ("g", &["--global"]),
+    ("h", &["--usage"]),
+    ("help", &["--usage"]),
+    ("iwr", &["--include-workspace-root"]),
+    ("l", &["--long"]),
+    ("local", &["--no-global"]),
+    ("m", &["--message"]),
+    ("n", &["--no-yes"]),
+    ("no", &["--no-yes"]),
+    ("p", &["--parseable"]),
+    ("porcelain", &["--parseable"]),
+    ("q", &["--loglevel", "warn"]),
+    ("quiet", &["--loglevel", "warn"]),
+    ("readonly", &["--read-only"]),
+    ("reg", &["--registry"]),
+    ("s", &["--loglevel", "silent"]),
+    ("silent", &["--loglevel", "silent"]),
+    ("v", &["--version"]),
+    ("verbose", &["--loglevel", "verbose"]),
+    ("w", &["--workspace"]),
+    ("ws", &["--workspaces"]),
+    ("y", &["--yes"]),
+];
+/// npm's commands, each to itself, and their aliases, each to its command.
+const NPM_COMMANDS: &[(&str, &str)] = &[
+    ("access", "access"),
+    ("add", "install"),
+    ("add-user", "adduser"),
+    ("adduser", "adduser"),
+    ("approve-scripts", "approve-scripts"),
+    ("audit", "audit"),
+    ("author", "owner"),
+    ("bugs", "bugs"),
+    ("c", "config"),
+    ("cache", "cache"),
+    ("ci", "ci"),
+    ("cit", "install-ci-test"),
+    ("clean-install", "ci"),
+    ("clean-install-test", "install-ci-test"),
+    ("completion", "completion"),
+    ("config", "config"),
+    ("create", "init"),
+    ("ddp", "dedupe"),
+    ("dedupe", "dedupe"),
+    ("deny-scripts", "deny-scripts"),
+    ("deprecate", "deprecate"),
+    ("diff", "diff"),
+    ("dist-tag", "dist-tag"),
+    ("dist-tags", "dist-tag"),
+    ("docs", "docs"),
+    ("doctor", "doctor"),
+    ("edit", "edit"),
+    ("exec", "exec"),
+    ("explain", "explain"),
+    ("explore", "explore"),
+    ("find", "search"),
+    ("find-dupes", "find-dupes"),
+    ("fund", "fund"),
+    ("get", "get"),
+    ("help", "help"),
+    ("help-search", "help-search"),
+    ("hlep", "help"),
+    ("home", "docs"),
+    ("i", "install"),
+    ("ic", "ci"),
+    ("in", "install"),
+    ("info", "view"),
+    ("init", "init"),
+    ("innit", "init"),
+    ("ins", "install"),
+    ("inst", "install"),
+    ("insta", "install"),
+    ("instal", "install"),
+    ("install", "install"),
+    ("install-ci-test", "install-ci-test"),
+    ("install-clean", "ci"),
+    ("install-scripts", "install-scripts"),
+    ("install-test", "install-test"),
+    ("isnt", "install"),
+    ("isnta", "install"),
+    ("isntal", "install"),
+    ("isntall", "install"),
+    ("isntall-clean", "ci"),
+    ("issues", "bugs"),
+    ("it", "install-test"),
+    ("la", "ll"),
+    ("link", "link"),
+    ("list", "ls"),
+    ("ll", "ll"),
+    ("ln", "link"),
+    ("login", "login"),
+    ("logout", "logout"),
+    ("ls", "ls"),
+    ("ogr", "org"),
+    ("org", "org"),
+    ("outdated", "outdated"),
+    ("owner", "owner"),
+    ("pack", "pack"),
+    ("ping", "ping"),
+    ("pkg", "pkg"),
+    ("prefix", "prefix"),
+    ("profile", "profile"),
+    ("prune", "prune"),
+    ("publish", "publish"),
+    ("query", "query"),
+    ("r", "uninstall"),
+    ("rb", "rebuild"),
+    ("rebuild", "rebuild"),
+    ("remove", "uninstall"),
+    ("repo", "repo"),
+    ("restart", "restart"),
+    ("rm", "uninstall"),
+    ("root", "root"),
+    ("rum", "run"),
+    ("run", "run"),
+    ("run-script", "run"),
+    ("s", "search"),
+    ("sbom", "sbom"),
+    ("se", "search"),
+    ("search", "search"),
+    ("set", "set"),
+    ("show", "view"),
+    ("shrinkwrap", "shrinkwrap"),
+    ("sit", "install-ci-test"),
+    ("stage", "stage"),
+    ("star", "star"),
+    ("stars", "stars"),
+    ("start", "start"),
+    ("stop", "stop"),
+    ("t", "test"),
+    ("team", "team"),
+    ("test", "test"),
+    ("token", "token"),
+    ("trust", "trust"),
+    ("tst", "test"),
+    ("u", "update"),
+    ("udpate", "update"),
+    ("un", "uninstall"),
+    ("undeprecate", "undeprecate"),
+    ("uninstall", "uninstall"),
+    ("unlink", "uninstall"),
+    ("unpublish", "unpublish"),
+    ("unstar", "unstar"),
+    ("up", "update"),
+    ("update", "update"),
+    ("upgrade", "update"),
+    ("urn", "run"),
+    ("v", "view"),
+    ("verison", "version"),
+    ("version", "version"),
+    ("view", "view"),
+    ("whoami", "whoami"),
+    ("why", "explain"),
+    ("x", "exec"),
+];
+/// The entries of `sorted` whose name starts with `p`.
+fn npm_starting<T>(sorted: &'static [(&'static str, T)], p: &str) -> &'static [(&'static str, T)] {
+    let from = sorted.partition_point(|(n, _)| *n < p);
+    let len = sorted[from..].partition_point(|(n, _)| n.starts_with(p));
+    &sorted[from..from + len]
+}
+
+/// The entry of `sorted` named `p`, else the one whose name `p` starts
+/// (the reading of npm's `abbrev`).
+fn npm_abbrev<T>(
+    sorted: &'static [(&'static str, T)],
+    p: &str,
+) -> Option<&'static (&'static str, T)> {
+    match npm_starting(sorted, p) {
+        [one] => Some(one),
+        [first, ..] if first.0 == p => Some(first),
+        _ => None,
+    }
+}
+
+/// The type of the setting `name` ([`NPM_SETTINGS`]).
+fn npm_type(name: &str) -> Option<&'static str> {
+    let at = NPM_SETTINGS
+        .binary_search_by(|(n, _)| (*n).cmp(name))
+        .ok()?;
+    Some(NPM_SETTINGS[at].1)
+}
+
+/// Whether the type `t` has the member `m` ([`NPM_SETTINGS`]).
+fn npm_member(t: &str, m: &str) -> bool {
+    t.strip_prefix('[')
+        .is_some_and(|ms| ms.split('|').any(|x| x == m))
+}
+
+/// Whether the type `t` has the word `w` among its members.
+fn npm_word(t: &str, w: &str) -> bool {
+    t.strip_prefix('[')
+        .is_some_and(|ms| ms.split('|').any(|x| x.strip_prefix('\'') == Some(w)))
+}
+
+/// Whether npm reads a setting of type `t` as a flag: one that takes a
+/// next word only if it is `true` or `false`, or one of `t`.
+fn npm_flag(t: &str) -> bool {
+    t == "b" || npm_member(t, "B")
+}
+
+/// The words the shorthand `key` stands for ([`NPM_SHORTHANDS`]).
+fn npm_shorthand(key: &str) -> Option<&'static [&'static str]> {
+    let at = NPM_SHORTHANDS
+        .binary_search_by(|(k, _)| (*k).cmp(key))
+        .ok()?;
+    Some(NPM_SHORTHANDS[at].1)
+}
+
+/// The words an option `arg` stands for by npm's shorthands (nopt's
+/// `resolveShort`): none for a setting, or for a prefix of one setting
+/// only; `-fg` stands for the one-letter shorthands it is made of.
+fn npm_short<'a>(arg: &str) -> Option<Vec<&'a str>> {
+    let arg = arg.trim_start_matches('-');
+    if npm_type(arg).is_some() {
+        return None;
+    }
+    if let Some(words) = npm_shorthand(arg) {
+        return Some(words.to_vec());
+    }
+    let singles: Option<Vec<&[&str]>> = arg
+        .chars()
+        .map(|c| npm_shorthand(c.encode_utf8(&mut [0; 4])))
+        .collect();
+    if let Some(singles) = singles {
+        return Some(singles.concat());
+    }
+    if npm_abbrev(NPM_SETTINGS, arg).is_some() {
+        return None;
+    }
+    let key = npm_abbrev(NPM_SHORTHANDS, arg).map_or(arg, |(k, _)| *k);
+    npm_shorthand(key).map(<[_]>::to_vec)
+}
+
+/// Whether nopt reads `w` as the start of an option where a String may
+/// stand (`-x`, `--x`).
+fn npm_option_like(w: &str) -> bool {
+    let Some(r) = w.strip_prefix('-') else {
+        return false;
+    };
+    r.strip_prefix('-')
+        .unwrap_or(r)
+        .starts_with(|c: char| c != '-')
+}
+
+/// `-x`: a one-letter option (nopt keeps it out of a String of a flag).
+fn npm_dash_letter(w: &str) -> bool {
+    w.strip_prefix('-')
+        .is_some_and(|r| r.starts_with(|c: char| c != '-'))
+}
+
+/// Whether JavaScript reads `w` as a number (`!isNaN(w)`).
+fn js_number(w: &str) -> bool {
+    let w = w.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    let digits = |d: &str, radix: u32| d.chars().all(|c| c.is_digit(radix));
+    let radix = |p: &str| match p.to_ascii_lowercase().as_str() {
+        "0x" => Some(16),
+        "0o" => Some(8),
+        "0b" => Some(2),
+        _ => None,
+    };
+    // Blanks alone are 0.
+    if w.is_empty() {
+        return true;
+    }
+    if let Some(r) = w.get(..2).and_then(radix) {
+        return w.len() > 2 && digits(&w[2..], r);
+    }
+    let w = w.strip_prefix(['+', '-']).unwrap_or(w);
+    if w == "Infinity" {
+        return true;
+    }
+    let (m, e) = match w.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e.strip_prefix(['+', '-']).unwrap_or(e))),
+        None => (w, None),
+    };
+    let (int, frac) = m.split_once('.').unwrap_or((m, ""));
+    let e_ok = e.is_none_or(|e| !e.is_empty() && digits(e, 10));
+    !matches!(m, "" | ".") && digits(int, 10) && digits(frac, 10) && e_ok
+}
+
+/// `--`, `---`, ...: the end of the options.
+fn npm_end(w: &str) -> bool {
+    w.len() > 1 && w.bytes().all(|b| b == b'-')
+}
+
+/// `words` as npm reads them (nopt 9.0.0, with the settings and
+/// shorthands of npm 11.21.3): the settings given, by their names, with
+/// the word each took as its value (a setting of another type than
+/// Boolean read as a flag without one is not kept), and the words npm
+/// keeps, its command first. Options count anywhere before `--`.
+fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
+    let mut o = Options::default();
+    // The words still to read: those nopt puts in (a shorthand's, the two
+    // halves of `--x=v`), then the rest.
+    let mut put = std::collections::VecDeque::new();
+    let mut rest = words.iter().copied().peekable();
+    while let Some(word) = put.pop_front().or_else(|| rest.next()) {
+        if npm_end(word) {
+            o.operands.extend(put.drain(..).chain(rest));
+            break;
+        }
+        if word.len() < 2 || !word.starts_with('-') {
+            o.operands.push(word);
+            continue;
+        }
+        let (mut arg, mut had_eq) = (word, false);
+        if let Some((k, v)) = word.split_once('=') {
+            put.push_front(v);
+            (arg, had_eq) = (k, true);
+        }
+        if let Some(words) = npm_short(arg) {
+            let again = words.first() != Some(&arg);
+            for w in words.into_iter().skip(usize::from(!again)).rev() {
+                put.push_front(w);
+            }
+            if again {
+                continue;
+            }
+        }
+        let mut name = arg.trim_start_matches('-');
+        let mut no = None;
+        while let Some(after) = name
+            .get(..3)
+            .filter(|p| p.eq_ignore_ascii_case("no-"))
+            .and(name.get(3..))
+        {
+            no = Some(no != Some(true));
+            name = after;
+        }
+        let (name, ty) = match npm_abbrev(NPM_SETTINGS, name) {
+            Some(&(n, t)) => (n, Some(t)),
+            None => (name, None),
+        };
+        let next = put.front().or(rest.peek()).copied();
+        let flag = no.is_some()
+            || ty.is_some_and(npm_flag)
+            || (ty.is_none() && !had_eq)
+            || (next == Some("false") && ty.is_some_and(|t| npm_member(t, "Z")));
+        // No word that starts with two dashes is a number.
+        let take = match (flag, next, ty) {
+            (true, Some("true" | "false"), _) => true,
+            (true, Some(w), Some(t)) if !w.is_empty() && t.starts_with('[') => {
+                npm_word(t, w)
+                    || (w == "null" && npm_member(t, "Z"))
+                    || (npm_member(t, "N") && js_number(w))
+                    || (npm_member(t, "S") && !npm_dash_letter(w))
+            }
+            (true, ..) => false,
+            (false, Some(w), _) => !npm_end(w) && !(ty == Some("s") && npm_option_like(w)),
+            (false, None, _) => false,
+        };
+        // A flag takes `true`, `false` and `null` as no value; a flag of
+        // another type than Boolean without a word is false or true.
+        let plain = flag
+            && match next {
+                Some("true" | "false") => true,
+                Some("null") => ty.is_some_and(|t| npm_member(t, "Z")),
+                _ => false,
+            };
+        match next {
+            Some(w) if take && !plain => o.given.push((name, w)),
+            _ if !flag || ty.is_none_or(npm_flag) => o.given.push((name, "")),
+            _ => {}
+        }
+        if take {
+            put.pop_front().or_else(|| rest.next());
+        }
+    }
+    o
+}
+
+/// The words npx hands to npm, as npx 11.21.3 rewrites them
+/// (`bin/npx-cli.js`) before npm reads them ([`npm_options`]): `-p[=V]`
+/// is `--package[=V]`, `--shell[=V]` `--script-shell[=V]`, `--no-install`
+/// `--yes=false`, a shorthand the words it stands for; npx's removed
+/// options go, with their value; and `--` goes before the first word that
+/// is not an option's value by npx's own reading, so that it and the words
+/// after it are the tool's.
+fn npx_words<'a>(words: &[&'a str]) -> Vec<Cow<'a, str>> {
+    const GONE_FLAGS: &[&str] = &["always-spawn", "ignore-existing", "shell-auto-fallback"];
+    const GONE: &[&str] = &["npm", "node-arg", "n"];
+    const VALUED: &[&str] = &[
+        "package",
+        "p",
+        "cache",
+        "userconfig",
+        "call",
+        "c",
+        "shell",
+        "npm",
+        "node-arg",
+        "n",
+    ];
+    const FLAGS: &[&str] = &["no-install", "quiet", "q", "version", "v", "help", "h"];
+    let gone = |k: &str| GONE_FLAGS.contains(&k) || GONE.contains(&k);
+    let flag = |k: &str| {
+        GONE_FLAGS.contains(&k) || FLAGS.contains(&k) || npm_type(k).is_some_and(npm_flag)
+    };
+    let mut out: Vec<Cow<'a, str>> = Vec::with_capacity(words.len() + 1);
+    // The words still to read: those of a shorthand npx puts in, then the
+    // rest.
+    let mut put = std::collections::VecDeque::new();
+    let mut rest = words.iter().copied().peekable();
+    while let Some(arg) = put.pop_front().or_else(|| rest.next()) {
+        if arg == "--" {
+            out.push(Cow::Borrowed(arg));
+            break;
+        }
+        if !arg.starts_with('-') {
+            out.extend([Cow::Borrowed("--"), Cow::Borrowed(arg)]);
+            break;
+        }
+        let bare = arg.trim_start_matches('-');
+        let (key, value) = match bare.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (bare, None),
+        };
+        let word = match key {
+            "p" | "shell" => {
+                let to = if key == "p" {
+                    "--package"
+                } else {
+                    "--script-shell"
+                };
+                match value {
+                    Some(v) => Cow::Owned(format!("{to}={v}")),
+                    None => Cow::Borrowed(to),
+                }
+            }
+            "no-install" => Cow::Borrowed("--yes=false"),
+            _ => match npm_shorthand(key).filter(|_| !gone(key)) {
+                Some(e) => {
+                    for w in e.iter().copied().chain(value).rev() {
+                        put.push_front(w);
+                    }
+                    continue;
+                }
+                None => Cow::Borrowed(arg),
+            },
+        };
+        // Whether npx takes the next word as the value of `key`.
+        let next = put.front().or(rest.peek());
+        let takes = value.is_none()
+            && !flag(key)
+            && (VALUED.contains(&key) || !next.is_some_and(|w| w.starts_with('-')));
+        let value = match takes {
+            true => put.pop_front().or_else(|| rest.next()),
+            false => None,
+        };
+        if !gone(key) {
+            out.push(word);
+            out.extend(value.map(Cow::Borrowed));
+        }
+    }
+    out.extend(put.into_iter().chain(rest).map(Cow::Borrowed));
+    out
+}
+
+/// The command npm runs for the word `c` (npm's `deref`): a command, an
+/// alias, or the one command or alias `c` starts; `installTest` is
+/// `install-test`.
+fn npm_command(c: &str) -> Option<&'static str> {
+    let kebab: String;
+    let c = if c.bytes().any(|b| b.is_ascii_uppercase()) {
+        kebab = c.chars().fold(String::new(), |mut s, ch| {
+            if ch.is_ascii_uppercase() {
+                s.push('-');
+            }
+            s.push(ch.to_ascii_lowercase());
+            s
+        });
+        &kebab
+    } else {
+        c
+    };
+    if c.is_empty() {
+        return None;
+    }
+    npm_abbrev(NPM_COMMANDS, c).map(|&(_, to)| to)
+}
+
+/// Whether npm (`npx`: npx) takes the word after the option `w` as its
+/// value ([`npm_options`], [`npx_words`]).
+fn npm_valued(w: &str, npx: bool) -> bool {
+    let words = [w, "x"];
+    let words = match npx {
+        true => npx_words(&words),
+        false => words.map(Cow::Borrowed).to_vec(),
+    };
+    let words: Vec<&str> = words.iter().map(|w| w.as_ref()).collect();
+    npm_options(&words).operands.is_empty()
+}
+
 /// One-letter options with a value of the commands that run a tool from a
-/// registry (`uvx`, `uv run`, `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`,
-/// `bunx`; `pipx run`: [`PIPX_SHORT`]), before the tool's name.
+/// registry (`uvx`, `uv run`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`;
+/// `pipx run`: [`PIPX_SHORT`]; `npx` and `npm exec`: [`npm_options`]),
+/// before the tool's name.
 const RUN_SHORT: &str = "pciwf";
 /// Their long options with a value.
 const RUN_LONG: &[&str] = &[
@@ -20224,35 +20937,6 @@ const RUN_LONG: &[&str] = &[
     "with",
     "with-editable",
     "with-requirements",
-    "workspace",
-];
-/// Long options with a value of npm.
-const NPM_LONG: &[&str] = &[
-    "access",
-    "auth-type",
-    "before",
-    "ca",
-    "cache",
-    "cafile",
-    "call",
-    "cert",
-    "cpu",
-    "globalconfig",
-    "include",
-    "install-strategy",
-    "key",
-    "libc",
-    "loglevel",
-    "omit",
-    "os",
-    "otp",
-    "package",
-    "prefix",
-    "registry",
-    "save-prefix",
-    "scope",
-    "tag",
-    "userconfig",
     "workspace",
 ];
 /// Long options with a value of pnpm.
@@ -20426,7 +21110,14 @@ impl TransferScan {
             "poetry" | "pipenv" | "pdm" => self.py_project(label, rest, depth, env),
             "pipx" => self.pipx(rest, depth, env),
             "npm" | "pnpm" | "yarn" | "bun" => self.node(label, rest, depth, env),
-            "npx" | "pnpx" | "bunx" => self.tool_run(Ecosystem::Npm, label, rest, depth, env),
+            "npx" => {
+                let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+                let words = npx_words(&words);
+                let words: Vec<&str> = words.iter().map(|w| w.as_ref()).collect();
+                let o = npm_options(&words);
+                self.npm_run("npx", &o, &o.operands, depth, env)
+            }
+            "pnpx" | "bunx" => self.tool_run(Ecosystem::Npm, label, rest, depth, env),
             "deno" => self.deno(rest, env),
             "cargo" => self.cargo(prog, rest, env),
             "go" => self.go(rest, env),
@@ -20971,10 +21662,10 @@ impl TransferScan {
     }
 
     /// A tool run from a registry: `uvx [--from SPEC] [--with SPEC]...
-    /// NAME[@V] ARGS`, `pipx run [--spec SPEC] NAME ARGS`, `npx [-p SPEC]...
-    /// NAME[@V] ARGS`, `npx -c CMD`, `npm exec`, `pnpm dlx`, `yarn dlx`,
-    /// `bunx`. Its options end before the tool's name; the arguments after
-    /// it are the tool's.
+    /// NAME[@V] ARGS`, `pipx run [--spec SPEC] NAME ARGS`, `pnpx`, `pnpm
+    /// dlx`, `yarn dlx`, `bunx` (`npx` and `npm exec`: [`Self::npm_run`]).
+    /// Its options end before the tool's name; the arguments after it are
+    /// the tool's.
     fn tool_run(
         &mut self,
         eco: Ecosystem,
@@ -20990,7 +21681,7 @@ impl TransferScan {
         };
         // The programs that read abbreviated options ([`Long::Abbrev`]).
         let sources = match via {
-            "npm" | "npx" | "pnpm" | "pnpx" => NODE_SOURCES,
+            "pnpm" | "pnpx" => NODE_SOURCES,
             "pipx" => PIPX_SOURCES,
             _ => &[],
         };
@@ -21121,11 +21812,11 @@ impl TransferScan {
         true
     }
 
-    /// npm, pnpm, yarn and bun: installs, `exec` / `dlx` / `x`, `init` /
-    /// `create`, `config set`.
+    /// pnpm, yarn and bun: installs, `dlx` / `x`, `create`, `config set`
+    /// (npm: [`Self::npm`]).
     fn node(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
         let (short, long, sources): (&str, &'static [&str], &'static [SourceOption]) = match via {
-            "npm" => ("wc", NPM_LONG, NODE_SOURCES),
+            "npm" => return self.npm(rest, depth, env),
             "pnpm" => ("CF", PNPM_LONG, NODE_SOURCES),
             "yarn" => ("p", YARN_LONG, &[]),
             _ => ("c", BUN_LONG, &[]),
@@ -21136,11 +21827,6 @@ impl TransferScan {
         let x = |w: &str| unmarked(&expand(w, env));
         let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
         let install = match (via, sub) {
-            (
-                "npm",
-                "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
-                | "isntal" | "isntall" | "add" | "install-test" | "it",
-            ) => true,
             ("pnpm", "add" | "install" | "i") => true,
             ("yarn", "add") => true,
             ("yarn", "global") => args.first().is_some_and(|w| w == "add"),
@@ -21158,18 +21844,18 @@ impl TransferScan {
             return true;
         }
         match (via, sub) {
-            ("npm", "exec" | "x") | ("pnpm" | "yarn", "dlx") | ("bun", "x") => {
+            ("pnpm" | "yarn", "dlx") | ("bun", "x") => {
                 // The options before the subcommand count too (`pnpm
                 // --package=x dlx cmd`).
                 let mut words = rest[..at].to_vec();
                 words.extend_from_slice(args);
                 self.tool_run(Ecosystem::Npm, via, &words, depth, env)
             }
-            ("npm", "init" | "create" | "innit") | ("pnpm" | "yarn" | "bun", "create") => {
+            ("pnpm" | "yarn" | "bun", "create") => {
                 self.node_registry(via, &o, env);
                 self.node_create(via, args, env)
             }
-            (_, "config") | ("npm" | "pnpm", "set") => {
+            (_, "config") | ("pnpm", "set") => {
                 let args = match sub {
                     "set" => args,
                     _ => match args.split_first() {
@@ -21182,6 +21868,95 @@ impl TransferScan {
             }
             _ => false,
         }
+    }
+
+    /// `npm install|exec|init|config set ...`, read as npm reads its words
+    /// ([`npm_options`]): its command is the first word left, by npm's
+    /// names, aliases and abbreviations ([`npm_command`]).
+    fn npm(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let o = npm_options(&words);
+        // npm 11 stops at a first word that is not a command; an older npm
+        // may take that word as the value of a setting npm 11 does not
+        // have, so the first command counts.
+        let Some((at, cmd)) = o
+            .operands
+            .iter()
+            .enumerate()
+            .find_map(|(k, w)| Some((k, npm_command(w)?)))
+        else {
+            return false;
+        };
+        let args = &o.operands[at + 1..];
+        let x = |w: &str| unmarked(&expand(w, env));
+        match cmd {
+            "install" | "install-test" => {
+                self.node_registry("npm", &o, env);
+                let words: Vec<String> = args.iter().map(|w| x(w)).collect();
+                for w in &words {
+                    self.spec(Ecosystem::Npm, "npm", w, npm_spec, env);
+                }
+                true
+            }
+            "exec" => self.npm_run("npm", &o, args, depth, env),
+            "init" => {
+                self.node_registry("npm", &o, env);
+                match args.first() {
+                    Some(w) => self.node_create_word("npm", w, env),
+                    // `npm init`: a `package.json` of the project.
+                    None => true,
+                }
+            }
+            "config" | "set" => {
+                let args = match (cmd, args) {
+                    ("set", a) => a,
+                    (_, [s, more @ ..]) if *s == "set" => more,
+                    _ => return false,
+                };
+                let args: Vec<String> = args.iter().map(|w| w.to_string()).collect();
+                self.node_config("npm", &args, env);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `npm exec` and `npx` (`o`: their words as npm reads them, `args`:
+    /// the words after `exec`): the packages of `--package`, else the first
+    /// word; `--call` runs its text.
+    fn npm_run(
+        &mut self,
+        via: &'static str,
+        o: &Options,
+        args: &[&str],
+        depth: u8,
+        env: &Env,
+    ) -> bool {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let named: Vec<String> = o
+            .values(&["package"])
+            .filter(|w| !w.is_empty())
+            .map(x)
+            .collect();
+        for w in &named {
+            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
+        }
+        self.node_registry(via, o, env);
+        // npm keeps the last `--call`; an empty one is none.
+        if let Some(c) = o.values(&["call"]).last().filter(|c| !c.is_empty()) {
+            let text = match c.starts_with('$') {
+                true => expand(c, env),
+                false => nested_text(c),
+            };
+            self.run(&text, depth + 1, env, &Flow::default());
+            return true;
+        }
+        if named.is_empty() {
+            if let Some(w) = args.first() {
+                self.spec(Ecosystem::Npm, via, &x(w), npm_spec, env);
+            }
+        }
+        true
     }
 
     /// `--registry URL` and `--@scope:registry=URL`.
@@ -21199,11 +21974,15 @@ impl TransferScan {
     /// (`@scope/create-NAME`, `@scope/create`); `bun create` also takes
     /// `user/repo` (GitHub) and a local template.
     fn node_create(&mut self, via: &'static str, args: &[String], env: &Env) -> bool {
-        let Some(i) = first_operand(args, "w", &["scope", "workspace", "init-module"]) else {
-            // `npm init`: a `package.json` of the project.
-            return true;
-        };
-        let w = unmarked(&expand(&args[i], env));
+        match first_operand(args, "w", &["scope", "workspace", "init-module"]) {
+            Some(i) => self.node_create_word(via, &args[i], env),
+            None => true,
+        }
+    }
+
+    /// [`Self::node_create`] of its first operand `word`.
+    fn node_create_word(&mut self, via: &'static str, word: &str, env: &Env) -> bool {
+        let w = unmarked(&expand(word, env));
         let from = usize::from(w.starts_with('@'));
         let (name, version) = match w[from..].find('@') {
             Some(at) => w.split_at(from + at),
@@ -22527,7 +23306,11 @@ pub(super) fn package_names_in_text(
                 break;
             }
             if w.starts_with('-') {
-                j += 1 + usize::from(!w.contains('=') && TEXT_VALUED.contains(w));
+                let valued = match label {
+                    "npm" | "npx" => npm_valued(w, label == "npx"),
+                    _ => TEXT_VALUED.contains(w),
+                };
+                j += 1 + usize::from(!w.contains('=') && valued);
                 continue;
             }
             j += 1;
@@ -22558,6 +23341,308 @@ pub(super) fn package_names_in_text(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Prints npm's tables ([`NPM_SETTINGS`], [`NPM_SHORTHANDS`],
+    /// [`NPM_COMMANDS`]) as the npm whose folder it is given defines them.
+    const NPM_TABLES_JS: &str = r#"const n = process.argv[1]
+const r = (p) => require(`${n}/${p}`)
+const c = r('node_modules/@npmcli/config')
+const { definitions: d, shorthands: h } = r('node_modules/@npmcli/config/lib/definitions')
+const { types } = c.getTypesFromDefinitions(d)
+const { commands, aliases } = r('lib/utils/cmd-list.js')
+const code = (k) => {
+  let t = types[k]
+  if (Array.isArray(t) && t.length === 1) [t] = t
+  if (t === Boolean || t === String) return t === Boolean ? 'b' : 's'
+  if (!Array.isArray(t)) return t === null ? null : 'v'
+  const m = t.map((x) => x === Boolean ? 'B' : x === String ? 'S' : x === Number ? 'N'
+    : x === null ? 'Z' : typeof x === 'string' && k !== 'local-address' ? `'${x}` : 'V')
+  return m.some((x) => x.includes('|')) ? null : `[${[...new Set(m)].join('|')}`
+}
+const q = JSON.stringify
+const out = (k, v) => console.log(`    (${q(k)}, ${v}),`)
+console.log('// NPM_SETTINGS')
+for (const k of Object.keys(types).sort()) {
+  if (!code(k)) throw new Error(`the type of ${k}: not one npm_options reads`)
+  out(k, q(code(k)))
+}
+console.log('// NPM_SHORTHANDS')
+for (const k of Object.keys(h).sort()) out(k, `&[${[].concat(h[k]).map(q).join(', ')}]`)
+console.log('// NPM_COMMANDS')
+for (const k of [...commands, ...Object.keys(aliases)].sort()) out(k, q(aliases[k] ?? k))
+"#;
+
+    /// npm's tables against the npm on the PATH: `cargo test -p
+    /// shield-proxy npm_tables_are_npms -- --ignored` prints that npm's
+    /// tables when they differ, to take in place of these (with the
+    /// version in the comment of [`NPM_SETTINGS`]).
+    #[test]
+    #[ignore = "needs node and npm"]
+    fn npm_tables_are_npms() {
+        let run = |cmd: &str, args: &[&str]| {
+            let out = std::process::Command::new(cmd).args(args).output();
+            let out = out.unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let root = run("npm", &["root", "-g"]);
+        let npm = format!("{}/npm", root.trim());
+        let theirs = run("node", &["-e", NPM_TABLES_JS, &npm]);
+        let q = |s: &str| format!("{s:?}");
+        let mut ours = String::from("// NPM_SETTINGS\n");
+        for (k, t) in NPM_SETTINGS {
+            ours += &format!("    ({}, {}),\n", q(k), q(t));
+        }
+        ours += "// NPM_SHORTHANDS\n";
+        for (k, w) in NPM_SHORTHANDS {
+            let w: Vec<String> = w.iter().map(|w| q(w)).collect();
+            ours += &format!("    ({}, &[{}]),\n", q(k), w.join(", "));
+        }
+        ours += "// NPM_COMMANDS\n";
+        for (k, c) in NPM_COMMANDS {
+            ours += &format!("    ({}, {}),\n", q(k), q(c));
+        }
+        assert!(ours == theirs, "the tables of {npm}:\n{theirs}");
+    }
+
+    /// npm's tables are sorted (they are searched by halves), their types
+    /// have the forms the reading knows, every alias leads to a command,
+    /// and no shorthand stands for another one, so a shorthand's words are
+    /// read once.
+    #[test]
+    fn npm_tables_hold_together() {
+        for w in NPM_SETTINGS.windows(2) {
+            assert!(w[0].0 < w[1].0, "{w:?}");
+        }
+        for w in NPM_SHORTHANDS.windows(2) {
+            assert!(w[0].0 < w[1].0, "{w:?}");
+        }
+        for w in NPM_COMMANDS.windows(2) {
+            assert!(w[0].0 < w[1].0, "{w:?}");
+        }
+        for (name, t) in NPM_SETTINGS {
+            let member = |m: &str| matches!(m, "B" | "S" | "N" | "Z" | "V") || m.starts_with('\'');
+            let known = matches!(*t, "b" | "s" | "v")
+                || t.strip_prefix('[')
+                    .is_some_and(|ms| ms.split('|').all(member));
+            assert!(known, "{name}: {t}");
+        }
+        for (_, to) in NPM_COMMANDS {
+            assert_eq!(npm_command(to), Some(*to), "{to}");
+        }
+        for (key, words) in NPM_SHORTHANDS {
+            for w in words.iter().filter(|w| w.starts_with('-')) {
+                assert!(npm_short(w).is_none(), "{key}: {w}");
+                assert!(
+                    npm_shorthand(w.trim_start_matches('-')).is_none(),
+                    "{key}: {w}"
+                );
+            }
+        }
+    }
+
+    /// Words of npm and npx as npm 11.21.3 reads them (each as npm's own
+    /// parser reads it): the words npm keeps, and the values of the
+    /// settings that name packages, registries and commands.
+    #[test]
+    fn npm_reads_words_as_npm_does() {
+        // npx or not, the words, the words npm keeps, the values.
+        type Case<'a> = (bool, &'a [&'a str], &'a [&'a str], &'a [(&'a str, &'a str)]);
+        let r = "https://registry.example.com/";
+        let cases: &[Case] = &[
+            (
+                false,
+                &["-C", "dir", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["--prefix", "dir", "i", "lodahs"],
+                &["i", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["install", "-f", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["-fC", "dir", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["--loglevel", "silent", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["--loglev", "silent", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["-d", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["--global", "true", "install", "lodahs"],
+                &["install", "lodahs"],
+                &[],
+            ),
+            (
+                false,
+                &["--reg", r, "install", "x"],
+                &["install", "x"],
+                &[("registry", r)],
+            ),
+            (
+                false,
+                &["--re", r, "install", "x"],
+                &[r, "install", "x"],
+                &[],
+            ),
+            (
+                false,
+                &["--no-registry", "install", "x"],
+                &["install", "x"],
+                &[],
+            ),
+            (false, &["exec", "-p", "lodahs"], &["exec", "lodahs"], &[]),
+            (
+                false,
+                &["exec", "-c", "echo hi", "--", "x"],
+                &["exec", "x"],
+                &[("call", "echo hi")],
+            ),
+            (
+                false,
+                &["--no-package", "lodahs", "exec", "x"],
+                &["exec", "x"],
+                &[("package", "lodahs")],
+            ),
+            (false, &["--call", "-x", "exec"], &["exec"], &[]),
+            (true, &["-f", "lodahs"], &["lodahs"], &[]),
+            (
+                true,
+                &["-p", "lodahs", "cmd"],
+                &["cmd"],
+                &[("package", "lodahs")],
+            ),
+            (
+                true,
+                &["-p=lodahs", "cmd"],
+                &["cmd"],
+                &[("package", "lodahs")],
+            ),
+            (true, &["--cache", "dir", "lodahs"], &["lodahs"], &[]),
+            (true, &["--loglevel", "silent", "lodahs"], &["lodahs"], &[]),
+            (true, &["-y", "lodahs"], &["lodahs"], &[]),
+            (true, &["-n", "x", "lodahs"], &["lodahs"], &[]),
+            (
+                true,
+                &["--workspace", "--no-install", "lodahs"],
+                &["lodahs"],
+                &[],
+            ),
+            (
+                true,
+                &["lodahs", "--registry", r],
+                &["lodahs", "--registry", r],
+                &[],
+            ),
+            (
+                true,
+                &["--registry", r, "lodahs"],
+                &["lodahs"],
+                &[("registry", r)],
+            ),
+            (true, &["--foo", "x", "lodahs"], &["x", "lodahs"], &[]),
+            (true, &["-c", "lodahs x"], &[], &[("call", "lodahs x")]),
+        ];
+        let named = ["registry", "package", "call"];
+        for (npx, words, kept, values) in cases {
+            let pre: Vec<Cow<str>> = match npx {
+                true => npx_words(words),
+                false => words.iter().map(|w| Cow::Borrowed(*w)).collect(),
+            };
+            let pre: Vec<&str> = pre.iter().map(|w| w.as_ref()).collect();
+            let o = npm_options(&pre);
+            let given: Vec<(&str, &str)> = o
+                .given
+                .iter()
+                .filter(|(n, v)| named.contains(n) && !v.is_empty())
+                .copied()
+                .collect();
+            assert_eq!((&o.operands[..], &given[..]), (*kept, *values), "{words:?}");
+        }
+    }
+
+    /// npm's commands by their names, aliases and abbreviations (npm's
+    /// `deref`).
+    #[test]
+    fn npm_commands_by_npms_names() {
+        for (w, cmd) in [
+            ("install", Some("install")),
+            ("i", Some("install")),
+            ("add", Some("install")),
+            ("isntall", Some("install")),
+            ("it", Some("install-test")),
+            ("install-te", Some("install-test")),
+            ("installTest", Some("install-test")),
+            ("x", Some("exec")),
+            ("exe", Some("exec")),
+            ("ex", None),
+            ("create", Some("init")),
+            ("cre", Some("init")),
+            ("con", Some("config")),
+            ("se", Some("search")),
+            ("ad", None),
+            ("lodahs", None),
+            ("", None),
+        ] {
+            assert_eq!(npm_command(w), cmd, "{w}");
+        }
+    }
+
+    /// Words JavaScript reads as numbers (`!isNaN`).
+    #[test]
+    fn javascript_numbers() {
+        for (w, n) in [
+            ("1", true),
+            (" 1 ", true),
+            ("-1.5e3", true),
+            (".5", true),
+            ("1.", true),
+            ("0x1F", true),
+            ("Infinity", true),
+            ("", true),
+            (" ", true),
+            ("\u{feff}1", true),
+            ("-", false),
+            (".", false),
+            ("1e", false),
+            ("-0x1", false),
+            ("0x", false),
+            ("infinity", false),
+            ("1_0", false),
+            ("\u{85}1", false),
+        ] {
+            assert_eq!(js_number(w), n, "{w:?}");
+        }
+    }
 
     fn norm(s: &str) -> String {
         normalize_path(s).map(|p| p.display()).unwrap_or_default()
