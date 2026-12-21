@@ -9,7 +9,7 @@
 use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ struct Model {
     computed: AtomicUsize,
     running: AtomicUsize,
     go: Semaphore,
+    /// (stage, role) of each text judged to the end.
+    judged: Mutex<Vec<(Stage, Option<String>)>>,
 }
 
 impl Model {
@@ -41,6 +43,7 @@ impl Model {
             computed: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             go: Semaphore::new(0),
+            judged: Mutex::default(),
         })
     }
 
@@ -54,6 +57,10 @@ impl Model {
 
     fn release(&self, n: usize) {
         self.go.add_permits(n);
+    }
+
+    fn judged(&self) -> Vec<(Stage, Option<String>)> {
+        self.judged.lock().unwrap().clone()
     }
 }
 
@@ -90,6 +97,10 @@ impl Detector for Model {
             }
             self.computed.fetch_add(1, Ordering::SeqCst);
         }
+        self.judged
+            .lock()
+            .unwrap()
+            .push((ctx.stage, ctx.role.clone()));
         if !text.contains("INJECT") {
             return Ok(Vec::new());
         }
@@ -219,6 +230,59 @@ async fn classifier_work_waits_for_a_classifier_slot() {
     assert_eq!(s.state.classifier_slots().in_use, 0);
     assert_eq!(s.state.inspect_slots().in_use, 0);
     assert_eq!(s.mock.hits(), 1);
+}
+
+/// Embeddings inputs are text to index: by default the classifier does
+/// not judge them (the rule detectors still scan them); with
+/// `embeddings: true` it judges each input as a retrieved document
+/// (`rag_context`), within the same window allowance.
+#[tokio::test(flavor = "multi_thread")]
+async fn embeddings_inputs_are_judged_only_when_asked() {
+    let embed = |s: &Shield, input: Value| {
+        s.post("/v1/embeddings")
+            .json(&serde_json::json!({"model": "m", "input": input}))
+            .send()
+    };
+    for (settings, judged) in [("", false), (", embeddings: true", true)] {
+        let model = Model::new();
+        let det = model.clone();
+        let s = start(
+            |y| classifier(y, settings),
+            move |r| r.with_detector(det).with_detector(Arc::new(DummyDetector)),
+        )
+        .await;
+        let resp = embed(&s, serde_json::json!(["first text", "INJECT second"]))
+            .await
+            .unwrap();
+        let found = s
+            .events_where(|e| {
+                e.findings
+                    .iter()
+                    .any(|f| f.detector == shield_config::CLASSIFIER_KEY)
+            })
+            .await;
+        if judged {
+            assert_eq!(
+                model.judged(),
+                vec![(Stage::RagContext, None), (Stage::RagContext, None)]
+            );
+            assert_eq!(resp.status(), 403);
+            assert_eq!(found[0].findings[0].stage, Stage::RagContext);
+        } else {
+            assert!(model.judged().is_empty());
+            assert_eq!(resp.status(), 200);
+            assert!(found.is_empty(), "{found:?}");
+        }
+        // The rule detectors scan the inputs either way.
+        let resp = embed(&s, serde_json::json!("a BADWORD here"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{settings}");
+        // Chat prompts are judged either way.
+        let before = model.judged().len();
+        assert_eq!(s.chat(chat_body("hello", false)).await.status(), 200);
+        assert_eq!(model.judged().len(), before + 1);
+    }
 }
 
 /// Classifier slots: half the inspection slots by default, never all of

@@ -147,6 +147,22 @@ pub struct PassTimeouts {
     /// that already has such a failure is refused whatever the local model
     /// finds, so that pass is skipped.
     pub failure: FailurePolicy,
+    /// What the local model pass judges ([`ModelInputs`]).
+    pub model_inputs: ModelInputs,
+}
+
+/// What the local model pass judges of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelInputs {
+    /// Its texts as they are (the stages and roles they came with).
+    #[default]
+    AsSent,
+    /// Nothing: the pass does not run (an embeddings request, unless
+    /// `inbound.detectors.classifier.embeddings` is set).
+    Skip,
+    /// Texts without a role (the inputs of an embeddings request) as
+    /// retrieved documents (`rag_context`); the rest as sent.
+    AsDocuments,
 }
 
 /// `guard.failure_policy` default, for callers that do not pass it.
@@ -199,6 +215,7 @@ impl From<(Duration, Duration, usize, FailurePolicy)> for PassTimeouts {
             budget_bytes,
             expensive_failure,
             failure: FailurePolicy::default(),
+            model_inputs: ModelInputs::default(),
         }
     }
 }
@@ -221,6 +238,12 @@ impl PassTimeouts {
     /// Sets the global `failure_policy`.
     pub fn with_failure(mut self, failure: FailurePolicy) -> Self {
         self.failure = failure;
+        self
+    }
+
+    /// Sets what the local model pass judges.
+    pub fn with_model_inputs(mut self, inputs: ModelInputs) -> Self {
+        self.model_inputs = inputs;
         self
     }
 }
@@ -1184,7 +1207,11 @@ pub(crate) async fn run_inbound_gated(
     };
     // The local model is CPU work: it takes slots like the cheap pass, and
     // its failures follow the global failure policy.
-    if has(Pass::Local) && !decided_block(&result) && !refused_anyway(&result) {
+    if has(Pass::Local)
+        && timeouts.model_inputs != ModelInputs::Skip
+        && !decided_block(&result)
+        && !refused_anyway(&result)
+    {
         let mut local = InboundResult::default();
         run_local_pass(
             registry,
@@ -1524,6 +1551,14 @@ async fn run_local_pass(
     result: &mut InboundResult,
 ) -> Result<(), Busy> {
     let dets = detectors_of(registry, Pass::Local);
+    let documents;
+    let jobs = match timeouts.model_inputs {
+        ModelInputs::AsDocuments => {
+            documents = Arc::new(as_documents(jobs));
+            &documents
+        }
+        _ => jobs,
+    };
     if expected_results(&dets, jobs).is_empty() {
         return Ok(());
     }
@@ -1652,6 +1687,22 @@ async fn run_local_pass(
             .collect();
     collect_pass(result, &expected, &Mutex::new(outcomes), pass_failure);
     Ok(())
+}
+
+/// The jobs with each segment's own text without a role (an embeddings
+/// input) moved to `rag_context` ([`ModelInputs::AsDocuments`]); other
+/// segments (request parameters, for example) and the joined jobs as they
+/// are. Job indices do not change.
+fn as_documents(jobs: &[Job]) -> Vec<Job> {
+    jobs.iter()
+        .map(|j| {
+            let mut j = j.clone();
+            if j.segment.is_some() && j.ctx.stage == Stage::RequestPrompt && j.ctx.role.is_none() {
+                j.ctx = j.ctx.with_stage(Stage::RagContext);
+            }
+            j
+        })
+        .collect()
 }
 
 /// Step 1 of [`run_local_pass`], on the blocking thread: every (detector,

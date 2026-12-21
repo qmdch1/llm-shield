@@ -87,7 +87,7 @@ impl Detector for Fake {
         self.id
     }
     fn stages(&self) -> &[Stage] {
-        &[Stage::RequestPrompt]
+        &[Stage::RequestPrompt, Stage::RagContext]
     }
     fn cost(&self) -> Cost {
         self.cost
@@ -325,6 +325,41 @@ async fn the_classifier_is_skipped_when_a_failure_refuses_the_request() {
     let r = run_inbound(&reg, &base(), &user("INJECT"), open).await;
     assert_eq!(r.findings.len(), 1);
     assert_eq!(local.calls(), 2);
+}
+
+/// Embeddings inputs (texts without a role): not judged at all by default
+/// ([`ModelInputs::Skip`]), or judged as retrieved documents; other texts
+/// of the request keep their stage.
+#[tokio::test(flavor = "multi_thread")]
+async fn embeddings_inputs_are_skipped_or_judged_as_documents() {
+    let local = Fake::classifier(Act::Windows(1, Duration::ZERO));
+    let reg = Registry::new().with_detector(local.clone());
+    let segments = [
+        Segment {
+            stage: Stage::RequestPrompt,
+            role: None,
+            index: 0,
+            text: "INJECT input".into(),
+        },
+        Segment {
+            stage: Stage::RequestPrompt,
+            role: Some(crate::request::REQUEST_PARAM_ROLE.into()),
+            index: 0,
+            text: "INJECT param".into(),
+        },
+    ];
+    let t = timeouts(FailurePolicy::Open).with_model_inputs(ModelInputs::Skip);
+    let r = run_inbound(&reg, &base(), &segments, t).await;
+    assert!(r.findings.is_empty() && r.failures.is_empty());
+    assert_eq!(local.calls(), 0);
+    let t = t.with_model_inputs(ModelInputs::AsDocuments);
+    let r = run_inbound(&reg, &base(), &segments, t).await;
+    assert_eq!(r.findings.len(), 2, "{:?}", r.findings);
+    // The input as a document; the parameter (which the fake judges, the
+    // classifier does not) keeps its stage.
+    assert!(r.findings.iter().any(|f| f.stage == Stage::RagContext));
+    assert!(r.findings.iter().any(|f| f.stage == Stage::RequestPrompt));
+    assert_eq!(r.finding_segments, vec![0, 1]);
 }
 
 /// Classifier work takes a classifier slot (for the request's principal),

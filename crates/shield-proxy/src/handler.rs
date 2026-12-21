@@ -98,7 +98,7 @@ use crate::origin::{BrowserGuard, Rejection};
 
 use crate::inspect_gate::{Admission, Busy};
 use crate::pipeline::{
-    inbound_raw_text, inbound_text_only, run_inbound_gated, PassTimeouts, Slots,
+    inbound_raw_text, inbound_text_only, run_inbound_gated, ModelInputs, PassTimeouts, Slots,
 };
 use crate::quota::{Reservation, StreamMeter};
 use crate::ratelimit::CounterGuard;
@@ -2032,9 +2032,17 @@ async fn handle_inner(
         ))
         .with_failure(cfg.failure_policy);
         if let Some(c) = state.classifier() {
+            // Embeddings inputs are text to index: judged only when asked,
+            // as documents.
+            let inputs = match endpoint {
+                Endpoint::Embeddings if c.embeddings => ModelInputs::AsDocuments,
+                Endpoint::Embeddings => ModelInputs::Skip,
+                _ => ModelInputs::AsSent,
+            };
             timeouts = timeouts
                 .with_model(c.timeout.0)
-                .with_model_work(c.per_window(), c.max_request_windows);
+                .with_model_work(c.per_window(), c.max_request_windows)
+                .with_model_inputs(inputs);
         }
         let slots = Slots {
             inspect: cx.inspection_slots(),

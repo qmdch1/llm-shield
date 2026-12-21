@@ -352,6 +352,13 @@ pub struct ClassifierConfig {
     /// retrieved documents.
     #[serde(default = "d_stages")]
     pub stages: Vec<Stage>,
+    /// Judge the inputs of embeddings requests (`/v1/embeddings`, Ollama's
+    /// `/api/embed`) too, as retrieved documents (`rag_context`, which
+    /// `stages` must hold), within the same window allowance. Off by
+    /// default: an embeddings input is text to index, not a prompt to a
+    /// model; the rule detectors scan it either way.
+    #[serde(default)]
+    pub embeddings: bool,
 }
 
 impl Default for ClassifierConfig {
@@ -366,6 +373,7 @@ impl Default for ClassifierConfig {
             timeout_per_window_ms: d_classifier_per_window_ms(),
             concurrency: 0,
             stages: d_stages(),
+            embeddings: false,
         }
     }
 }
@@ -406,6 +414,12 @@ impl ClassifierConfig {
                  that max_windows allows can still need more windows than the request may \
                  compute, and then fails the classifier",
                 self.max_request_windows, self.max_windows
+            ));
+        }
+        if self.embeddings && !self.stages.contains(&Stage::RagContext) {
+            w.push(format!(
+                "{p}.embeddings is true but stages lacks rag_context: embeddings inputs are \
+                 judged as rag_context, so they are not judged"
             ));
         }
         let n = self.max_request_windows;
@@ -735,6 +749,24 @@ mod tests {
             CLASSIFIER_MAX_DEADLINE
         );
         assert!(long.warnings().iter().any(|w| w.contains("300 s")));
+    }
+
+    #[test]
+    fn classifier_embeddings_are_off_by_default() {
+        assert!(!ClassifierConfig::default().embeddings);
+        let on = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, embeddings: true }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(on.embeddings && on.warnings().is_empty());
+        // Judged as rag_context: without that stage, nothing is judged.
+        let unseen = ClassifierConfig {
+            embeddings: true,
+            stages: vec![Stage::RequestPrompt],
+            ..Default::default()
+        };
+        assert!(unseen.warnings()[0].contains("rag_context"));
     }
 
     #[test]
