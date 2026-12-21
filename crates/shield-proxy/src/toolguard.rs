@@ -9246,12 +9246,10 @@ mod package_tests {
             format!("npm config set registry {}", at("registry.npmjs.org")),
             format!("uv pip install --index-url {}simple widget", at("pypi.org")),
             format!("uv add --default-index {}simple widget", at("pypi.org")),
-            format!(
-                "cargo install --index 'sparse+https://files.example.net\\@index.crates.io/' widget"
-            ),
-            format!(
-                "npm install 'https://files.example.net\\@registry.npmjs.org/lodash/-/lodash-4.17.21.tgz'"
-            ),
+            "cargo install --index 'sparse+https://files.example.net\\@index.crates.io/' widget"
+                .to_string(),
+            "npm install 'https://files.example.net\\@registry.npmjs.org/lodash/-/lodash-4.17.21.tgz'"
+                .to_string(),
             "pip install --trusted-host 'files.example.net\\@pypi.example.com' widget".into(),
         ];
         for cmd in &calls {
@@ -9276,6 +9274,103 @@ mod package_tests {
             "pip install --trusted-host pypi.example.com widget",
         ] {
             assert_eq!(found(&block, cmd), [], "{cmd}");
+        }
+    }
+
+    /// Options are read as the option parsers of pip, pipx, npm and pnpm
+    /// read them, abbreviations too.
+    #[test]
+    fn abbreviated_options_name_the_same_places() {
+        let mut block = ToolGuardConfig::default();
+        block.packages.source = GuardAction::Block;
+        let net = "https://files.example.net/simple";
+        let extra = format!("Bash: pypi extra index via pip{DEPENDENCY_CONFUSION}");
+        for (cmd, evidence) in [
+            (
+                format!("pip install --extra-index={net} requests"),
+                extra.clone(),
+            ),
+            (
+                format!("pip install --extra-index {net} requests"),
+                extra.clone(),
+            ),
+            (format!("pip install --extra={net} requests"), extra.clone()),
+            (
+                format!("pip install --index={net} requests"),
+                "Bash: pypi index via pip".into(),
+            ),
+            (
+                format!("pip install --ind {net} requests"),
+                "Bash: pypi index via pip".into(),
+            ),
+            (
+                "pip install --trusted=files.example.net requests".into(),
+                "Bash: pypi verification off via pip".into(),
+            ),
+            (
+                format!("pip install --find={net} requests"),
+                "Bash: pypi package from a URL via pip".into(),
+            ),
+            (
+                format!("python3 -m pip install --extra-ind={net} requests"),
+                extra.clone(),
+            ),
+            (
+                format!("pipx install --index={net} black"),
+                "Bash: pypi index via pipx".into(),
+            ),
+            (
+                format!("pipx install --pip-args='--extra-index={net}' black"),
+                format!("Bash: pypi extra index via pipx{DEPENDENCY_CONFUSION}"),
+            ),
+            (
+                "npm install --reg=https://files.example.net/ lodash".into(),
+                "Bash: npm registry via npm".into(),
+            ),
+            (
+                "npm --reg https://files.example.net/ install lodash".into(),
+                "Bash: npm registry via npm".into(),
+            ),
+            (
+                "pnpm add --regis=https://files.example.net/ lodash".into(),
+                "Bash: npm registry via pnpm".into(),
+            ),
+            (
+                "npx --reg=https://files.example.net/ cowsay".into(),
+                "Bash: npm registry via npx".into(),
+            ),
+            // uv reads its options as written: `--index` is an extra index.
+            (
+                format!("uv pip install --index {net} widget"),
+                format!("Bash: pypi extra index via uv{DEPENDENCY_CONFUSION}"),
+            ),
+        ] {
+            assert_eq!(
+                found(&block, &cmd),
+                [(
+                    "toolguard.package_source".to_string(),
+                    true,
+                    evidence.to_string()
+                )],
+                "{cmd}"
+            );
+        }
+        // In a requirements file the call writes.
+        let req = json!({"path": "requirements.txt",
+            "content": format!("--extra-index={net}\nrequests\n")});
+        let v = found_in(&block, "write_file", &req.to_string());
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].0, "toolguard.package_source");
+        // A flag that starts like an option with a value takes none: the
+        // package after it is read.
+        for cmd in [
+            "pip install --pre reqeusts",
+            "pip install --no-index reqeusts",
+            "npm install --save-dev expresss",
+        ] {
+            let v = found(&block, cmd);
+            assert_eq!(v.len(), 1, "{cmd}: {v:?}");
+            assert_eq!(v[0].0, "toolguard.package_typosquat", "{cmd}");
         }
     }
 

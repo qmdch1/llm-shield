@@ -13842,8 +13842,25 @@ enum Long {
     /// These do, as written: no prefix stands for one (a flag that starts
     /// like one of them takes no value).
     Exact(&'static [&'static str]),
+    /// The first do, as written; a prefix of at least three characters of
+    /// one of the second (where a program takes its packages from) stands
+    /// for it, the first one it starts, as the option parsers of pip and
+    /// pipx (optparse, argparse) and of npm and pnpm (nopt) read
+    /// abbreviations. The second take a value too.
+    Abbrev(&'static [&'static str], &'static [&'static str]),
     /// Every one but these.
     Flags(&'static [&'static str]),
+}
+
+/// The option `name` (without dashes) as [`Long::Abbrev`] reads it: one of
+/// `sources`, or the first of them it is a prefix of (at least three
+/// characters), else as written.
+fn abbrev<'a>(name: &'a str, sources: &[&'a str]) -> &'a str {
+    if name.len() < 3 || sources.contains(&name) {
+        return name;
+    }
+    let mut of = sources.iter().filter(|s| s.starts_with(name));
+    of.next().copied().unwrap_or(name)
 }
 
 /// The words of a command, read as options and operands.
@@ -13870,6 +13887,7 @@ impl<'a> Options<'a> {
                 if let Some((name, value)) = l.split_once('=') {
                     let name = match long {
                         Long::Valued(v) => long_opt(name, v),
+                        Long::Abbrev(_, sources) => abbrev(name, sources),
                         Long::Exact(_) | Long::Flags(_) => name,
                     };
                     o.given.push((name, value));
@@ -13883,6 +13901,10 @@ impl<'a> Options<'a> {
                         (name, v.contains(&name))
                     }
                     Long::Exact(v) => (l, v.contains(&l)),
+                    Long::Abbrev(v, sources) => {
+                        let name = abbrev(l, sources);
+                        (name, v.contains(&name) || sources.contains(&name))
+                    }
                     Long::Flags(f) => (l, !f.contains(&l) && !next().starts_with("--")),
                 };
                 o.given.push((name, if valued { next() } else { "" }));
@@ -18995,6 +19017,17 @@ fn nuget_spec(w: &str) -> Spec {
 /// it with [`Long::Exact`]: `short` are the one-letter options with a
 /// value, `long` the long ones (without dashes).
 fn first_operand(rest: &[String], short: &str, long: &[&str]) -> Option<usize> {
+    first_operand_abbrev(rest, short, long, &[])
+}
+
+/// [`first_operand`] as [`Options::read`] reads `rest` with
+/// [`Long::Abbrev`] (`sources`: its second list).
+fn first_operand_abbrev(
+    rest: &[String],
+    short: &str,
+    long: &[&str],
+    sources: &[&str],
+) -> Option<usize> {
     let mut i = 0;
     while let Some(w) = rest.get(i) {
         i += 1;
@@ -19002,7 +19035,9 @@ fn first_operand(rest: &[String], short: &str, long: &[&str]) -> Option<usize> {
             return (i < rest.len()).then_some(i);
         }
         if let Some(l) = w.strip_prefix("--") {
-            i += usize::from(!l.contains('=') && long.contains(&l));
+            let name = abbrev(l, sources);
+            let valued = long.contains(&name) || sources.contains(&name);
+            i += usize::from(!l.contains('=') && valued);
             continue;
         }
         let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty()) else {
@@ -19300,6 +19335,12 @@ const PIP_LONG: &[&str] = &[
     "with-editable",
     "with-requirements",
 ];
+/// The long options of pip and pipx that name where packages come from,
+/// in the order their abbreviations are read ([`Long::Abbrev`]).
+const PIP_SOURCES: &[&str] = &["index-url", "extra-index-url", "find-links", "trusted-host"];
+/// The same of npm and pnpm.
+const NODE_SOURCES: &[&str] = &["registry"];
+
 /// One-letter options with a value of the commands that run a tool from a
 /// registry (`uvx`, `uv run`, `pipx run`, `npx`, `npm exec`, `pnpm dlx`,
 /// `yarn dlx`, `bunx`), before the tool's name.
@@ -19871,7 +19912,7 @@ impl TransferScan {
         // `pipx install --pip-args="--index-url URL"`.
         for a in o.values(&["pip-args"]) {
             let words: Vec<String> = x(a).split_whitespace().map(str::to_string).collect();
-            let inner = Options::read(&words, PIP_SHORT, &Long::Exact(PIP_LONG));
+            let inner = Options::read(&words, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
             if !inner.has(&["pip-args"]) {
                 self.pip_sources(via, &inner, &Env::default());
             }
@@ -19881,7 +19922,7 @@ impl TransferScan {
     /// `pip install|download|wheel SPEC...`, `easy_install SPEC...` and
     /// `pip config set`.
     fn pip(&mut self, prog: &'static str, rest: &[String], env: &Env) -> bool {
-        let o = Options::read(rest, PIP_SHORT, &Long::Exact(PIP_LONG));
+        let o = Options::read(rest, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
         let x = |w: &str| unmarked(&expand(w, env));
         let specs: &[&str] = match (prog, o.operands.as_slice()) {
             ("easy_install", all) => all,
@@ -20063,8 +20104,14 @@ impl TransferScan {
             Ecosystem::PyPI => pip_spec,
             _ => npm_spec,
         };
-        let first = first_operand(rest, RUN_SHORT, RUN_LONG).unwrap_or(rest.len());
-        let o = Options::read(&rest[..first], RUN_SHORT, &Long::Exact(RUN_LONG));
+        // The programs that read abbreviated options ([`Long::Abbrev`]).
+        let sources = match via {
+            "npm" | "npx" | "pnpm" | "pnpx" => NODE_SOURCES,
+            "pipx" => PIP_SOURCES,
+            _ => &[],
+        };
+        let first = first_operand_abbrev(rest, RUN_SHORT, RUN_LONG, sources).unwrap_or(rest.len());
+        let o = Options::read(&rest[..first], RUN_SHORT, &Long::Abbrev(RUN_LONG, sources));
         // Options that name the packages; for PyPI tools `-p` is a Python.
         let named: &[&str] = match eco {
             Ecosystem::PyPI => &["from", "spec"],
@@ -20111,7 +20158,7 @@ impl TransferScan {
         match sub {
             "run" => self.tool_run(Ecosystem::PyPI, "pipx", args, depth, env),
             "install" | "inject" => {
-                let o = Options::read(args, PIP_SHORT, &Long::Exact(PIP_LONG));
+                let o = Options::read(args, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
                 self.pip_sources("pipx", &o, env);
                 // `inject VENV SPEC...`
                 let skip = usize::from(sub == "inject");
@@ -20186,13 +20233,13 @@ impl TransferScan {
     /// npm, pnpm, yarn and bun: installs, `exec` / `dlx` / `x`, `init` /
     /// `create`, `config set`.
     fn node(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
-        let (short, long): (&str, &[&str]) = match via {
-            "npm" => ("wc", NPM_LONG),
-            "pnpm" => ("CF", PNPM_LONG),
-            "yarn" => ("p", YARN_LONG),
-            _ => ("c", BUN_LONG),
+        let (short, long, sources): (&str, &'static [&str], &'static [&str]) = match via {
+            "npm" => ("wc", NPM_LONG, NODE_SOURCES),
+            "pnpm" => ("CF", PNPM_LONG, NODE_SOURCES),
+            "yarn" => ("p", YARN_LONG, &[]),
+            _ => ("c", BUN_LONG, &[]),
         };
-        let Some(at) = first_operand(rest, short, long) else {
+        let Some(at) = first_operand_abbrev(rest, short, long, sources) else {
             return false;
         };
         let x = |w: &str| unmarked(&expand(w, env));
@@ -20209,7 +20256,7 @@ impl TransferScan {
             ("bun", "add" | "a" | "install" | "i") => true,
             _ => false,
         };
-        let o = Options::read(rest, short, &Long::Exact(long));
+        let o = Options::read(rest, short, &Long::Abbrev(long, sources));
         if install {
             self.node_registry(via, &o, env);
             let skip = if sub == "global" { 2 } else { 1 };
@@ -21093,7 +21140,8 @@ impl TransferScan {
             line.clear();
             let env = Env::default();
             let x = |w: &str| unmarked(&expand(w, &env));
-            let o = Options::read(&words, PIP_SHORT, &Long::Exact(PIP_LONG));
+            // Read by pip's own option parser.
+            let o = Options::read(&words, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
             self.pip_sources(via, &o, &env);
             let editable = o.values(&["e", "editable"]);
             let specs: Vec<String> = o.operands.iter().copied().chain(editable).map(x).collect();
@@ -21275,17 +21323,19 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
             Some((o, v)) if o.starts_with("--") => (o, Some(v)),
             _ => (*w, None),
         };
+        // Abbreviated as pip and npm read them ([`Long::Abbrev`]).
+        let opt = match opt.strip_prefix("--") {
+            Some(n) if !matches!(n, "index" | "git") => abbrev(n, TEXT_SOURCES),
+            Some(n) => n,
+            None => "",
+        };
         let found = match opt {
-            "--index-url" | "--default-index" | "--pypi-mirror" => {
-                Some((pypi, "pip", SourceKind::Index))
-            }
-            "--extra-index-url" | "--index" => Some((pypi, "pip", SourceKind::ExtraIndex)),
-            "--find-links" => Some((pypi, "pip", SourceKind::Url)),
-            "--trusted-host" | "--allow-insecure-host" => {
-                Some((pypi, "pip", SourceKind::Unverified))
-            }
-            "--registry" => Some((npm, "npm", SourceKind::Index)),
-            "--git" => Some((crates, "cargo", SourceKind::Vcs)),
+            "index-url" | "default-index" | "pypi-mirror" => Some((pypi, "pip", SourceKind::Index)),
+            "extra-index-url" | "index" => Some((pypi, "pip", SourceKind::ExtraIndex)),
+            "find-links" => Some((pypi, "pip", SourceKind::Url)),
+            "trusted-host" | "allow-insecure-host" => Some((pypi, "pip", SourceKind::Unverified)),
+            "registry" => Some((npm, "npm", SourceKind::Index)),
+            "git" => Some((crates, "cargo", SourceKind::Vcs)),
             _ => None,
         };
         if let Some((eco, via, kind)) = found {
@@ -21302,6 +21352,20 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
     }
     s.pkgs.map(|p| p.scan.sources).unwrap_or_default()
 }
+
+/// The long options the word-by-word reading of places takes
+/// ([`package_sources_in_text`]), in the order their abbreviations are
+/// read.
+const TEXT_SOURCES: &[&str] = &[
+    "index-url",
+    "extra-index-url",
+    "find-links",
+    "trusted-host",
+    "registry",
+    "default-index",
+    "pypi-mirror",
+    "allow-insecure-host",
+];
 
 /// Options with a value that the word-by-word reading skips
 /// ([`package_names_in_text`]).
@@ -29650,5 +29714,14 @@ mod package_tests {
             ["pypi Index ?MIRROR"]
         );
         assert_eq!(got("pip install widget; echo done"), Vec::<String>::new());
+        // Abbreviated as the tools read them.
+        assert_eq!(
+            got("pip install --extra-index=https://pypi.example.com/simple --tru pypi.example.net w; npm i --reg https://npm.example.com/ w"),
+            [
+                "npm Index https://npm.example.com/",
+                "pypi ExtraIndex https://pypi.example.com/simple",
+                "pypi Unverified pypi.example.net",
+            ]
+        );
     }
 }
