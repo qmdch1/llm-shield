@@ -148,6 +148,7 @@
 //! too), the IPv6 aggregation prefix, the map caps and `kernel_drop`.
 #![forbid(unsafe_code)]
 
+pub mod breaker;
 pub mod halt;
 pub mod kernel;
 mod replication;
@@ -1298,6 +1299,15 @@ impl AutoBlock {
     fn identity_exempt(&self, source: &Source, key: &Key) -> bool {
         let (user, k) = self.allowlisted(source);
         user || (k && !matches!(key, Key::P(Principal::User(_))))
+    }
+
+    /// Whether automatic action against `target` (from
+    /// [`AutoBlock::resolve_target`] for `source`) is ruled out by the
+    /// `never_block_users` / `never_block_keys` exemptions, by the same
+    /// rule as automatic blocks (the circuit breaker, `crate::breaker`).
+    pub fn never_automatic(&self, source: &Source, target: &Principal) -> bool {
+        let (user, key) = self.allowlisted(source);
+        user || (key && !matches!(target, Principal::User(_)))
     }
 
     /// Counts the violation's (rule, stage) pairs for de-duplication.

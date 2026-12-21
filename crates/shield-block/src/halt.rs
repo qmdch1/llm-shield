@@ -461,7 +461,7 @@ impl Default for HaltBoard {
     }
 }
 
-fn system_now_ms() -> i64 {
+pub(crate) fn system_now_ms() -> i64 {
     datetime::unix_millis(UtcDateTime::now())
 }
 

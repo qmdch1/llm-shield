@@ -151,6 +151,8 @@ struct Services {
     admin_sso: Option<Arc<admin_sso::JwtAdminSso>>,
     /// The block list (also in the registry), for release hooks.
     auto_block: Arc<shield_block::AutoBlock>,
+    /// The circuit breaker (also a sink of the registry), for reloads.
+    breaker: Arc<shield_block::breaker::Breaker>,
     /// The guard model's registry parts (kept by reloads).
     guard: reload::GuardParts,
     /// Syslog forwarding (`siem`), when a target is configured.
@@ -338,8 +340,11 @@ async fn build_registry(
             registry = registry.with_recorder(r);
         }
     }
+    // The circuit breaker (`halt.auto`) judges the events as recorded.
+    let breaker = halt::breaker(cfg, &halts, &auto_block);
     let registry = registry
         .with_sink(Arc::new(TracingSink))
+        .with_sink(breaker.clone())
         .with_halts(halts.clone());
     halt::start(&halts, registry.sinks.clone(), node, halt_startup);
     let registry =
@@ -473,6 +478,7 @@ async fn build_registry(
             admin,
             admin_sso,
             auto_block,
+            breaker,
             guard,
             siem,
             cluster,
@@ -1059,6 +1065,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         admin,
         admin_sso,
         auto_block,
+        breaker,
         guard,
         siem,
         cluster,
@@ -1185,6 +1192,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         history: sink,
         notifier: Some(notify.notifier().clone()),
         blocks: Some(auto_block),
+        breaker: Some(breaker),
     }));
     let admin_task = match admin {
         Some((addr, admin_state, tls)) => {

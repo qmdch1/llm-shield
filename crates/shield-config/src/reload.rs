@@ -37,6 +37,9 @@
 //! - the notifier (`Notifier::reconfigure`): `notify` digest window, rate
 //!   limit, backlog cap and targets; the outbox and delivery state are
 //!   kept;
+//! - the circuit breaker (`Breaker::reconfigure`): `halt.auto`; findings
+//!   already counted are kept, and halts it engaged stay until released
+//!   or expired;
 //! - the admin API: `admin.tokens` (with their roles, expiry and source
 //!   networks), `admin.allowed_hosts` and `admin.allowed_ips` (a request
 //!   already authenticated finishes; the next one uses the new set), and
@@ -315,6 +318,9 @@ const RELOADABLE: &[Key] = &[
     // Stream shaping, tool policy.
     key!("stream", stream),
     key!("tool_guard", tool_guard),
+    // The circuit breaker (`Breaker::reconfigure`): findings already
+    // counted are kept and meet a new threshold at the next finding.
+    key!("halt.auto", halt.auto),
     // Client-facing texts and the HSTS header (read per request).
     key!("messages", messages),
     Key {
@@ -657,6 +663,8 @@ mod tests {
              stream: { coalesce_ms: 9 }\n\
              messages: { language: ko, contact: 'ext. 1234' }\n\
              tool_guard: { enabled: false }\n\
+             halt: { auto: { enabled: true, threshold: 5, window: 1h, duration: 2h, \
+               rules: [x_rule] } }\n\
              auto_block: { strike_threshold: 9, ip_strike_threshold: 19, \
                auth_failure_threshold: 4, window: 2h, strike_dedup_window: 5s, \
                escalation: [5m, manual], instant_triggers: [x_rule], \
@@ -691,6 +699,8 @@ mod tests {
             "auto_block.window",
             "auto_block.escalation",
             "auto_block.signed_user_header",
+            "halt.auto.enabled",
+            "halt.auto.rules",
             "admin.tokens",
             "admin.allowed_hosts",
         ] {

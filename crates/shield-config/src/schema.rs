@@ -72,6 +72,9 @@ pub struct Config {
     /// Block state shared between instances — see `cluster.rs`.
     #[serde(default)]
     pub cluster: crate::ClusterConfig,
+    /// The kill switch's automatic part (circuit breaker) — see `halt.rs`.
+    #[serde(default)]
+    pub halt: crate::HaltConfig,
 }
 
 /// Upstream refusal-integrity probe (D120): periodically sends should-refuse

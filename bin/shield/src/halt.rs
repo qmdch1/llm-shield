@@ -1,14 +1,15 @@
 //! The kill switch in the running binary: the halt board (persisted next
 //! to the history database, restored before anything is served), the
 //! `system.halted` / `system.resumed` events of its changes, its expiry
-//! task, and the wake-up of requests in flight when a block is applied.
-//! The commands (`shield halt`, `shield resume`) are in
-//! `admin_ops::halt`.
+//! task, the wake-up of requests in flight when a block is applied, and
+//! the circuit breaker (`halt.auto`). The commands (`shield halt`,
+//! `shield resume`) are in `admin_ops::halt`.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use shield_block::breaker::Breaker;
 use shield_block::halt::{
     HaltBoard, HaltChange, HaltChangeKind, HaltOrigin, HaltRecord, RestoreOutcome, HALT_FILE,
 };
@@ -40,6 +41,26 @@ pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
         b = b.with_store(dir.join(HALT_FILE), key, create);
     }
     Arc::new(b)
+}
+
+/// The circuit breaker (`halt.auto`) on `board`, naming clients like the
+/// block list. It is an event sink: register it after the history.
+pub(crate) fn breaker(
+    cfg: &Config,
+    board: &Arc<HaltBoard>,
+    blocks: &Arc<shield_block::AutoBlock>,
+) -> Arc<Breaker> {
+    let a = &cfg.halt.auto;
+    if a.enabled {
+        tracing::info!(
+            target: "shield::halt",
+            threshold = a.threshold,
+            window_s = a.window.0.as_secs(),
+            duration_s = a.duration.0.as_secs(),
+            "circuit breaker on: repeated critical agent findings halt a client's agent traffic"
+        );
+    }
+    Arc::new(Breaker::new(a, board.clone(), blocks.clone()))
 }
 
 /// Restores the board's record: a halt survives a restart. A record that
@@ -165,7 +186,31 @@ pub(crate) fn wake_on_block(board: &Arc<HaltBoard>) -> shield_block::ApplyHook {
 
 /// `shield doctor`: what the halt record holds, read without changing it
 /// (the running Shield may hold newer changes; `shield halt` asks it).
-pub(crate) fn doctor_check(cfg: &Config) -> crate::doctor::Check {
+pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
+    let mut out = vec![doctor_check(cfg)];
+    let a = &cfg.halt.auto;
+    if a.enabled {
+        let lasts = if a.duration.0.is_zero() {
+            "until released".to_string()
+        } else {
+            format!("for {}s", a.duration.0.as_secs())
+        };
+        out.push(crate::doctor::Check {
+            name: "halt.auto".into(),
+            status: crate::doctor::Status::Info,
+            message: format!(
+                "circuit breaker on: {} request(s) or response(s) of one client with critical \
+                 agent findings within {}s halt its agent traffic {lasts} ({})",
+                a.threshold,
+                a.window.0.as_secs(),
+                a.rules.join(", ")
+            ),
+        });
+    }
+    out
+}
+
+fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     use crate::doctor::{Check, Status};
     let checked = |status, message: String| Check {
         name: "halt".into(),

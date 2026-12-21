@@ -21,6 +21,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         &mut e,
     );
     crate::cluster::validate(&cfg.cluster, &mut e);
+    crate::halt::validate(&cfg.halt, &mut e);
 
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
