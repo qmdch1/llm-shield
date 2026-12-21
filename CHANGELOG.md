@@ -65,6 +65,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - `shield init --profile enterprise` writes `messages: { language: ko, stream_notice: true }`.
 - Long conversations are inspected about 1.5 to 1.8 times faster than in the previous release (8 KB to 128 KB of context). Short requests are about 5% slower because of the access record (0.02 ms). The inspection work added by the audit and by the second pass costs long conversations 3 to 4% against the build before them and the other benchmark scenarios 0 to 3%, less than the spread between runs; on long text the second pass is about 5% of inspection time, half of it the romanised and initial-consonant reading of the Korean rules (`inbound.detectors.rules.disabled_rules: ["ko.transcribed"]` switches that off).
 - Long coding-agent sessions: the tool guard rebuilds the conversation's tool history seven to eight times faster, with identical results (a differential test against the previous implementation); with the search for calls that read credentials, which the residual-risk rounds added, a request costs about 1.7 ms with 200 earlier tool calls and 9 ms with 1000.
+- **`shield models fetch`.** `--from DIR` (also `shield setup --models DIR`) copies regular files only: a symbolic link is refused (`cp -L` turns it into a file). Partial files are private (0600) and fetched model files are 0644 whatever the umask. The 900 s download limit is replaced by a 60 s idle timeout (4 h per file at most), so large models finish on slow links.
 
 ### Fixed
 

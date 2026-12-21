@@ -201,6 +201,8 @@ dpkg -i packages/llm-shield_*_amd64.deb          # Ubuntu (위 명령 대신)
 shield models fetch --from models --dir /var/lib/shield/models   # 복사와 확인만 하며 네트워크를 사용하지 않습니다
 ```
 
+`--from` 디렉터리의 모델 파일은 일반 파일이어야 합니다. 심볼릭 링크는 거부되므로 링크라면 `cp -L` 로 복사해 두십시오. 받은 모델 파일의 권한은 0644 입니다.
+
 패키지 설치 후 바이너리는 `/usr/bin/shield`, 문서는 `/usr/share/doc/llm-shield/` 에 있습니다. 최소 설치(minimized) Ubuntu 이미지는 dpkg 가 `/usr/share/doc` 아래 파일을 설치하지 않도록 설정되어 있어(`/etc/dpkg/dpkg.cfg.d/excludes`) 문서가 설치되지 않습니다. 이 경우 번들의 `docs/` 를 사용하십시오.
 
 ### 5.4a 한 번에 설정·기동·점검: `shield setup` [root · 변경]
