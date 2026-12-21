@@ -14,6 +14,7 @@ use std::time::Duration;
 use shield_block::breaker::Breaker;
 use shield_block::halt::{
     HaltBoard, HaltChange, HaltChangeKind, HaltOrigin, HaltRecord, RestoreOutcome, HALT_FILE,
+    TOMBSTONE_RETENTION,
 };
 use shield_config::Config;
 use shield_core::datetime;
@@ -185,13 +186,16 @@ fn failsafe_event(r: &HaltRecord, why: Option<(String, Option<String>)>) -> Secu
 
 /// Reports every change of the board: an event through `sinks` (history,
 /// notifications, SIEM, log), in order, from one task. Of the changes
-/// taken from a cluster peer, releases and changes of the global halt are
-/// published here too, marked as taken from that peer (they lift or change
-/// what this instance enforces, and their record must not depend on the
-/// peer); the others are logged only, as the instance that made them
-/// published their event. An expiry is published by the instance that
-/// engaged the halt (`node`). Publishes `startup` first (the fail-safe
-/// event of [`restore`]), and starts the expiry task.
+/// taken from a cluster peer, releases, changes of the global halt and
+/// halts engaged longer ago than releases are remembered
+/// ([`TOMBSTONE_RETENTION`]: one released since may be brought back by an
+/// instance that missed the release) are published here too, marked as
+/// taken from that peer (they lift or change what this instance enforces,
+/// and their record must not depend on the peer); the others are logged
+/// only, as the instance that made them published their event. An expiry
+/// is published by the instance that engaged the halt (`node`), and on
+/// every instance for the global halt. Publishes `startup` first (the
+/// fail-safe event of [`restore`]), and starts the expiry task.
 pub(crate) fn start(
     board: &Arc<HaltBoard>,
     sinks: Vec<Arc<dyn EventSink>>,
@@ -205,7 +209,8 @@ pub(crate) fn start(
         let _ = tx.send(ev);
     }
     board.add_hook(Arc::new(move |c: &HaltChange| {
-        if let Some(ev) = event_of(c, node.as_deref()) {
+        let now = datetime::unix_millis(datetime::UtcDateTime::now());
+        if let Some(ev) = event_of(c, node.as_deref(), now) {
             let _ = tx.send(ev);
         }
     }));
@@ -411,8 +416,9 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     }
 }
 
-/// The event of a change, `None` when this instance does not report it.
-fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
+/// The event of a change at `now_ms`, `None` when this instance does not
+/// report it.
+fn event_of(c: &HaltChange, node: Option<&str>, now_ms: i64) -> Option<SecurityEvent> {
     let r = &c.record;
     if let Some(peer) = &c.remote {
         tracing::warn!(
@@ -423,11 +429,17 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
             change = kind_name(c.kind),
             "halt change taken from a cluster peer"
         );
-        if c.kind != HaltChangeKind::Released && !r.target.is_global() {
+        if c.kind != HaltChangeKind::Released
+            && !r.target.is_global()
+            && !engaged_long_ago(r, now_ms)
+        {
             return None;
         }
     }
-    if c.kind == HaltChangeKind::Expired && r.node.as_deref().is_some_and(|n| Some(n) != node) {
+    if c.kind == HaltChangeKind::Expired
+        && !r.target.is_global()
+        && r.node.as_deref().is_some_and(|n| Some(n) != node)
+    {
         return None;
     }
     let global = r.target.is_global();
@@ -460,6 +472,13 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
         .unwrap_or_default();
     let mut reason = match (c.kind, &c.remote) {
         (HaltChangeKind::Engaged, None) => format!("{} halted ({scope}) {by}, {until}", r.target),
+        (HaltChangeKind::Engaged, Some(peer)) if engaged_long_ago(r, now_ms) => format!(
+            "{} halted ({scope}) {by}{on}, {until}; taken from cluster peer {peer}, engaged more \
+             than {} days ago: if it was released since, an instance that missed the release \
+             brought it back; release it again",
+            r.target,
+            TOMBSTONE_RETENTION.as_secs() / 86_400
+        ),
         (HaltChangeKind::Engaged, Some(peer)) => format!(
             "{} halted ({scope}) {by}{on}, {until}; taken from cluster peer {peer}",
             r.target
@@ -487,6 +506,12 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
             .with_severity(severity)
             .with_reason(reason),
     )
+}
+
+/// Whether `r` was engaged longer ago than releases are remembered.
+fn engaged_long_ago(r: &HaltRecord, now_ms: i64) -> bool {
+    let retention = i64::try_from(TOMBSTONE_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    now_ms.saturating_sub(r.since_ms) > retention
 }
 
 /// The event source naming the halted principal (the unspecified address
@@ -523,6 +548,9 @@ mod tests {
     use shield_block::halt::Engage;
     use shield_core::HaltScope;
 
+    /// A second after the halts of [`change`] were engaged.
+    const NOW: i64 = 1_800_000_001_000;
+
     fn change(kind: HaltChangeKind, target: &str, remote: Option<&str>) -> HaltChange {
         HaltChange {
             kind,
@@ -548,6 +576,7 @@ mod tests {
         let ev = event_of(
             &change(HaltChangeKind::Engaged, "global", None),
             Some("shield-a"),
+            NOW,
         )
         .unwrap();
         assert_eq!(ev.kind, EventKind::Halted);
@@ -558,11 +587,21 @@ mod tests {
             "{text}"
         );
 
-        let ev = event_of(&change(HaltChangeKind::Engaged, "key:team-a", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Engaged, "key:team-a", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.severity, Severity::High);
         assert_eq!(ev.source.key_id.as_deref(), Some("team-a"));
 
-        let ev = event_of(&change(HaltChangeKind::Released, "user:kim", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Released, "user:kim", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.kind, EventKind::Resumed);
         assert_eq!(ev.source.user_id.as_deref(), Some("kim"));
         assert!(ev
@@ -570,7 +609,12 @@ mod tests {
             .unwrap()
             .contains("released by bob: all clear"));
 
-        let ev = event_of(&change(HaltChangeKind::Engaged, "ip:192.0.2.9", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Engaged, "ip:192.0.2.9", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.source.client_ip.to_string(), "192.0.2.9");
 
         // Automatic halts are named by what engaged them.
@@ -588,7 +632,7 @@ mod tests {
             let mut c = change(HaltChangeKind::Engaged, "key:team-a", None);
             c.record.origin = HaltOrigin::Auto;
             c.record.actor = actor.into();
-            let text = event_of(&c, None).unwrap().reason_text.unwrap();
+            let text = event_of(&c, None, NOW).unwrap().reason_text.unwrap();
             assert!(
                 text.contains(&format!("key:team-a halted (all requests) {by}")),
                 "{text}"
@@ -599,12 +643,14 @@ mod tests {
         // release, or a change of the global halt, is reported here too.
         assert!(event_of(
             &change(HaltChangeKind::Engaged, "key:team-a", Some("shield-b")),
-            None
+            None,
+            NOW
         )
         .is_none());
         let ev = event_of(
             &change(HaltChangeKind::Engaged, "global", Some("shield-b")),
             None,
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -620,7 +666,7 @@ mod tests {
         let mut c = change(HaltChangeKind::Released, "key:team-a", Some("shield-b"));
         c.actor = "peer:shield-b".into();
         c.note = None;
-        let ev = event_of(&c, None).unwrap();
+        let ev = event_of(&c, None, NOW).unwrap();
         assert_eq!(ev.kind, EventKind::Resumed);
         assert_eq!(ev.source.key_id.as_deref(), Some("team-a"));
         let text = ev.reason_text.unwrap();
@@ -631,17 +677,33 @@ mod tests {
             ),
             "{text}"
         );
-        // An expiry is reported where the halt was engaged.
+        // An expiry is reported where the halt was engaged, and everywhere
+        // for the global halt.
         assert!(event_of(
-            &change(HaltChangeKind::Expired, "global", None),
-            Some("shield-b")
+            &change(HaltChangeKind::Expired, "key:team-a", None),
+            Some("shield-b"),
+            NOW
         )
         .is_none());
         assert!(event_of(
-            &change(HaltChangeKind::Expired, "global", None),
-            Some("shield-a")
+            &change(HaltChangeKind::Expired, "key:team-a", None),
+            Some("shield-a"),
+            NOW
         )
         .is_some());
+        assert!(event_of(
+            &change(HaltChangeKind::Expired, "global", None),
+            Some("shield-b"),
+            NOW
+        )
+        .is_some());
+
+        // A halt taken from a peer and engaged longer ago than releases
+        // are remembered is reported: it may have been released meanwhile.
+        let c = change(HaltChangeKind::Engaged, "key:team-a", Some("shield-b"));
+        let later = c.record.since_ms + TOMBSTONE_RETENTION.as_millis() as i64 + 1;
+        let text = event_of(&c, None, later).unwrap().reason_text.unwrap();
+        assert!(text.contains("more than 30 days ago"), "{text}");
     }
 
     fn config(yaml: &str) -> Config {

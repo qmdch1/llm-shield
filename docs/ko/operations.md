@@ -276,7 +276,8 @@ shield events --since 1h --type system.halted
 - Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지), `shield_halt_record_write_failures_total`(정지 기록 파일 쓰기 실패. 정지는 적용되지만 쓰기에 성공할 때까지 재시작하면 사라집니다), 클러스터에서는 `shield_cluster_halts_received_total{peer}`, `shield_cluster_halt_failed_total{peer}` 입니다. `unreadable` 은 다른 인스턴스가 보낸 정지 중 읽을 수 없거나 이 서버 시계보다 너무 앞선 것입니다.
 - 롤링 업그레이드 중 정지 교환을 지원하지 않는 이전 버전 인스턴스는 404 로 답하므로 그 인스턴스와는 정지가 주고받아지지 않습니다(`shield_cluster_halt_failed_total` 증가, 로그 경고). 모든 인스턴스를 업그레이드한 뒤 정지가 전달되는지 확인하십시오.
 - 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
-- 클러스터에서는 정지·해제를 실행한 인스턴스가 이벤트를 남깁니다. 다른 인스턴스에서 전달받은 해제와 전체 정지의 변경은 전달받은 인스턴스도 이벤트로 남기며, 사유에 `taken from cluster peer <인스턴스>` 와 정지를 건 사람·인스턴스가 표시됩니다.
+- 클러스터에서는 정지·해제를 실행한 인스턴스가 이벤트를 남깁니다. 다른 인스턴스에서 전달받은 해제와 전체 정지의 변경은 전달받은 인스턴스도 이벤트로 남기며, 사유에 `taken from cluster peer <인스턴스>` 와 정지를 건 사람·인스턴스가 표시됩니다. 기간이 끝난 정지는 정지를 건 인스턴스가, 전체 정지는 모든 인스턴스가 `system.resumed` 로 남깁니다.
+- 해제 기록은 30일(최대 20,000건) 동안 보관됩니다. 그보다 오래 꺼져 있던 인스턴스가 다시 연결되면 그사이 해제된 정지를 다시 퍼뜨릴 수 있습니다. 이때 30일보다 오래전에 걸린 정지를 받은 인스턴스는 사유에 `engaged more than 30 days ago` 가 붙은 `system.halted` 이벤트를 남기므로, 해제된 정지였다면 다시 해제합니다. 30일 넘게 꺼져 있던 인스턴스는 정지 기록 파일(`halt-state.json`)을 옮겨 둔 뒤 시작하면 다른 인스턴스의 현재 정지만 받습니다.
 
 #### 4.6.4 재개 [operator 이상 · 변경]
 
