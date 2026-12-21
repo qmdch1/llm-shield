@@ -31,6 +31,7 @@ mod ollama_api;
 mod ollama_support;
 mod ops_request;
 mod origin_guard;
+mod package_trust;
 mod probe_strike;
 mod prompt_dlp;
 mod proxy;
