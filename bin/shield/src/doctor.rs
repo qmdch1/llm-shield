@@ -632,16 +632,33 @@ pub fn check_classifier(cfg: &Config) -> Check {
             Status::Info,
             "the in-process prompt-injection classifier is off (inbound.detectors.classifier)",
         ),
-        Ok(Some(spec)) => check(
-            "classifier",
-            Status::Ok,
-            format!(
-                "{} (model verified in {}): user prompts, tool results and documents are judged \
-                 on this host's CPU",
-                spec.name,
-                cfg.media_models_dir().display()
-            ),
-        ),
+        Ok(Some(spec)) => {
+            let c = shield_config::ClassifierConfig::from_detectors(&cfg.inbound.detectors)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let mut judged = Vec::new();
+            if c.system_messages {
+                judged.push("system messages");
+            }
+            judged.extend(["user prompts", "tool results", "documents"]);
+            if c.embeddings {
+                judged.push("embeddings inputs");
+            }
+            let last = judged.pop().unwrap_or_default();
+            check(
+                "classifier",
+                Status::Ok,
+                format!(
+                    "{} (model verified in {}): {} and {last} are judged on this host's CPU, at \
+                     most {} windows per request",
+                    spec.name,
+                    cfg.media_models_dir().display(),
+                    judged.join(", "),
+                    c.max_request_windows
+                ),
+            )
+        }
         Err(e) => check(
             "classifier",
             Status::Fail,
@@ -1392,6 +1409,26 @@ mod tests {
         if let Some(m) = std::env::var_os("SHIELD_CLASSIFIER_MODELS") {
             let c = check_classifier(&on(std::path::Path::new(&m)));
             assert_eq!(c.status, Status::Ok, "{}", c.message);
+            assert!(
+                c.message.contains(
+                    "user prompts, tool results and documents are judged on this host's CPU, at \
+                     most 256 windows per request"
+                ),
+                "{}",
+                c.message
+            );
+            let all = cfg_with(&format!(
+                "inbound: {{ media: {{ inspect: {{ models_dir: {m:?} }} }}, detectors: {{ \
+                 classifier: {{ enabled: true, embeddings: true, system_messages: true }} }} }}\n"
+            ));
+            let c = check_classifier(&all);
+            assert!(
+                c.message.contains(
+                    "system messages, user prompts, tool results, documents and embeddings inputs"
+                ),
+                "{}",
+                c.message
+            );
         }
     }
 

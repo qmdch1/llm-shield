@@ -431,6 +431,41 @@ fn an_exhausted_budget_stops_between_windows() {
     assert!(engine.score(&text, 16).unwrap().windows > 1);
 }
 
+/// A loaded engine is reused for its own models directory only: the
+/// classifier of a configuration that names another directory loads (and
+/// verifies) the files there, and fails without them.
+#[test]
+fn a_loaded_engine_is_reused_only_for_its_own_directory() {
+    let Some((dir, engine)) = engine() else {
+        return;
+    };
+    assert_eq!(engine.dir(), dir.as_path());
+    let empty = tempfile::tempdir().unwrap();
+    match classifier::register(
+        Registry::default(),
+        &config(empty.path(), ""),
+        Some(&engine),
+    ) {
+        Err(ClassifierError::Files { dir: d, .. }) => {
+            assert_eq!(d, empty.path().display().to_string())
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("the engine of {} was reused", dir.display()),
+    }
+    #[cfg(unix)]
+    {
+        let other = tempfile::tempdir().unwrap();
+        for f in MODELS[0].files() {
+            std::os::unix::fs::symlink(dir.join(f.file), other.path().join(f.file)).unwrap();
+        }
+        let cfg = config(other.path(), "");
+        let (_, used) = classifier::register(Registry::default(), &cfg, Some(&engine)).unwrap();
+        let used = used.unwrap();
+        assert!(!Arc::ptr_eq(&used, &engine));
+        assert_eq!(used.dir(), other.path());
+    }
+}
+
 /// Runs without the model: a classifier whose files are missing or damaged
 /// does not load, with a message that says how to install them.
 #[test]

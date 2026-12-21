@@ -151,7 +151,7 @@ inbound:
 | `embeddings` | false | Also judge the inputs of embeddings requests, as retrieved documents (see 7.4) |
 | `system_messages` | false | Also judge the application's system and developer messages (see 7.4) |
 
-All keys are reloadable (`inbound.detectors`): a reload applies new settings to the loaded model, and a new `concurrency` to the requests that start after it. A loaded model stays in memory until Shield restarts, also when a reload turns the classifier off.
+All keys are reloadable (`inbound.detectors`): a reload applies new settings to the loaded model, and a new `concurrency` to the requests that start after it. A loaded model stays in memory until Shield restarts, also when a reload turns the classifier off. The models directory is not reloadable (`inbound.media`): a reload that changes it keeps the running model, and verifies the classifier's files in the new directory, which the next start loads; missing or damaged files there reject the reload, as they would stop that start.
 
 ### 7.4 What it judges and how
 

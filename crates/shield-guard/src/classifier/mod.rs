@@ -37,7 +37,7 @@ mod tokenizer;
 
 mod detector;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +80,8 @@ pub enum ClassifierError {
 /// the detectors of every configuration snapshot that uses this model.
 pub struct Engine {
     spec: &'static ModelSpec,
+    /// The models directory its files were read (and verified) from.
+    dir: PathBuf,
     tokenizer: Tokenizer,
     model: model::Model,
     bos: u32,
@@ -166,6 +168,7 @@ impl Engine {
         drop(onnx);
         let engine = Self {
             spec,
+            dir: models_dir.to_path_buf(),
             tokenizer,
             model,
             bos,
@@ -184,6 +187,12 @@ impl Engine {
 
     pub fn spec(&self) -> &'static ModelSpec {
         self.spec
+    }
+
+    /// The models directory the engine's files were read (and verified)
+    /// from.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Body tokens per window (the window minus `bos` and `eos`).
@@ -317,9 +326,10 @@ fn window_bounds(tokens: usize, body: usize) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Registers the classifier detector when `inbound.detectors.classifier`
-/// is enabled, with `loaded` when it is the configured model (a reload
-/// keeps the running engine), else with an engine loaded now from the
-/// models directory. Returns the engine in use (`None`: disabled).
+/// is enabled, with `loaded` when it is the configured model read from the
+/// configured models directory (a reload keeps the running engine), else
+/// with an engine loaded now from the models directory, its files verified.
+/// Returns the engine in use (`None`: disabled).
 pub fn register(
     registry: Registry,
     cfg: &Config,
@@ -340,11 +350,13 @@ pub fn register(
             settings.model
         ))
     })?;
+    let dir = cfg.media_models_dir();
     let engine = match loaded {
-        Some(e) if e.spec.name == spec.name => e.clone(),
+        // Another directory may hold other files under the same names: an
+        // engine is reused only for the files it was loaded from.
+        Some(e) if e.spec.name == spec.name && e.dir == dir => e.clone(),
         _ => {
             let started = std::time::Instant::now();
-            let dir = cfg.media_models_dir();
             let e = Arc::new(Engine::load(&dir, spec)?);
             tracing::info!(
                 model = spec.name,
