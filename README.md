@@ -86,6 +86,45 @@ Ollama clients that use the native API (`/api/chat`, ...) need `upstream.flavor:
 
 Make sure clients can no longer reach the LLM server directly (bind it to `127.0.0.1` or firewall its port); otherwise they can bypass Shield. Networking, TLS and client authentication are left to your infrastructure; see the [install guide](docs/INSTALL.md) for Docker, systemd, API keys and TLS.
 
+## 3. Set up
+
+The config file is `--config FILE`, else `$SHIELD_CONFIG`, else `/etc/shield/shield.yaml` (when it exists, or as root), else `./shield.yaml`. All settings: [config/shield.example.yaml](config/shield.example.yaml).
+
+| What you want | Command or setting |
+|---|---|
+| Point Shield at the LLM | `shield set upstream http://127.0.0.1:11434` (`upstream.url`; restart) |
+| Change the address or port | `listen.api: "0.0.0.0:8443"`, or `shield start --listen 127.0.0.1:8443` (restart). The admin API (`listen.admin`) stays on loopback |
+| Serve HTTPS | New config: `shield init --tls-cert cert.pem --tls-key key.pem`. Existing: `tls.enabled: true`, `tls.cert`, `tls.key` (restart; a renewed certificate needs only a reload) |
+| Require client API keys | `shield start --require-key` writes one to `secrets/client-api-key` next to the config. Own keys: `auth.required: true` and `auth.keys[]` with `id` and `sha256` (`shield --hash-key < app.key`) |
+| Admin token | `shield init` / `start` write one to `secrets/admin-token`. More: `admin.tokens[]` (hash with `shield --hash-key`), or `SHIELD_ADMIN_TOKEN` (16 characters or more) |
+| Get alerts | `shield set alert https://hooks.slack.com/services/XXX`, then `shield test alert` (`notify.targets`) |
+| Attacks in requests | `shield set input block` \| `alert` \| `off` |
+| Personal data and secrets in answers | `shield set output mask` \| `mask-full` \| `block` \| `alert` \| `off` |
+| Watch without blocking | `shield set mode shadow` (restart) |
+| Which client networks may connect | `inbound.ip_allow`; a generated config on a network address allows private networks only. `shield set allow <cidr>`, `shield unset allow <cidr>` (`all` removes the list) |
+| Run behind a proxy | `auto_block.trusted_proxies: ["<proxy address>/32"]` (restart); the proxy's address must also pass `inbound.ip_allow`. See below |
+| Apply changes | `shield reload` (or `systemctl reload shield`); it lists the keys that still need a restart |
+| Check | `shield status`, `shield --check` (startup pre-flight), `shield doctor` (`--self-test`, `--compliance`) |
+
+## Deployment options
+
+Shield works on its own, or behind a web server, CDN or load balancer. Steps and tested example files: [deployment recipes](docs/DEPLOYMENT.md) and [deploy/proxy/](deploy/proxy/README.md).
+
+| Method | For | Settings that matter | Recipe |
+|---|---|---|---|
+| Shield alone | No web tier | `tls`, `listen.api` | [Install guide](docs/INSTALL.md) |
+| nginx | TLS proxy | `proxy_buffering off`, `client_max_body_size 32m`, `proxy_read_timeout` | [nginx](docs/DEPLOYMENT.md#nginx) |
+| Apache httpd | Web server, e.g. in front of Tomcat | `ProxyPass ... timeout=600 ttl=5`, `SetEnv no-gzip 1`, `SSLProxyVerify require` | [Apache httpd](docs/DEPLOYMENT.md#apache-httpd) |
+| Apache Tomcat | Java applications that call the LLM | Base URL, trust store for a private CA, HTTP/1.1 for `http://` | [Tomcat](docs/DEPLOYMENT.md#apache-tomcat-and-java-applications) |
+| Cloudflare | Tunnel, proxied DNS, Access, AI Gateway | Tunnel ingress, `trusted_proxies`, WAF skip rule | [Cloudflare](docs/DEPLOYMENT.md#cloudflare) |
+| HAProxy | Load balancer | `timeout server`, `option forwardfor` | [HAProxy](docs/DEPLOYMENT.md#haproxy) |
+| Caddy | Small TLS proxy | `keepalive 5s`, `read_timeout` | [Caddy](docs/DEPLOYMENT.md#caddy) |
+| Traefik | Edge router | `readTimeout`, `idleConnTimeout`, no buffering | [Traefik](docs/DEPLOYMENT.md#traefik) |
+| Kubernetes | Cluster | `HTTPRoute` `timeouts`, `externalTrafficPolicy: Local`, NetworkPolicy | [Kubernetes](docs/DEPLOYMENT.md#kubernetes-gateway-api) |
+| AWS ALB | AWS | Idle timeout, `/healthz`, ALB subnets in `trusted_proxies` | [AWS ALB](docs/DEPLOYMENT.md#aws-application-load-balancer) |
+
+For WebtoB, F5 BIG-IP, IIS ARR and other products, use the [common checklist](docs/DEPLOYMENT.md#common-checklist).
+
 ## Enterprise deployment
 
 For a security review, an air-gapped host or a regulated environment (details: [install guide, section 8](docs/INSTALL.md#8-enterprise-deployment); Korean operator guides: [docs/ko](docs/ko/README.md)):
@@ -202,7 +241,8 @@ target/release/shield-bench --scenario conversation --turn-bytes 2048 --session-
 | [09. Egress Guard](docs/09-egress-guard.md) | Forward proxy, allowlist, DNS pinning, request binding, deployment |
 | [10. Guard model](docs/10-guard-model.md) | Llama Guard / TEI classifier integration, in-process ONNX prompt-injection classifier |
 | [Install guide](docs/INSTALL.md) | Binary, Docker, source, client configuration, shutdown and degraded mode, reload, metrics, backups, upgrade, uninstall, enterprise deployment (packages, enterprise profile, admin roles, request-side DLP, access records, SIEM) |
-| [한국어 문서 (Korean operator guides)](docs/ko/README.md) | 설치(폐쇄망), 운영, 검수 절차, 관리자 권한, 개인정보 보호, SIEM 연동, 컴플라이언스 대응, 구성·이중화·용량 |
+| [Deployment recipes](docs/DEPLOYMENT.md) | nginx, Apache httpd, Tomcat, Cloudflare, HAProxy, Caddy, Traefik, Kubernetes, AWS ALB; a checklist for other products ([example files](deploy/proxy/README.md)) |
+| [한국어 문서 (Korean operator guides)](docs/ko/README.md) | 설치(폐쇄망), 운영, 검수 절차, 관리자 권한, 개인정보 보호, SIEM 연동, 컴플라이언스 대응, 구성·이중화·용량, 웹서버·CDN 적용 방법 |
 | [Changelog](CHANGELOG.md) | What changed per release, with upgrade notes |
 | [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-010) | Changed defaults, new error codes and behaviour changes operators must know |
 | [AGENTS.md](AGENTS.md) | Install procedure for AI agents |
