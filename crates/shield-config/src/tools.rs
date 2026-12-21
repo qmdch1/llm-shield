@@ -1182,6 +1182,13 @@ impl TransferDestination {
         if host.is_empty() || host.contains('*') || !host.contains(|c: char| c.is_alphanumeric()) {
             return Err("must name a host (a leading `*.` stands for its subdomains)");
         }
+        // `*.com` would stand for every host of a top-level domain.
+        if any_subdomain && !host.contains('.') {
+            return Err(
+                "must name a domain of two labels or more after a leading `*.` \
+                 (`*.example.com`, not `*.com`)",
+            );
+        }
         let path = path_segments(path).ok_or("must not have `.` or `..` path segments")?;
         Ok(Self {
             host,
@@ -1214,6 +1221,63 @@ impl TransferDestination {
         segs.len() >= self.path.len() && segs[..self.path.len()] == self.path[..]
     }
 }
+
+/// Domains below which anyone may have a host: second-level domains of
+/// countries, and the domains of hosting, storage and tunnel services. An
+/// entry `*.DOMAIN` of one of them covers hosts of others
+/// ([`ToolGuardConfig::warnings`]).
+const SHARED_DOMAINS: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "com.au",
+    "net.au",
+    "co.nz",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "co.kr",
+    "or.kr",
+    "ne.kr",
+    "re.kr",
+    "pe.kr",
+    "com.cn",
+    "net.cn",
+    "com.tw",
+    "com.hk",
+    "com.sg",
+    "co.in",
+    "com.br",
+    "com.mx",
+    "co.za",
+    "github.io",
+    "githubusercontent.com",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "herokuapp.com",
+    "fly.dev",
+    "onrender.com",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "azurewebsites.net",
+    "blob.core.windows.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "ngrok.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "trycloudflare.com",
+    "loca.lt",
+    "glitch.me",
+    "repl.co",
+    "replit.dev",
+];
 
 /// `host:port`, `[v6]:port`, `host`: the host and the port; `None`: the
 /// port is no number.
@@ -1458,6 +1522,22 @@ impl ToolGuardConfig {
                 "tool_guard.unapproved_remote: approved_transfer_hosts is empty, so it never fires"
                     .to_string(),
             );
+        }
+        // `*.github.io`: the hosts of anyone.
+        for (key, list) in [
+            ("approved_transfer_hosts", &self.approved_transfer_hosts),
+            ("packages.approved_sources", &self.packages.approved_sources),
+        ] {
+            for e in list {
+                let shared = TransferDestination::parse(e)
+                    .is_ok_and(|d| d.any_subdomain && SHARED_DOMAINS.contains(&d.host.as_str()));
+                if shared {
+                    w.push(format!(
+                        "tool_guard.{key}: {e:?} covers the hosts of anyone below a shared \
+                         domain; name the hosts (or a path: github.com/acme)"
+                    ));
+                }
+            }
         }
         let c = &self.config_write_guard;
         if self.enabled
@@ -1852,6 +1932,9 @@ mod tests {
             " ",
             "*",
             "*.",
+            "*.com",
+            "*.KR.",
+            "https://*.io/x",
             "a.*.example.com",
             "host:port",
             "host/a b",
@@ -1869,6 +1952,51 @@ mod tests {
         };
         assert_eq!(c.validate().len(), 1);
         assert_eq!(c.approved_transfer_destinations().len(), 1);
+    }
+
+    #[test]
+    fn wildcards_over_shared_domains() {
+        // A whole top-level domain is refused, in both lists.
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec!["*.com".into(), "github.com/acme".into()],
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*.io".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e.iter().all(|e| e.contains("not `*.com`")), "{e:?}");
+        // The subdomains of a shared domain are a warning.
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec![
+                "*.github.io".into(),
+                "*.co.kr".into(),
+                "*.git.example.com".into(),
+                "acme.github.io".into(),
+            ],
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*.s3.amazonaws.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(c.validate().is_empty());
+        let w: Vec<String> = c
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("shared"))
+            .collect();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(
+            w[0].contains("*.github.io") && w[1].contains("*.co.kr"),
+            "{w:?}"
+        );
+        assert!(
+            w[2].starts_with("tool_guard.packages.approved_sources"),
+            "{w:?}"
+        );
     }
 
     #[test]
