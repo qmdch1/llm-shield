@@ -5,6 +5,7 @@ mod cache_isolation;
 mod classifier;
 mod client_identity;
 mod common;
+mod completions_answers;
 mod config_write_guard;
 mod credential_files;
 mod cross_item_dlp;

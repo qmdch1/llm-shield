@@ -1703,9 +1703,16 @@ pub(crate) async fn inspect_json_response(
                 redacted |= st.redacted();
             }
         }
-        if let (Ok(()), Some(p), Some(Value::Object(m))) = (&res, &tool_policy, c.get("message")) {
+        if let (Ok(()), Some(p)) = (&res, &tool_policy) {
             let mut v = Vec::new();
-            p.check_message(m, &mut v);
+            if endpoint == Endpoint::Completions {
+                // No message and no calls: only the code in the answer.
+                if let Some(Value::String(t)) = c.get("text") {
+                    p.check_answer(t, &mut v);
+                }
+            } else if let Some(Value::Object(m)) = c.get("message") {
+                p.check_message(m, &mut v);
+            }
             res = toolguard::apply(v, ctx.shadow, &mut tracker);
         }
         if res.is_ok() {
