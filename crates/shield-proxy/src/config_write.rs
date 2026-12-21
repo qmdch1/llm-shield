@@ -14461,6 +14461,9 @@ struct TransferScan {
     /// The walk for package installs instead of credentials
     /// ([`package_installs`]).
     pkgs: Option<Box<PkgState>>,
+    /// The walk for the data that network commands send instead of
+    /// credentials ([`sent_data`]).
+    data: Option<Box<DataState>>,
 }
 
 /// What a call of `tool` with the arguments `args` reads that is a
@@ -14478,6 +14481,61 @@ pub(super) fn credential_transfer(tool: &str, args: &Value) -> Option<Credential
     let mut s = TransferScan::new(None);
     s.walk(taken(tool, args));
     s.sent.map(mark_kind)
+}
+
+/// What a network command of a call sends to another machine as data
+/// ([`sent_data`]), expanded as far as it is known; a part that is not
+/// known here reads `${}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SentData {
+    /// A body: fields `NAME=VALUE&...`, or JSON (`curl -d`, `curl --json`,
+    /// `wget --post-data`, `Invoke-RestMethod -Body`).
+    Body(String),
+    /// One field `NAME=VALUE` (`curl -F`, `curl --data-urlencode`, an item
+    /// of `http`).
+    Field(String),
+    /// The URL of a request, for its query.
+    Url(String),
+}
+
+/// Pieces of [`SentData`] kept, of [`MAX_SCRIPT`] bytes in all; past
+/// them the walk ends.
+const MAX_SENT_DATA: usize = 256;
+
+/// The state of the data walk ([`sent_data`]).
+#[derive(Debug, Default)]
+struct DataState {
+    sent: Vec<SentData>,
+    bytes: usize,
+}
+
+/// The data that the network commands a call of `tool` runs send to
+/// another machine: the bodies, form fields and URLs of `curl`, `wget`,
+/// `http` / `xh`, `Invoke-WebRequest` / `Invoke-RestMethod` and of the
+/// programs that open a URL ([`FETCHERS`]), read in the command lines and
+/// code the call runs as [`credential_transfer`] reads them (wrappers,
+/// nested shells, variables). What a command sends to the machine itself,
+/// and what it sends from a file, is not kept; a call longer or more
+/// deeply nested than the walk follows is read in part.
+pub(super) fn sent_data(tool: &str, args: &Value) -> Vec<SentData> {
+    let mut s = TransferScan::new(None);
+    s.data = Some(Box::default());
+    s.walk(taken(tool, args));
+    s.data.map(|d| d.sent).unwrap_or_default()
+}
+
+/// An expanded word as [`SentData`] holds it.
+fn data_text(w: &str) -> String {
+    nested_text(&unmarked(w))
+        .chars()
+        .fold(String::with_capacity(w.len()), |mut out, c| {
+            if ('\u{E000}'..='\u{E00F}').contains(&c) || c == '\u{FFFD}' {
+                out.push_str("${}");
+            } else {
+                out.push(c);
+            }
+            out
+        })
 }
 
 /// The command lines and the code a call of `tool` runs, with the
@@ -14502,6 +14560,7 @@ impl TransferScan {
             sent: None,
             repo,
             pkgs: None,
+            data: None,
         }
     }
 
@@ -14527,8 +14586,8 @@ impl TransferScan {
     /// and the walk goes on: what the call sets for the calls after it
     /// (remotes, archives) is read to its end.
     fn send(&mut self, m: Option<char>) {
-        // The package walk reads every command.
-        if self.pkgs.is_some() {
+        // The package and data walks read every command.
+        if self.pkgs.is_some() || self.data.is_some() {
             return;
         }
         match &mut self.repo {
@@ -14549,6 +14608,10 @@ impl TransferScan {
             self.sent = Some(SENT_FILE);
             return;
         }
+        if self.data.is_some() {
+            self.sent = Some(SENT_FILE);
+            return;
+        }
         let m = match &mut self.repo {
             Some(r) => {
                 r.sent.get_or_insert(RepoTransfer::Upload);
@@ -14564,6 +14627,23 @@ impl TransferScan {
     fn send_to(&mut self, external: bool, m: Option<char>) {
         if external {
             self.send(m);
+        }
+    }
+
+    /// Keeps what a network command sends as data (the data walk only,
+    /// [`sent_data`]); past [`MAX_SENT_DATA`] the walk ends.
+    fn note_data(&mut self, items: Vec<SentData>) {
+        let Some(d) = self.data.as_deref_mut() else {
+            return;
+        };
+        for item in items {
+            let (SentData::Body(t) | SentData::Field(t) | SentData::Url(t)) = &item;
+            d.bytes += t.len();
+            if d.sent.len() >= MAX_SENT_DATA || d.bytes > MAX_SCRIPT {
+                self.fail();
+                return;
+            }
+            d.sent.push(item);
         }
     }
 
@@ -15460,6 +15540,26 @@ impl TransferScan {
                 if !external {
                     return true;
                 }
+                if self.data.is_some() {
+                    let text = |v: &str| data_text(&self.full(v, env));
+                    let mut items = Vec::new();
+                    for (name, v) in &o.given {
+                        items.extend(match *name {
+                            "d" | "data" | "data-ascii" | "data-binary" | "json"
+                                if !v.starts_with('@') =>
+                            {
+                                Some(SentData::Body(text(v)))
+                            }
+                            "data-raw" => Some(SentData::Body(text(v))),
+                            "data-urlencode" | "url-query" | "F" | "form" | "form-string" => {
+                                Some(SentData::Field(text(v.trim_start_matches('+'))))
+                            }
+                            _ => None,
+                        });
+                    }
+                    items.extend(to.iter().map(|u| SentData::Url(text(u))));
+                    self.note_data(items);
+                }
                 let found = o.given.iter().find_map(|(name, v)| match *name {
                     "d" | "data" | "data-ascii" | "data-binary" | "json" => {
                         self.body(v, stdin, env)
@@ -15503,6 +15603,17 @@ impl TransferScan {
                     let mut to = o.operands.iter();
                     to.find_map(|u| sent_in_url(&self.full(u, env)))
                 });
+                if external && self.data.is_some() {
+                    let text = |v: &str| data_text(&self.full(v, env));
+                    let mut items: Vec<SentData> = o
+                        .given
+                        .iter()
+                        .filter(|(n, _)| matches!(*n, "post-data" | "body-data"))
+                        .map(|(_, v)| SentData::Body(text(v)))
+                        .collect();
+                    items.extend(o.operands.iter().map(|u| SentData::Url(text(u))));
+                    self.note_data(items);
+                }
                 self.send_to(external, found);
             }
             "http" | "https" | "xh" | "xhs" => {
@@ -15520,6 +15631,26 @@ impl TransferScan {
                 };
                 if url.starts_with(':') || !url_leaves(&[url]) {
                     return true;
+                }
+                if self.data.is_some() {
+                    let text = |v: &str| data_text(&self.full(v, env));
+                    let mut sent = vec![SentData::Url(text(url))];
+                    for item in items {
+                        let item = text(item);
+                        let at = item.find(['=', ':', '@']).unwrap_or(item.len());
+                        let (name, op) = item.split_at(at);
+                        // `NAME=TEXT`, `NAME:=JSON`, `NAME==QUERY`; not a
+                        // header (`NAME:VALUE`) or a file (`NAME@F`, `=@F`).
+                        let value = ["==", ":=", "="]
+                            .iter()
+                            .find_map(|p| op.strip_prefix(p))
+                            .filter(|v| !v.starts_with('@'));
+                        if let Some(v) = value.filter(|_| !name.is_empty()) {
+                            sent.push(SentData::Field(format!("{name}={v}")));
+                        }
+                    }
+                    sent.extend(o.values(&["raw"]).map(|r| SentData::Body(text(r))));
+                    self.note_data(sent);
                 }
                 let mut found = sent_in_url(&self.full(url, env));
                 for item in items {
@@ -15713,6 +15844,13 @@ impl TransferScan {
                 let external = to.is_some_and(|u| !stays(&x(u)));
                 let file = of(&["infile", "source", "attachments"]);
                 let text = of(&["body", "form"]);
+                if external && self.data.is_some() {
+                    let data = |v: &str| data_text(&self.full(v, env));
+                    let mut sent: Vec<SentData> =
+                        text.map(|t| SentData::Body(data(t))).into_iter().collect();
+                    sent.extend(to.map(|u| SentData::Url(data(u))));
+                    self.note_data(sent);
+                }
                 let found = file
                     .and_then(|f| self.content(f, stdin, env))
                     .or_else(|| text.and_then(|t| sent_fields(&self.full(t, env))))
@@ -15727,6 +15865,15 @@ impl TransferScan {
                 self.send(found.or(stdin.held));
             }
             p if FETCHERS.contains(&p) => {
+                if self.data.is_some() {
+                    let urls = rest
+                        .iter()
+                        .map(|w| self.full(w, env))
+                        .filter(|w| w.contains("://") && !local_url(w))
+                        .map(|w| SentData::Url(data_text(&w)))
+                        .collect();
+                    self.note_data(urls);
+                }
                 let found = rest.iter().find_map(|w| {
                     let w = self.full(w, env);
                     if w.contains("://") {

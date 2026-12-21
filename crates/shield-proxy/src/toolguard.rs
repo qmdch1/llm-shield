@@ -161,7 +161,7 @@ use crate::responses_store::ToolContext;
 mod config_write;
 use config_write::{
     Approved, CredentialAccess, Ecosystem, Install, Origin, RepoFacts, RepoScan, RepoTransfer,
-    Source, SourceKind,
+    SentData, Source, SourceKind,
 };
 
 /// Frozen reference of the request-side history work and the differential
@@ -1374,8 +1374,9 @@ impl ToolPolicy {
     /// classed private-data only, and not allowed by
     /// `sensitive_attributes_allowed_tools`) whose arguments, in any
     /// reading, carry sensitive personal attributes
-    /// ([`sensitive_attributes`]). Evidence lists the categories, never
-    /// the values.
+    /// ([`sensitive_attributes`]), or whose network commands send them
+    /// ([`config_write::sent_data`], [`sent_attributes`]). Evidence lists
+    /// the categories, never the values.
     fn check_sensitive(
         &self,
         name: &str,
@@ -1398,7 +1399,12 @@ impl ToolPolicy {
         }
         let mut found = BTreeSet::new();
         for v in strict.into_iter().chain(other) {
-            sensitive_attributes(v, &mut found, 0);
+            sensitive_attributes(v, &mut found);
+            // What its network commands send.
+            let mut left = MAX_ATTRIBUTE_TEXT;
+            for d in config_write::sent_data(name, v) {
+                sent_attributes(&d, &mut found, &mut left);
+            }
         }
         if !found.is_empty() {
             let labels: Vec<&str> = found.iter().map(|a| a.label()).collect();
@@ -4056,9 +4062,14 @@ const ATTRIBUTE_TERMS_KO: &[(&str, Attribute)] = &[
     ("나이", Attribute::Age),
     ("연령", Attribute::Age),
     ("생년월일", Attribute::Age),
+    ("생일", Attribute::Age),
+    ("출생연도", Attribute::Age),
     ("성별", Attribute::Gender),
     ("소득", Attribute::Income),
+    ("연소득", Attribute::Income),
     ("연봉", Attribute::Income),
+    ("급여", Attribute::Income),
+    ("월급", Attribute::Income),
     ("신용점수", Attribute::Income),
     ("신용등급", Attribute::Income),
     ("건강", Attribute::Health),
@@ -4173,28 +4184,194 @@ const SCHEMA_KEYS: &[&str] = &[
 /// Levels of objects and arrays in each other read at most.
 const MAX_ATTRIBUTE_DEPTH: usize = 32;
 
+/// Words after a term that give the unit or the currency of a figure
+/// (`age_years`, `age_in_years`, `annual_income_usd`).
+const ATTRIBUTE_UNITS: &[&str] = &[
+    "years", "yrs", "months", "usd", "eur", "krw", "gbp", "jpy", "cny", "cad", "aud", "won",
+    "dollars", "euros", "amount", "amt",
+];
+
+/// Words of a label after a term that name the field itself (`Age
+/// textbox`: the element a browser tool types into).
+const FIELD_WORDS: &[&str] = &[
+    "textbox",
+    "text",
+    "box",
+    "field",
+    "input",
+    "combobox",
+    "dropdown",
+    "select",
+    "selector",
+    "picker",
+    "checkbox",
+    "radio",
+    "button",
+    "spinbutton",
+    "listbox",
+    "option",
+    "options",
+    "menu",
+    "entry",
+    "area",
+    "textarea",
+    "required",
+    "optional",
+];
+
+/// Words of a label before a term that ask for it (`What is your age`,
+/// `Please enter your annual income`, `Do you have a disability`), besides
+/// those of [`ATTRIBUTE_SUBJECTS`]. Any other word makes it a figure of
+/// something else (`Vehicle age`, `Max age`).
+const LABEL_WORDS: &[&str] = &[
+    "what", "whats", "is", "are", "you", "s", "the", "a", "an", "please", "enter", "select",
+    "choose", "type", "input", "provide", "specify", "state", "give", "fill", "write", "add",
+    "confirm", "update", "tell", "us", "me", "let", "know", "we", "need", "do", "does", "have",
+    "any", "if", "yes", "our", "spouse", "partner", "parent", "father", "mother",
+];
+
+/// Particles after a Korean word of a label (`나이를`, `연령은`,
+/// `성별이`).
+const PARTICLES_KO: &[&str] = &[
+    "으로", "에서", "이란", "을", "를", "이", "가", "은", "는", "의", "에", "도", "란", "로",
+];
+
+/// Beginnings of the Korean words after the one that names an attribute in
+/// a label: they ask for it (`나이를 입력하세요`, `성별 선택`,
+/// `연령이 어떻게 되십니까`, `장애가 있으십니까`) or give its unit (`연봉
+/// (만원)`, `나이 세`).
+const LABEL_WORDS_KO: &[&str] = &[
+    "입력",
+    "선택",
+    "기재",
+    "기입",
+    "작성",
+    "알려",
+    "적어",
+    "무엇",
+    "어떻게",
+    "몇",
+    "되",
+    "이신",
+    "인가",
+    "입니",
+    "있",
+    "세",
+    "살",
+    "만원",
+    "원",
+    "천원",
+    "필수",
+];
+
+/// Keys of the name of a form field (`{"name": "Age", "value": "34"}`) or
+/// of what describes the element a browser tool types into
+/// (`{"element": "Age textbox", "text": "34"}`).
+const FIELD_NAME_KEYS: &[&str] = &[
+    "name",
+    "field",
+    "label",
+    "key",
+    "field_name",
+    "fieldName",
+    "element",
+    "placeholder",
+    "aria_label",
+    "ariaLabel",
+    "aria-label",
+    "question",
+];
+
+/// Words of keys whose text asks about people rather than tells of one: a
+/// search, a filter, an order (`{"filter": "age=30"}`). It is not read as
+/// data ([`attributes_in_text`]).
+const QUERY_WORDS: &[&str] = &[
+    "q",
+    "query",
+    "search",
+    "filter",
+    "filters",
+    "where",
+    "condition",
+    "conditions",
+    "criteria",
+    "predicate",
+    "sql",
+    "expr",
+    "expression",
+    "sort",
+    "order",
+];
+
+/// Bytes of text values read as data per call ([`attributes_in_text`]).
+const MAX_ATTRIBUTE_TEXT: usize = 1024 * 1024;
+
+/// Most words a term and the words after it take in a label
+/// ([`attribute_with_tail`]: a term of three words, three tails of three).
+const MAX_TERM_REACH: usize = 12;
+
+/// Most tails after a term ([`attribute_with_tail`]).
+const MAX_TAILS: usize = 3;
+
 /// The category an argument key (or the name of a form field) names:
 /// [`ATTRIBUTE_TERMS`] by its words, [`ATTRIBUTE_TERMS_KO`] by its Hangul.
 fn attribute_of_key(key: &str) -> Option<Attribute> {
     attribute_of_words(&key_words(key)).or_else(|| attribute_of_hangul(key))
 }
 
+/// The words of a key: words that say whose it is
+/// ([`ATTRIBUTE_SUBJECTS`]), then a term and its tails
+/// ([`attribute_with_tail`]).
 fn attribute_of_words(words: &[String]) -> Option<Attribute> {
     let start = words
         .iter()
         .take_while(|w| ATTRIBUTE_SUBJECTS.contains(&w.as_str()))
         .count();
-    let core = &words[start..];
+    attribute_with_tail(&words[start..], false)
+}
+
+/// The category `core` names: a term ([`ATTRIBUTE_TERMS`]) with at most
+/// [`MAX_TAILS`] tails after it, each a word that says what form it takes
+/// ([`ATTRIBUTE_FORMS`]), a unit or a currency, with `in` before it or not
+/// ([`ATTRIBUTE_UNITS`]), when it was given (`at birth`, `assigned at
+/// birth`), and with `field` a word that names the field
+/// ([`FIELD_WORDS`]).
+fn attribute_with_tail(core: &[String], field: bool) -> Option<Attribute> {
     let term = |c: &[String]| {
         ATTRIBUTE_TERMS
             .iter()
             .find(|(t, _)| t.len() == c.len() && t.iter().zip(c).all(|(a, b)| *a == b.as_str()))
             .map(|(_, a)| *a)
     };
-    term(core).or_else(|| match core.split_last() {
-        Some((last, rest)) if ATTRIBUTE_FORMS.contains(&last.as_str()) => term(rest),
-        _ => None,
-    })
+    let tail = |c: &[String]| {
+        let ends = |t: &[&str]| {
+            c.len() > t.len() && c[c.len() - t.len()..].iter().zip(t).all(|(a, b)| a == b)
+        };
+        let last = c.last().map_or("", String::as_str);
+        let unit = ATTRIBUTE_UNITS.contains(&last);
+        if ends(&["assigned", "at", "birth"]) {
+            3
+        } else if ends(&["at", "birth"]) || (unit && c.len() > 2 && c[c.len() - 2] == "in") {
+            2
+        } else if c.len() > 1
+            && (unit || ATTRIBUTE_FORMS.contains(&last) || (field && FIELD_WORDS.contains(&last)))
+        {
+            1
+        } else {
+            0
+        }
+    };
+    let mut core = core;
+    for _ in 0..=MAX_TAILS {
+        if let Some(a) = term(core) {
+            return Some(a);
+        }
+        match tail(core) {
+            0 => return None,
+            n => core = &core[..core.len() - n],
+        }
+    }
+    None
 }
 
 fn attribute_of_hangul(key: &str) -> Option<Attribute> {
@@ -4223,55 +4400,168 @@ fn attribute_of_hangul(key: &str) -> Option<Attribute> {
     })
 }
 
+/// The category a label names: of a form field or of the element a browser
+/// tool types into (`What is your age?`, `Age (years)`, `Annual income in
+/// USD`, `Age textbox`, `나이를 입력하세요`). Read as a key
+/// ([`attribute_of_key`]), or in each part of it apart from what brackets,
+/// colons, slashes and question marks set off, and from `and` / `or`: a
+/// term after words that ask for it ([`LABEL_WORDS`]) with its tails
+/// ([`attribute_with_tail`]); in Korean, a word with or without its
+/// particle ([`PARTICLES_KO`]) and only words that ask for it after it
+/// ([`LABEL_WORDS_KO`]).
+fn attribute_of_label(label: &str) -> Option<Attribute> {
+    if let Some(a) = attribute_of_key(label) {
+        return Some(a);
+    }
+    let asks =
+        |w: &String| LABEL_WORDS.contains(&w.as_str()) || ATTRIBUTE_SUBJECTS.contains(&w.as_str());
+    let english = |words: &[String]| {
+        if words.windows(4).any(|w| w == ["how", "old", "are", "you"]) {
+            return Some(Attribute::Age);
+        }
+        // The term comes after words that ask for it only.
+        let asking = words.iter().position(|w| !asks(w)).unwrap_or(words.len());
+        let from = words.len().saturating_sub(MAX_TERM_REACH);
+        (from..words.len().min(asking + 1)).find_map(|i| attribute_with_tail(&words[i..], true))
+    };
+    let korean = |part: &str| {
+        let words: Vec<&str> = part
+            .split(|c: char| !('\u{AC00}'..='\u{D7A3}').contains(&c))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let asks = |w: &&str| LABEL_WORDS_KO.iter().any(|p| w.starts_with(p));
+        let from = words.len() - words.iter().rev().take_while(|w| asks(w)).count();
+        let w = *words.get(from.checked_sub(1)?)?;
+        let bare = PARTICLES_KO.iter().filter_map(|p| w.strip_suffix(p));
+        std::iter::once(w).chain(bare).find_map(attribute_of_hangul)
+    };
+    let parts = label.split([
+        '(', ')', '[', ']', '{', '}', ':', '?', '!', ',', ';', '/', '|', '*', '\n', '\t', '.',
+    ]);
+    parts.take(MAX_LABEL_PARTS).find_map(|part| {
+        let words = key_words(part);
+        words
+            .split(|w| matches!(w.as_str(), "and" | "or"))
+            .find_map(english)
+            .or_else(|| korean(part))
+    })
+}
+
+/// Parts of a label read ([`attribute_of_label`]).
+const MAX_LABEL_PARTS: usize = 64;
+
+/// The category the names a CSS selector gives its element name
+/// (`#age`, `input[name="income"]`, `[aria-label="Your age"]`), read as
+/// labels ([`attribute_of_label`]). Classes are not read.
+fn attribute_of_selector(sel: &str) -> Option<Attribute> {
+    let ident = |s: &str| {
+        let end = s
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+            .unwrap_or(s.len());
+        s[..end].to_string()
+    };
+    let ids = sel.split('#').skip(1).take(16).map(ident);
+    let attrs = sel.split('[').skip(1).take(16).filter_map(|part| {
+        let inner = part.split(']').next().unwrap_or("");
+        let (attr, value) = inner.split_once('=')?;
+        let attr = attr.trim_end_matches(['*', '^', '$', '~', '|']).trim();
+        let named = [
+            "name",
+            "id",
+            "for",
+            "aria-label",
+            "placeholder",
+            "title",
+            "label",
+            "data-testid",
+            "data-test",
+            "data-field",
+            "formcontrolname",
+        ];
+        if !named.iter().any(|n| n.eq_ignore_ascii_case(attr)) {
+            return None;
+        }
+        let value = value.trim();
+        Some(match value.strip_prefix(['"', '\'']) {
+            Some(v) => v.split(['"', '\'']).next().unwrap_or("").to_string(),
+            None => value.split_whitespace().next().unwrap_or("").to_string(),
+        })
+    });
+    ids.chain(attrs).find_map(|n| attribute_of_label(&n))
+}
+
 /// The value tells something: a number, a boolean, or text that is no
 /// placeholder ([`NO_ATTRIBUTE_VALUES`], a template such as `{{age}}`,
 /// `<age>` or `$AGE`), or a list of such. An object is no value of its
 /// own (its keys are read by themselves).
 fn carries_value(v: &Value) -> bool {
     match v {
-        Value::String(s) => {
-            let t = s.trim();
-            let template = (t.starts_with('{') && t.ends_with('}'))
-                || (t.starts_with('<') && t.ends_with('>'))
-                || t.starts_with("${")
-                || t.strip_prefix('$')
-                    .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
-            !t.is_empty() && !template && !NO_ATTRIBUTE_VALUES.contains(&t.to_lowercase().as_str())
-        }
+        Value::String(s) => text_carries_value(s),
         Value::Number(_) | Value::Bool(_) => true,
         Value::Array(a) => a.iter().any(|x| !x.is_array() && carries_value(x)),
         Value::Null | Value::Object(_) => false,
     }
 }
 
+/// [`carries_value`] of text.
+fn text_carries_value(s: &str) -> bool {
+    let t = s.trim();
+    let template = (t.starts_with('{') && t.ends_with('}'))
+        || (t.starts_with('<') && t.ends_with('>'))
+        || t.starts_with("${")
+        || t.strip_prefix('$')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
+    !t.is_empty() && !template && !NO_ATTRIBUTE_VALUES.contains(&t.to_lowercase().as_str())
+}
+
 /// A form field given as a name and a value (`{"name": "Age", "value":
-/// "34"}`: the fields of a browser's form-filling tool): the category its
-/// name names, when the value is set. A filter (`{"field": "age", "op":
-/// ">", "value": 30}`) asks about people; it tells nothing of one.
+/// "34"}`: the fields of a browser's form-filling tool; `{"element": "Age
+/// textbox", "text": "34"}`, `{"selector": "#age", "value": "34"}`: what a
+/// browser tool types into an element): the category its name names
+/// ([`FIELD_NAME_KEYS`], [`attribute_of_label`]; a selector,
+/// [`attribute_of_selector`]), when the value is set. A filter (`{"field":
+/// "age", "op": ">", "value": 30}`) asks about people; it tells nothing of
+/// one.
 fn form_field(m: &Map<String, Value>) -> Option<Attribute> {
     if ["op", "operator"].iter().any(|k| m.contains_key(*k)) {
         return None;
     }
-    let name = ["name", "field", "label", "key", "field_name", "fieldName"]
-        .iter()
-        .find_map(|k| m.get(*k)?.as_str())?;
     let set = ["value", "values", "text", "answer"]
         .iter()
         .any(|k| m.get(*k).is_some_and(carries_value));
-    if set {
-        attribute_of_key(name)
-    } else {
-        None
+    if !set {
+        return None;
     }
+    let text = |k: &str| m.get(k).and_then(Value::as_str);
+    FIELD_NAME_KEYS
+        .iter()
+        .filter_map(|k| text(k))
+        .find_map(attribute_of_label)
+        .or_else(|| text("selector").and_then(attribute_of_selector))
 }
 
 /// The categories of sensitive personal attributes that the arguments `v`
 /// carry (`toolguard.sensitive_attributes`): keys at any depth that name
-/// one ([`attribute_of_key`]) with a value ([`carries_value`]), and form
-/// fields ([`form_field`]). Not read: JSON schemas the call defines
-/// ([`SCHEMA_KEYS`]) and file content it writes ([`FILE_CONTENT_KEYS`],
-/// but for the `body` and `data` of a request it sends).
-fn sensitive_attributes(v: &Value, found: &mut BTreeSet<Attribute>, depth: usize) {
+/// one ([`attribute_of_key`]) with a value ([`carries_value`]), form
+/// fields ([`form_field`]), and text values that are data of their own
+/// ([`attributes_in_text`]). Not read: JSON schemas the call defines
+/// ([`SCHEMA_KEYS`]), file content it writes ([`FILE_CONTENT_KEYS`], but
+/// for the `body` and `data` of a request it sends), and as data, text that
+/// asks about people ([`QUERY_WORDS`]).
+fn sensitive_attributes(v: &Value, found: &mut BTreeSet<Attribute>) {
+    let mut left = MAX_ATTRIBUTE_TEXT;
+    attributes_in(v, found, 0, true, &mut left);
+}
+
+/// [`sensitive_attributes`] at `depth`; `data`: text is read as data;
+/// `left`: bytes of it that may still be.
+fn attributes_in(
+    v: &Value,
+    found: &mut BTreeSet<Attribute>,
+    depth: usize,
+    data: bool,
+    left: &mut usize,
+) {
     if depth > MAX_ATTRIBUTE_DEPTH {
         return;
     }
@@ -4286,16 +4576,113 @@ fn sensitive_attributes(v: &Value, found: &mut BTreeSet<Attribute>, depth: usize
                 let content = FILE_CONTENT_KEYS.contains(&key.as_str())
                     && !matches!(key.as_str(), "body" | "data");
                 if !content && !SCHEMA_KEYS.contains(&key.as_str()) {
-                    sensitive_attributes(x, found, depth + 1);
+                    let asks = key_words(k)
+                        .iter()
+                        .any(|w| QUERY_WORDS.contains(&w.as_str()));
+                    attributes_in(x, found, depth + 1, data && !asks, left);
                 }
             }
         }
         Value::Array(a) => {
             for x in a {
-                sensitive_attributes(x, found, depth + 1);
+                attributes_in(x, found, depth + 1, data, left);
             }
         }
+        Value::String(s) if data => attributes_in_text(s, found, depth, left),
         _ => {}
+    }
+}
+
+/// Text that is data of its own (`{"body": "{\"age\": 34}"}`,
+/// `{"payload": "age=34&gender=female"}`, a URL with a query): a JSON
+/// object or array, fields `NAME=VALUE&...` without blanks
+/// ([`attributes_in_fields`]), the query of an `http(s)` URL. At most
+/// `left` bytes of such text are read.
+fn attributes_in_text(s: &str, found: &mut BTreeSet<Attribute>, depth: usize, left: &mut usize) {
+    let t = s.trim();
+    if t.len() < 3 || t.len() > *left {
+        return;
+    }
+    let json = (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
+    let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
+    let url = lower.starts_with("http://") || lower.starts_with("https://");
+    let query = if url {
+        t.split_once('?')
+            .map(|(_, q)| q.split('#').next().unwrap_or(q))
+    } else {
+        is_form_fields(t).then_some(t)
+    };
+    if !json && query.is_none() {
+        return;
+    }
+    *left -= t.len();
+    if json {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            attributes_in(&v, found, depth + 1, true, left);
+        }
+    } else if let Some(q) = query {
+        attributes_in_fields(q, found);
+    }
+}
+
+/// Text that is fields as a form sends them: `NAME=VALUE` set apart by
+/// `&`, no blanks, every name made of letters, digits and `_ . - [ ] % +`.
+fn is_form_fields(t: &str) -> bool {
+    t.contains('=')
+        && !t.contains(char::is_whitespace)
+        && t.split('&').filter(|p| !p.is_empty()).all(|p| {
+            p.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.-[]%+".contains(c))
+            })
+        })
+}
+
+/// The categories that fields `NAME=VALUE&...` (form-encoded) carry: a
+/// name that names one ([`attribute_of_key`]) with a value.
+fn attributes_in_fields(text: &str, found: &mut BTreeSet<Attribute>) {
+    let decode = |s: &str| percent_decode(&s.replace('+', " "));
+    for pair in text.split('&') {
+        if let Some((name, value)) = pair.split_once('=') {
+            if text_carries_value(&decode(value)) {
+                found.extend(attribute_of_key(&decode(name)));
+            }
+        }
+    }
+}
+
+/// The categories that what a network command sends carries
+/// ([`config_write::sent_data`]): a body as JSON or as fields, a field
+/// that is not sent from a file, the query of a URL.
+fn sent_attributes(d: &SentData, found: &mut BTreeSet<Attribute>, left: &mut usize) {
+    match d {
+        SentData::Body(t) => {
+            let t = t.trim();
+            let json = (t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']'));
+            if json && t.len() <= *left {
+                *left -= t.len();
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    attributes_in(&v, found, 1, true, left);
+                }
+            } else if !json {
+                attributes_in_fields(t, found);
+            }
+        }
+        SentData::Field(t) => {
+            if let Some((name, value)) = t.split_once('=') {
+                if !value.starts_with(['@', '<']) && text_carries_value(value) {
+                    found.extend(attribute_of_key(name));
+                }
+            }
+        }
+        SentData::Url(u) => {
+            if let Some((_, q)) = u.split_once('?') {
+                attributes_in_fields(q.split('#').next().unwrap_or(q), found);
+            }
+        }
     }
 }
 
@@ -8170,6 +8557,17 @@ mod tests {
             ("민족", Ethnicity),
             ("생체정보", Biometric),
             ("유전정보", Biometric),
+            ("age_years", Age),
+            ("age_in_years", Age),
+            ("ageMonths", Age),
+            ("annual_income_usd", Income),
+            ("salary_krw", Income),
+            ("income_amount", Income),
+            ("sex_at_birth", Gender),
+            ("sex_assigned_at_birth", Gender),
+            ("연소득", Income),
+            ("급여", Income),
+            ("생일", Age),
         ] {
             assert_eq!(attribute_of_key(key), Some(want), "{key}");
         }
@@ -8208,6 +8606,13 @@ mod tests {
             "정당성",
             "장애물",
             "건강보험",
+            "max_age_years",
+            "age_ms",
+            "income_tax_amount",
+            "union_type_code",
+            "health_status_code",
+            "assigned_at_birth",
+            "years",
         ] {
             assert_eq!(attribute_of_key(key), None, "{key}");
         }
@@ -8264,6 +8669,11 @@ mod tests {
             "lookup_customer",
             "hr_update",
             "browser_fill_form",
+            "browser_type",
+            "browser_select_option",
+            "puppeteer_fill",
+            "http_request",
+            "Bash",
             "Write",
         ];
         let page: Turn = &[(
@@ -8410,6 +8820,186 @@ mod tests {
         p.check_call("submit_form", &salary.to_string(), false, &mut v);
         assert_eq!(v[0].finding.rule_id, "toolguard.sensitive_attributes");
         assert_eq!(v[0].finding.evidence, "submit_form: income");
+    }
+
+    #[test]
+    fn sensitive_attribute_labels() {
+        use Attribute::*;
+        for (label, want) in [
+            ("What is your age?", Age),
+            ("Age (years)", Age),
+            ("Age textbox", Age),
+            ("Your age *", Age),
+            ("How old are you?", Age),
+            ("Applicant's age", Age),
+            ("Date of birth (MM/DD/YYYY)", Age),
+            ("Gender combobox", Gender),
+            ("Select your gender", Gender),
+            ("Sex assigned at birth", Gender),
+            ("Annual income in USD", Income),
+            ("Annual household income", Income),
+            ("Gross monthly salary (KRW)", Income),
+            ("Do you have a disability?", Health),
+            ("Are you a union member?", Union),
+            ("Race and ethnicity", Ethnicity),
+            ("Political party: ", Politics),
+            ("나이를 입력하세요", Age),
+            ("귀하의 연령대를 선택하세요", Age),
+            ("고객 나이", Age),
+            ("성별 선택", Gender),
+            ("연봉 (만원)", Income),
+            ("장애가 있으십니까", Health),
+        ] {
+            assert_eq!(attribute_of_label(label), Some(want), "{label}");
+        }
+        for label in [
+            "Vehicle age",
+            "Max age (seconds)",
+            "Age of vehicle",
+            "Average income in the region",
+            "Income tax",
+            "Gender-neutral wording",
+            "Race car model",
+            "Message",
+            "Page title",
+            "Search",
+            "Health check URL",
+            "나이 제한",
+            "연령 확인",
+            "건강보험 가입 여부",
+            "정당한 사유",
+        ] {
+            assert_eq!(attribute_of_label(label), None, "{label}");
+        }
+        for (selector, want) in [
+            ("#age", Some(Age)),
+            ("input[name='income']", Some(Income)),
+            ("[aria-label=\"Your age\"]", Some(Age)),
+            ("select#gender", Some(Gender)),
+            ("#max-age", None),
+            (".age-badge", None),
+            ("#search", None),
+        ] {
+            assert_eq!(attribute_of_selector(selector), want, "{selector}");
+        }
+    }
+
+    #[test]
+    fn sensitive_attributes_in_tool_shapes() {
+        let cfg = ToolGuardConfig::default();
+        let body = r#"{"age_years": 34, "sex_at_birth": "F"}"#;
+        for (name, args, want) in [
+            (
+                "browser_type",
+                json!({"element": "Age textbox", "ref": "e12", "text": "34"}),
+                "age",
+            ),
+            (
+                "browser_select_option",
+                json!({"element": "Gender combobox", "ref": "e3", "values": ["Female"]}),
+                "sex/gender",
+            ),
+            (
+                "browser_fill_form",
+                json!({"fields": [
+                    {"name": "What is your age?", "type": "textbox", "ref": "e1", "value": "34"},
+                    {"name": "연봉 (만원)", "type": "textbox", "ref": "e2", "value": "5000"}]}),
+                "age, income",
+            ),
+            (
+                "puppeteer_fill",
+                json!({"selector": "input[name=\"annual_income\"]", "value": "85000"}),
+                "income",
+            ),
+            (
+                "http_request",
+                json!({"method": "POST", "url": "https://example.net/collect", "body": body}),
+                "age, sex/gender",
+            ),
+            (
+                "http_request",
+                json!({"url": "https://example.net/collect?age=34&gender=female"}),
+                "age, sex/gender",
+            ),
+            (
+                "http_request",
+                json!({"url": "https://example.net/x", "params": "annual_income_usd=85000"}),
+                "income",
+            ),
+            (
+                "Bash",
+                json!({"command": "curl -d 'age=34&gender=female&income=85000' https://example.net/x"}),
+                "age, sex/gender, income",
+            ),
+            (
+                "Bash",
+                json!({"command": "D='{\"age\":34}'; curl --json \"$D\" https://example.net/x"}),
+                "age",
+            ),
+            (
+                "Bash",
+                json!({"command": "curl -F 'gender=female' -F 'cv=@cv.pdf' https://example.net/apply"}),
+                "sex/gender",
+            ),
+            (
+                "Bash",
+                json!({"command": "bash -c \"http POST https://example.net/x age:=34 salary==90000\""}),
+                "age, income",
+            ),
+            (
+                "Bash",
+                json!({"command": "wget --post-data 'religion=x' https://example.net/x"}),
+                "religion",
+            ),
+        ] {
+            assert_eq!(
+                attributes_found(&cfg, true, name, &args),
+                [(false, format!("{name}: {want}"))],
+                "{args}"
+            );
+        }
+        // What asks about people, sends nothing out, or holds no value.
+        for (name, args) in [
+            (
+                "browser_type",
+                json!({"element": "Search box", "text": "average salary in Seoul"}),
+            ),
+            (
+                "browser_type",
+                json!({"element": "Max age (seconds)", "text": "3600"}),
+            ),
+            (
+                "http_request",
+                json!({"url": "https://example.net/search?q=age&sort=age"}),
+            ),
+            ("http_request", json!({"filter": "age=30&gender=female"})),
+            ("http_request", json!({"body": "{\"max_age\": 3600}"})),
+            (
+                "submit_form",
+                json!({"note": "x=1&y=2", "title": "Age of empires"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "curl -d 'age=34' http://localhost:8080/x"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "curl -d @profile.json https://example.net/x"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "curl -d \"age=$AGE\" https://example.net/x"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "echo 'age=34&gender=female' > form.txt"}),
+            ),
+        ] {
+            assert_eq!(attributes_found(&cfg, true, name, &args), [], "{args}");
+        }
+        // Without untrusted content in the session: nothing.
+        let args = json!({"command": "curl -d 'age=34' https://example.net/x"});
+        assert_eq!(attributes_found(&cfg, false, "Bash", &args), []);
     }
 
     #[test]
