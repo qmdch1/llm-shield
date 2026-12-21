@@ -797,7 +797,8 @@ pub enum ModelSource {
     /// An HTTPS mirror holding the files under their registry file names
     /// (`<base>/<file>`).
     Mirror(String),
-    /// A local directory holding the files (air-gapped install).
+    /// A local directory holding the files (air-gapped install). Regular
+    /// files only: symbolic links are refused.
     Dir(PathBuf),
 }
 
@@ -831,6 +832,13 @@ pub enum FetchError {
     /// copied). `files` names each under the names that were tried.
     #[error("{} does not contain {}", dir.display(), files.join(", "))]
     MissingSource { dir: PathBuf, files: Vec<String> },
+    /// A file of [`ModelSource::Dir`] is not a regular file.
+    #[error(
+        "{}: refused: not a regular file (symbolic links are not followed), or replaced while \
+         it was opened; put the file itself in the directory",
+        path.display()
+    )]
+    NotRegularFile { path: PathBuf },
 }
 
 /// What [`fetch`] did.
@@ -865,6 +873,55 @@ fn create_partial(tmp: &Path) -> Result<fs::File, FetchError> {
         .create_new(true)
         .open(tmp)
         .map_err(io_err(tmp))
+}
+
+/// The first of `names` that exists below `src`. It must be a regular
+/// file: anything else under that name (a symbolic link included) is an
+/// error rather than skipped.
+fn find_source(src: &Path, names: &[String]) -> Result<Option<PathBuf>, FetchError> {
+    for name in names {
+        let path = src.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(FetchError::NotRegularFile { path }),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Opens a file of a local source, without following a symbolic link.
+fn open_source(path: &Path) -> Result<fs::File, FetchError> {
+    let checked = fs::symlink_metadata(path).map_err(io_err(path))?;
+    open_checked(path, &checked)
+}
+
+/// Opens `path` and makes sure that what was opened is the regular file
+/// `checked` describes, so a path replaced in between is refused.
+fn open_checked(path: &Path, checked: &fs::Metadata) -> Result<fs::File, FetchError> {
+    let refused = || FetchError::NotRegularFile {
+        path: path.to_path_buf(),
+    };
+    if !checked.is_file() {
+        return Err(refused());
+    }
+    let file = fs::File::open(path).map_err(io_err(path))?;
+    let opened = file.metadata().map_err(io_err(path))?;
+    if !same_file(checked, &opened) {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (checked.dev(), checked.ino()) == (opened.dev(), opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    opened.is_file()
 }
 
 /// Fetches every file of [`REGISTRY`] into `models_dir` (created if
@@ -905,7 +962,7 @@ pub async fn fetch_only(
                 continue;
             }
             let names = source_names(m);
-            match names.iter().map(|n| src.join(n)).find(|p| p.is_file()) {
+            match find_source(src, &names)? {
                 Some(p) => local[i] = Some(p),
                 None => missing.push(names.join(" or ")),
             }
@@ -1012,7 +1069,7 @@ async fn download(
 }
 
 fn copy_file(src: &Path, tmp: &Path, m: &ModelFile) -> Result<(), FetchError> {
-    let mut input = fs::File::open(src).map_err(io_err(src))?;
+    let mut input = open_source(src)?;
     let mut out = create_partial(tmp)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
@@ -1096,6 +1153,65 @@ mod tests {
         drop(f);
         assert_eq!(fs::read(&tmp).unwrap(), b"again");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pinned entry for a small test file.
+    #[cfg(unix)]
+    fn test_file(data: &[u8]) -> &'static ModelFile {
+        let mut m = REGISTRY[0];
+        m.sha256 = Box::leak(sha256_hex(data).into_boxed_str());
+        m.size = data.len() as u64;
+        Box::leak(Box::new(m))
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_is_not_a_regular_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let m = test_file(b"model bytes");
+        // A link to a file with the right content is still refused.
+        let real = d.path().join("real.onnx");
+        fs::write(&real, b"model bytes").unwrap();
+        std::os::unix::fs::symlink(&real, src.join(m.file)).unwrap();
+        let source = ModelSource::Dir(src.clone());
+        let r = rt().block_on(fetch_only(&dst, &source, &[m]));
+        assert!(matches!(r, Err(FetchError::NotRegularFile { .. })), "{r:?}");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        // So is a directory under the name of a file.
+        fs::remove_file(src.join(m.file)).unwrap();
+        fs::create_dir(src.join(m.file)).unwrap();
+        let r = rt().block_on(fetch_only(&dst, &source, &[m]));
+        assert!(matches!(r, Err(FetchError::NotRegularFile { .. })), "{r:?}");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_replaced_after_the_check_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (path, moved) = (d.path().join("f"), d.path().join("moved"));
+        fs::write(&path, b"one").unwrap();
+        let checked = fs::symlink_metadata(&path).unwrap();
+        assert!(open_checked(&path, &checked).is_ok());
+        // Another file under the same name, then a link to one.
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"two").unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        fs::remove_file(&path).unwrap();
+        let other = d.path().join("other");
+        fs::write(&other, b"three").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        assert!(open_source(&path).is_err());
     }
 
     #[test]

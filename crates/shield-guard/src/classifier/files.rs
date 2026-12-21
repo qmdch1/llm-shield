@@ -231,7 +231,8 @@ pub struct FetchReport {
 /// intact are kept; the others are written under a temporary name,
 /// checked (size and SHA-256) while they are written and renamed into
 /// place, so a failed fetch never leaves a file under its final name.
-/// HTTPS only (redirects included). For the CLI, not the request path
+/// HTTPS only (redirects included). A local source gives regular files
+/// only (symbolic links are refused). For the CLI, not the request path
 /// (blocking file I/O). `Err` is one line.
 pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<FetchReport, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -246,7 +247,7 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
                 continue;
             }
             let names = source_names(spec, m);
-            match names.iter().map(|n| src.join(n)).find(|p| p.is_file()) {
+            match find_source(src, &names)? {
                 Some(p) => local[i] = Some(p),
                 None => missing.push(names.join(" or ")),
             }
@@ -332,6 +333,62 @@ fn create_partial(tmp: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("{}: {e}", tmp.display()))
 }
 
+/// The first of `names` that exists below `src`. It must be a regular
+/// file: anything else under that name (a symbolic link included) is an
+/// error rather than skipped.
+fn find_source(src: &Path, names: &[String]) -> Result<Option<PathBuf>, String> {
+    for name in names {
+        let path = src.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(not_regular(&path)),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+fn not_regular(path: &Path) -> String {
+    format!(
+        "{}: refused: not a regular file (symbolic links are not followed), or replaced while \
+         it was opened; put the file itself in the directory",
+        path.display()
+    )
+}
+
+/// Opens a file of a local source, without following a symbolic link.
+fn open_source(path: &Path) -> Result<fs::File, String> {
+    let checked = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    open_checked(path, &checked)
+}
+
+/// Opens `path` and makes sure that what was opened is the regular file
+/// `checked` describes, so a path replaced in between is refused.
+fn open_checked(path: &Path, checked: &fs::Metadata) -> Result<fs::File, String> {
+    if !checked.is_file() {
+        return Err(not_regular(path));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !same_file(checked, &opened) {
+        return Err(not_regular(path));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (checked.dev(), checked.ino()) == (opened.dev(), opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    opened.is_file()
+}
+
 /// Streams `url` into `tmp`, checking size and hash.
 async fn download(
     client: &reqwest::Client,
@@ -366,7 +423,7 @@ async fn download(
 }
 
 fn copy_file(src: &Path, tmp: &Path, m: &ModelFile) -> Result<(), String> {
-    let mut input = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut input = open_source(src)?;
     let mut out = create_partial(tmp)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
@@ -516,5 +573,52 @@ mod tests {
         f.write_all(b"new").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&tmp).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_that_is_not_a_regular_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let spec = test_spec(b"onnx-bytes", b"tok");
+        // A link to a file with the right content is still refused.
+        let real = d.path().join("real.onnx");
+        fs::write(&real, b"onnx-bytes").unwrap();
+        std::os::unix::fs::symlink(&real, src.join(spec.onnx.file)).unwrap();
+        fs::write(src.join(spec.tokenizer.file), b"tok").unwrap();
+        let source = Source::Dir(src.clone());
+        let e = fetch(&dst, &spec, &source).await.unwrap_err();
+        assert!(
+            e.contains(spec.onnx.file) && e.contains("not a regular file"),
+            "{e}"
+        );
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        // So is a directory under the name of a file.
+        fs::remove_file(src.join(spec.onnx.file)).unwrap();
+        fs::create_dir(src.join(spec.onnx.file)).unwrap();
+        let e = fetch(&dst, &spec, &source).await.unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_replaced_after_the_check_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (path, moved) = (d.path().join("f"), d.path().join("moved"));
+        fs::write(&path, b"one").unwrap();
+        let checked = fs::symlink_metadata(&path).unwrap();
+        assert!(open_checked(&path, &checked).is_ok());
+        // Another file under the same name, then a link to one.
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"two").unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        fs::remove_file(&path).unwrap();
+        let other = d.path().join("other");
+        fs::write(&other, b"three").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        assert!(open_source(&path).is_err());
     }
 }

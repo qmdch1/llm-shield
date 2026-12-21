@@ -105,6 +105,7 @@ pub struct VerifyArgs {
                   joins the set when inbound.detectors.classifier is enabled, or with --classifier; \
                   --from also takes its files in the Hugging Face layout \
                   (DIR/prompt-injection-guard-small/onnx/model_quantized.onnx, tokenizer.json). \
+                  The files in DIR must be regular files: symbolic links are refused. \
                   Restart Shield afterwards so it loads the models."
 )]
 pub struct FetchArgs {
@@ -112,6 +113,7 @@ pub struct FetchArgs {
     pub target: DirArgs,
     /// Copy the files from this local directory instead of downloading
     /// (air-gapped hosts: download them elsewhere, carry them over).
+    /// Regular files only: symbolic links are refused.
     #[arg(long, conflicts_with = "mirror")]
     pub from: Option<PathBuf>,
     /// Download from this HTTPS mirror (`<URL>/<file name>`) instead of the
