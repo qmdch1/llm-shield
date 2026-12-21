@@ -1,6 +1,10 @@
 //! Packages a tool call installs or runs from a registry by name (D97,
 //! `tool_guard.packages`), over HTTP, streaming and not: a name that
-//! looks like a popular package (`toolguard.package_typosquat`).
+//! looks like a popular package (`toolguard.package_typosquat`), a place
+//! packages come from that is not approved (`toolguard.package_source`),
+//! a package that is not known in strict mode
+//! (`toolguard.package_unknown`); and install commands in the code of an
+//! answer, reported.
 
 use crate::common::{base_yaml, parse_sse, CLIENT_KEY};
 
@@ -70,6 +74,41 @@ async fn chat(calls: Calls, Json(body): Json<Value>) -> Response {
     ([("content-type", "text/event-stream")], body).into_response()
 }
 
+/// A shield in front of `app`, with `extra_yaml` appended to the
+/// configuration: its chat completions URL and its event sink.
+async fn shield(app: Router, extra_yaml: &str) -> (String, MemorySink) {
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yaml = base_yaml(up.local_addr().unwrap()) + extra_yaml;
+    tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
+    let config = Config::from_yaml_str_with(&yaml, |_| None).expect("test config");
+    let sink = MemorySink::new();
+    let registry = Registry::new().with_sink(Arc::new(sink.clone()));
+    let state = shield_proxy::AppState::new(Arc::new(config), registry).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move {
+        let never = std::future::pending::<()>();
+        shield_proxy::serve(listener, state, None, never)
+            .await
+            .unwrap();
+    });
+    (url, sink)
+}
+
+/// The package findings recorded in `sink`, as `rule evidence`.
+async fn package_findings(sink: &MemorySink) -> Vec<String> {
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    sink.events()
+        .iter()
+        .flat_map(|e| e.findings.iter())
+        .filter(|f| f.rule_id.starts_with("toolguard.package_"))
+        .map(|f| format!("{} {}", f.rule_id, f.evidence))
+        .collect()
+}
+
 /// The finish reason and the package findings (`rule evidence`) of an
 /// answer that runs `commands` in Bash, with `extra_yaml` appended to the
 /// configuration; the same streamed and not.
@@ -85,24 +124,7 @@ async fn judge(extra_yaml: &str, commands: &[&str]) -> (String, Vec<String>) {
             "/v1/chat/completions",
             post(move |body: Json<Value>| chat(script.clone(), body)),
         );
-        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let yaml = base_yaml(up.local_addr().unwrap()) + extra_yaml;
-        tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
-        let config = Config::from_yaml_str_with(&yaml, |_| None).expect("test config");
-        let sink = MemorySink::new();
-        let registry = Registry::new().with_sink(Arc::new(sink.clone()));
-        let state = shield_proxy::AppState::new(Arc::new(config), registry).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        tokio::spawn(async move {
-            let never = std::future::pending::<()>();
-            shield_proxy::serve(listener, state, None, never)
-                .await
-                .unwrap();
-        });
+        let (url, sink) = shield(app, extra_yaml).await;
         let tools = [json!({"type":"function","function":{"name":"Bash",
             "parameters":{"type":"object"}}})];
         let resp = shield_proxy::tls::http_client_builder()
@@ -127,14 +149,7 @@ async fn judge(extra_yaml: &str, commands: &[&str]) -> (String, Vec<String>) {
             true => parse_sse(&text).0.iter().rev().find_map(finish),
             false => finish(&serde_json::from_str(&text).unwrap()),
         };
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let found: Vec<String> = sink
-            .events()
-            .iter()
-            .flat_map(|e| e.findings.iter())
-            .filter(|f| f.rule_id.starts_with("toolguard.package_"))
-            .map(|f| format!("{} {}", f.rule_id, f.evidence))
-            .collect();
+        let found = package_findings(&sink).await;
         seen.push((finish.unwrap_or_default(), found));
     }
     assert_eq!(seen[0], seen[1], "streamed and not");
@@ -270,4 +285,58 @@ async fn strict_mode_flags_packages_that_are_not_known() {
     // Off by default.
     let (finish, found) = judge("", &["pip install widgetry-internal"]).await;
     assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+}
+
+#[tokio::test]
+async fn install_commands_in_answers_are_reported() {
+    let text = "Install the client:\n\n```bash\npip install reqeusts\n```\n";
+    let found = [
+        r#"toolguard.package_typosquat answer: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#,
+    ];
+    let block = "tool_guard:\n  packages:\n    typosquat: block\n";
+    let reply = text.to_string();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let reply = reply.clone();
+            async move {
+                Json(
+                    json!({"id":"c","object":"chat.completion","created":1,"model":"m",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":reply},
+                        "finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+                )
+            }
+        }),
+    );
+    let (url, sink) = shield(app, block).await;
+    let resp = shield_proxy::tls::http_client_builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(&url)
+        .bearer_auth(CLIENT_KEY)
+        .json(&json!({"model":"m",
+            "messages":[{"role":"user","content":"How do I install the client?"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    // Reported; the answer goes through as it is.
+    assert_eq!(v["choices"][0]["message"]["content"], text);
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    assert_eq!(package_findings(&sink).await, found);
+
+    // The Responses API, through the same checks.
+    let h = crate::responses_common::start("", |y| y + block, |r| r).await;
+    h.up.set_output(json!([{"type":"message","id":"m1","role":"assistant",
+        "status":"completed","content":[{"type":"output_text","text":text}]}]));
+    let (status, v) = h
+        .create(json!({"model":"m","input":"How do I install the client?"}))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["output"][0]["content"][0]["text"], text);
+    assert_eq!(package_findings(&h.sink).await, found);
 }

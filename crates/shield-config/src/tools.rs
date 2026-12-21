@@ -153,6 +153,12 @@ pub struct PackageTrustConfig {
     /// the packages, never the command.
     #[serde(default = "d_off")]
     pub require_known: GuardAction,
+    /// The same checks on the install commands in the code of a model's
+    /// text answer (Markdown code blocks and inline code; a user may run
+    /// them), as alerts with evidence `answer: ...`: `alert` (the default)
+    /// or `off`.
+    #[serde(default = "d_alert")]
+    pub answers: GuardAction,
     /// Packages never judged, per registry: names or globs (`*`, `?`),
     /// npm scopes (`@acme/*`), Go module path prefixes
     /// (`example.com/acme/*`). Compared as the registry compares names:
@@ -169,6 +175,7 @@ impl Default for PackageTrustConfig {
             source: GuardAction::Alert,
             approved_sources: Vec::new(),
             require_known: GuardAction::Off,
+            answers: GuardAction::Alert,
             allowed: PackageAllowlist::default(),
         }
     }
@@ -1403,6 +1410,11 @@ impl ToolGuardConfig {
                 e.push(format!("tool_guard.packages.approved_sources: {d:?} {why}"));
             }
         }
+        if self.packages.answers == GuardAction::Block {
+            e.push(
+                "tool_guard.packages.answers: alert or off (an answer is not blocked)".to_string(),
+            );
+        }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 e.push(format!(
@@ -1958,6 +1970,20 @@ mod tests {
         );
         assert!(
             serde_yaml::from_str::<ToolGuardConfig>("packages: { require_known: maybe }").is_err()
+        );
+    }
+
+    #[test]
+    fn package_answer_settings() {
+        assert_eq!(PackageTrustConfig::default().answers, GuardAction::Alert);
+        let c: ToolGuardConfig = serde_yaml::from_str("packages: { answers: off }").unwrap();
+        assert_eq!(c.packages.answers, GuardAction::Off);
+        assert!(c.validate().is_empty());
+        // An answer is reported, never blocked.
+        let c: ToolGuardConfig = serde_yaml::from_str("packages: { answers: block }").unwrap();
+        assert_eq!(
+            c.validate(),
+            ["tool_guard.packages.answers: alert or off (an answer is not blocked)"]
         );
     }
 

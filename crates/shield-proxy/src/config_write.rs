@@ -18709,7 +18709,6 @@ pub(super) fn package_installs(tool: &str, args: &Value) -> PackageScan {
 }
 
 /// [`package_installs`] of a shell script given as text.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn package_installs_in_script(script: &str) -> PackageScan {
     package_walk(vec![Taken::Line(script.to_string(), CredentialScan::env())])
 }

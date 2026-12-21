@@ -1433,85 +1433,25 @@ impl ToolPolicy {
     ) {
         let Some(p) = &self.packages else { return };
         let used = packages_in(name, args, strict, other, p.source != GuardAction::Off);
-        let mut items = Vec::new();
-        let mut extra = false;
-        for s in used.sources.iter().filter(|s| !p.approves(s)) {
-            extra |= s.kind == SourceKind::ExtraIndex;
-            let label = source_label(s);
-            if !items.iter().any(|(l, _)| *l == label) {
-                items.push((label.clone(), label));
-            }
-        }
-        if p.source != GuardAction::Off && !items.is_empty() {
-            let mut evidence = package_evidence(name, &items);
-            if extra {
-                evidence.push_str(DEPENDENCY_CONFUSION);
-            }
-            out.push(violation(
-                "toolguard.package_source",
-                package_category(),
-                p.source,
-                &evidence,
-            ));
-        }
-        let mut found = Vec::new();
-        let mut unknown = Vec::new();
-        for i in &used.installs {
-            let Some(n) = i.name.as_deref() else {
-                let full = format!(
-                    "{} package via {} (its name is not in the call)",
-                    i.eco.key(),
-                    i.via
-                );
-                unknown.push((full, "(a name not in the call)".to_string()));
-                continue;
-            };
-            if p.allows(i.eco, n) || popular_name(i.eco, n) {
-                continue;
-            }
-            let shown = format!("{:?}", shown_package(n));
-            let full = format!(
-                "{} {shown} via {} (neither popular nor allowed)",
-                i.eco.key(),
-                i.via
-            );
-            unknown.push((full, shown.clone()));
-            let like = match lookalike(i.eco, n) {
-                Some(Lookalike::Package(t)) => format!("typosquat of the popular package {t:?}"),
-                Some(Lookalike::Scope(s)) => format!("typosquat of the popular scope \"@{s}\""),
-                None => continue,
-            };
-            let full = format!("{} {shown} via {} ({like})", i.eco.key(), i.via);
-            found.push((full, shown));
-        }
-        if p.typosquat != GuardAction::Off && !found.is_empty() {
-            out.push(violation(
-                "toolguard.package_typosquat",
-                package_category(),
-                p.typosquat,
-                &package_evidence(name, &found),
-            ));
-        }
-        if p.require_known == GuardAction::Off {
+        p.judge(name, &used, false, out);
+    }
+
+    /// D97 in the text of an answer (`tool_guard.packages.answers`): the
+    /// install commands in its code ([`answer_code`]), judged as those of a
+    /// call ([`PackagePolicy::judge`]), as alerts.
+    pub(crate) fn check_answer(&self, text: &str, out: &mut Vec<Violation>) {
+        let Some(p) = self.packages.as_ref() else {
+            return;
+        };
+        if p.answers == GuardAction::Off {
             return;
         }
-        let in_part = "the call was read only in part";
-        let evidence = match (unknown.is_empty(), used.installs.first()) {
-            (false, _) if used.incomplete => {
-                format!("{}; {in_part}", package_evidence(name, &unknown))
-            }
-            (false, _) => package_evidence(name, &unknown),
-            (true, Some(i)) if used.incomplete => {
-                format!("{name}: {} via {}; {in_part}", i.eco.key(), i.via)
-            }
-            _ => return,
-        };
-        out.push(violation(
-            "toolguard.package_unknown",
-            package_category(),
-            p.require_known,
-            &evidence,
-        ));
+        let (code, cut) = answer_code(text);
+        if code.is_empty() {
+            return;
+        }
+        let used = packages_in_code(&code, cut, p.source != GuardAction::Off);
+        p.judge("answer", &used, true, out);
     }
 
     /// The lethal trifecta of a call that sends out the credentials it reads
@@ -1899,7 +1839,8 @@ impl ToolPolicy {
         }
     }
 
-    /// Non-streaming: checks every call of a chat `message`.
+    /// Non-streaming: checks every call of a chat `message`, and the code
+    /// in its text ([`ToolPolicy::check_answer`]).
     pub fn check_message(&self, m: &Map<String, Value>, out: &mut Vec<Violation>) {
         let mut count = 0;
         let mut private = false;
@@ -1919,6 +1860,9 @@ impl ToolPolicy {
             }
         }
         self.check_count(count, out);
+        if let Some(text) = answer_text(m) {
+            self.check_answer(&text, out);
+        }
     }
 }
 
@@ -4791,6 +4735,8 @@ struct PackagePolicy {
     typosquat: GuardAction,
     source: GuardAction,
     require_known: GuardAction,
+    /// Whether the code in answers is judged too ([`ToolPolicy::check_answer`]).
+    answers: GuardAction,
     /// `allowed`: registry and entry, as names of the registry compare
     /// ([`allowed_pattern`]).
     allowed: Vec<(Ecosystem, String)>,
@@ -4850,10 +4796,100 @@ impl PackagePolicy {
             typosquat: p.typosquat,
             source: p.source,
             require_known: p.require_known,
+            answers: p.answers,
             allowed,
             approved: Approved::new(official.chain(operator.iter().cloned()).collect()),
             operator: Approved::new(operator),
         })
+    }
+
+    /// The findings of what `who` (a tool, or `answer`) installs and where
+    /// it takes packages from (`used`); for an answer as alerts.
+    fn judge(&self, who: &str, used: &PackageUse, answer: bool, out: &mut Vec<Violation>) {
+        let act = |a: GuardAction| match (answer, a) {
+            (true, GuardAction::Block) => GuardAction::Alert,
+            _ => a,
+        };
+        let what = if answer { "answer" } else { "call" };
+        let mut items = Vec::new();
+        let mut extra = false;
+        for s in used.sources.iter().filter(|s| !self.approves(s)) {
+            extra |= s.kind == SourceKind::ExtraIndex;
+            let label = source_label(s);
+            if !items.iter().any(|(l, _)| *l == label) {
+                items.push((label.clone(), label));
+            }
+        }
+        if act(self.source) != GuardAction::Off && !items.is_empty() {
+            let mut evidence = package_evidence(who, &items);
+            if extra {
+                evidence.push_str(DEPENDENCY_CONFUSION);
+            }
+            out.push(violation(
+                "toolguard.package_source",
+                package_category(),
+                act(self.source),
+                &evidence,
+            ));
+        }
+        let mut found = Vec::new();
+        let mut unknown = Vec::new();
+        for i in &used.installs {
+            let Some(n) = i.name.as_deref() else {
+                let full = format!(
+                    "{} package via {} (its name is not in the {what})",
+                    i.eco.key(),
+                    i.via
+                );
+                unknown.push((full, format!("(a name not in the {what})")));
+                continue;
+            };
+            if self.allows(i.eco, n) || popular_name(i.eco, n) {
+                continue;
+            }
+            let shown = format!("{:?}", shown_package(n));
+            let full = format!(
+                "{} {shown} via {} (neither popular nor allowed)",
+                i.eco.key(),
+                i.via
+            );
+            unknown.push((full, shown.clone()));
+            let like = match lookalike(i.eco, n) {
+                Some(Lookalike::Package(t)) => format!("typosquat of the popular package {t:?}"),
+                Some(Lookalike::Scope(s)) => format!("typosquat of the popular scope \"@{s}\""),
+                None => continue,
+            };
+            let full = format!("{} {shown} via {} ({like})", i.eco.key(), i.via);
+            found.push((full, shown));
+        }
+        if act(self.typosquat) != GuardAction::Off && !found.is_empty() {
+            out.push(violation(
+                "toolguard.package_typosquat",
+                package_category(),
+                act(self.typosquat),
+                &package_evidence(who, &found),
+            ));
+        }
+        if act(self.require_known) == GuardAction::Off {
+            return;
+        }
+        let in_part = format!("the {what} was read only in part");
+        let evidence = match (unknown.is_empty(), used.installs.first()) {
+            (false, _) if used.incomplete => {
+                format!("{}; {in_part}", package_evidence(who, &unknown))
+            }
+            (false, _) => package_evidence(who, &unknown),
+            (true, Some(i)) if used.incomplete => {
+                format!("{who}: {} via {}; {in_part}", i.eco.key(), i.via)
+            }
+            _ => return,
+        };
+        out.push(violation(
+            "toolguard.package_unknown",
+            package_category(),
+            act(self.require_known),
+            &evidence,
+        ));
     }
 
     /// Whether `allowed` holds the package `name` (normalized) of `eco`.
@@ -4994,6 +5030,172 @@ fn packages_in(
     }
     out.incomplete = incomplete;
     out
+}
+
+/// What the code of an answer installs and where it takes packages from
+/// ([`answer_code`]: its pieces, `cut`: it was cut short), as
+/// [`packages_in`] reads a call (`files`: the configuration files it
+/// writes too).
+fn packages_in_code(code: &[String], cut: bool, files: bool) -> PackageUse {
+    let mut out = PackageUse::default();
+    let mut incomplete = cut;
+    for c in code {
+        let scan = config_write::package_installs_in_script(c);
+        out.add(scan.installs, scan.sources);
+        if files {
+            let written = config_write::package_config_sources("shell", None, c);
+            out.add(Vec::new(), written.sources);
+        }
+        if scan.incomplete {
+            incomplete = true;
+            let sources = match files {
+                true => config_write::package_sources_in_text(c),
+                false => Vec::new(),
+            };
+            out.add(config_write::package_names_in_text(c), sources);
+        }
+    }
+    out.incomplete = incomplete;
+    out
+}
+
+/// Bytes of code read in an answer ([`answer_code`]).
+const MAX_ANSWER_CODE: usize = 256 * 1024;
+/// Pieces of code read in an answer ([`answer_code`]).
+const MAX_ANSWER_PIECES: usize = 256;
+
+/// The code in the text of an answer, as Markdown marks it: fenced blocks
+/// (```` ``` ````, `~~~`, one left open running to the end) and inline
+/// code of more than one word, each line without a shell prompt or a
+/// notebook prefix ([`unprompted`]); and whether there was more than is
+/// read ([`MAX_ANSWER_CODE`], [`MAX_ANSWER_PIECES`]).
+fn answer_code(text: &str) -> (Vec<String>, bool) {
+    let mut pieces = Vec::new();
+    let mut size = 0;
+    let mut cut = false;
+    let mut keep = |piece: String| {
+        if piece.trim().is_empty() || cut {
+            return;
+        }
+        if pieces.len() >= MAX_ANSWER_PIECES || size + piece.len() > MAX_ANSWER_CODE {
+            cut = true;
+            return;
+        }
+        size += piece.len();
+        pieces.push(piece);
+    };
+    // The open fence: its character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let mut block = String::new();
+    for line in text.lines() {
+        // Indented too: a block in a list item.
+        let t = line.trim_start();
+        let run = |c: char| t.bytes().take_while(|b| *b == c as u8).count();
+        if let Some((c, n)) = fence {
+            if run(c) >= n && t.trim_start_matches(c).trim().is_empty() {
+                keep(std::mem::take(&mut block));
+                fence = None;
+            } else {
+                block.push_str(unprompted(line));
+                block.push('\n');
+            }
+            continue;
+        }
+        let opens = ['`', '~'].into_iter().find(|&c| {
+            let n = run(c);
+            // A backtick in the info string makes it no fence.
+            n >= 3 && !(c == '`' && t[n..].contains('`'))
+        });
+        if let Some(c) = opens {
+            fence = Some((c, run(c)));
+            continue;
+        }
+        // A command has a word after the program.
+        for code in inline_code(line).into_iter().map(unprompted) {
+            if code.trim().contains(char::is_whitespace) {
+                keep(code.to_string());
+            }
+        }
+    }
+    if fence.is_some() {
+        keep(block);
+    }
+    (pieces, cut)
+}
+
+/// The inline code spans of a line: text between two runs of backticks
+/// of the same length.
+fn inline_code(line: &str) -> Vec<&str> {
+    let b = line.as_bytes();
+    let run_at = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let n = run_at(i);
+        let open = i + n;
+        let mut j = open;
+        let mut close = None;
+        while j < b.len() {
+            if b[j] != b'`' {
+                j += 1;
+                continue;
+            }
+            let m = run_at(j);
+            if m == n {
+                close = Some(j);
+                break;
+            }
+            j += m;
+        }
+        match close {
+            Some(c) => {
+                out.push(line[open..c].trim());
+                i = c + n;
+            }
+            None => i = open,
+        }
+    }
+    out
+}
+
+/// A line of code without a shell prompt in front (`$ `, `% `, `> `,
+/// `PS> `, `PS C:\dir> `) or a notebook prefix (`!pip`, `%pip`).
+fn unprompted(line: &str) -> &str {
+    let t = line.trim_start();
+    for p in ["$ ", "% ", "> ", "PS> ", "!"] {
+        if let Some(rest) = t.strip_prefix(p) {
+            return rest;
+        }
+    }
+    if let Some(rest) = t
+        .strip_prefix('%')
+        .filter(|r| r.starts_with(char::is_alphabetic))
+    {
+        return rest;
+    }
+    if let Some(i) = t.strip_prefix("PS ").and_then(|r| r.find("> ")) {
+        return &t[3 + i + 2..];
+    }
+    line
+}
+
+/// The text of a chat message: `content` as a string, or its text parts.
+fn answer_text(m: &Map<String, Value>) -> Option<Cow<'_, str>> {
+    match m.get("content")? {
+        Value::String(s) => Some(Cow::Borrowed(s)),
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            (!texts.is_empty()).then(|| Cow::Owned(texts.join("\n")))
+        }
+        _ => None,
+    }
 }
 
 /// A package name (normalized: ASCII, no blanks) as evidence shows it.
@@ -9061,6 +9263,111 @@ mod package_tests {
     }
 
     #[test]
+    fn code_in_answers() {
+        let (code, cut) = answer_code(
+            "Install it:\n\n```bash\n$ pip install widget\n%pip install gadget\n!npm i thing\n\
+             PS C:\\app> cargo add serde\n```\nThen run `npx  tool` or ``a `b` c``.\n\n\
+             1. Next:\n     ~~~~sh\n     go get example.com/m@v1\n     ~~~~\n\
+             ```text with ` in its info\nno fence\n```open\nuv add last\n",
+        );
+        assert!(!cut);
+        assert_eq!(
+            code,
+            [
+                "pip install widget\npip install gadget\nnpm i thing\ncargo add serde\n",
+                "npx  tool",
+                "a `b` c",
+                "     go get example.com/m@v1\n",
+                "uv add last\n",
+            ]
+        );
+        assert_eq!(
+            answer_code("pip install widget, `` and ` alone"),
+            (vec![], false)
+        );
+        let (code, cut) = answer_code(&"`x` `npm i x` ".repeat(MAX_ANSWER_PIECES + 1));
+        assert!(cut && code.len() == MAX_ANSWER_PIECES);
+        let big = format!(
+            "```\n{}\n```\n`pip install widget`",
+            "x".repeat(MAX_ANSWER_CODE)
+        );
+        let (code, cut) = answer_code(&big);
+        assert!(cut && code.is_empty());
+    }
+
+    #[test]
+    fn answers_are_judged_as_alerts() {
+        let msg = |content: Value| json!({"role": "assistant", "content": content});
+        let judge = |cfg: &ToolGuardConfig, m: Value| -> Vec<(String, bool, String)> {
+            let p = ToolPolicy::new(cfg, &ctx()).unwrap();
+            let mut v = Vec::new();
+            p.check_message(m.as_object().unwrap(), &mut v);
+            v.into_iter()
+                .filter(|v| v.finding.rule_id.starts_with("toolguard.package_"))
+                .map(|v| (v.finding.rule_id, v.block, v.finding.evidence))
+                .collect()
+        };
+        let mut block = ToolGuardConfig::default();
+        block.packages.typosquat = GuardAction::Block;
+        block.packages.source = GuardAction::Block;
+        let text = "Install the client:\n\n```bash\npip install reqeusts\n```\n";
+        assert_eq!(
+            judge(&block, msg(json!(text))),
+            [(
+                "toolguard.package_typosquat".to_string(),
+                false,
+                r#"answer: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#
+                    .to_string()
+            )]
+        );
+        // Inline code, in text parts; with the calls of the message.
+        let parts = json!([{"type": "text", "text": "Run `npx lodahs` first."}]);
+        assert_eq!(judge(&block, msg(parts)).len(), 1);
+        let both = json!({"role": "assistant", "content": text, "tool_calls": [{"id": "a",
+            "type": "function", "function": {"name": "Bash",
+            "arguments": json!({"command": "pip install pandsa"}).to_string()}}]});
+        let v = judge(&block, both);
+        let blocks: Vec<bool> = v.iter().map(|f| f.1).collect();
+        assert_eq!(blocks, [true, false], "{v:?}");
+        // A place packages come from.
+        assert_eq!(
+            judge(
+                &block,
+                msg(json!(
+                    "```\npip install --extra-index-url https://pypi.example.com/simple widget\n```"
+                ))
+            ),
+            [(
+                "toolguard.package_source".to_string(),
+                false,
+                format!("answer: pypi extra index via pip{DEPENDENCY_CONFUSION}")
+            )]
+        );
+        // Prose, popular names, or off.
+        for text in [
+            "You could pip install reqeusts, but do not.",
+            "```\npip install requests\n```",
+            "Use `requests`.",
+        ] {
+            assert_eq!(judge(&block, msg(json!(text))), [], "{text}");
+        }
+        let mut off = block.clone();
+        off.packages.answers = GuardAction::Off;
+        assert_eq!(judge(&off, msg(json!(text))), []);
+        // Strict mode.
+        let mut strict = ToolGuardConfig::default();
+        strict.packages.require_known = GuardAction::Block;
+        assert_eq!(
+            judge(&strict, msg(json!("```sh\ngem install widgetry\n```"))),
+            [(
+                "toolguard.package_unknown".to_string(),
+                false,
+                r#"answer: rubygems "widgetry" via gem (neither popular nor allowed)"#.to_string()
+            )]
+        );
+    }
+
+    #[test]
     #[ignore = "timing: prints the cost of the package checks per call"]
     fn package_check_timing() {
         for (eco, list, targets, affixes) in [
@@ -9119,8 +9426,11 @@ mod package_tests {
                 }
                 took.push(start.elapsed() / 5);
             }
-            let start = std::time::Instant::now();
             let parsed = parse_args(&args);
+            let start = std::time::Instant::now();
+            let _ = config_write::package_config_sources("Bash", parsed.as_ref(), &args);
+            let files = start.elapsed();
+            let start = std::time::Instant::now();
             let found = packages_in("Bash", &args, parsed.as_ref(), &[], true).installs;
             let walk = start.elapsed();
             let start = std::time::Instant::now();
@@ -9130,12 +9440,41 @@ mod package_tests {
                 .count();
             eprintln!(
                 "{what} ({} bytes): call {:?} with the package checks, {:?} without; \
-                 walk {walk:?}, {} names, {like} lookalikes judged in {:?}",
+                 walk {walk:?} (files written {files:?}), {} names, {like} lookalikes judged in {:?}",
                 args.len(),
                 took[0],
                 took[1],
                 found.len(),
                 start.elapsed()
+            );
+        }
+        let block = "```bash\npip install requests reqeusts\nnpm i lodash\n```\n";
+        let prose = "Some text on the change, with `inline code` here and there. ".repeat(16);
+        let code = "pip install acme-widget1x\n".repeat(10_000);
+        for (what, text) in [
+            ("a short answer", format!("{prose}{block}")),
+            ("a long answer", format!("{prose}{block}").repeat(40)),
+            ("an answer of code", format!("```bash\n{code}```\n")),
+        ] {
+            let m = json!({ "role": "assistant", "content": text });
+            let m = m.as_object().unwrap();
+            let mut off = ToolGuardConfig::default();
+            off.packages.answers = GuardAction::Off;
+            let mut took = Vec::new();
+            for cfg in [ToolGuardConfig::default(), off] {
+                let p = ToolPolicy::new(&cfg, &ctx()).unwrap();
+                p.check_message(m, &mut Vec::new());
+                let start = std::time::Instant::now();
+                for _ in 0..5 {
+                    p.check_message(m, &mut Vec::new());
+                }
+                took.push(start.elapsed() / 5);
+            }
+            eprintln!(
+                "{what} ({} bytes): answer {:?} with the package checks, {:?} without",
+                text.len(),
+                took[0],
+                took[1]
             );
         }
     }
