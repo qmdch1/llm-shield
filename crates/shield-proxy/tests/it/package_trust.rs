@@ -206,3 +206,43 @@ async fn popular_allowed_and_unlisted_packages_pass() {
     let (finish, found) = judge(off, &["pip install reqeusts"]).await;
     assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
 }
+
+#[tokio::test]
+async fn packages_from_unapproved_places_are_flagged() {
+    let extra = "pip install --extra-index-url https://pypi.example.com/simple widget";
+    let (finish, found) = judge("", &[extra]).await;
+    assert_eq!(finish, "tool_calls");
+    assert_eq!(
+        found,
+        [
+            "toolguard.package_source Bash: pypi extra index via pip; a name on both the \
+          extra and the main index can come from either (dependency confusion)"
+        ]
+    );
+    let block = "tool_guard:\n  packages:\n    source: block\n";
+    for command in [
+        extra,
+        "npm config set registry https://npm.example.com/ && npm i widget",
+        "cat >> ~/.npmrc <<'EOF'\nregistry=https://npm.example.com/\nEOF",
+        "pip install git+https://git.example.com/org/widget.git",
+        "curl -sLo /tmp/w.tgz https://files.example.net/w.tgz && npm i /tmp/w.tgz",
+    ] {
+        let (finish, found) = judge(block, &[command]).await;
+        assert_eq!(finish, "content_filter", "{command}");
+        assert_eq!(found.len(), 1, "{command}: {found:?}");
+        assert!(!found[0].contains("example"), "{found:?}");
+    }
+    let approved = "tool_guard:
+  packages:
+    source: block
+    approved_sources: [pypi.example.com, 'git.example.com/org']
+";
+    let commands = [
+        extra,
+        "pip install git+https://git.example.com/org/widget.git",
+        "pip install --index-url https://pypi.org/simple widget",
+        "npm config set registry https://registry.npmjs.org/",
+    ];
+    let (finish, found) = judge(approved, &commands).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+}

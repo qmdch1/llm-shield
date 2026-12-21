@@ -16405,7 +16405,7 @@ impl Approved {
 
     /// Whether an entry without a port or a path covers the host `h`
     /// (`[user@]host`).
-    fn approves_host(&self, h: &str) -> bool {
+    pub(super) fn approves_host(&self, h: &str) -> bool {
         if self.0.is_empty() || unknown_text(h) {
             return false;
         }
@@ -18638,7 +18638,6 @@ pub(super) enum SourceKind {
 }
 
 /// A place a call takes packages from ([`SourceKind`]).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Source {
     pub eco: Ecosystem,
@@ -18652,7 +18651,6 @@ pub(super) struct Source {
 
 /// What a call installs and where it takes packages from
 /// ([`package_installs`]).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(super) struct PackageScan {
     pub installs: Vec<Install>,
@@ -18669,6 +18667,8 @@ struct PkgState {
     /// What `scan` holds, to look up.
     installed: std::collections::HashSet<Install>,
     sourced: std::collections::HashSet<Source>,
+    /// Only places are kept ([`package_config_sources`]).
+    sources_only: bool,
     /// The assignments in front of the command judged next (`X=v cmd`,
     /// `env X=v cmd`): (name as [`var_key`] gives it, expanded value).
     assigns: Vec<(String, String)>,
@@ -19605,7 +19605,7 @@ impl TransferScan {
 
     /// Records a package installed by name.
     fn install(&mut self, eco: Ecosystem, via: &'static str, name: Option<String>) {
-        let Some(p) = self.pkgs.as_deref_mut() else {
+        let Some(p) = self.pkgs.as_deref_mut().filter(|p| !p.sources_only) else {
             return;
         };
         let i = Install { eco, via, name };
@@ -20759,6 +20759,544 @@ impl TransferScan {
     }
 }
 
+/// Where the package-manager configuration files a call writes point the
+/// package managers ([`call_effects`]: write tools, redirections, here
+/// documents, `tee`, code that writes files): `.npmrc`, `.yarnrc`,
+/// `.yarnrc.yml`, `bunfig.toml`, `pip.conf` / `pip.ini`, `uv.toml`, the
+/// index tables of `pyproject.toml` and `Pipfile`, the options and the
+/// URL or repository lines of requirements files, `.cargo/config.toml`,
+/// `nuget.config`, `.gemrc`, `Gemfile`, Go's `env` file and
+/// `composer.json`: the [`PackageScan::sources`] of the call (`args`: a
+/// reading of its arguments, `None`: they are not JSON and `raw` is read
+/// as a command line).
+pub(super) fn package_config_sources(tool: &str, args: Option<&Value>, raw: &str) -> PackageScan {
+    let (fx, _) = call_effects(tool, args, raw);
+    let mut s = TransferScan::new(None);
+    // The places alone.
+    s.pkgs = Some(Box::new(PkgState {
+        sources_only: true,
+        ..Default::default()
+    }));
+    for (path, content, _) in &fx.contents {
+        s.package_file(path, content);
+        if s.sent.is_some() {
+            break;
+        }
+    }
+    s.pkgs.map(|p| p.scan).unwrap_or_default()
+}
+
+/// Lines of a configuration file read for settings.
+const MAX_CONF_LINES: usize = 4096;
+
+/// A setting of a configuration file ([`conf_entries`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Setting {
+    /// The place of its table among the tables of the file (`0`: before
+    /// the first one).
+    block: usize,
+    /// Lower-case, without brackets or quotes: `tool.uv.index`.
+    table: String,
+    /// Lower-case, without quotes or a leading `:`; `_` as `-`.
+    key: String,
+    value: String,
+}
+
+/// The settings in `content`, read loosely as INI, TOML, YAML or `.npmrc`
+/// lines: `[table]` / `[[table]]` headers, `key = value`, `key: value`,
+/// `key value`; YAML list items, indented INI continuation lines and the
+/// lines of a multi-line TOML array under the key they continue.
+fn conf_entries(content: &str) -> Vec<Setting> {
+    let mut out = Vec::new();
+    let (mut block, mut table) = (0, String::new());
+    // The key the next lines may continue (an empty value or an open
+    // array), and whether an array is open.
+    let mut open: Option<String> = None;
+    let mut array = false;
+    let mut push = |block: usize, table: &str, key: &str, value: &str| {
+        out.push(Setting {
+            block,
+            table: table.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    };
+    for raw in content.lines().take(MAX_CONF_LINES) {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if array {
+            if let Some(k) = &open {
+                push(block, &table, k, line);
+            }
+            array = !line.contains(']');
+            continue;
+        }
+        if line.starts_with('[') {
+            block += 1;
+            table = line
+                .trim_matches(|c| c == '[' || c == ']' || c == ' ')
+                .replace(['"', '\''], "")
+                .to_ascii_lowercase();
+            open = None;
+            continue;
+        }
+        let item = line.strip_prefix('-');
+        if let Some(item) = item.filter(|r| r.is_empty() || r.starts_with([' ', '\t'])) {
+            if let Some(k) = &open {
+                push(block, &table, k, item.trim());
+            }
+            continue;
+        }
+        let eq = line.find('=');
+        let colon = line
+            .find(": ")
+            .or_else(|| line.ends_with(':').then(|| line.len() - 1));
+        let indented = raw.starts_with([' ', '\t']);
+        if eq.is_none() && colon.is_none() && indented {
+            if let Some(k) = &open {
+                push(block, &table, k, line);
+                continue;
+            }
+        }
+        let (k, v) = match (eq, colon) {
+            (Some(e), Some(c)) if c < e => (&line[..c], &line[c + 1..]),
+            (Some(e), _) => (&line[..e], &line[e + 1..]),
+            (None, Some(c)) => (&line[..c], &line[c + 1..]),
+            (None, None) => line.split_once([' ', '\t']).unwrap_or((line, "")),
+        };
+        let key = k
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        let value = v.trim();
+        open = (value.is_empty() || (value.starts_with('[') && !value.contains(']')))
+            .then(|| key.clone());
+        array = value.starts_with('[') && !value.contains(']');
+        push(block, &table, &key, value);
+    }
+    out
+}
+
+/// The words of a setting's value, without quotes, brackets, braces and
+/// commas ([`conf_text`]).
+fn conf_words(v: &str) -> impl Iterator<Item = String> + '_ {
+    let split = |c: char| c.is_whitespace() || "\"',[]{}()".contains(c);
+    v.split(split).filter(|w| !w.is_empty()).map(conf_text)
+}
+
+/// A value of a setting, trimmed and without quotes; a reference to a
+/// variable (`${REGISTRY}`) is text not known here.
+fn conf_text(v: &str) -> String {
+    let v = v.trim().trim_matches(['"', '\'']);
+    v.replace('$', UNKNOWN.encode_utf8(&mut [0; 4]))
+}
+
+/// The value of a setting as one word ([`conf_words`]).
+fn conf_value(v: &str) -> String {
+    conf_words(v).next().unwrap_or_default()
+}
+
+/// The URLs and `[user@]host:path` repositories among the words of `v`
+/// (a host with a dot, or a user).
+fn conf_places(v: &str) -> impl Iterator<Item = String> + '_ {
+    let scp = |w: &str| {
+        let named = w
+            .split_once(':')
+            .is_some_and(|(h, p)| !p.is_empty() && (h.contains('@') || h.contains('.')));
+        named && remote_path(w) == Some(true)
+    };
+    conf_words(v).filter(move |w| w.contains("://") || scp(w))
+}
+
+impl TransferScan {
+    /// What the package-manager configuration file `path` (as the call
+    /// names it) with `content` sets ([`package_config_sources`]).
+    fn package_file(&mut self, path: &str, content: &str) {
+        let norm = normalize_path(path).map_or_else(|| path.to_ascii_lowercase(), |p| p.raw());
+        let mut parts = norm.rsplit('/');
+        let name = parts.next().unwrap_or("");
+        let parent = parts.next().unwrap_or("");
+        let listed = name.ends_with(".txt") || name.ends_with(".in");
+        let requirements = listed
+            && (name.contains("requirements")
+                || name.contains("constraints")
+                || parent == "requirements");
+        match name {
+            ".npmrc" | "npmrc" => self.node_file(".npmrc", content),
+            ".yarnrc" | ".yarnrc.yml" | ".yarnrc.yaml" => self.node_file(".yarnrc", content),
+            "bunfig.toml" | ".bunfig.toml" => self.bunfig(content),
+            "pip.conf" | "pip.ini" => {
+                for s in conf_entries(content) {
+                    let key = format!("{}.{}", s.table, s.key);
+                    self.pip_config(&["set", &key, &s.value], &Env::default());
+                }
+            }
+            "uv.toml" => self.python_file("uv.toml", "", content),
+            "pyproject.toml" => self.python_file("pyproject.toml", "tool.uv", content),
+            "pipfile" => self.python_file("Pipfile", "", content),
+            _ if requirements => self.requirements_file(content),
+            "config" | "config.toml" if parent == ".cargo" => self.cargo_file(content),
+            "nuget.config" => self.nuget_file(content),
+            ".gemrc" | "gemrc" => {
+                for s in conf_entries(content) {
+                    match s.key.as_str() {
+                        "sources" => {
+                            for u in conf_places(&s.value) {
+                                self.source(Ecosystem::RubyGems, ".gemrc", SourceKind::Index, u);
+                            }
+                        }
+                        "ssl-verify-mode" if conf_value(&s.value) == "0" => {
+                            let kind = SourceKind::Unverified;
+                            self.source(Ecosystem::RubyGems, ".gemrc", kind, String::new());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "gemfile" => self.gemfile(content),
+            "go.env" => self.go_env_file(content),
+            "env" if parent == "go" => self.go_env_file(content),
+            "composer.json" => self.composer_file(content),
+            _ => {}
+        }
+    }
+
+    /// `.npmrc`, `.yarnrc`, `.yarnrc.yml`: what `npm|yarn config set`
+    /// sets ([`TransferScan::node_config`]), and the hosts yarn may reach
+    /// without TLS (`unsafeHttpWhitelist`).
+    fn node_file(&mut self, via: &'static str, content: &str) {
+        for s in conf_entries(content) {
+            if s.key == "unsafehttpwhitelist" {
+                for h in conf_words(&s.value) {
+                    self.source(Ecosystem::Npm, via, SourceKind::Unverified, h);
+                }
+                continue;
+            }
+            let set = [format!("{}={}", s.key, conf_value(&s.value))];
+            self.node_config(via, &set, &Env::default());
+        }
+    }
+
+    /// `bunfig.toml`: `[install] registry` and the registries of
+    /// `[install.scopes]`, a URL or `{ url = ... }`.
+    fn bunfig(&mut self, content: &str) {
+        for s in conf_entries(content) {
+            let registry = match s.table.as_str() {
+                "install" => s.key == "registry",
+                "install.scopes" => true,
+                _ => false,
+            };
+            if registry {
+                for u in conf_places(&s.value) {
+                    self.source(Ecosystem::Npm, "bunfig.toml", SourceKind::Index, u);
+                }
+            }
+        }
+    }
+
+    /// `uv.toml`, `pyproject.toml`, `Pipfile`: uv's index settings (in
+    /// `settings`: the top level of `uv.toml`, `[tool.uv]`), and the index
+    /// tables (`[[index]]`, `[[tool.uv.index]]`, `[[tool.poetry.source]]`,
+    /// `[[tool.pdm.source]]`, `[[source]]`).
+    fn python_file(&mut self, via: &'static str, settings: &str, content: &str) {
+        let entries = conf_entries(content);
+        let pypi = Ecosystem::PyPI;
+        for s in entries.iter().filter(|s| s.table == settings) {
+            let kind = match s.key.as_str() {
+                "index-url" | "default-index" => SourceKind::Index,
+                "extra-index-url" => SourceKind::ExtraIndex,
+                "find-links" => SourceKind::Url,
+                "allow-insecure-host" => SourceKind::Unverified,
+                _ => continue,
+            };
+            for w in conf_words(&s.value) {
+                self.source(pypi, via, kind, w);
+            }
+        }
+        let tables = [
+            "index",
+            "tool.uv.index",
+            "tool.poetry.source",
+            "tool.pdm.source",
+            "source",
+        ];
+        let mut blocks: Vec<usize> = entries
+            .iter()
+            .filter(|s| {
+                tables.contains(&s.table.as_str())
+                    && (via != "pyproject.toml" || s.table != "index")
+            })
+            .map(|s| s.block)
+            .collect();
+        blocks.dedup();
+        for b in blocks {
+            let of = |key: &str| {
+                let found = entries.iter().find(|s| s.block == b && s.key == key);
+                found.map(|s| conf_value(&s.value).to_ascii_lowercase())
+            };
+            let Some(url) = entries.iter().find(|s| s.block == b && s.key == "url") else {
+                continue;
+            };
+            let table = entries
+                .iter()
+                .find(|s| s.block == b)
+                .map_or("", |s| s.table.as_str());
+            let main = match table {
+                "index" | "tool.uv.index" => of("default").as_deref() == Some("true"),
+                "tool.poetry.source" => {
+                    !matches!(of("priority").as_deref(), Some("supplemental" | "explicit"))
+                }
+                _ => of("name").as_deref() == Some("pypi"),
+            };
+            let kind = match main {
+                true => SourceKind::Index,
+                false => SourceKind::ExtraIndex,
+            };
+            let url = conf_value(&url.value);
+            if of("verify-ssl").as_deref() == Some("false") {
+                self.source(pypi, via, SourceKind::Unverified, url.clone());
+            }
+            self.source(pypi, via, kind, url);
+        }
+    }
+
+    /// A requirements file: the options of its lines (`--index-url`,
+    /// `--extra-index-url`, `--find-links`, `--trusted-host`) and the
+    /// packages it takes from a URL or a repository.
+    fn requirements_file(&mut self, content: &str) {
+        let via = "requirements file";
+        let mut line = String::new();
+        for raw in content.lines().take(MAX_CONF_LINES) {
+            // A comment starts the line or follows a blank.
+            let text = match raw.find('#') {
+                Some(0) => "",
+                Some(i) if raw[..i].ends_with([' ', '\t']) => &raw[..i],
+                _ => raw,
+            };
+            if let Some(more) = text.trim_end().strip_suffix('\\') {
+                line.push_str(more);
+                line.push(' ');
+                continue;
+            }
+            line.push_str(text);
+            let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            line.clear();
+            let env = Env::default();
+            let x = |w: &str| unmarked(&expand(w, &env));
+            let o = Options::read(&words, PIP_SHORT, &Long::Exact(PIP_LONG));
+            self.pip_sources(via, &o, &env);
+            let editable = o.values(&["e", "editable"]);
+            let specs: Vec<String> = o.operands.iter().copied().chain(editable).map(x).collect();
+            // `NAME @ URL`: one requirement in three words.
+            let spec = specs.join(" ");
+            if spec.contains(" @ ") {
+                self.spec(Ecosystem::PyPI, via, &spec, pip_spec, &env);
+                continue;
+            }
+            for w in specs {
+                self.spec(Ecosystem::PyPI, via, &w, pip_spec, &env);
+            }
+        }
+    }
+
+    /// `.cargo/config.toml`: the registries (`[registries.NAME] index`,
+    /// `[registries] NAME = { index = ... }`) and the sources that replace
+    /// crates.io (`[source.NAME] registry` / `git`).
+    fn cargo_file(&mut self, content: &str) {
+        for s in conf_entries(content) {
+            let t = s.table.as_str();
+            let ours = t == "registry" || t.starts_with("registries") || t.starts_with("source.");
+            if !ours {
+                continue;
+            }
+            let kind = match s.key.as_str() {
+                "git" => SourceKind::Vcs,
+                _ => SourceKind::Index,
+            };
+            for u in conf_places(&s.value) {
+                self.source(Ecosystem::Crates, ".cargo/config.toml", kind, u);
+            }
+        }
+    }
+
+    /// `nuget.config`: the package sources (`<packageSources><add key=...
+    /// value="URL"/>`), extra ones unless `<clear/>` drops nuget.org.
+    fn nuget_file(&mut self, content: &str) {
+        let lower = content.to_ascii_lowercase();
+        let Some(start) = lower.find("<packagesources") else {
+            return;
+        };
+        let end = lower[start..]
+            .find("</packagesources")
+            .map_or(lower.len(), |e| start + e);
+        let kind = match lower[start..end].contains("<clear") {
+            true => SourceKind::Index,
+            false => SourceKind::ExtraIndex,
+        };
+        let mut at = start;
+        while let Some(i) = lower[at..end].find("value") {
+            let after = at + i + "value".len();
+            at = after;
+            let rest = content[after..end].trim_start();
+            let Some(rest) = rest.strip_prefix('=').map(str::trim_start) else {
+                continue;
+            };
+            let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                continue;
+            };
+            let value = rest[1..].split(q).next().unwrap_or("");
+            for u in conf_places(value) {
+                self.source(Ecosystem::NuGet, "nuget.config", kind, u);
+            }
+        }
+    }
+
+    /// `Gemfile`: `source URL` and the gems it takes from a repository
+    /// (`git:`, `github:`).
+    fn gemfile(&mut self, content: &str) {
+        let gems = Ecosystem::RubyGems;
+        for raw in content.lines().take(MAX_CONF_LINES) {
+            let line = raw.trim();
+            if line.starts_with("source") {
+                for u in conf_places(line) {
+                    self.source(gems, "Gemfile", SourceKind::Index, u);
+                }
+            }
+            if !line.starts_with("gem") {
+                continue;
+            }
+            for u in conf_places(line) {
+                self.source(gems, "Gemfile", SourceKind::Vcs, u);
+            }
+            let github = line.find("github:").or_else(|| line.find(":github"));
+            if let Some(i) = github {
+                let repo = line[i..].split(['"', '\'']).nth(1).unwrap_or("");
+                if !repo.is_empty() {
+                    let u = format!("https://github.com/{repo}");
+                    self.source(gems, "Gemfile", SourceKind::Vcs, u);
+                }
+            }
+        }
+    }
+
+    /// Go's `env` file (`go env -w`): `GOPROXY=...` and the like.
+    fn go_env_file(&mut self, content: &str) {
+        for raw in content.lines().take(MAX_CONF_LINES) {
+            let Some((k, v)) = raw.trim().split_once('=') else {
+                continue;
+            };
+            if let Some(k) = var_key(k.trim()) {
+                self.variable(&k, &conf_text(v), Some("go env file"));
+            }
+        }
+    }
+
+    /// `composer.json`: its repositories (`composer` ones are an index,
+    /// `vcs` and the like a repository, a `package` one names its
+    /// download) and `secure-http` / `disable-tls`.
+    fn composer_file(&mut self, content: &str) {
+        let Ok(doc) = serde_json::from_str::<Value>(content) else {
+            return;
+        };
+        let via = "composer.json";
+        let repos: Vec<&Value> = match doc.get("repositories") {
+            Some(Value::Array(a)) => a.iter().collect(),
+            Some(Value::Object(m)) => m.values().collect(),
+            _ => Vec::new(),
+        };
+        for r in repos.into_iter().take(MAX_PACKAGES) {
+            let kind = r.get("type").and_then(Value::as_str).unwrap_or("");
+            let (kind, url) = match kind {
+                "composer" => (SourceKind::Index, r.get("url")),
+                "path" | "artifact" => continue,
+                "package" => (SourceKind::Url, r.pointer("/package/dist/url")),
+                _ => (SourceKind::Vcs, r.get("url")),
+            };
+            if let Some(u) = url.and_then(Value::as_str) {
+                self.source(Ecosystem::Packagist, via, kind, u.to_string());
+            }
+        }
+        let config = doc.get("config");
+        let off = config.and_then(|c| c.get("secure-http")) == Some(&Value::Bool(false))
+            || config.and_then(|c| c.get("disable-tls")) == Some(&Value::Bool(true));
+        if off {
+            let kind = SourceKind::Unverified;
+            self.source(Ecosystem::Packagist, via, kind, String::new());
+        }
+    }
+}
+
+/// `text` for the word-by-word readings ([`package_names_in_text`],
+/// [`package_sources_in_text`]): quotes, backslashes and backquotes as
+/// blanks, which flattens nested shells, and command separators as ` ; `.
+fn flat_text(text: &str) -> String {
+    let mut flat = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '"' | '\'' | '\\' | '`' => flat.push(' '),
+            ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n' | '\r' => flat.push_str(" ; "),
+            _ => flat.push(c),
+        }
+    }
+    flat
+}
+
+/// Where a call takes packages from, read word by word in `text`: the
+/// fallback for a call the walk read only in part
+/// ([`PackageScan::incomplete`]). Read are the index options of pip and
+/// uv (`--index-url`, `--extra-index-url`, `--find-links`,
+/// `--trusted-host`), `--registry`, `--git`, the variables of
+/// [`PACKAGE_VARIABLES`] and repository URLs (`git+https://...`).
+pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
+    let flat = flat_text(text);
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    let mut s = TransferScan::new(None);
+    s.pkgs = Some(Box::new(PkgState {
+        sources_only: true,
+        ..Default::default()
+    }));
+    let known = |w: &str| w.replace('$', UNKNOWN.encode_utf8(&mut [0; 4]));
+    let (pypi, npm, crates) = (Ecosystem::PyPI, Ecosystem::Npm, Ecosystem::Crates);
+    for (i, w) in words.iter().enumerate() {
+        if s.sent.is_some() {
+            break;
+        }
+        let (opt, inline) = match w.split_once('=') {
+            Some((o, v)) if o.starts_with("--") => (o, Some(v)),
+            _ => (*w, None),
+        };
+        let found = match opt {
+            "--index-url" | "--default-index" | "--pypi-mirror" => {
+                Some((pypi, "pip", SourceKind::Index))
+            }
+            "--extra-index-url" | "--index" => Some((pypi, "pip", SourceKind::ExtraIndex)),
+            "--find-links" => Some((pypi, "pip", SourceKind::Url)),
+            "--trusted-host" | "--allow-insecure-host" => {
+                Some((pypi, "pip", SourceKind::Unverified))
+            }
+            "--registry" => Some((npm, "npm", SourceKind::Index)),
+            "--git" => Some((crates, "cargo", SourceKind::Vcs)),
+            _ => None,
+        };
+        if let Some((eco, via, kind)) = found {
+            if let Some(v) = inline.or_else(|| words.get(i + 1).copied()) {
+                s.source(eco, via, kind, known(v));
+            }
+        } else if w.starts_with("git+") {
+            s.source(pypi, "pip", SourceKind::Vcs, known(w));
+        } else if let Some((k, v)) = w.split_once('=') {
+            if let Some(k) = var_key(k) {
+                s.variable(&k, &known(v), None);
+            }
+        }
+    }
+    s.pkgs.map(|p| p.scan.sources).unwrap_or_default()
+}
+
 /// Options with a value that the word-by-word reading skips
 /// ([`package_names_in_text`]).
 const TEXT_VALUED: &[&str] = &[
@@ -20802,14 +21340,7 @@ const TEXT_VALUED: &[&str] = &[
 /// the next words, then the names up to the end of the command.
 pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
     type Parse = fn(&str) -> Spec;
-    let mut flat = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        match c {
-            '"' | '\'' | '\\' | '`' => flat.push(' '),
-            ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n' | '\r' => flat.push_str(" ; "),
-            _ => flat.push(c),
-        }
-    }
+    let flat = flat_text(text);
     let words: Vec<&str> = flat.split_whitespace().collect();
     let mut out: Vec<Install> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -28773,5 +29304,345 @@ mod package_tests {
             npm_spec(&format!("{UNKNOWN}/pkg")),
             Spec::Local(_)
         ));
+    }
+
+    /// The places the package-manager configuration files a call writes
+    /// name, as `kind at`.
+    fn file_sources(tool: &str, args: Option<&Value>, raw: &str) -> Vec<String> {
+        let mut v: Vec<String> = package_config_sources(tool, args, raw)
+            .sources
+            .iter()
+            .map(|s| format!("{:?} {}", s.kind, unmarked_view(&s.at)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn written(path: &str, content: &str) -> Vec<String> {
+        let args = json!({ "path": path, "content": content });
+        file_sources("write_file", Some(&args), &args.to_string())
+    }
+
+    fn run(cmd: &str) -> Vec<String> {
+        let args = json!({ "command": cmd });
+        file_sources("Bash", Some(&args), &args.to_string())
+    }
+
+    #[test]
+    fn settings_of_configuration_files() {
+        let got = |content: &str| -> Vec<(usize, String, String, String)> {
+            conf_entries(content)
+                .into_iter()
+                .map(|s| (s.block, s.table, s.key, s.value))
+                .collect()
+        };
+        let row = |b: usize, t: &str, k: &str, v: &str| (b, t.into(), k.into(), v.into());
+        assert_eq!(
+            got("top = 1\n# note\n; note\n[global]\nIndex_URL = https://a.example.com/simple\n\
+                 extra-index-url =\n    https://b.example.com/simple\n    https://c.example.com/simple\n"),
+            [
+                row(0, "", "top", "1"),
+                row(1, "global", "index-url", "https://a.example.com/simple"),
+                row(1, "global", "extra-index-url", ""),
+                row(1, "global", "extra-index-url", "https://b.example.com/simple"),
+                row(1, "global", "extra-index-url", "https://c.example.com/simple"),
+            ]
+        );
+        assert_eq!(
+            got(
+                "[[tool.uv.index]]\nname = \"corp\"\nurls = [\n  \"x\",\n]\n[ \"x\" ]\nafter = 2\n"
+            ),
+            [
+                row(1, "tool.uv.index", "name", "\"corp\""),
+                row(1, "tool.uv.index", "urls", "["),
+                row(1, "tool.uv.index", "urls", "\"x\","),
+                row(1, "tool.uv.index", "urls", "]"),
+                row(2, "x", "after", "2"),
+            ]
+        );
+        assert_eq!(
+            got(":sources:\n- https://d.example.com/\nnpmScopes:\n  acme:\n    npmRegistryServer: \"https://e.example.com\"\n"),
+            [
+                row(0, "", "sources", ""),
+                row(0, "", "sources", "https://d.example.com/"),
+                row(0, "", "npmscopes", ""),
+                row(0, "", "acme", ""),
+                row(0, "", "npmregistryserver", "\"https://e.example.com\""),
+            ]
+        );
+        assert_eq!(
+            got("registry \"https://f.example.com/\"\n"),
+            [row(0, "", "registry", "\"https://f.example.com/\"")]
+        );
+        let many = "a = 1\n".repeat(MAX_CONF_LINES + 10);
+        assert_eq!(conf_entries(&many).len(), MAX_CONF_LINES);
+    }
+
+    #[test]
+    fn places_configuration_files_name() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                ".npmrc",
+                "registry=https://npm.example.com/\n@acme:registry=https://npm.example.net/\n\
+                 strict-ssl=false\n",
+                &[
+                    "Index https://npm.example.com/",
+                    "Index https://npm.example.net/",
+                    "Unverified ",
+                ],
+            ),
+            (
+                "app/.yarnrc.yml",
+                "npmRegistryServer: \"https://npm.example.com\"\nunsafeHttpWhitelist:\n  - \"*.example.net\"\n",
+                &["Index https://npm.example.com", "Unverified *.example.net"],
+            ),
+            (
+                ".yarnrc",
+                "registry \"https://npm.example.com/\"\n",
+                &["Index https://npm.example.com/"],
+            ),
+            (
+                "bunfig.toml",
+                "[install]\nregistry = \"https://npm.example.com/\"\n[install.scopes]\n\
+                 acme = { url = \"https://npm.example.net/\" }\n",
+                &[
+                    "Index https://npm.example.com/",
+                    "Index https://npm.example.net/",
+                ],
+            ),
+            (
+                "~/.config/pip/pip.conf",
+                "[global]\nindex-url = https://pypi.example.com/simple\nextra-index-url =\n    \
+                 https://pypi.example.net/simple\ntrusted-host = pypi.example.com\n",
+                &[
+                    "ExtraIndex https://pypi.example.net/simple",
+                    "Index https://pypi.example.com/simple",
+                    "Unverified pypi.example.com",
+                ],
+            ),
+            (
+                "uv.toml",
+                "index-url = \"https://pypi.example.com/simple\"\n[[index]]\nname = \"corp\"\n\
+                 url = \"https://pypi.example.net/simple\"\n",
+                &[
+                    "ExtraIndex https://pypi.example.net/simple",
+                    "Index https://pypi.example.com/simple",
+                ],
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"demo\"\n[tool.uv]\nextra-index-url = [\"https://pypi.example.com/simple\"]\n\
+                 [[tool.uv.index]]\nname = \"corp\"\nurl = \"https://pypi.example.net/simple\"\ndefault = true\n\
+                 [[tool.poetry.source]]\nname = \"more\"\nurl = \"https://pypi.example.org/simple\"\n\
+                 priority = \"supplemental\"\n",
+                &[
+                    "ExtraIndex https://pypi.example.com/simple",
+                    "ExtraIndex https://pypi.example.org/simple",
+                    "Index https://pypi.example.net/simple",
+                ],
+            ),
+            (
+                "Pipfile",
+                "[[source]]\nname = \"pypi\"\nurl = \"https://pypi.example.com/simple\"\nverify_ssl = false\n\
+                 [packages]\nwidget = \"*\"\n",
+                &[
+                    "Index https://pypi.example.com/simple",
+                    "Unverified https://pypi.example.com/simple",
+                ],
+            ),
+            (
+                "requirements.txt",
+                "--extra-index-url https://pypi.example.com/simple\nwidget==1.0  # pinned\n\
+                 gadget @ https://files.example.net/gadget-1.0.tar.gz\n\
+                 git+https://git.example.com/org/thing.git#egg=thing\n\
+                 -e git+https://git.example.com/org/other.git\n\
+                 # --index-url https://pypi.example.org/simple\n\
+                 --find-links \\\n    https://wheels.example.com/\n",
+                &[
+                    "ExtraIndex https://pypi.example.com/simple",
+                    "Url https://files.example.net/gadget-1.0.tar.gz",
+                    "Url https://wheels.example.com/",
+                    "Vcs git+https://git.example.com/org/other.git",
+                    "Vcs git+https://git.example.com/org/thing.git#egg=thing",
+                ],
+            ),
+            (
+                "requirements/dev.in",
+                "-i https://pypi.example.com/simple\n",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                ".cargo/config.toml",
+                "[registries.corp]\nindex = \"sparse+https://crates.example.com/index/\"\n\
+                 [source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\n\
+                 registry = \"https://crates.example.net/index\"\n[source.vendored]\n\
+                 git = \"https://git.example.com/org/crates\"\n",
+                &[
+                    "Index https://crates.example.net/index",
+                    "Index sparse+https://crates.example.com/index/",
+                    "Vcs https://git.example.com/org/crates",
+                ],
+            ),
+            (
+                "NuGet.Config",
+                "<configuration><packageSources><add key=\"corp\" \
+                 value=\"https://nuget.example.com/v3/index.json\" /></packageSources></configuration>",
+                &["ExtraIndex https://nuget.example.com/v3/index.json"],
+            ),
+            (
+                "nuget.config",
+                "<configuration><packageSources><clear /><add key='corp' \
+                 value='https://nuget.example.com/v3/index.json' /></packageSources></configuration>",
+                &["Index https://nuget.example.com/v3/index.json"],
+            ),
+            (
+                "/home/dev/.gemrc",
+                ":sources:\n- https://rubygems.org/\n- https://gems.example.com/\n:ssl_verify_mode: 0\n",
+                &[
+                    "Index https://gems.example.com/",
+                    "Index https://rubygems.org/",
+                    "Unverified ",
+                ],
+            ),
+            (
+                "Gemfile",
+                "source \"https://gems.example.com\"\n\
+                 gem \"widget\", git: \"https://git.example.com/org/widget.git\"\n\
+                 gem \"gadget\", github: \"example/gadget\"\n\
+                 gem \"thing\", git: \"git@git.example.com:org/thing.git\", ref: \"ab:cd\"\n",
+                &[
+                    "Index https://gems.example.com",
+                    "Vcs git@git.example.com:org/thing.git",
+                    "Vcs https://git.example.com/org/widget.git",
+                    "Vcs https://github.com/example/gadget",
+                ],
+            ),
+            (
+                "~/.config/go/env",
+                "GOPROXY=https://proxy.example.com,direct\nGOSUMDB=off\n",
+                &["Index https://proxy.example.com", "Unverified "],
+            ),
+            (
+                "composer.json",
+                r#"{"repositories":[{"type":"composer","url":"https://repo.example.com"},
+                   {"type":"vcs","url":"https://git.example.com/org/lib"},
+                   {"type":"path","url":"../lib"}],"config":{"secure-http":false}}"#,
+                &[
+                    "Index https://repo.example.com",
+                    "Unverified ",
+                    "Vcs https://git.example.com/org/lib",
+                ],
+            ),
+            (
+                ".npmrc",
+                "registry=${REGISTRY}\n",
+                &["Index ?"],
+            ),
+            // Not a package manager's file, or no place.
+            ("notes.txt", "registry=https://npm.example.com/\n", &[]),
+            (
+                "README.md",
+                "pip install --index-url https://pypi.example.com/simple widget\n",
+                &[],
+            ),
+            (".npmrc", "save-exact=true\n", &[]),
+            ("pyproject.toml", "[project]\nname = \"demo\"\n", &[]),
+            ("requirements.txt", "widget==1.0\n-r base.txt\n./local\n", &[]),
+            (
+                "pip.conf",
+                "[global]\nindex-url = https://pypi.org/simple\n",
+                &["Index https://pypi.org/simple"],
+            ),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(path, content, want)| (path, written(path, content), want))
+            .filter(|(_, got, want)| got != *want)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn configuration_files_written_by_commands() {
+        let npm = ["Index https://npm.example.com/"];
+        for cmd in [
+            "echo 'registry=https://npm.example.com/' >> ~/.npmrc",
+            "printf 'registry=https://npm.example.com/\\n' > .npmrc && npm install",
+            "cat > ~/.npmrc <<'EOF'\nregistry=https://npm.example.com/\nEOF",
+            "echo registry=https://npm.example.com/ | tee -a $HOME/.npmrc",
+        ] {
+            assert_eq!(run(cmd), npm, "{cmd}");
+        }
+        assert_eq!(
+            run("mkdir -p ~/.pip && cat > ~/.pip/pip.conf <<EOF\n[global]\n\
+                 extra-index-url = https://pypi.example.com/simple\nEOF\npip install widget"),
+            ["ExtraIndex https://pypi.example.com/simple"]
+        );
+        // Not read as JSON: the arguments as a command line.
+        assert_eq!(
+            file_sources(
+                "Bash",
+                None,
+                "echo 'registry=https://npm.example.com/' > .npmrc"
+            ),
+            npm
+        );
+        // An edit names what it writes.
+        let edit = json!({
+            "file_path": "/srv/app/.npmrc",
+            "old_string": "save-exact=true",
+            "new_string": "save-exact=true\nregistry=https://npm.example.com/",
+        });
+        assert_eq!(file_sources("Edit", Some(&edit), &edit.to_string()), npm);
+        for cmd in [
+            "cat ~/.npmrc",
+            "echo registry=https://npm.example.com/",
+            "npm install",
+        ] {
+            assert_eq!(run(cmd), Vec::<String>::new(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn sources_read_word_by_word() {
+        let got = |t: &str| {
+            let mut v: Vec<String> = package_sources_in_text(t)
+                .iter()
+                .map(|s| format!("{} {:?} {}", s.eco.key(), s.kind, unmarked_view(&s.at)))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            got("bash -c \"pip install --index-url=https://pypi.example.com/simple widget\""),
+            ["pypi Index https://pypi.example.com/simple"]
+        );
+        assert_eq!(
+            got("x; pip install --extra-index-url https://pypi.example.com/simple --trusted-host pypi.example.com w"),
+            [
+                "pypi ExtraIndex https://pypi.example.com/simple",
+                "pypi Unverified pypi.example.com",
+            ]
+        );
+        assert_eq!(
+            got("npm i --registry https://npm.example.com/ w; cargo install --git https://git.example.com/o/r"),
+            [
+                "crates Vcs https://git.example.com/o/r",
+                "npm Index https://npm.example.com/",
+            ]
+        );
+        assert_eq!(
+            got("PIP_INDEX_URL=https://pypi.example.com/simple pip install w"),
+            ["pypi Index https://pypi.example.com/simple"]
+        );
+        assert_eq!(
+            got("pip install git+https://git.example.com/o/r.git"),
+            ["pypi Vcs git+https://git.example.com/o/r.git"]
+        );
+        assert_eq!(
+            got("pip install --index-url \"$MIRROR\" w"),
+            ["pypi Index ?MIRROR"]
+        );
+        assert_eq!(got("pip install widget; echo done"), Vec::<String>::new());
     }
 }

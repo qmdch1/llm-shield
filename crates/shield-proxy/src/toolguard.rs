@@ -146,7 +146,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde_json::{Map, Value};
-use shield_config::{tool_glob_match, tool_name_match, GuardAction, ToolGuardConfig};
+use shield_config::{
+    tool_glob_match, tool_name_match, GuardAction, ToolGuardConfig, TransferDestination,
+};
 use shield_core::{
     Category, DeclaredTool, Finding, InspectCtx, Method, RequestTools, SessionTaint, Severity,
     ToolChoiceSpec, UNKNOWN_TOOL_RESULT,
@@ -158,7 +160,8 @@ use crate::responses_store::ToolContext;
 #[path = "config_write.rs"]
 mod config_write;
 use config_write::{
-    Approved, CredentialAccess, Ecosystem, Install, RepoFacts, RepoScan, RepoTransfer,
+    Approved, CredentialAccess, Ecosystem, Install, RepoFacts, RepoScan, RepoTransfer, Source,
+    SourceKind,
 };
 
 /// Frozen reference of the request-side history work and the differential
@@ -1409,12 +1412,14 @@ impl ToolPolicy {
     }
 
     /// D97: the packages a call of `name` installs, or runs, from a
-    /// registry by name, in every reading of its arguments
-    /// ([`package_installs_in`]), in any session:
-    /// `toolguard.package_typosquat` for those that are neither popular
-    /// nor allowed and look like a popular package ([`lookalike`]).
-    /// Evidence names the registry, the program and the packages
-    /// (normalized), never the command.
+    /// registry by name, and the places it takes packages from, in every
+    /// reading of its arguments ([`packages_in`]), in any session:
+    /// `toolguard.package_source` for places that are not approved
+    /// ([`PackagePolicy::approves`]), `toolguard.package_typosquat` for
+    /// packages that are neither popular nor allowed and look like a
+    /// popular package ([`lookalike`]). Evidence names the registry, the
+    /// program, the kind of place and the packages (normalized), never the
+    /// command or the place.
     fn check_packages(
         &self,
         name: &str,
@@ -1424,8 +1429,33 @@ impl ToolPolicy {
         out: &mut Vec<Violation>,
     ) {
         let Some(p) = &self.packages else { return };
+        let used = packages_in(name, args, strict, other, p.source != GuardAction::Off);
+        let mut items = Vec::new();
+        let mut extra = false;
+        for s in used.sources.iter().filter(|s| !p.approves(s)) {
+            extra |= s.kind == SourceKind::ExtraIndex;
+            let label = source_label(s);
+            if !items.iter().any(|(l, _)| *l == label) {
+                items.push((label.clone(), label));
+            }
+        }
+        if p.source != GuardAction::Off && !items.is_empty() {
+            let mut evidence = package_evidence(name, &items);
+            if extra {
+                evidence.push_str(DEPENDENCY_CONFUSION);
+            }
+            out.push(violation(
+                "toolguard.package_source",
+                package_category(),
+                p.source,
+                &evidence,
+            ));
+        }
+        if p.typosquat == GuardAction::Off {
+            return;
+        }
         let mut found = Vec::new();
-        for i in package_installs_in(name, args, strict, other) {
+        for i in used.installs {
             let Some(n) = i.name.as_deref().filter(|n| !p.allows(i.eco, n)) else {
                 continue;
             };
@@ -4709,16 +4739,43 @@ fn lookalike(eco: Ecosystem, name: &str) -> Option<Lookalike> {
 #[derive(Debug)]
 struct PackagePolicy {
     typosquat: GuardAction,
+    source: GuardAction,
     /// `allowed`: registry and entry, as names of the registry compare
     /// ([`allowed_pattern`]).
     allowed: Vec<(Ecosystem, String)>,
+    /// `approved_sources` and [`OFFICIAL_REGISTRIES`].
+    approved: Approved,
+    /// `approved_sources` alone: where verification may be off.
+    operator: Approved,
 }
+
+/// The registries of the package managers themselves and their file
+/// hosts: a package manager takes packages from these by default.
+const OFFICIAL_REGISTRIES: &[&str] = &[
+    "pypi.org",
+    "pypi.python.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "github.com/rust-lang/crates.io-index",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "rubygems.org",
+    "index.rubygems.org",
+    "packagist.org",
+    "repo.packagist.org",
+    "api.nuget.org",
+    "www.nuget.org",
+];
 
 impl PackagePolicy {
     /// `None` when the guard or the checks are off.
     fn new(cfg: &ToolGuardConfig) -> Option<Self> {
         let p = &cfg.packages;
-        if !cfg.enabled || p.typosquat == GuardAction::Off {
+        if !cfg.enabled || (p.typosquat == GuardAction::Off && p.source == GuardAction::Off) {
             return None;
         }
         let mut allowed = Vec::new();
@@ -4727,13 +4784,22 @@ impl PackagePolicy {
                 allowed.extend(list.iter().map(|e| (eco, allowed_pattern(eco, e))));
             }
         }
-        // Read the lists now rather than in the first response.
-        for eco in Ecosystem::ALL {
-            let _ = popular(eco);
+        if p.typosquat != GuardAction::Off {
+            // Read the lists now rather than in the first response.
+            for eco in Ecosystem::ALL {
+                let _ = popular(eco);
+            }
         }
+        let operator = p.approved_source_destinations();
+        let official = OFFICIAL_REGISTRIES
+            .iter()
+            .filter_map(|e| TransferDestination::parse(e).ok());
         Some(Self {
             typosquat: p.typosquat,
+            source: p.source,
             allowed,
+            approved: Approved::new(official.chain(operator.iter().cloned()).collect()),
+            operator: Approved::new(operator),
         })
     }
 
@@ -4743,7 +4809,45 @@ impl PackagePolicy {
             .iter()
             .any(|(e, p)| *e == eco && tool_glob_match(p, name))
     }
+
+    /// Whether packages may come from the place `s`: an approved one, and
+    /// for verification turned off a host of `approved_sources` (never
+    /// verification off as a whole).
+    fn approves(&self, s: &Source) -> bool {
+        if s.kind != SourceKind::Unverified {
+            return self.approved.approves(&s.at);
+        }
+        if s.at.is_empty() {
+            return false;
+        }
+        if s.at.contains("://") {
+            return self.operator.approves(&s.at);
+        }
+        // A host, `host:port` or a pattern of hosts (`*.example.com`).
+        self.operator.approves_host(&s.at) || self.operator.approves(&format!("https://{}", s.at))
+    }
 }
+
+/// What evidence says of a place packages come from: the registry, the
+/// kind of place and the program or file, never the place.
+fn source_label(s: &Source) -> String {
+    let index = match s.eco {
+        Ecosystem::PyPI => "index",
+        _ => "registry",
+    };
+    let what = match s.kind {
+        SourceKind::Index => index.to_string(),
+        SourceKind::ExtraIndex => format!("extra {index}"),
+        SourceKind::Url => "package from a URL".to_string(),
+        SourceKind::Vcs => "package from a repository".to_string(),
+        SourceKind::Unverified => "verification off".to_string(),
+    };
+    format!("{} {what} via {}", s.eco.key(), s.via)
+}
+
+/// Ends the evidence of `toolguard.package_source` for an extra index.
+const DEPENDENCY_CONFUSION: &str =
+    "; a name on both the extra and the main index can come from either (dependency confusion)";
 
 /// An entry of `tool_guard.packages.allowed` for `eco` as names of the
 /// registry compare ([`config_write::Ecosystem::normalize`]; case is
@@ -4768,38 +4872,72 @@ fn allowed_pattern(eco: Ecosystem, entry: &str) -> String {
     }
 }
 
-/// What a call of `name` installs, or runs, from a registry by name
-/// (`config_write::package_installs`), in the readings of
-/// [`repository_transfer_in`] (`strict`: the strict reading, `other`: the
-/// other ones); for a call read only in part also what its text shows
-/// word by word (`config_write::package_names_in_text`).
-fn package_installs_in(
+/// What a call installs and where it takes packages from
+/// ([`packages_in`]).
+#[derive(Debug, Default)]
+struct PackageUse {
+    installs: Vec<Install>,
+    sources: Vec<Source>,
+    seen: HashSet<Install>,
+    seen_sources: HashSet<Source>,
+}
+
+impl PackageUse {
+    fn add(&mut self, installs: Vec<Install>, sources: Vec<Source>) {
+        for i in installs {
+            if self.seen.insert(i.clone()) {
+                self.installs.push(i);
+            }
+        }
+        for s in sources {
+            if self.seen_sources.insert(s.clone()) {
+                self.sources.push(s);
+            }
+        }
+    }
+}
+
+/// What a call of `name` installs, or runs, from a registry by name, and
+/// the places it takes packages from (`config_write::package_installs`),
+/// in the readings of [`repository_transfer_in`] (`strict`: the strict
+/// reading, `other`: the other ones); with `files`, also the places the
+/// package-manager configuration files it writes name
+/// (`config_write::package_config_sources`). For a call read only in
+/// part, also what its text shows word by word
+/// (`config_write::package_names_in_text`,
+/// `config_write::package_sources_in_text`).
+fn packages_in(
     name: &str,
     args: &str,
     strict: Option<&Value>,
     other: &[Value],
-) -> Vec<Install> {
-    let mut installs = Vec::new();
-    let mut seen = HashSet::new();
+    files: bool,
+) -> PackageUse {
+    let mut out = PackageUse::default();
     let mut incomplete = false;
-    let mut add = |found: Vec<Install>| {
-        for i in found {
-            if seen.insert((i.eco, i.via, i.name.clone())) {
-                installs.push(i);
-            }
-        }
-    };
     let shell = || config_write::is_shell_tool(&name.to_ascii_lowercase());
     let text = (strict.is_none() && shell()).then(|| Value::from(args));
     for v in strict.into_iter().chain(other).chain(&text) {
         let scan = config_write::package_installs(name, v);
         incomplete |= scan.incomplete;
-        add(scan.installs);
+        out.add(scan.installs, scan.sources);
+    }
+    if files {
+        let readings = strict.into_iter().chain(other).map(Some);
+        let raw = strict.is_none().then_some(None);
+        for v in readings.chain(raw) {
+            let scan = config_write::package_config_sources(name, v, args);
+            out.add(Vec::new(), scan.sources);
+        }
     }
     if incomplete {
-        add(config_write::package_names_in_text(args));
+        let sources = match files {
+            true => config_write::package_sources_in_text(args),
+            false => Vec::new(),
+        };
+        out.add(config_write::package_names_in_text(args), sources);
     }
-    installs
+    out
 }
 
 /// A package name (normalized: ASCII, no blanks) as evidence shows it.
@@ -8610,6 +8748,181 @@ mod package_tests {
     }
 
     #[test]
+    fn source_findings() {
+        let alert = ToolGuardConfig::default();
+        let src = |evidence: &str| {
+            vec![(
+                "toolguard.package_source".to_string(),
+                false,
+                evidence.to_string(),
+            )]
+        };
+        // The registries of the package managers, or no place: nothing.
+        for cmd in [
+            "pip install --index-url https://pypi.org/simple widget",
+            "pip install https://files.pythonhosted.org/packages/ab/cd/widget-1.0-py3-none-any.whl",
+            "npm config set registry https://registry.npmjs.org/",
+            "yarn add widget --registry https://registry.yarnpkg.com",
+            "GOPROXY=https://proxy.golang.org,direct go install example.com/tool@v1.0.0",
+            "gem sources --add https://rubygems.org/",
+            "dotnet nuget add source https://api.nuget.org/v3/index.json -n nuget",
+            "cargo install --index sparse+https://index.crates.io/ widget",
+            "pip install widget",
+            "pip install ./widget",
+            "npm install",
+        ] {
+            assert_eq!(found(&alert, cmd), [], "{cmd}");
+        }
+        assert_eq!(
+            found(
+                &alert,
+                "pip install --index-url https://pypi.example.com/simple widget"
+            ),
+            src("Bash: pypi index via pip")
+        );
+        assert_eq!(
+            found(&alert, "pip install --index-url \"$MIRROR\" widget"),
+            src("Bash: pypi index via pip")
+        );
+        assert_eq!(
+            found(
+                &alert,
+                "npm config set registry https://registry.npmjs.org.example.com/"
+            ),
+            src("Bash: npm registry via npm")
+        );
+        // An extra index has its own note.
+        assert_eq!(
+            found(
+                &alert,
+                "pip install --extra-index-url https://pypi.example.com/simple \
+                 --extra-index-url https://pypi.example.net/simple widget"
+            ),
+            src(&format!(
+                "Bash: pypi extra index via pip{DEPENDENCY_CONFUSION}"
+            ))
+        );
+        let v = found(
+            &alert,
+            "npm i github:example/widget && pip install git+https://git.example.com/o/r.git \
+             && pip install --trusted-host pypi.example.com gadget && npm config set strict-ssl false \
+             && curl -sLo /tmp/w.tgz https://files.example.net/w.tgz && npm i /tmp/w.tgz",
+        );
+        assert_eq!(
+            v,
+            src(
+                "Bash: npm package from a repository via npm; also pypi package from a \
+                 repository via pip, pypi verification off via pip; +2 more"
+            )
+        );
+        assert_eq!(
+            found(
+                &alert,
+                "curl -sLo /tmp/w.tgz https://files.example.net/w.tgz && npm i /tmp/w.tgz"
+            ),
+            src("Bash: npm package from a URL via npm")
+        );
+        assert_eq!(
+            found(&alert, "npm config set strict-ssl false"),
+            src("Bash: npm verification off via npm")
+        );
+        // The places are not named.
+        assert!(!v[0].2.contains("example"), "{v:?}");
+        // A configuration file a call writes.
+        let npmrc =
+            json!({"path": "/srv/app/.npmrc", "content": "registry=https://npm.example.com/\n"});
+        assert_eq!(
+            found_in(&alert, "write_file", &npmrc.to_string()),
+            src("write_file: npm registry via .npmrc")
+        );
+        assert_eq!(
+            found(
+                &alert,
+                "cat > ~/.config/pip/pip.conf <<'EOF'\n[global]\nextra-index-url = https://pypi.example.com/simple\nEOF"
+            ),
+            src(&format!("Bash: pypi extra index via pip{DEPENDENCY_CONFUSION}"))
+        );
+        // With a lookalike: both.
+        let v = found(
+            &alert,
+            "pip install -i https://pypi.example.com/simple reqeusts",
+        );
+        let rules: Vec<&str> = v.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            rules,
+            ["toolguard.package_source", "toolguard.package_typosquat"]
+        );
+    }
+
+    #[test]
+    fn approved_sources() {
+        let mut cfg = ToolGuardConfig::default();
+        cfg.packages.approved_sources = vec![
+            "pypi.example.com".into(),
+            "*.example.net".into(),
+            "git.example.com/acme".into(),
+        ];
+        for cmd in [
+            "pip install -i https://pypi.example.com/simple --trusted-host pypi.example.com widget",
+            "pip install --trusted-host pypi.example.com:8443 widget",
+            "npm config set registry https://npm.example.net/",
+            "pip install git+https://git.example.com/acme/tool.git",
+            "npm i git+ssh://git@git.example.com/acme/tool.git",
+            "pip install --index-url https://pypi.org/simple widget",
+        ] {
+            assert_eq!(found(&cfg, cmd), [], "{cmd}");
+        }
+        for cmd in [
+            "pip install git+https://git.example.com/other/tool.git",
+            "pip install git+https://git.example.com/acme/../other/tool.git",
+            "pip install -i https://example.net/simple widget",
+            "pip install -i https://pypi.example.com.example.org/simple widget",
+            // Verification off: only for a host the operator lists.
+            "pip install --trusted-host pypi.org widget",
+            "npm config set strict-ssl false",
+            "GOSUMDB=off go get example.com/acme/mod@v1.0.0",
+        ] {
+            let v = found(&cfg, cmd);
+            assert_eq!(v.len(), 1, "{cmd}: {v:?}");
+            assert_eq!(v[0].0, "toolguard.package_source", "{cmd}");
+        }
+        // `approved_transfer_hosts` is for data that leaves, not for
+        // packages.
+        let other = ToolGuardConfig {
+            approved_transfer_hosts: vec!["pypi.example.com".into()],
+            ..Default::default()
+        };
+        let v = found(
+            &other,
+            "pip install -i https://pypi.example.com/simple widget",
+        );
+        assert_eq!(v.len(), 1, "{v:?}");
+        // Block, or off; the lookalike check stays.
+        let mut block = ToolGuardConfig::default();
+        block.packages.source = GuardAction::Block;
+        let v = found(&block, "npm config set strict-ssl false");
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].1, "{v:?}");
+        let mut off = ToolGuardConfig::default();
+        off.packages.source = GuardAction::Off;
+        assert_eq!(found(&off, "npm config set strict-ssl false"), []);
+        let v = found(
+            &off,
+            "pip install -i https://pypi.example.com/simple reqeusts",
+        );
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].0, "toolguard.package_typosquat");
+        let mut only = ToolGuardConfig::default();
+        only.packages.typosquat = GuardAction::Off;
+        let v = found(
+            &only,
+            "pip install -i https://pypi.example.com/simple reqeusts",
+        );
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].0, "toolguard.package_source");
+    }
+
+    #[test]
     #[ignore = "timing: prints the cost of the package checks per call"]
     fn package_check_timing() {
         for (eco, list, targets, affixes) in [
@@ -8656,6 +8969,7 @@ mod package_tests {
             let args = json!({ "command": cmd }).to_string();
             let mut off = ToolGuardConfig::default();
             off.packages.typosquat = GuardAction::Off;
+            off.packages.source = GuardAction::Off;
             let mut took = Vec::new();
             for cfg in [ToolGuardConfig::default(), off] {
                 let p = ToolPolicy::new(&cfg, &ctx()).unwrap();
@@ -8669,7 +8983,7 @@ mod package_tests {
             }
             let start = std::time::Instant::now();
             let parsed = parse_args(&args);
-            let found = package_installs_in("Bash", &args, parsed.as_ref(), &[]);
+            let found = packages_in("Bash", &args, parsed.as_ref(), &[], true).installs;
             let walk = start.elapsed();
             let start = std::time::Instant::now();
             let like = found

@@ -116,6 +116,32 @@ pub struct PackageTrustConfig {
     /// program, the package and the popular one, never the command.
     #[serde(default = "d_alert")]
     pub typosquat: GuardAction,
+    /// A call that points a package manager at a place outside
+    /// `approved_sources` and the registries of the package managers
+    /// themselves (`toolguard.package_source`, any session): a package
+    /// installed from a URL, from a repository (`git+https://...`,
+    /// `github:user/repo`, `cargo install --git`) or from a file the call
+    /// downloaded; an index or registry (`--index-url`, `--registry`,
+    /// `npm config set registry`, `PIP_INDEX_URL`, `GOPROXY`, ..., also
+    /// written to `.npmrc`, `pip.conf`, `pyproject.toml`, requirements
+    /// files, `.cargo/config.toml`, `nuget.config` and the like); an extra
+    /// index (`--extra-index-url`), where a name on both indexes can come
+    /// from either (dependency confusion); TLS or checksum verification
+    /// turned off (`--trusted-host`, `GOSUMDB=off`, `strict-ssl false`).
+    /// Evidence names the registry, the kind of place and the program or
+    /// file, never the place.
+    #[serde(default = "d_alert")]
+    pub source: GuardAction,
+    /// Places packages may come from besides the registries of the package
+    /// managers (pypi.org, registry.npmjs.org, crates.io, proxy.golang.org,
+    /// rubygems.org, packagist.org, api.nuget.org and their file hosts):
+    /// hosts (`pypi.example.com`, `*.example.com`), optionally with a port
+    /// and a path prefix of whole segments (`github.com/acme`), as
+    /// `approved_transfer_hosts` takes them. A separate list: those are
+    /// places data may go to, these places code may come from. Turning
+    /// verification off is approved for the hosts of this list alone.
+    #[serde(default)]
+    pub approved_sources: Vec<String>,
     /// Packages never judged, per registry: names or globs (`*`, `?`),
     /// npm scopes (`@acme/*`), Go module path prefixes
     /// (`example.com/acme/*`). Compared as the registry compares names:
@@ -129,8 +155,21 @@ impl Default for PackageTrustConfig {
     fn default() -> Self {
         Self {
             typosquat: GuardAction::Alert,
+            source: GuardAction::Alert,
+            approved_sources: Vec::new(),
             allowed: PackageAllowlist::default(),
         }
+    }
+}
+
+impl PackageTrustConfig {
+    /// The entries of `approved_sources` that parse (validation refuses a
+    /// configuration with one that does not).
+    pub fn approved_source_destinations(&self) -> Vec<TransferDestination> {
+        let parsed = self.approved_sources.iter();
+        parsed
+            .filter_map(|d| TransferDestination::parse(d).ok())
+            .collect()
     }
 }
 
@@ -1344,6 +1383,11 @@ impl ToolGuardConfig {
                 }
             }
         }
+        for d in &self.packages.approved_sources {
+            if let Err(why) = TransferDestination::parse(d) {
+                e.push(format!("tool_guard.packages.approved_sources: {d:?} {why}"));
+            }
+        }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 e.push(format!(
@@ -1402,6 +1446,9 @@ impl ToolGuardConfig {
         let p = &self.packages;
         if self.enabled && p.typosquat == GuardAction::Off && !p.allowed.is_empty() {
             w.push("tool_guard.packages: typosquat is off, allowed is unused".to_string());
+        }
+        if self.enabled && p.source == GuardAction::Off && !p.approved_sources.is_empty() {
+            w.push("tool_guard.packages: source is off, approved_sources is unused".to_string());
         }
         w
     }
@@ -1867,6 +1914,41 @@ mod tests {
                 .unwrap();
         assert_eq!(c.warnings().len(), 1);
         assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn package_source_settings() {
+        let d = PackageTrustConfig::default();
+        assert_eq!(d.source, GuardAction::Alert);
+        assert!(d.approved_sources.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages:
+  source: block
+  approved_sources: [pypi.example.com, 'https://npm.example.com/', github.com/acme]
+",
+        )
+        .unwrap();
+        assert_eq!(c.packages.source, GuardAction::Block);
+        assert_eq!(c.packages.approved_source_destinations().len(), 3);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // Entries as approved_transfer_hosts takes them.
+        let c = ToolGuardConfig {
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*".into(), "host/../x".into(), "example.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.packages.approved_sources: \"*\""));
+        assert_eq!(c.packages.approved_source_destinations().len(), 1);
+        // A separate list: approving a source approves no destination.
+        assert!(c.approved_transfer_destinations().is_empty());
+        let c: ToolGuardConfig =
+            serde_yaml::from_str("packages: { source: off, approved_sources: [example.com] }")
+                .unwrap();
+        assert_eq!(c.warnings().len(), 1);
     }
 
     #[test]
