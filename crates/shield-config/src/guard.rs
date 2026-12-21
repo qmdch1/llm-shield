@@ -259,6 +259,22 @@ pub const CLASSIFIER_MAX_WINDOWS: usize = 128;
 const CLASSIFIER_WINDOW_BODY: usize = 510;
 const CLASSIFIER_WINDOW_STEP: usize = 459;
 
+/// Most windows `max_request_windows` may allow: about 15 minutes of one
+/// core at 0.4 s a window.
+pub const CLASSIFIER_MAX_REQUEST_WINDOWS: usize = 2048;
+
+/// Most `timeout` may be: the base deadline of the classifier for one
+/// request, before the part that grows with its windows.
+pub const CLASSIFIER_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most `timeout_per_window_ms` may be.
+pub const CLASSIFIER_MAX_PER_WINDOW_MS: u64 = 10_000;
+
+/// The deadline of the classifier for one request never exceeds this,
+/// however many windows the request needs (unless `timeout` alone is
+/// longer).
+pub const CLASSIFIER_MAX_DEADLINE: Duration = Duration::from_secs(300);
+
 /// What a positive verdict of the in-process classifier does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -304,12 +320,34 @@ pub struct ClassifierConfig {
     /// windows hold about 7,400 tokens).
     #[serde(default = "d_classifier_windows")]
     pub max_windows: usize,
+    /// Most windows the classifier computes for one request: every text of
+    /// it, windows already in the cache not counted, 1 to
+    /// [`CLASSIFIER_MAX_REQUEST_WINDOWS`]. They are counted before any is
+    /// computed: a request that needs more is not judged and fails the
+    /// classifier (`failure_policy`) without using the CPU for it.
+    #[serde(default = "d_classifier_request_windows")]
+    pub max_request_windows: usize,
     #[serde(default)]
     pub action: ClassifierAction,
-    /// Deadline of the classifier for one request (all its texts). Past
-    /// it the request fails like a timed-out detector (`failure_policy`).
+    /// Base deadline of the classifier for one request (all its texts), at
+    /// most [`CLASSIFIER_MAX_TIMEOUT`]. The deadline is `timeout` plus
+    /// `timeout_per_window_ms` for each window the request needs computed,
+    /// at most [`CLASSIFIER_MAX_DEADLINE`]. Past it the request fails like
+    /// a timed-out detector (`failure_policy`).
     #[serde(default = "d_classifier_timeout")]
     pub timeout: DurationSpec,
+    /// Added to the deadline for each window the request needs computed,
+    /// 0 to [`CLASSIFIER_MAX_PER_WINDOW_MS`].
+    #[serde(default = "d_classifier_per_window_ms")]
+    pub timeout_per_window_ms: u64,
+    /// Requests whose classifier work runs at the same time; `0`: half the
+    /// inspection slots (`inbound.inspect_concurrency`), at least 1. Fewer
+    /// than the inspection slots whenever there are two or more (a larger
+    /// value is lowered), so the classifier never holds all of them. A
+    /// request that gets no classifier slot before its deadline fails the
+    /// classifier (`failure_policy`).
+    #[serde(default)]
+    pub concurrency: usize,
     /// Stages judged: user prompts (`request_prompt`), tool results and
     /// retrieved documents.
     #[serde(default = "d_stages")]
@@ -322,8 +360,11 @@ impl Default for ClassifierConfig {
             model: d_classifier_model(),
             threshold: d_threshold(),
             max_windows: d_classifier_windows(),
+            max_request_windows: d_classifier_request_windows(),
             action: ClassifierAction::default(),
             timeout: d_classifier_timeout(),
+            timeout_per_window_ms: d_classifier_per_window_ms(),
+            concurrency: 0,
             stages: d_stages(),
         }
     }
@@ -344,15 +385,6 @@ impl ClassifierConfig {
         }
     }
 
-    /// Deadline of the classifier pass (`None`: the classifier is off or
-    /// its settings do not parse, which a loaded configuration excludes).
-    pub fn pass_timeout(cfg: &crate::Config) -> Option<Duration> {
-        Self::from_detectors(&cfg.inbound.detectors)
-            .ok()
-            .flatten()
-            .map(|c| c.timeout.0)
-    }
-
     /// Non-fatal warnings of enabled settings.
     pub fn warnings(&self) -> Vec<String> {
         let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
@@ -368,7 +400,43 @@ impl ClassifierConfig {
                 CLASSIFIER_WINDOW_BODY + (CLASSIFIER_MAX_WINDOWS - 1) * CLASSIFIER_WINDOW_STEP
             ));
         }
+        if self.max_request_windows < self.max_windows {
+            w.push(format!(
+                "{p}.max_request_windows {} is below max_windows {}: a request with one text \
+                 that max_windows allows can still need more windows than the request may \
+                 compute, and then fails the classifier",
+                self.max_request_windows, self.max_windows
+            ));
+        }
+        let n = self.max_request_windows;
+        if self.uncapped_deadline(n) > self.deadline(n) {
+            w.push(format!(
+                "{p}: timeout + timeout_per_window_ms x max_request_windows is more than {} s; \
+                 the deadline of a request stops there, so a request near max_request_windows \
+                 may time out",
+                CLASSIFIER_MAX_DEADLINE.as_secs()
+            ));
+        }
         w
+    }
+
+    /// Time added to the deadline per window to compute.
+    pub fn per_window(&self) -> Duration {
+        Duration::from_millis(self.timeout_per_window_ms)
+    }
+
+    /// Deadline of the classifier for a request that needs `windows`
+    /// windows computed: `timeout` plus `timeout_per_window_ms` per window,
+    /// at most [`CLASSIFIER_MAX_DEADLINE`] (or `timeout`, if longer).
+    pub fn deadline(&self, windows: usize) -> Duration {
+        classifier_deadline(self.timeout.0, self.per_window(), windows)
+    }
+
+    fn uncapped_deadline(&self, windows: usize) -> Duration {
+        let per = self
+            .per_window()
+            .saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX));
+        self.timeout.0.saturating_add(per)
     }
 
     /// Fatal errors of enabled settings.
@@ -390,8 +458,23 @@ impl ClassifierConfig {
                 "{p}.max_windows must be between 1 and {CLASSIFIER_MAX_WINDOWS}"
             ));
         }
-        if self.timeout.0 == Duration::ZERO {
-            e.push(format!("{p}.timeout must be > 0"));
+        if self.max_request_windows == 0
+            || self.max_request_windows > CLASSIFIER_MAX_REQUEST_WINDOWS
+        {
+            e.push(format!(
+                "{p}.max_request_windows must be between 1 and {CLASSIFIER_MAX_REQUEST_WINDOWS}"
+            ));
+        }
+        if self.timeout.0 == Duration::ZERO || self.timeout.0 > CLASSIFIER_MAX_TIMEOUT {
+            e.push(format!(
+                "{p}.timeout must be > 0 and at most {} s",
+                CLASSIFIER_MAX_TIMEOUT.as_secs()
+            ));
+        }
+        if self.timeout_per_window_ms > CLASSIFIER_MAX_PER_WINDOW_MS {
+            e.push(format!(
+                "{p}.timeout_per_window_ms must be at most {CLASSIFIER_MAX_PER_WINDOW_MS}"
+            ));
         }
         if self.stages.is_empty() {
             e.push(format!("{p}.stages must not be empty"));
@@ -410,6 +493,17 @@ impl ClassifierConfig {
         }
         e
     }
+}
+
+/// Deadline of the classifier for a request that needs `windows` windows
+/// computed: `timeout` plus `per_window` per window, at most
+/// [`CLASSIFIER_MAX_DEADLINE`] (or `timeout`, if longer). See
+/// [`ClassifierConfig::deadline`].
+pub fn classifier_deadline(timeout: Duration, per_window: Duration, windows: usize) -> Duration {
+    let per = per_window.saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX));
+    timeout
+        .saturating_add(per)
+        .min(CLASSIFIER_MAX_DEADLINE.max(timeout))
 }
 
 fn is_code(s: &str) -> bool {
@@ -482,6 +576,12 @@ fn d_classifier_windows() -> usize {
 }
 fn d_classifier_timeout() -> DurationSpec {
     DurationSpec(Duration::from_secs(10))
+}
+fn d_classifier_request_windows() -> usize {
+    2 * CLASSIFIER_MAX_WINDOWS
+}
+fn d_classifier_per_window_ms() -> u64 {
+    250
 }
 
 #[cfg(test)]
@@ -579,6 +679,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(none.validate().len(), 1);
+    }
+
+    #[test]
+    fn classifier_work_is_bounded() {
+        let c = ClassifierConfig::default();
+        assert_eq!(c.max_request_windows, 2 * CLASSIFIER_MAX_WINDOWS);
+        assert_eq!(c.timeout_per_window_ms, 250);
+        assert_eq!(c.concurrency, 0);
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        // The deadline grows with the windows to compute, up to 300 s.
+        assert_eq!(c.deadline(0), Duration::from_secs(10));
+        assert_eq!(c.deadline(40), Duration::from_secs(20));
+        assert_eq!(c.deadline(256), Duration::from_secs(74));
+        assert_eq!(c.deadline(usize::MAX), CLASSIFIER_MAX_DEADLINE);
+        let parsed = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, max_request_windows: 64, timeout: 5s, \
+             timeout_per_window_ms: 0, concurrency: 2 }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.max_request_windows, 64);
+        assert_eq!(parsed.deadline(64), Duration::from_secs(5));
+        assert_eq!(parsed.concurrency, 2);
+        assert!(parsed.validate().is_empty());
+        // Below max_windows: a warning.
+        assert_eq!(parsed.warnings().len(), 1, "{:?}", parsed.warnings());
+        let bad = ClassifierConfig {
+            max_request_windows: CLASSIFIER_MAX_REQUEST_WINDOWS + 1,
+            timeout: DurationSpec(CLASSIFIER_MAX_TIMEOUT + Duration::from_secs(1)),
+            timeout_per_window_ms: CLASSIFIER_MAX_PER_WINDOW_MS + 1,
+            ..Default::default()
+        };
+        let e = bad.validate();
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[0].contains("max_request_windows"), "{e:?}");
+        assert!(
+            e[1].contains("timeout must be > 0 and at most 60 s"),
+            "{e:?}"
+        );
+        assert!(e[2].contains("timeout_per_window_ms"), "{e:?}");
+        let zero = ClassifierConfig {
+            max_request_windows: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero.validate().len(), 1);
+        // A full allowance past 300 s: the deadline stops there (warned).
+        let long = ClassifierConfig {
+            max_request_windows: CLASSIFIER_MAX_REQUEST_WINDOWS,
+            ..Default::default()
+        };
+        assert!(long.validate().is_empty());
+        assert_eq!(
+            long.deadline(long.max_request_windows),
+            CLASSIFIER_MAX_DEADLINE
+        );
+        assert!(long.warnings().iter().any(|w| w.contains("300 s")));
     }
 
     #[test]

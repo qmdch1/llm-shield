@@ -29,8 +29,14 @@
 //!
 //! * The local model pass (the in-process classifier,
 //!   `inbound.detectors.classifier`, D40) is CPU work on this host like the
-//!   cheap pass: it uses the classifier's `timeout` and its failures follow
-//!   the global `failure_policy`.
+//!   cheap pass, and its failures follow the global `failure_policy`. It
+//!   first counts the windows the request needs computed, without
+//!   computing any, and fails at once when they exceed the request's
+//!   allowance (`max_request_windows`); its deadline is the classifier's
+//!   `timeout` plus `timeout_per_window_ms` per window, and its work takes
+//!   a classifier slot (`concurrency`, fewer than the inspection slots).
+//!   It is skipped when the request is refused anyway (the findings block,
+//!   or a failure under `failure_policy: closed`). See [`run_local_pass`].
 //! * The remote pass (guard model servers) uses `guard.timeout`, and its
 //!   failures follow `guard.failure_policy` (default `open`), not the
 //!   global one: with `open` they go to [`InboundResult::degraded`] (the
@@ -67,10 +73,12 @@
 //!
 //! At most `inbound.inspect_concurrency` requests are inspected at the same
 //! time: each CPU-bound hop (normalization with the cheap detectors, the
-//! raw-text fallback, the local model pass) takes a slot of the
-//! [`crate::inspect_gate`] before its deadlines start and holds it until
-//! the job ends. A request that gets none within its wait limit is not
-//! inspected at all ([`Busy`]). The remote pass waits for the network and
+//! raw-text fallback, the two hops of the local model pass) takes a slot of
+//! the [`crate::inspect_gate`] before its deadlines start and holds it
+//! until the job ends. A request that gets none within its wait limit is
+//! not inspected at all ([`Busy`]). The local model's work also takes a
+//! classifier slot first, waited for until its deadline without holding an
+//! inspection slot ([`Slots`]). The remote pass waits for the network and
 //! takes no slot.
 
 use std::collections::HashMap;
@@ -86,7 +94,7 @@ use shield_core::{
 };
 
 use crate::inspect_cache::{joined_reported, JobCache, JobKind, Recorder, RequestCache};
-use crate::inspect_gate::{Admission, Busy, Slot};
+use crate::inspect_gate::{Admission, Busy, InspectGate, Slot};
 use crate::request::{Segment, RESPONSE_FORMAT_ROLE, TOOL_DEFINITION_ROLE};
 
 /// Extra time past the per-detector timeout before the pass deadline fires
@@ -116,15 +124,29 @@ pub struct PassTimeouts {
     pub cheap: Duration,
     /// Remote expensive detectors such as the guard model (`guard.timeout`).
     pub expensive: Duration,
-    /// Local model detectors, the in-process classifier
-    /// (`inbound.detectors.classifier.timeout`; `expensive` unless set with
-    /// [`PassTimeouts::with_model`]).
+    /// Local model detectors, the in-process classifier: the base of its
+    /// deadline (`inbound.detectors.classifier.timeout`; `expensive` unless
+    /// set with [`PassTimeouts::with_model`]), see [`run_local_pass`].
     pub model: Duration,
+    /// Added to the local model pass's deadline per window it computes
+    /// (`timeout_per_window_ms`; none unless set with
+    /// [`PassTimeouts::with_model_work`]).
+    pub model_per_window: Duration,
+    /// Most windows the local model pass computes for one request
+    /// (`max_request_windows`; unlimited unless set with
+    /// [`PassTimeouts::with_model_work`]).
+    pub model_windows: usize,
     /// Bytes of normalized text (all jobs, variants included) the detectors
     /// may scan for one request (`inbound.detect_budget_bytes`, D114).
     pub budget_bytes: usize,
     /// What an expensive-pass failure does (`guard.failure_policy`).
     pub expensive_failure: FailurePolicy,
+    /// What a failure of the cheap or the local model pass does (the
+    /// global `failure_policy`, applied by the handler; its default unless
+    /// set with [`PassTimeouts::with_failure`]). With `closed`, a request
+    /// that already has such a failure is refused whatever the local model
+    /// finds, so that pass is skipped.
+    pub failure: FailurePolicy,
 }
 
 /// `guard.failure_policy` default, for callers that do not pass it.
@@ -172,18 +194,44 @@ impl From<(Duration, Duration, usize, FailurePolicy)> for PassTimeouts {
             cheap,
             expensive,
             model: expensive,
+            model_per_window: Duration::ZERO,
+            model_windows: usize::MAX,
             budget_bytes,
             expensive_failure,
+            failure: FailurePolicy::default(),
         }
     }
 }
 
 impl PassTimeouts {
-    /// Sets the deadline of the local model pass.
+    /// Sets the base deadline of the local model pass.
     pub fn with_model(mut self, model: Duration) -> Self {
         self.model = model;
         self
     }
+
+    /// Sets the deadline added per window and the most windows of one
+    /// request for the local model pass.
+    pub fn with_model_work(mut self, per_window: Duration, windows: usize) -> Self {
+        self.model_per_window = per_window;
+        self.model_windows = windows;
+        self
+    }
+
+    /// Sets the global `failure_policy`.
+    pub fn with_failure(mut self, failure: FailurePolicy) -> Self {
+        self.failure = failure;
+        self
+    }
+}
+
+/// The slots one request takes: `inspect` for every CPU-bound hop
+/// (`inbound.inspect_concurrency`), and `model`, for the same principal,
+/// for the work of the local model pass
+/// (`inbound.detectors.classifier.concurrency`; `None`: not bounded).
+pub(crate) struct Slots<'a> {
+    pub(crate) inspect: Admission<'a>,
+    pub(crate) model: Option<&'a Arc<InspectGate>>,
 }
 
 /// The pass a detector runs in.
@@ -1056,18 +1104,19 @@ async fn take_slot(slots: Option<&Admission<'_>>) -> Result<Option<Slot>, Busy> 
 
 /// Runs the inbound pipeline. `timeouts` is either one [`Duration`] for
 /// every pass or `(cheap, expensive)`, see [`PassTimeouts`]. With `slots`,
-/// each CPU-bound hop (the cheap pass and its raw-text fallback, the local
-/// model pass) first takes an inspection slot; [`Busy`]: one did not come
-/// free in time, nothing more was run and the request must not count as
-/// inspected.
+/// each CPU-bound hop (the cheap pass and its raw-text fallback, the hops
+/// of the local model pass) first takes an inspection slot; [`Busy`]: one
+/// did not come free in time, nothing more was run and the request must
+/// not count as inspected.
 pub(crate) async fn run_inbound_gated(
     registry: &Registry,
     base: &InspectCtx,
     segments: &[Segment],
     timeouts: impl Into<PassTimeouts>,
-    slots: Option<&Admission<'_>>,
+    gates: Option<&Slots<'_>>,
 ) -> Result<InboundResult, Busy> {
     let timeouts = timeouts.into();
+    let slots = gates.map(|g| &g.inspect);
     // Before the deadlines start and the texts are copied for the job.
     let slot = take_slot(slots).await?;
     let mut result = InboundResult {
@@ -1128,20 +1177,24 @@ pub(crate) async fn run_inbound_gated(
     };
     let decided_block =
         |result: &InboundResult| registry.policy.decide(base, &result.findings).is_blocking();
-    // The local model is CPU work: it takes a slot like the cheap pass,
-    // and its failures follow the global failure policy.
-    if has(Pass::Local) && !decided_block(&result) {
-        let slot = take_slot(slots).await?;
+    // A failure the global policy refuses the request for: the local model
+    // could not change the outcome.
+    let refused_anyway = |result: &InboundResult| {
+        timeouts.failure == FailurePolicy::Closed && !result.failures.is_empty()
+    };
+    // The local model is CPU work: it takes slots like the cheap pass, and
+    // its failures follow the global failure policy.
+    if has(Pass::Local) && !decided_block(&result) && !refused_anyway(&result) {
         let mut local = InboundResult::default();
-        run_pass(
+        run_local_pass(
             registry,
             &jobs,
-            Pass::Local,
-            timeouts.model,
-            slot,
+            &timeouts,
+            slots,
+            gates.and_then(|g| g.model),
             &mut local,
         )
-        .await;
+        .await?;
         result.findings.extend(local.findings);
         result.job_findings.extend(local.job_findings);
         for (id, e) in local.failures {
@@ -1412,6 +1465,257 @@ async fn run_pass(
     };
     let pass_failure = await_pass(task, timeout).await;
     collect_pass(result, &expected, &collected, pass_failure)
+}
+
+/// A text of the local model pass with windows to compute.
+struct Pending {
+    job: usize,
+    text: usize,
+}
+
+/// What the first hop of the local model pass found.
+#[derive(Default)]
+struct LocalPlan {
+    /// Final outcomes: texts with nothing to compute (judged from the
+    /// cache, or not judged at all) and texts refused (one longer than
+    /// `max_windows`, for example).
+    outcomes: Vec<Outcome>,
+    /// Texts with windows to compute, in job order.
+    pending: Vec<Pending>,
+    /// Windows to compute, counted once per distinct text (the cache
+    /// serves a text judged once to its copies).
+    windows: usize,
+    /// The deadline passed before every text was counted.
+    timed_out: bool,
+}
+
+/// The local model pass (the in-process classifier, D40) in two hops, so
+/// that a request over its allowance costs no inference:
+///
+/// 1. Count, holding an inspection slot, within `timeouts.model`: each
+///    text is offered to the detector in a detection budget with no
+///    allowance. The classifier charges the windows it has to compute
+///    (those not in its cache) before it computes any (see
+///    `shield_guard::classifier`), so the charge fails and the budget's
+///    counter holds the count. A text with nothing to compute is judged
+///    right there from the cache; its outcome is final, like a refusal (a
+///    text longer than `max_windows`).
+/// 2. Judge the texts with windows to compute, when their windows fit
+///    `timeouts.model_windows`; over it the pass fails at once and nothing
+///    is computed. The deadline, counted from the start of step 1, grows
+///    by `model_per_window` per window, up to
+///    [`shield_config::CLASSIFIER_MAX_DEADLINE`]. The request waits until
+///    that deadline for a slot of `model_gate` (none: the pass fails),
+///    then for an inspection slot as usual ([`Busy`]); the texts run in
+///    one budget with that deadline and the allowance as its limit.
+///
+/// A detector other than the classifier that charges nothing is simply
+/// judged in step 1. Failures follow the global `failure_policy` (applied
+/// by the handler). A missed deadline is a timeout
+/// ([`DetectorError::Timeout`]), not an exhausted detection budget: a
+/// legitimate large request must not count as a strike (D114) where the
+/// policy lets failures through.
+async fn run_local_pass(
+    registry: &Registry,
+    jobs: &Arc<Vec<Job>>,
+    timeouts: &PassTimeouts,
+    slots: Option<&Admission<'_>>,
+    model_gate: Option<&Arc<InspectGate>>,
+    result: &mut InboundResult,
+) -> Result<(), Busy> {
+    let dets = detectors_of(registry, Pass::Local);
+    if expected_results(&dets, jobs).is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&'static str> = dets.iter().map(|d| d.id()).collect();
+    let key = shield_config::CLASSIFIER_KEY;
+
+    // 1. Count.
+    let slot = take_slot(slots).await?;
+    let started = Instant::now();
+    let task = {
+        let jobs = jobs.clone();
+        let dets = dets.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (timeout, until) = (timeouts.model, deadline(started, timeouts.model));
+        offload::run(move || {
+            let _slot = slot;
+            plan_local(&handle, &jobs, &dets, timeout, until)
+        })
+    };
+    let plan = match tokio::time::timeout(timeouts.model + PASS_GRACE, task).await {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(())) => {
+            fail_all(result, &ids, || {
+                DetectorError::Failed("detector panicked".into())
+            });
+            return Ok(());
+        }
+        Err(_) => {
+            fail_all(result, &ids, || DetectorError::Timeout);
+            return Ok(());
+        }
+    };
+    let failed = plan.outcomes.iter().any(|o| o.error.is_some());
+    collect_pass(result, &HashMap::new(), &Mutex::new(plan.outcomes), None);
+    if plan.pending.is_empty()
+        || plan.timed_out
+        || (failed && timeouts.failure == FailurePolicy::Closed)
+    {
+        return Ok(());
+    }
+    if plan.windows > timeouts.model_windows {
+        let e = format!(
+            "{key}: the request needs {} windows computed, more than \
+             inbound.detectors.{key}.max_request_windows ({}); it was not judged",
+            plan.windows, timeouts.model_windows
+        );
+        fail_all(result, &ids, || DetectorError::Failed(e.clone()));
+        return Ok(());
+    }
+
+    // 2. Judge.
+    let until = started.checked_add(shield_config::classifier_deadline(
+        timeouts.model,
+        timeouts.model_per_window,
+        plan.windows,
+    ));
+    let left = || {
+        until.map_or(Duration::MAX, |u| {
+            u.saturating_duration_since(Instant::now())
+        })
+    };
+    let model_slot = match (model_gate, slots) {
+        (Some(gate), Some(a)) => match gate.acquire(&a.who, left()).await {
+            Ok(s) => Some(s),
+            Err(Busy) => {
+                let e = format!(
+                    "{key}: no classifier slot came free before the deadline \
+                     (inbound.detectors.{key}.concurrency)"
+                );
+                fail_all(result, &ids, || DetectorError::Failed(e.clone()));
+                return Ok(());
+            }
+        },
+        _ => None,
+    };
+    let slot = take_slot(slots).await?;
+    let left = left();
+    if left.is_zero() {
+        fail_all(result, &ids, || DetectorError::Timeout);
+        return Ok(());
+    }
+    let mut grouped: Vec<(usize, Vec<String>)> = Vec::new();
+    for p in &plan.pending {
+        let text = jobs[p.job].texts[p.text].clone();
+        match grouped.last_mut() {
+            Some((j, texts)) if *j == p.job => texts.push(text),
+            _ => grouped.push((p.job, vec![text])),
+        }
+    }
+    let job_of: Vec<usize> = grouped.iter().map(|(j, _)| *j).collect();
+    let judged: Arc<Vec<Job>> = Arc::new(
+        grouped
+            .into_iter()
+            .map(|(j, texts)| Job {
+                ctx: jobs[j].ctx.clone(),
+                texts: texts.into(),
+                segment: jobs[j].segment,
+                cache: JobCache::Off,
+            })
+            .collect(),
+    );
+    let expected = expected_results(&dets, &judged);
+    let collected: Arc<Mutex<Vec<Outcome>>> = Arc::default();
+    let allowance = timeouts.model_windows;
+    let task = {
+        let judged = judged.clone();
+        let collected = collected.clone();
+        let handle = tokio::runtime::Handle::current();
+        offload::run(move || {
+            let _slots = (model_slot, slot);
+            let _scope = budget::Scope::enter(until, allowance);
+            detect_blocking(&handle, &judged, &dets, left, &collected, None);
+        })
+    };
+    let pass_failure = await_pass(task, left).await;
+    // Taken in one step: a job still running cannot add an outcome that
+    // was not moved back to the request's jobs.
+    let outcomes: Vec<Outcome> =
+        std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .map(|mut o| {
+                o.job = job_of[o.job];
+                o.error = o.error.map(|e| local_error(e, allowance));
+                o
+            })
+            .collect();
+    collect_pass(result, &expected, &Mutex::new(outcomes), pass_failure);
+    Ok(())
+}
+
+/// Step 1 of [`run_local_pass`], on the blocking thread: every (detector,
+/// text) in a budget of its own with no allowance.
+fn plan_local(
+    handle: &tokio::runtime::Handle,
+    jobs: &[Job],
+    dets: &[Arc<dyn Detector>],
+    timeout: Duration,
+    until: Option<Instant>,
+) -> LocalPlan {
+    let mut plan = LocalPlan::default();
+    let mut counted = std::collections::HashSet::new();
+    for (ji, job) in jobs.iter().enumerate() {
+        for det in dets.iter().filter(|d| d.stages().contains(&job.ctx.stage)) {
+            for (ti, text) in job.texts.iter().enumerate() {
+                let scope = budget::Scope::enter(until, 0);
+                let mut out = handle.block_on(run_one(det.as_ref(), &job.ctx, text, timeout));
+                let (used, exhausted) = (budget::used(), budget::exhausted());
+                drop(scope);
+                out.job = ji;
+                match exhausted {
+                    Some(Exhausted::Bytes) => {
+                        if counted.insert(fingerprint(text)) {
+                            plan.windows = plan.windows.saturating_add(used);
+                        }
+                        plan.pending.push(Pending { job: ji, text: ti });
+                    }
+                    Some(Exhausted::Deadline) => {
+                        out.error = Some(DetectorError::Timeout);
+                        plan.outcomes.push(out);
+                        plan.timed_out = true;
+                        return plan;
+                    }
+                    None => plan.outcomes.push(out),
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// The detection budget's verdicts in the terms of the local model pass:
+/// its deadline is a timeout, its limit the request's window allowance.
+fn local_error(e: DetectorError, allowance: usize) -> DetectorError {
+    let key = shield_config::CLASSIFIER_KEY;
+    match &e {
+        DetectorError::Failed(m) if *m == Exhausted::Deadline.to_string() => DetectorError::Timeout,
+        DetectorError::Failed(m) if *m == Exhausted::Bytes.to_string() => {
+            DetectorError::Failed(format!(
+                "{key}: the request needed more windows computed than \
+                 inbound.detectors.{key}.max_request_windows ({allowance}); it was not judged \
+                 in full"
+            ))
+        }
+        _ => e,
+    }
+}
+
+/// Reports `e` for every detector in `ids`.
+fn fail_all(result: &mut InboundResult, ids: &[&'static str], e: impl Fn() -> DetectorError) {
+    for id in ids {
+        push_failure(result, id, e());
+    }
 }
 
 /// Merges a pass's outcomes into `result`; detectors with missing results

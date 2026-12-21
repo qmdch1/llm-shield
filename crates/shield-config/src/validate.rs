@@ -969,6 +969,19 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     }
     if let Ok(Some(c)) = crate::ClassifierConfig::from_detectors(&ib.detectors) {
         w.extend(c.warnings());
+        if c.concurrency > 0
+            && ib.inspect_concurrency > 1
+            && c.concurrency >= ib.inspect_concurrency
+        {
+            w.push(format!(
+                "inbound.detectors.classifier.concurrency {} is not below \
+                 inbound.inspect_concurrency {}: at most {} requests run the classifier at once, \
+                 so one inspection slot always stays for the other inspections",
+                c.concurrency,
+                ib.inspect_concurrency,
+                ib.inspect_concurrency - 1
+            ));
+        }
     }
     // The in-process classifier runs but its findings would count for
     // nothing: it only costs CPU.
@@ -1211,6 +1224,19 @@ mod tests {
             .any(|w| w.contains("max_windows 16") && w.contains("about 7395 tokens")));
         assert!(!warned(&cfg("")));
         assert!(!warned(&cfg(", max_windows: 128")));
+        // A classifier concurrency that is not below the inspection slots.
+        let slots = |n: usize| {
+            load(&format!(
+                "inbound: {{ inspect_concurrency: 4, detectors: {{ classifier: {{ enabled: true, \
+                 concurrency: {n} }} }} }}\n"
+            ))
+            .unwrap()
+            .warnings()
+            .iter()
+            .any(|w| w.contains("classifier.concurrency"))
+        };
+        assert!(slots(4) && slots(9));
+        assert!(!slots(3) && !slots(0));
         assert!(load(
             "inbound: { detectors: { classifier: { enabled: true, max_windows: 129 } } }\n"
         )

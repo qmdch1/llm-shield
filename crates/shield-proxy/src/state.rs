@@ -92,14 +92,18 @@ pub(crate) struct Inner {
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
     pub media: Arc<crate::media_inspect::MediaService>,
-    /// Deadline of the in-process classifier pass
-    /// (`inbound.detectors.classifier.timeout`; `None`: disabled), read once
-    /// per snapshot instead of per request.
-    pub classifier_timeout: Option<Duration>,
+    /// Settings of the in-process classifier
+    /// (`inbound.detectors.classifier`; `None`: disabled), read once per
+    /// snapshot instead of per request.
+    pub classifier: Option<ClassifierConfig>,
     /// Slots of the requests inspected at the same time
     /// (`inbound.inspect_concurrency`), shared by every snapshot; see
     /// [`AppState::apply_inspect_concurrency`].
     pub inspect_gate: Arc<InspectGate>,
+    /// Slots of the requests whose classifier work runs at the same time
+    /// (`inbound.detectors.classifier.concurrency`, fewer than the
+    /// inspection slots), shared by every snapshot like `inspect_gate`.
+    pub classifier_gate: Arc<InspectGate>,
     /// Requests being handled, for their access records (shared by every
     /// snapshot: a request that started before a reload finishes after it).
     pub access: Arc<crate::access::AccessTable>,
@@ -250,8 +254,9 @@ impl AppState {
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: Arc::new(crate::media_inspect::MediaService::new(&config)),
-                classifier_timeout: ClassifierConfig::pass_timeout(&config),
+                classifier: classifier_settings(&config),
                 inspect_gate: Arc::new(InspectGate::new(inspect_slots(&config))),
+                classifier_gate: Arc::new(InspectGate::new(classifier_slots(&config))),
                 client,
                 registry,
                 config,
@@ -359,8 +364,9 @@ impl AppState {
                 responses: old.responses.clone(),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: old.media.clone(),
-                classifier_timeout: ClassifierConfig::pass_timeout(&config),
+                classifier: classifier_settings(&config),
                 inspect_gate: old.inspect_gate.clone(),
+                classifier_gate: old.classifier_gate.clone(),
                 access: old.access.clone(),
                 share: old.share.clone(),
                 halt: old.halt.clone(),
@@ -385,6 +391,7 @@ impl AppState {
             && Arc::ptr_eq(&a.integrity, &b.integrity)
             && Arc::ptr_eq(&a.media, &b.media)
             && Arc::ptr_eq(&a.inspect_gate, &b.inspect_gate)
+            && Arc::ptr_eq(&a.classifier_gate, &b.classifier_gate)
             && Arc::ptr_eq(&a.registry.blocklist, &b.registry.blocklist)
             && a.registry.sinks.len() == b.registry.sinks.len()
             && a.registry
@@ -488,12 +495,21 @@ impl AppState {
         self.inner.inspect_gate.stats()
     }
 
-    /// Sets the running gate to this snapshot's
-    /// `inbound.inspect_concurrency` (when a reload commits).
+    /// The classifier slots now (`inbound.detectors.classifier.concurrency`),
+    /// with the same counters as [`AppState::inspect_slots`].
+    pub fn classifier_slots(&self) -> InspectSlotStats {
+        self.inner.classifier_gate.stats()
+    }
+
+    /// Sets the running gates to this snapshot's
+    /// `inbound.inspect_concurrency` and classifier concurrency (when a
+    /// reload commits).
     pub(crate) fn apply_inspect_concurrency(&self) {
+        let config = &self.inner.config;
+        self.inner.inspect_gate.set_limit(inspect_slots(config));
         self.inner
-            .inspect_gate
-            .set_limit(inspect_slots(&self.inner.config));
+            .classifier_gate
+            .set_limit(classifier_slots(config));
     }
 
     pub(crate) fn integrity_probe_runs(&self) -> bool {
@@ -541,10 +557,15 @@ impl AppState {
         self.inner.config.failure_policy == FailurePolicy::Closed
     }
 
-    /// Deadline of the in-process classifier pass (`None`: the classifier
-    /// is disabled).
+    /// Base deadline of the in-process classifier pass (`None`: the
+    /// classifier is disabled).
     pub fn classifier_timeout(&self) -> Option<Duration> {
-        self.inner.classifier_timeout
+        self.inner.classifier.as_ref().map(|c| c.timeout.0)
+    }
+
+    /// Settings of the in-process classifier (`None`: disabled).
+    pub(crate) fn classifier(&self) -> Option<&ClassifierConfig> {
+        self.inner.classifier.as_ref()
     }
 
     /// Overrides the integrity probe schedule. Configuration enforces
@@ -763,6 +784,25 @@ fn inspect_slots(config: &Config) -> usize {
     match config.inbound.inspect_concurrency {
         0 => crate::pipeline::offload::threads(),
         n => n,
+    }
+}
+
+/// The enabled classifier's settings (a loaded configuration parses).
+fn classifier_settings(config: &Config) -> Option<ClassifierConfig> {
+    ClassifierConfig::from_detectors(&config.inbound.detectors)
+        .ok()
+        .flatten()
+}
+
+/// `inbound.detectors.classifier.concurrency` (`0`: half the inspection
+/// slots), always fewer than the inspection slots when there are two or
+/// more: classifier work never holds every slot.
+fn classifier_slots(config: &Config) -> usize {
+    let slots = inspect_slots(config);
+    let most = slots.saturating_sub(1).max(1);
+    match classifier_settings(config).map_or(0, |c| c.concurrency) {
+        0 => (slots / 2).clamp(1, most),
+        n => n.min(most),
     }
 }
 

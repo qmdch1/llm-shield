@@ -1,5 +1,6 @@
 //! The local model pass (the in-process classifier, D40): its place between
-//! the cheap and the remote pass, its deadline and its failure policy.
+//! the cheap and the remote pass, the windows counted before any is
+//! computed, its deadline, its slots and its failure policy.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -37,6 +38,12 @@ enum Act {
     /// Spins until the detection budget runs out, like the classifier
     /// between its windows.
     Spin,
+    /// Like the classifier on a text of this many windows not in its
+    /// cache, each taking this long: charges them all to the detection
+    /// budget first (and computes none when that fails), then checks the
+    /// budget before each; flags texts containing `INJECT`. Judges the
+    /// text of one message, not the joined copies.
+    Windows(usize, Duration),
 }
 
 /// A detector with a chosen id, cost and behaviour that counts its calls.
@@ -45,6 +52,8 @@ struct Fake {
     cost: Cost,
     act: Act,
     calls: AtomicUsize,
+    /// Windows computed ([`Act::Windows`]).
+    computed: AtomicUsize,
 }
 
 impl Fake {
@@ -54,6 +63,7 @@ impl Fake {
             cost,
             act,
             calls: AtomicUsize::new(0),
+            computed: AtomicUsize::new(0),
         })
     }
 
@@ -64,6 +74,10 @@ impl Fake {
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn computed(&self) -> usize {
+        self.computed.load(Ordering::SeqCst)
     }
 }
 
@@ -96,6 +110,33 @@ impl Detector for Fake {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Ok(Vec::new())
+            }
+            Act::Windows(_, _) if ctx.message_index.is_none() => Ok(Vec::new()),
+            Act::Windows(n, each) => {
+                if budget::charge(n).is_err() {
+                    return Ok(Vec::new());
+                }
+                for _ in 0..n {
+                    if budget::check().is_err() {
+                        return Ok(Vec::new());
+                    }
+                    std::thread::sleep(each);
+                    self.computed.fetch_add(1, Ordering::SeqCst);
+                }
+                let flagged = text.contains("INJECT");
+                Ok(flagged
+                    .then(|| {
+                        Finding::new(
+                            self.id,
+                            "test",
+                            Category::PromptInjection,
+                            Method::Probabilistic,
+                            0.7,
+                        )
+                        .with_stage(ctx.stage)
+                    })
+                    .into_iter()
+                    .collect())
             }
         }
     }
@@ -189,8 +230,159 @@ async fn the_classifier_pass_stops_at_its_deadline() {
     assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
     let (id, e) = &r.failures[0];
     assert_eq!(*id, shield_config::CLASSIFIER_KEY);
+    // A timeout, not an exhausted detection budget (no strike, D114).
+    assert!(matches!(e, DetectorError::Timeout), "{e:?}");
+}
+
+fn classifier_error(r: &InboundResult) -> String {
+    match &r.failures[..] {
+        [(id, DetectorError::Failed(m))] if *id == shield_config::CLASSIFIER_KEY => m.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The windows of a request are counted before any is computed: over the
+/// allowance the classifier fails at once and computes nothing; within it,
+/// every window is computed once.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_over_the_allowance_are_refused_before_any_is_computed() {
+    let local = Fake::classifier(Act::Windows(3, Duration::ZERO));
+    let reg = Registry::new().with_detector(local.clone());
+    let two_texts = [
+        user("first INJECT")[0].clone(),
+        Segment {
+            index: 1,
+            ..user("second")[0].clone()
+        },
+    ];
+    let t = timeouts(FailurePolicy::Open).with_model_work(Duration::ZERO, 5);
+    let r = run_inbound(&reg, &base(), &two_texts, t).await;
+    let m = classifier_error(&r);
     assert!(
-        budget::is_exhausted_error(e) || matches!(e, DetectorError::Timeout),
-        "{e:?}"
+        m.contains("needs 6 windows") && m.contains("max_request_windows (5)"),
+        "{m}"
     );
+    assert!(r.findings.is_empty());
+    assert_eq!(local.computed(), 0);
+    // Within the allowance: the three texts (the joined copy too, which the
+    // classifier does not judge) are offered to count their windows, then
+    // the two with windows are judged.
+    let calls = local.calls();
+    let t = t.with_model_work(Duration::ZERO, 6);
+    let r = run_inbound(&reg, &base(), &two_texts, t).await;
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.finding_segments, vec![0]);
+    assert_eq!(local.computed(), 6);
+    assert_eq!(local.calls(), calls + 5);
+}
+
+/// A text with nothing to compute (its windows are in the cache) is judged
+/// while the windows are counted: no second call.
+#[tokio::test(flavor = "multi_thread")]
+async fn texts_with_nothing_to_compute_are_judged_once() {
+    let local = Fake::classifier(Act::Windows(0, Duration::ZERO));
+    let reg = Registry::new().with_detector(local.clone());
+    let t = timeouts(FailurePolicy::Open).with_model_work(Duration::ZERO, 1);
+    let r = run_inbound(&reg, &base(), &user("INJECT"), t).await;
+    assert_eq!(r.findings.len(), 1, "{:?}", r.failures);
+    assert_eq!(local.calls(), 1);
+}
+
+/// The deadline grows with the windows to compute: 8 windows of 40 ms do
+/// not fit a 100 ms deadline, they do with 50 ms more per window.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deadline_grows_with_the_windows() {
+    let local = Fake::classifier(Act::Windows(8, Duration::from_millis(40)));
+    let reg = Registry::new().with_detector(local.clone());
+    let t = timeouts(FailurePolicy::Open).with_model(Duration::from_millis(100));
+    let r = run_inbound(&reg, &base(), &user("INJECT"), t).await;
+    assert!(
+        matches!(&r.failures[..], [(_, DetectorError::Timeout)]),
+        "{:?}",
+        r.failures
+    );
+    assert!(local.computed() < 8);
+    let t = t.with_model_work(Duration::from_millis(50), 8);
+    let r = run_inbound(&reg, &base(), &user("INJECT"), t).await;
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.findings.len(), 1);
+}
+
+/// With the global policy closed, a request that already has a failure is
+/// refused anyway: the classifier does not run. Open, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classifier_is_skipped_when_a_failure_refuses_the_request() {
+    let local = Fake::classifier(Act::Windows(1, Duration::ZERO));
+    let reg = Registry::new()
+        .with_detector(local.clone())
+        .with_detector(Fake::new("rules.fail", Cost::Cheap, Act::Fail));
+    let closed = timeouts(FailurePolicy::Open).with_failure(FailurePolicy::Closed);
+    let r = run_inbound(&reg, &base(), &user("INJECT"), closed).await;
+    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    assert_eq!(local.calls(), 0);
+    let open = closed.with_failure(FailurePolicy::Open);
+    let r = run_inbound(&reg, &base(), &user("INJECT"), open).await;
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(local.calls(), 2);
+}
+
+/// Classifier work takes a classifier slot (for the request's principal),
+/// waited for until the deadline without holding an inspection slot; none
+/// in time fails the classifier (the global policy applies), it is not a
+/// busy inspection.
+#[tokio::test(flavor = "multi_thread")]
+async fn classifier_slots_are_waited_for_until_the_deadline() {
+    let local = Fake::classifier(Act::Windows(1, Duration::ZERO));
+    let reg = Registry::new().with_detector(local.clone());
+    let inspect = Arc::new(InspectGate::new(4));
+    let model = Arc::new(InspectGate::new(1));
+    let other: Arc<str> = "key:other".into();
+    let held = model.acquire(&other, Duration::ZERO).await.unwrap();
+    let t = timeouts(FailurePolicy::Open)
+        .with_model(Duration::from_millis(200))
+        .with_model_work(Duration::from_millis(100), 8);
+    let run = |reg: Registry| {
+        let (inspect, model) = (inspect.clone(), model.clone());
+        tokio::spawn(async move {
+            let slots = Slots {
+                inspect: Admission {
+                    gate: &inspect,
+                    who: "key:a".into(),
+                    wait: Duration::from_secs(5),
+                },
+                model: Some(&model),
+            };
+            let started = Instant::now();
+            let r = run_inbound_gated(&reg, &base(), &user("INJECT"), t, Some(&slots)).await;
+            (r.unwrap(), started.elapsed())
+        })
+    };
+    let waiting = run(reg.clone());
+    for _ in 0..200 {
+        if model.stats().waiting == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(model.stats().waiting, 1);
+    assert_eq!(
+        inspect.stats().in_use,
+        0,
+        "no inspection slot while it waits"
+    );
+    let (r, took) = waiting.await.unwrap();
+    let m = classifier_error(&r);
+    assert!(
+        m.contains("no classifier slot") && m.contains("concurrency"),
+        "{m}"
+    );
+    // 200 ms + 100 ms for its one window.
+    assert!(took >= Duration::from_millis(280), "{took:?}");
+    assert_eq!(local.computed(), 0);
+    drop(held);
+    let (r, _) = run(reg).await.unwrap();
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!((model.stats().in_use, inspect.stats().in_use), (0, 0));
 }
