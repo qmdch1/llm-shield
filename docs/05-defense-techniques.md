@@ -188,7 +188,7 @@ Probabilistic detection (#36~48) also has extensive evasion research, so it is n
 
 ## L. Responses to New Attacks (Added from the Catalog)
 
-When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../catalog/attacks.jsonl)) (1,138 after 2026-12) were mapped to the 88 techniques A~K above (#120 was added later), 46 techniques remained that none of them covered. Of these, 41 can realistically be stopped at the proxy, and we added the 31 techniques below (#89~#119) to address them. Because the same technique applies to many attacks, the new techniques map to 379 attacks after removing duplicates.
+When the 1,135 techniques in the attack catalog ([`catalog/attacks.jsonl`](../catalog/attacks.jsonl)) (1,144 after the 2026-12 additions) were mapped to the 88 techniques A~K above (#120 was added later), 46 techniques remained that none of them covered. Of these, 41 can realistically be stopped at the proxy, and we added the 31 techniques below (#89~#119) to address them. Because the same technique applies to many attacks, the new techniques mapped to 379 attacks after removing duplicates at the time (378 today, counting #122).
 
 | # | Technique | Attack stopped | Method | Stage |
 |---|---|---|---|---|

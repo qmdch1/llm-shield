@@ -195,7 +195,7 @@ target/release/shield-bench --scenario conversation --turn-bytes 2048 --session-
 | [02. Features](docs/02-features.md) | Inbound Guard, Response DLP, Egress Guard, operations |
 | [03. Rust design](docs/03-rust-design.md) | Workspace, crates, core traits, request flow |
 | [04. Alerts and history](docs/04-notification-history.md) | Webhook API spec, host registration, history schema, block records |
-| [05. Defense techniques](docs/05-defense-techniques.md) | 120 defense techniques (D1–D120), deterministic vs. probabilistic, rationale |
+| [05. Defense techniques](docs/05-defense-techniques.md) | 122 defense techniques (D1–D122), deterministic vs. probabilistic, rationale |
 | [06. Auto-block](docs/06-auto-block.md) | Target selection, what counts as a strike, shared IPs, immediate-block signals, staged blocking, the `shield unblock` / `why` / `block` commands |
 | [07. Threat research](docs/07-threat-research.md) | Summary of the attack technique catalog |
 | [08. Implementation](docs/08-implementation.md) | Crate layout, request processing order, extension points |
