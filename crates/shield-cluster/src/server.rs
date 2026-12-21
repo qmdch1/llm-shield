@@ -280,7 +280,11 @@ impl Server {
                 // The proxy is still starting: the sender retries soon.
                 return plain(StatusCode::SERVICE_UNAVAILABLE, "halts not ready");
             };
-            self.halt_list(&peer, &board, &body)
+            // Taking halts writes the halt record: off the async workers.
+            let (node, peer) = (self.node.clone(), peer.clone());
+            tokio::task::spawn_blocking(move || halt_list(&node, &peer, &board, &body))
+                .await
+                .unwrap_or(Err("halts not taken"))
         } else {
             self.block_list(&body)
         };
@@ -376,44 +380,6 @@ impl Server {
             .refused
             .fetch_add(u64::from(done.dropped + invalid), Ordering::Relaxed);
         Ok(serde_json::to_vec(&out).unwrap_or_default())
-    }
-
-    /// Merges the caller's halts, then answers with this instance's (or
-    /// `same`). Merging first lets one request carry a halt both ways.
-    fn halt_list(
-        &self,
-        peer: &Peer,
-        board: &HaltBoard,
-        body: &[u8],
-    ) -> Result<Vec<u8>, &'static str> {
-        let req: HaltsRequest = serde_json::from_slice(body).map_err(|_| "unreadable halts")?;
-        if req.v != VERSION {
-            return Err("unsupported protocol version");
-        }
-        let (remote, bad) = read_halts_at(&req.halts, &req.tombstones, unix_ms_now());
-        if bad > 0 {
-            tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
-        }
-        let applied = board.merge_remote(&remote, &peer.name);
-        peer.halts_received
-            .fetch_add(applied as u64, Ordering::Relaxed);
-        let own = board.replication_snapshot();
-        let d = halt_digest(&own);
-        let same = d == req.digest;
-        let (halts, tombstones) = if same {
-            (Vec::new(), Vec::new())
-        } else {
-            wire_halts(&own)
-        };
-        let resp = HaltsResponse {
-            v: VERSION,
-            node: self.node.clone(),
-            digest: d,
-            same,
-            halts,
-            tombstones,
-        };
-        Ok(serde_json::to_vec(&resp).unwrap_or_default())
     }
 
     fn block_list(&self, body: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -523,6 +489,45 @@ impl Drop for IpSlot {
             }
         }
     }
+}
+
+/// Merges the caller's halts, then answers with this instance's (or
+/// `same`). Merging first lets one request carry a halt both ways.
+fn halt_list(
+    node: &str,
+    peer: &Peer,
+    board: &HaltBoard,
+    body: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let req: HaltsRequest = serde_json::from_slice(body).map_err(|_| "unreadable halts")?;
+    if req.v != VERSION {
+        return Err("unsupported protocol version");
+    }
+    let (remote, bad) = read_halts_at(&req.halts, &req.tombstones, unix_ms_now());
+    if bad > 0 {
+        board.note_unreadable(bad);
+        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
+    }
+    let applied = board.merge_remote(&remote, &peer.name);
+    peer.halts_received
+        .fetch_add(applied as u64, Ordering::Relaxed);
+    let own = board.replication_snapshot();
+    let d = halt_digest(&own);
+    let same = d == req.digest;
+    let (halts, tombstones) = if same {
+        (Vec::new(), Vec::new())
+    } else {
+        wire_halts(&own)
+    };
+    let resp = HaltsResponse {
+        v: VERSION,
+        node: node.to_string(),
+        digest: d,
+        same,
+        halts,
+        tombstones,
+    };
+    Ok(serde_json::to_vec(&resp).unwrap_or_default())
 }
 
 /// Accepts connections until shutdown is asked for; open connections are

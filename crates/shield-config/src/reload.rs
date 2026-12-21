@@ -669,8 +669,9 @@ mod tests {
              messages: { language: ko, contact: 'ext. 1234' }\n\
              tool_guard: { enabled: false }\n\
              halt: { auto: { enabled: true, threshold: 5, window: 1h, duration: 2h, \
-               rules: [x_rule] }, budget: { tool_calls_per_minute: 9, \
-               tool_calls_per_day: 99, action: halt, duration: 1h } }\n\
+               rules: [x_rule], scope: all }, budget: { tool_calls_per_minute: 9, \
+               tool_calls_per_day: 99, action: halt, duration: 1h, scope: all }, \
+               agent_principals: ['key:x'], egress_without_token: refuse }\n\
              auto_block: { strike_threshold: 9, ip_strike_threshold: 19, \
                auth_failure_threshold: 4, window: 2h, strike_dedup_window: 5s, \
                escalation: [5m, manual], instant_triggers: [x_rule], \
@@ -755,6 +756,8 @@ mod tests {
             "auto_block.never_block_users",
             "auto_block.trusted_proxies",
             "auto_block.kernel_drop.after_level",
+            "halt.agent_principals",
+            "halt.egress_without_token",
         ] {
             assert!(
                 p.restart_required.iter().any(|r| r == key),

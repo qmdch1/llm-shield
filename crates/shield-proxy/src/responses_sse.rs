@@ -590,15 +590,23 @@ impl Forward {
         if item_type != "function_call" && crate::autonomy::is_call_item(item_type) {
             if let Some(Err(why)) = self.budget.as_ref().map(|m| m.count(1)) {
                 // Ended by the inspector, which owns the stream.
+                let (message, code) = match why {
+                    crate::halt::Stop::TooManyCalls => (
+                        "The answer has more tool calls than the tool-call budget allows at \
+                         once; the response is incomplete.",
+                        crate::autonomy::TOO_MANY_CALLS,
+                    ),
+                    _ => (
+                        "Tool-call budget exceeded; the response is incomplete.",
+                        crate::autonomy::BUDGET_EXCEEDED,
+                    ),
+                };
                 let stopped = self.budget.as_ref().is_some_and(|m| m.stop_request(why));
                 if stopped {
                     self.stopped = true;
                     self.ended = true;
                 } else {
-                    self.error_chunk(
-                        "Tool-call budget exceeded; the response is incomplete.",
-                        crate::autonomy::BUDGET_EXCEEDED,
-                    );
+                    self.error_chunk(message, code);
                 }
                 return;
             }
@@ -1957,6 +1965,10 @@ pub(crate) fn stream_body<H: Send + 'static>(
         &state.inner.tool_policy,
     )
     .map(|p| p.tracking_fetches(&state.config().tool_guard));
+    // One count of the response's tool calls: its function calls (the
+    // inspector) and its built-in calls (here).
+    let calls = crate::autonomy::CallMeter::new(state, &ctx, Stage::ResponseChunk);
+    let inspector_calls = calls.as_ref().map(crate::autonomy::CallMeter::total);
     let forward = Forward {
         inner: upstream,
         parser: SseParser::default(),
@@ -1979,7 +1991,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         open_builtins: BTreeSet::new(),
         held: Vec::new(),
         held_bytes: 0,
-        budget: crate::autonomy::CallMeter::new(state, &ctx, Stage::ResponseChunk),
+        budget: calls,
         stopped: false,
     };
     let request_id = ctx.request_id;
@@ -1991,6 +2003,7 @@ pub(crate) fn stream_body<H: Send + 'static>(
         Some(guard),
         Some(permit),
     )
+    .counting_calls_with(inspector_calls)
     // Usage chunks reach the translation (rebuilt to numbers by the
     // inspector) for `response.completed`.
     .with_meter(meter, true);

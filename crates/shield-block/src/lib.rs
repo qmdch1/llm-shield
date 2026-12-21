@@ -179,8 +179,9 @@ pub use replication::{
 /// Default cap on each per-principal state map.
 pub const DEFAULT_MAX_TRACKED: usize = 100_000;
 
-/// Default IPv6 aggregation prefix.
-pub const DEFAULT_IPV6_PREFIX: u8 = 64;
+/// Default IPv6 aggregation prefix (the kill switch's and the autonomy
+/// budget's too, [`shield_core::halt::IPV6_PREFIX`]).
+pub const DEFAULT_IPV6_PREFIX: u8 = shield_core::halt::IPV6_PREFIX;
 
 /// Persisted target prefix of unauthenticated-IP blocks (`unauth-ip:<ip>`).
 pub const UNAUTH_IP_PREFIX: &str = "unauth-ip:";

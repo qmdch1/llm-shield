@@ -10,8 +10,10 @@
 //! built-in tool items of a Responses stream, where it is translated), the
 //! calls of a buffered response once it is complete. The client is named
 //! like an automatic block (`auto_block.identity_priority`: the verified
-//! user, the API key, or the client address with IPv6 aggregated like the
-//! rate limits); a request without such an identity is not counted. The
+//! user, the API key, or the client address with IPv6 aggregated like
+//! blocks and halts, `shield_core::halt::IPV6_PREFIX`, so a halt covers
+//! every address counted under its name); a request without such an
+//! identity is not counted. The
 //! budget is a volume limit like the rate limits: the exemptions of
 //! automatic blocks (`never_block_*`) do not apply.
 //!
@@ -33,11 +35,19 @@
 //!   whole, so it does not run it); the client's agent requests are
 //!   refused with the same 429 until one call fits again. Plain chat goes
 //!   on. 429 because the budget refills: agent frameworks wait for
-//!   `Retry-After` and go on by themselves.
-//! * `halt`: as `block`, and the client's agent traffic is halted (scope
-//!   `agents`) through the kill switch (`HaltSwitch::engage_auto`), until
-//!   an operator releases it or for `halt.budget.duration`; the response
-//!   ends with the halt's error.
+//!   `Retry-After` and go on by themselves. An answer whose calls alone
+//!   are more than a cap would never fit, however long the client waits:
+//!   it is refused with 403 `too_many_tool_calls` and no `Retry-After`
+//!   (a stream ends with that error at its first call over the cap), so
+//!   that clients do not retry it.
+//! * `halt`: as `block`, and the client is halted through the kill switch
+//!   (`HaltSwitch::engage_auto`, scope `halt.budget.scope`: its agent
+//!   traffic by default, or all its requests), until an operator releases
+//!   it or for `halt.budget.duration`; the response ends with the halt's
+//!   error. The halt is named like the circuit breaker's
+//!   (`HaltSwitch::auto_target`), with the exemptions of automatic blocks
+//!   (`never_block_*`, trusted proxies): an exempt client is refused as
+//!   with `block` instead.
 //!
 //! Over-budget events (`response.alert` or `response.blocked`, category
 //! `rate_limit`, which never counts as a strike for automatic blocks) are
@@ -53,7 +63,7 @@
 //! changed cap counts afresh.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -61,8 +71,8 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use shield_config::{BudgetAction, Config, Identity, ToolBudgetConfig};
 use shield_core::{
-    Action, AutoHalt, Category, EventKind, Finding, HaltHit, HaltScope, HaltTarget, InspectCtx,
-    Principal, SecurityEvent, Severity, Source, Stage,
+    Action, AutoHalt, Category, EventKind, Finding, HaltHit, HaltTarget, InspectCtx, Principal,
+    SecurityEvent, Severity, Source, Stage,
 };
 use uuid::Uuid;
 
@@ -74,6 +84,8 @@ use crate::state::AppState;
 
 /// Error code of a response or an agent request refused by the budget.
 pub const BUDGET_EXCEEDED: &str = "tool_call_budget_exceeded";
+/// Error code of an answer whose tool calls alone are more than a cap.
+pub const TOO_MANY_CALLS: &str = "too_many_tool_calls";
 /// Rule id of the per-minute cap's events.
 pub const RULE_PER_MINUTE: &str = "autonomy.tool_calls_per_minute";
 /// Rule id of the per-day cap's events.
@@ -165,13 +177,17 @@ enum Outcome {
         period: Period,
         by: Duration,
     },
+    /// The calls of one answer alone are more than the cap of `period`
+    /// (`block`, `halt`): they never fit.
+    OverCap {
+        period: Period,
+    },
 }
 
 /// The budget of one configuration snapshot (see the module docs).
 pub(crate) struct ToolBudget {
     cfg: ToolBudgetConfig,
     identity: Vec<Identity>,
-    v6_prefix: u8,
     minute: Option<Arc<Gcra<String>>>,
     day: Option<Arc<Gcra<String>>>,
     share: Arc<Share>,
@@ -189,6 +205,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Whole seconds until `d` has passed, at least 1.
 fn seconds(d: Duration) -> u64 {
     (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
+}
+
+/// The 403 of an answer whose tool calls alone are more than a cap: no
+/// `Retry-After`, as waiting never makes it fit.
+pub(crate) fn too_many_calls() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "invalid_request_error",
+        TOO_MANY_CALLS,
+        "The answer has more tool calls than the tool-call budget allows at once; retrying will \
+         not help. Ask for fewer tool calls per turn (for example parallel_tool_calls: false).",
+    )
 }
 
 /// The 429 of a response or request refused by the budget.
@@ -209,7 +237,6 @@ impl ToolBudget {
         Self {
             cfg: b.clone(),
             identity: config.auto_block.identity_priority.clone(),
-            v6_prefix: config.inbound.rate_limit.ipv6_prefix,
             minute: bucket(Period::Minute, b.tool_calls_per_minute),
             day: bucket(Period::Day, b.tool_calls_per_day),
             share,
@@ -231,7 +258,6 @@ impl ToolBudget {
         Self {
             cfg: b.clone(),
             identity: config.auto_block.identity_priority.clone(),
-            v6_prefix: config.inbound.rate_limit.ipv6_prefix,
             minute: keep(
                 &self.minute,
                 self.cfg.tool_calls_per_minute,
@@ -281,7 +307,10 @@ impl ToolBudget {
                     }
                 }
                 Identity::Ip => {
-                    return Some(Principal::Ip(ip_key(&source.client_ip, self.v6_prefix)));
+                    return Some(Principal::Ip(ip_key(
+                        &source.client_ip,
+                        shield_core::halt::IPV6_PREFIX,
+                    )));
                 }
             }
         }
@@ -299,6 +328,13 @@ impl ToolBudget {
         let (period, wait) = self.worst(&key, 1, Instant::now())?;
         self.shared.refused.fetch_add(1, Ordering::Relaxed);
         Some((period.rule(), exceeded(seconds(wait))))
+    }
+
+    /// A cap that `total` calls of one answer are more than, if any.
+    fn over_cap(&self, total: u32) -> Option<Period> {
+        self.buckets()
+            .map(|(p, _)| p)
+            .find(|p| total > self.cap(*p))
     }
 
     /// The cap with the longest wait for `n` more calls, if any has no
@@ -423,8 +459,14 @@ impl ToolBudget {
     }
 }
 
+/// The tool calls of one response counted so far, shared by its meters
+/// ([`CallMeter::count_with`]).
+#[derive(Clone, Default)]
+pub(crate) struct CallTotal(Arc<AtomicU32>);
+
 /// Counts the tool calls of one response (see the module docs).
 pub(crate) struct CallMeter {
+    seen: CallTotal,
     state: AppState,
     principal: Principal,
     key: String,
@@ -445,6 +487,7 @@ impl CallMeter {
         }
         let principal = b.principal(&ctx.source)?;
         Some(Self {
+            seen: CallTotal::default(),
             state: state.clone(),
             key: principal.to_string(),
             principal,
@@ -454,6 +497,18 @@ impl CallMeter {
             model: ctx.model.clone(),
             stage,
         })
+    }
+
+    /// The calls of the response this meter counted so far.
+    pub(crate) fn total(&self) -> CallTotal {
+        self.seen.clone()
+    }
+
+    /// Adds up the calls of its response with another meter's `total` (a
+    /// translated Responses stream counts its function calls and its
+    /// built-in calls in two places).
+    pub(crate) fn count_with(&mut self, total: CallTotal) {
+        self.seen = total;
     }
 
     /// Counts `n` more calls; the reason to end the response when they do
@@ -466,28 +521,50 @@ impl CallMeter {
         let n = u32::try_from(n).unwrap_or(u32::MAX);
         b.shared.calls.fetch_add(u64::from(n), Ordering::Relaxed);
         let now = Instant::now();
-        let Outcome::Over { period, by } = b.count(&self.key, n, now) else {
-            return Ok(());
+        let total = self
+            .seen
+            .0
+            .fetch_add(n, Ordering::Relaxed)
+            .saturating_add(n);
+        let outcome = match b.over_cap(total) {
+            Some(period) if b.cfg.action != BudgetAction::Alert => Outcome::OverCap { period },
+            _ => b.count(&self.key, n, now),
         };
-        let action = b.cfg.action;
+        let (period, wait) = match outcome {
+            Outcome::Fits => return Ok(()),
+            Outcome::Over { period, by } => (period, Some(by)),
+            Outcome::OverCap { period } => (period, None),
+        };
+        // A client exempt from automatic action is refused, not halted.
+        let target = match b.cfg.action {
+            BudgetAction::Halt => self.state.registry().halts.auto_target(&self.source),
+            _ => None,
+        };
+        let action = match (b.cfg.action, &target) {
+            (BudgetAction::Halt, None) => BudgetAction::Block,
+            (a, _) => a,
+        };
         if b.note(&self.key, now) {
-            self.publish(b, period, action);
+            self.publish(b, period, action, wait.is_none().then_some(total));
         }
-        match action {
-            BudgetAction::Alert => Ok(()),
-            BudgetAction::Block => {
+        match (action, target) {
+            (BudgetAction::Alert, _) => Ok(()),
+            (BudgetAction::Halt, Some(target)) => {
                 b.shared.refused.fetch_add(1, Ordering::Relaxed);
-                Err(Stop::Budget {
-                    retry_after_s: seconds(by),
-                })
-            }
-            BudgetAction::Halt => {
-                b.shared.refused.fetch_add(1, Ordering::Relaxed);
-                self.halt(b, period);
+                self.halt(b, period, target.clone());
                 Err(Stop::Halted(HaltHit {
-                    target: HaltTarget::Principal(self.principal.clone()),
-                    scope: HaltScope::Agents,
+                    target: HaltTarget::Principal(target),
+                    scope: b.cfg.scope,
                 }))
+            }
+            _ => {
+                b.shared.refused.fetch_add(1, Ordering::Relaxed);
+                Err(match wait {
+                    Some(by) => Stop::Budget {
+                        retry_after_s: seconds(by),
+                    },
+                    None => Stop::TooManyCalls,
+                })
             }
         }
     }
@@ -499,7 +576,8 @@ impl CallMeter {
         self.state.inner.halt.stop(&self.request_id, why)
     }
 
-    fn publish(&self, b: &ToolBudget, period: Period, action: BudgetAction) {
+    /// `whole`: the calls of an answer that alone are more than the cap.
+    fn publish(&self, b: &ToolBudget, period: Period, action: BudgetAction, whole: Option<u32>) {
         let (kind, act, severity) = match action {
             BudgetAction::Alert => (
                 EventKind::ResponseAlert,
@@ -533,11 +611,19 @@ impl CallMeter {
             )
             .with_stage(self.stage)
             .with_evidence(&cap)])
-            .with_reason(format!(
-                "tool calls of {} over the budget of {cap} (action {})",
-                self.principal,
-                action.as_str()
-            ));
+            .with_reason(match whole {
+                None => format!(
+                    "tool calls of {} over the budget of {cap} (action {})",
+                    self.principal,
+                    action.as_str()
+                ),
+                Some(n) => format!(
+                    "an answer to {} with {n} tool calls, more than the budget of {cap} allows \
+                     at once (action {})",
+                    self.principal,
+                    action.as_str()
+                ),
+            });
         b.shared.events.fetch_add(1, Ordering::Relaxed);
         let registry = self.state.registry().clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -545,14 +631,14 @@ impl CallMeter {
         }
     }
 
-    /// Engages the halt of `action: halt` off the async workers (the halt
-    /// state is written to disk).
-    fn halt(&self, b: &ToolBudget, period: Period) {
+    /// Engages the halt of `action: halt` on `target` off the async
+    /// workers (the halt state is written to disk).
+    fn halt(&self, b: &ToolBudget, period: Period, target: Principal) {
         let halts = self.state.registry().halts.clone();
         let duration = (!b.cfg.duration.0.is_zero()).then_some(b.cfg.duration.0);
         let req = AutoHalt {
-            principal: self.principal.clone(),
-            scope: HaltScope::Agents,
+            principal: target,
+            scope: b.cfg.scope,
             duration,
             actor: ACTOR.into(),
             note: format!(
@@ -697,6 +783,20 @@ mod tests {
             Some(Principal::Key("k".into()))
         );
         assert_eq!(b.principal(&source(None, Some("u"))), None);
+    }
+
+    /// IPv6 clients are counted per the networks halts and blocks name,
+    /// whatever prefix the rate limits use.
+    #[test]
+    fn ipv6_clients_are_counted_like_halts_name_them() {
+        let b = budget(
+            "halt: { budget: { tool_calls_per_minute: 5 } }\n\
+             inbound: { rate_limit: { ipv6_prefix: 56 } }",
+        );
+        assert_eq!(
+            b.principal(&source(None, None)).map(|p| p.to_string()),
+            Some("ip:2001:db8:1:2::".into())
+        );
     }
 
     #[test]

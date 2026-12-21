@@ -22,7 +22,7 @@ use shield_block::halt::{Engage, HaltBoard, HaltError, HaltOrigin, HaltRecord, H
 use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{HaltScope, HaltTarget};
 
-use crate::{check_note, AdminId, AdminState, ApiError, ApiResult};
+use crate::{check_note, AdminId, AdminState, ApiError, ApiResult, AuditUnavailable};
 
 /// Longest halt with an explicit duration (10 years, like blocks).
 const MAX_HALT_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -57,6 +57,16 @@ pub fn stats_json(s: &HaltStats) -> Value {
             "principal_agents": s.refused_principal_agents,
         },
         "persistence": s.persistence,
+        "not_kept": {
+            "full": s.not_kept_full,
+            "invalid": s.not_kept_invalid,
+            "unreadable": s.not_kept_unreadable,
+        },
+        "evicted": s.evicted,
+        "record": {
+            "writes": s.writes,
+            "write_failures": s.write_failures,
+        },
     })
 }
 
@@ -94,9 +104,15 @@ pub(crate) struct CreateHalt {
 
 /// `POST /admin/halts`: engages a halt (replaces the target's halt in
 /// effect, also to lower its scope). 201 with the halt.
+///
+/// While the admin audit log cannot be written ([`AuditUnavailable`]) the
+/// halt must cover at least what the target's halt in effect covers (a
+/// scope at least as wide, an end no earlier); anything else is refused
+/// (503) like every other change without its audit row.
 pub(crate) async fn create(
     State(st): State<AdminState>,
     Extension(admin): Extension<AdminId>,
+    audit: Option<Extension<AuditUnavailable>>,
     Json(b): Json<CreateHalt>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let board = board(&st)?;
@@ -125,19 +141,46 @@ pub(crate) async fn create(
         (None, Some(u)) => Some(u),
         (None, None) => None,
     };
-    let r = board
-        .engage(Engage {
-            target,
-            scope: b.scope,
-            until,
-            origin: HaltOrigin::Manual,
-            actor: admin.0.clone(),
-            note,
-        })
-        .map_err(|e: HaltError| ApiError::BadRequest(e.to_string()))?;
+    let req = Engage {
+        target,
+        scope: b.scope,
+        until,
+        origin: HaltOrigin::Manual,
+        actor: admin.0.clone(),
+        note,
+    };
+    let audited = audit.is_none();
+    // Engaging writes the halt record: off the async workers.
+    let b = board.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        if audited {
+            b.engage(req)
+        } else {
+            b.engage_unless_weaker(req)
+        }
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map_err(|e: HaltError| match e {
+        HaltError::Weaker => ApiError::Unavailable(
+            "admin audit log unavailable; only a halt at least as strict as the one in effect \
+             (scope as wide, ending no earlier) can be engaged",
+        ),
+        e => ApiError::BadRequest(e.to_string()),
+    })?;
     let mut doc = record_json(&r.record);
     doc["replaced"] = r.replaced.as_ref().map_or(Value::Null, record_json);
     doc["persistence"] = json!(r.persistence);
+    if !audited {
+        doc["audit_logged"] = json!(false);
+    }
+    // What this halt does not reach (set by the binary from the egress
+    // settings).
+    if !r.record.target.is_global() {
+        if let Some(w) = board.egress_warning() {
+            doc["warnings"] = json!([w]);
+        }
+    }
     Ok((StatusCode::CREATED, Json(doc)))
 }
 
@@ -148,8 +191,10 @@ pub(crate) struct ReleaseHalt {
 }
 
 /// `POST /admin/halts/{target}/release` and `DELETE /admin/halts/{target}`:
-/// releases the halt of `target` (`global` also lifts a fail-safe halt).
-/// 404 when nothing is halted there.
+/// releases the halt of `target`. 404 when nothing is halted there. On an
+/// instance halted fail-safe, `global` releases the fail-safe halt only;
+/// a global halt an operator engaged stays (`still_halted`, `warnings`)
+/// until released again.
 pub(crate) async fn release(
     State(st): State<AdminState>,
     Extension(admin): Extension<AdminId>,
@@ -159,13 +204,29 @@ pub(crate) async fn release(
     let board = board(&st)?;
     let note = check_note(body.and_then(|b| b.0.note))?;
     let target: HaltTarget = target.parse().map_err(ApiError::BadRequest)?;
-    let r = board
-        .release(&target, &admin.0, note)
+    // Releasing writes the halt record: off the async workers.
+    let (b, t, actor) = (board.clone(), target.clone(), admin.0.clone());
+    let r = tokio::task::spawn_blocking(move || b.release(&t, &actor, note))
+        .await
+        .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::NotFound)?;
     let released: Vec<Value> = r.records.iter().map(record_json).collect();
-    Ok(Json(json!({
+    let mut doc = json!({
         "released": board.canonical(&target).to_string(),
         "records": released,
         "persistence": r.persistence,
-    })))
+    });
+    let failsafe = r.records.iter().any(|x| x.origin == HaltOrigin::Failsafe);
+    if failsafe {
+        if let Some(g) = board.get(&HaltTarget::Global) {
+            doc["still_halted"] = record_json(&g);
+            doc["warnings"] = json!([format!(
+                "the fail-safe halt is released; the global halt engaged by {} (scope {}) is \
+                 still in effect: release global again to lift it",
+                g.actor,
+                g.scope.as_str()
+            )]);
+        }
+    }
+    Ok(Json(doc))
 }

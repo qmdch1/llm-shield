@@ -856,7 +856,7 @@ impl WireHalt {
             }
         }
         Ok(HaltRecord {
-            target: self.target.parse::<HaltTarget>()?,
+            target: field(&self.target, "halt target")?.parse::<HaltTarget>()?,
             scope: self.scope.parse::<HaltScope>()?,
             since_ms: self.since_ms,
             until_ms: self.until_ms,
@@ -884,7 +884,7 @@ impl WireHaltTombstone {
         not_ahead(self.at_ms, now_ms, "the halt release")?;
         from_ms(self.at_ms)?;
         Ok(HaltTombstone {
-            target: self.target.parse::<HaltTarget>()?,
+            target: field(&self.target, "halt target")?.parse::<HaltTarget>()?,
             at_ms: self.at_ms,
         })
     }

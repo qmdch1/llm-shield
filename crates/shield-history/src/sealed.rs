@@ -4,22 +4,29 @@
 //! written without the key is refused instead of trusted.
 //!
 //! Layout, byte for byte:
-//! `{"version":1,"saved":<unix seconds>,"body":<JSON>,"mac":"<64 hex>"}`.
+//! `{"version":1,"saved":<unix seconds>,"key":"<16 hex>","body":<JSON>,"mac":"<64 hex>"}`.
 //! The MAC is HMAC-SHA256 over every byte before `,"mac"`, keyed with a key
 //! derived from a base key (a 32-byte key file) under a label of its own
 //! ([`SealKey::derive`]): one label per kind of file, so a file of one kind
 //! can never be passed off as another, and the base key itself never
-//! authenticates anything directly.
+//! authenticates anything directly. `key` is the fingerprint of that key
+//! ([`SealKey::fingerprint`], which reveals nothing of it): a file whose
+//! MAC fails is reported as sealed with another key when its fingerprint
+//! differs (files written before it was added have none).
 //!
 //! Reading ([`load`]) refuses anything but a regular file that group and
 //! others cannot write, a file over the size cap, a file without a valid
-//! MAC and one saved more than [`MAX_CLOCK_SKEW_S`] in the future. The
-//! caller decides what a refusal means (the halt record fails closed) and
-//! can keep the refused file for inspection with [`set_aside`].
+//! MAC and one saved more than [`MAX_CLOCK_SKEW_S`] in the future. On Unix
+//! the file is opened without following a link and without waiting (a
+//! FIFO in its place cannot hang a start), and what was opened is checked.
+//! The caller decides what a refusal means (the halt record fails closed)
+//! and can keep the refused file for inspection with [`set_aside`] or
+//! [`copy_aside`].
 //!
 //! Writing ([`store`]) is atomic: a new 0600 temp file
 //! `<file>.<uuid>.tmp` in the same directory, written, synced and renamed
-//! over the target (a symlink there is replaced, never followed).
+//! over the target (a symlink there is replaced, never followed), then the
+//! directory is synced so that the rename survives a crash.
 //! [`sweep_stale_tmp`] removes temp files a crash left behind.
 
 use std::io::{Read as _, Write as _};
@@ -69,6 +76,13 @@ impl SealKey {
         )
     }
 
+    /// A short name of the key (16 hex digits of a MAC under it), written
+    /// in every sealed file: tells "sealed with another key" from
+    /// "edited" when a file is refused.
+    pub fn fingerprint(&self) -> String {
+        hex::encode(&self.mac(b"shield.sealed-state.fingerprint")[..8])
+    }
+
     fn mac(&self, signed: &[u8]) -> [u8; 32] {
         let mut m = self.0.clone();
         m.update(signed);
@@ -94,7 +108,12 @@ pub fn seal<T: Serialize>(body: &T, key: &SealKey) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(body).map_err(|e| format!("cannot encode state: {e}"))?;
     let mut out = Vec::with_capacity(body.len() + 64 + TRAILER_LEN);
     out.extend_from_slice(
-        format!(r#"{{"version":{VERSION},"saved":{},"body":"#, now_s()).as_bytes(),
+        format!(
+            r#"{{"version":{VERSION},"saved":{},"key":"{}","body":"#,
+            now_s(),
+            key.fingerprint()
+        )
+        .as_bytes(),
     );
     out.extend_from_slice(&body);
     let mac = key.mac(&out);
@@ -121,7 +140,22 @@ pub fn open<T: DeserializeOwned>(data: &[u8], key: &SealKey) -> Result<T, String
     let mut mac = [0u8; 32];
     hex::decode_to_slice(digits, &mut mac).map_err(|_| FAILED.to_string())?;
     if !key.verify(signed, &mac) {
-        return Err(FAILED.into());
+        // Not authenticated, so only a hint for the message: the
+        // fingerprint the file claims.
+        let mut doc = signed.to_vec();
+        doc.push(b'}');
+        let claimed = serde_json::from_slice::<Value>(&doc)
+            .ok()
+            .and_then(|v| v.get("key").and_then(Value::as_str).map(str::to_string));
+        let ours = key.fingerprint();
+        return Err(match claimed {
+            Some(theirs) if theirs != ours => format!(
+                "was sealed with another key (key {}, the configured key is {ours}): the key \
+                 file changed or was replaced",
+                theirs.chars().take(16).collect::<String>()
+            ),
+            _ => FAILED.into(),
+        });
     }
     let mut doc = signed.to_vec();
     doc.push(b'}');
@@ -150,6 +184,48 @@ pub fn open<T: DeserializeOwned>(data: &[u8], key: &SealKey) -> Result<T, String
 /// it is not a regular file, group or others can write it, it cannot be
 /// read or it is larger than `max` bytes.
 pub fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let mut data = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("cannot be read ({e})"))?;
+    if data.len() as u64 > max {
+        return Err("is too large".into());
+    }
+    Ok(Some(data))
+}
+
+/// Opens a state file for reading: `Ok(None)` when it does not exist,
+/// `Err` (why) when it is not a regular file or group or others can write
+/// it. On Unix the file is opened without following a link or waiting, and
+/// the file opened is the one checked.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // `st_mode` is u16 on macOS, u32 on Linux.
+fn open_regular(path: &Path) -> Result<Option<std::fs::File>, String> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        // A link (O_NOFOLLOW).
+        Err(Errno::LOOP | Errno::MLINK) => return Err("is not a regular file".into()),
+        Err(e) => return Err(format!("cannot be read ({e})")),
+    };
+    let st = rustix::fs::fstat(&fd).map_err(|e| format!("cannot be read ({e})"))?;
+    if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
+        return Err("is not a regular file".into());
+    }
+    if (st.st_mode as u32) & 0o022 != 0 {
+        return Err("is writable by group or others".into());
+    }
+    Ok(Some(std::fs::File::from(fd)))
+}
+
+#[cfg(not(unix))]
+fn open_regular(path: &Path) -> Result<Option<std::fs::File>, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -158,21 +234,9 @@ pub fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     if !meta.file_type().is_file() {
         return Err("is not a regular file".into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err("is writable by group or others".into());
-        }
-    }
-    let mut data = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.take(max.saturating_add(1)).read_to_end(&mut data))
-        .map_err(|e| format!("cannot be read ({e})"))?;
-    if data.len() as u64 > max {
-        return Err("is too large".into());
-    }
-    Ok(Some(data))
+        .map(Some)
+        .map_err(|e| format!("cannot be read ({e})"))
 }
 
 /// Loads a sealed file: `Ok(None)` when it does not exist; `Err` (why)
@@ -221,7 +285,63 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result
+    result?;
+    sync_dir(path)
+}
+
+/// Syncs the directory of `path`, so that a rename in it survives a crash.
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Copies a refused file to `<path>.rejected.<unix time>` (`.<n>`
+/// appended when taken) for inspection, leaving it in place; regular files
+/// only, read as [`read`] does (no link followed, no wait). Returns where
+/// the copy is kept.
+pub fn copy_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let mut from = open_regular(path)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let mut base = path.as_os_str().to_owned();
+    base.push(format!("{REJECTED_SUFFIX}.{}", now_s()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    for n in 0..1000 {
+        let mut p = base.clone();
+        if n > 0 {
+            p.push(format!(".{n}"));
+        }
+        let kept = PathBuf::from(p);
+        let mut to = match opts.open(&kept) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        return match std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all()) {
+            Ok(()) => Ok(kept),
+            Err(e) => {
+                drop(to);
+                let _ = std::fs::remove_file(&kept);
+                Err(e)
+            }
+        };
+    }
+    Err(std::io::Error::other("too many rejected state files"))
 }
 
 /// Renames a refused file to `<path>.rejected.<unix time>` (`.<n>`
@@ -316,7 +436,39 @@ mod tests {
         let data = seal(&body(), &key("a")).unwrap();
         assert!(open::<Body>(&data, &key("b")).is_err());
         let other = SealKey::derive(&[8u8; 32], "a");
-        assert!(open::<Body>(&data, &other).is_err());
+        let err = open::<Body>(&data, &other).unwrap_err();
+        assert!(err.contains("sealed with another key"), "{err}");
+        assert!(err.contains(&key("a").fingerprint()), "{err}");
+        assert!(err.contains(&other.fingerprint()), "{err}");
+    }
+
+    #[test]
+    fn the_fingerprint_names_the_key_only() {
+        let (a, b) = (key("a"), key("b"));
+        assert_eq!(a.fingerprint(), key("a").fingerprint());
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint().len(), 16);
+        let data = seal(&body(), &a).unwrap();
+        let text = String::from_utf8(data.clone()).unwrap();
+        assert!(
+            text.contains(&format!(r#""key":"{}""#, a.fingerprint())),
+            "{text}"
+        );
+        // Edited, same key: not taken for a key change.
+        let mut d = data.clone();
+        let at = text.find(r#""n":3"#).unwrap() + 4;
+        d[at] = b'4';
+        let err = open::<Body>(&d, &a).unwrap_err();
+        assert!(err.contains("fails its authentication check"), "{err}");
+        // A file without a fingerprint (written before it was added).
+        let mut old = br#"{"version":1,"saved":1,"body":{"n":1,"name":"y"}"#.to_vec();
+        let mac = a.mac(&old);
+        old.extend_from_slice(MAC_FIELD);
+        old.extend_from_slice(hex::encode(mac).as_bytes());
+        old.extend_from_slice(END);
+        assert_eq!(open::<Body>(&old, &a).unwrap().n, 1);
+        let err = open::<Body>(&old, &b).unwrap_err();
+        assert!(err.contains("fails its authentication check"), "{err}");
     }
 
     #[test]
@@ -376,6 +528,44 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with("state.json.rejected."));
+    }
+
+    /// A link or a FIFO in the file's place is refused at once, without
+    /// following or waiting; a copy for inspection is taken of a regular
+    /// file only.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let k = key("test");
+        store(&path, &k, &body()).unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read(&link, 1024).unwrap_err(), "is not a regular file");
+        assert!(copy_aside(&link).is_err());
+
+        let fifo = dir.path().join("fifo.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((read(&f, 1024), copy_aside(&f).is_err()));
+        });
+        let (r, refused) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a FIFO does not block");
+        assert_eq!(r.unwrap_err(), "is not a regular file");
+        assert!(refused);
+
+        let kept = copy_aside(&path).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&path).unwrap());
+        assert!(path.exists(), "left in place");
+        assert_eq!(load::<Body>(&path, Some(&k), 1024).unwrap(), Some(body()));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Circuit breaker (`halt.auto`, see `shield_config::AutoHaltConfig`):
-//! halts the agent traffic of one client (scope `agents`) once its
-//! requests or responses raised `threshold` critical agent findings
-//! within `window`.
+//! halts one client (scope `halt.auto.scope`: its agent traffic by
+//! default, or all its requests) once its requests or responses raised
+//! `threshold` critical agent findings within `window`.
 //!
 //! It reads the security events the rest of Shield publishes (it is an
 //! event sink, after the history), so it judges exactly what the history
@@ -22,9 +22,10 @@
 //! is per instance: each one counts what it served.
 //!
 //! Memory and work are bounded: at most `threshold` times are kept per
-//! client and at most [`MAX_TRACKED`] clients are followed; when that
-//! many have findings within the window, findings of further clients are
-//! not counted (counted as dropped, and logged).
+//! client and at most [`MAX_TRACKED`] clients are followed. When that many
+//! have findings within the window, a tenth of them, those with the fewest
+//! findings counted (the longest unseen first), stop being followed to
+//! make room; they are counted (`dropped`) and logged.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,15 +35,15 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use shield_config::AutoHaltConfig;
 use shield_core::datetime;
-use shield_core::{
-    Action, EventKind, EventSink, HaltScope, HaltTarget, Principal, SecurityEvent, Severity,
-};
+use shield_core::{Action, EventKind, EventSink, HaltTarget, Principal, SecurityEvent, Severity};
 
 use crate::halt::{Engage, Engaged, HaltBoard, HaltError, HaltOrigin, MAX_NOTE_CHARS};
 use crate::AutoBlock;
 
 /// Most clients followed at once.
 pub const MAX_TRACKED: usize = 50_000;
+/// Clients no longer followed at once when [`MAX_TRACKED`] are.
+const MAKE_ROOM: usize = MAX_TRACKED / 10;
 /// The actor of the halts it engages.
 pub const ACTOR: &str = "circuit_breaker";
 /// Rule ids named in a halt's note.
@@ -56,7 +57,8 @@ pub struct BreakerStats {
     pub tracked: usize,
     /// Halts engaged since the start.
     pub halts: u64,
-    /// Findings not counted because [`MAX_TRACKED`] clients were followed.
+    /// Clients no longer followed to make room for others (see the module
+    /// docs).
     pub dropped: u64,
 }
 
@@ -163,8 +165,8 @@ impl Breaker {
                     .is_some_and(|&last| now.saturating_sub(last) < window)
             });
             if tracks.len() >= MAX_TRACKED {
-                drop(tracks);
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                let n = make_room(&mut tracks);
+                self.dropped.fetch_add(n as u64, Ordering::Relaxed);
                 let last = self.warned.load(Ordering::Relaxed);
                 let now_u = u64::try_from(now).unwrap_or(0);
                 if now_u.saturating_sub(last) >= 60_000
@@ -176,11 +178,11 @@ impl Breaker {
                     tracing::warn!(
                         target: "shield::halt",
                         tracked = MAX_TRACKED,
-                        "circuit breaker: too many clients with critical agent findings; \
-                         findings of further clients are not counted"
+                        dropped = n,
+                        "circuit breaker: as many clients with critical agent findings as it \
+                         follows; those with the fewest findings are no longer followed"
                     );
                 }
-                return None;
             }
         }
         let times = tracks.entry(target.clone()).or_default();
@@ -221,7 +223,7 @@ impl Breaker {
         }
         Some(Engage {
             target: HaltTarget::Principal(target),
-            scope: HaltScope::Agents,
+            scope: cfg.scope,
             until,
             origin: HaltOrigin::Auto,
             actor: ACTOR.into(),
@@ -289,6 +291,25 @@ impl EventSink for Breaker {
             ),
         }
     }
+}
+
+/// Stops following the [`MAKE_ROOM`] clients with the fewest findings
+/// counted, the longest unseen first; returns how many.
+fn make_room(tracks: &mut HashMap<Principal, VecDeque<i64>>) -> usize {
+    let n = MAKE_ROOM.min(tracks.len());
+    if n == 0 {
+        return 0;
+    }
+    let mut by: Vec<(usize, i64, &Principal)> = tracks
+        .iter()
+        .map(|(p, t)| (t.len(), t.back().copied().unwrap_or(i64::MIN), p))
+        .collect();
+    by.select_nth_unstable_by_key(n - 1, |&(count, last, _)| (count, last));
+    let gone: Vec<Principal> = by[..n].iter().map(|&(_, _, p)| p.clone()).collect();
+    for p in &gone {
+        tracks.remove(p);
+    }
+    n
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

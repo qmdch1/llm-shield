@@ -126,7 +126,11 @@ fn the_threshold_within_the_window_halts_agent_traffic() {
     assert_eq!(req.scope, HaltScope::Agents);
     assert_eq!(req.origin, HaltOrigin::Auto);
     assert_eq!(req.actor, ACTOR);
-    assert_eq!(req.until, None, "until released by default");
+    assert_eq!(
+        req.until.map(datetime::unix_millis),
+        Some(T0 + 2 * MIN + 24 * 60 * MIN),
+        "a day by default"
+    );
     let note = req.note.clone().unwrap();
     assert!(
         note.contains("lethal_trifecta") && note.contains("600s"),
@@ -292,6 +296,29 @@ fn a_duration_sets_the_end() {
     assert!(r.board.check(&agentic("team-a"), true).is_none(), "expired");
 }
 
+/// `halt.auto.scope: all`: the halt covers every request of the client,
+/// and a reload changes the scope of the next halt.
+#[test]
+fn the_configured_scope_is_the_halts_scope() {
+    let r = rig_with("{ enabled: true, threshold: 1, scope: all }", "{}");
+    let req = r.feed(&critical("lethal_trifecta")).unwrap();
+    assert_eq!(req.scope, HaltScope::All);
+    r.breaker.engage(req).unwrap();
+    let hit = r
+        .board
+        .check(&agentic("team-a"), false)
+        .expect("plain chat too");
+    assert_eq!(hit.scope, HaltScope::All);
+    assert!(r.board.check(&agentic("team-b"), false).is_none());
+
+    let agents: AutoHaltConfig = serde_yaml::from_str("{ enabled: true, threshold: 1 }").unwrap();
+    r.breaker.reconfigure(&agents);
+    let mut ev = critical("lethal_trifecta");
+    ev.source.key_id = Some("team-b".into());
+    let req = r.feed(&ev).unwrap();
+    assert_eq!(req.scope, HaltScope::Agents);
+}
+
 #[test]
 fn an_automatic_halt_leaves_a_stricter_one_alone() {
     let r = rig_with("{ enabled: true, threshold: 1 }", "{}");
@@ -336,44 +363,38 @@ fn reconfiguring_keeps_or_forgets_the_counts() {
     assert!(r.feed(&critical("lethal_trifecta")).is_some());
 }
 
+/// At most `MAX_TRACKED` clients are followed: a new one is followed in
+/// the room the clients with the fewest findings make, the longest unseen
+/// first, while those closer to the threshold stay followed.
 #[test]
 fn the_number_of_clients_followed_is_bounded() {
-    let r = rig_with("{ enabled: true, threshold: 2 }", "{}");
-    for i in 0..MAX_TRACKED {
-        let k = format!("k{i}");
-        assert!(r
-            .feed(&event(
-                "lethal_trifecta",
-                blocked(),
-                Severity::Critical,
-                Some(&k)
-            ))
-            .is_none());
+    let r = rig_with("{ enabled: true, threshold: 3 }", "{}");
+    let finding = |k: &str| event("lethal_trifecta", blocked(), Severity::Critical, Some(k));
+    assert!(r.feed(&finding("close")).is_none());
+    assert!(r.feed(&finding("close")).is_none());
+    for i in 1..MAX_TRACKED {
+        r.advance(1);
+        assert!(r.feed(&finding(&format!("k{i}"))).is_none());
     }
     assert_eq!(r.breaker.stats().tracked, MAX_TRACKED);
-    // One more client is not followed...
-    let ev = event(
-        "lethal_trifecta",
-        blocked(),
-        Severity::Critical,
-        Some("late"),
+    assert_eq!(r.breaker.stats().dropped, 0);
+
+    assert!(r.feed(&finding("late")).is_none());
+    let st = r.breaker.stats();
+    assert_eq!(st.dropped, MAX_TRACKED as u64 / 10);
+    assert_eq!(st.tracked, MAX_TRACKED - MAX_TRACKED / 10 + 1);
+    assert!(r.feed(&finding("late")).is_none());
+    assert!(
+        r.feed(&finding("late")).is_some(),
+        "the new client is followed"
     );
-    assert!(r.feed(&ev).is_none());
-    assert!(r.feed(&ev).is_none());
-    assert_eq!(r.breaker.stats().dropped, 2);
-    // ...but the ones followed still are.
-    let ev = event("lethal_trifecta", blocked(), Severity::Critical, Some("k7"));
-    assert!(r.feed(&ev).is_some());
-    // Once the window has passed, room is made again.
-    r.advance(11 * MIN);
-    let ev = event(
-        "lethal_trifecta",
-        blocked(),
-        Severity::Critical,
-        Some("late"),
-    );
-    assert!(r.feed(&ev).is_none());
-    assert!(r.feed(&ev).is_some());
+    assert!(r.feed(&finding("close")).is_some(), "kept: two findings");
+    let last = format!("k{}", MAX_TRACKED - 1);
+    assert!(r.feed(&finding(&last)).is_none());
+    assert!(r.feed(&finding(&last)).is_some(), "kept: seen last");
+    assert!(r.feed(&finding("k1")).is_none());
+    assert!(r.feed(&finding("k1")).is_none(), "dropped: counted afresh");
+    assert!(r.feed(&finding("k1")).is_some());
 }
 
 #[tokio::test]

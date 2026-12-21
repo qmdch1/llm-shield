@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use shield_config::Config;
 use shield_core::{
     Action, AutoHalt, Category, EventKind, HaltHit, HaltObserver, HaltScope, HaltSubject,
-    HaltSwitch, HaltTarget, MemorySink, Principal, Registry, SecurityEvent, Severity,
+    HaltSwitch, HaltTarget, MemorySink, Principal, Registry, SecurityEvent, Severity, Source,
 };
 use shield_proxy::share::{Limiter, SharedRate, SharedUsage};
 use tokio::net::TcpListener;
@@ -296,7 +296,9 @@ async fn an_answer_over_the_budget_is_refused_and_agent_requests_wait() {
 
 #[tokio::test]
 async fn a_stream_ends_before_the_call_that_does_not_fit() {
-    let h = start("{ tool_calls_per_minute: 2 }", |r| r).await;
+    let h = start("{ tool_calls_per_minute: 3 }", |r| r).await;
+    h.set_json(calls(1));
+    assert_eq!(h.call(&tools_request(false)).await.status(), 200);
     h.set_stream(call_stream(3));
     let r = h.call(&tools_request(true)).await;
     assert_eq!(r.status(), 200);
@@ -323,6 +325,49 @@ async fn a_stream_ends_before_the_call_that_does_not_fit() {
     assert!(chunks.iter().all(|c| c.get("error").is_none()), "{body}");
 }
 
+/// An answer whose calls alone are more than a cap would never fit,
+/// however long the client waits: it is refused with 403
+/// `too_many_tool_calls` and no `Retry-After`, buffered or streamed, and
+/// its calls are not counted.
+#[tokio::test]
+async fn an_answer_with_more_calls_than_a_cap_is_refused_without_retry() {
+    let h = start("{ tool_calls_per_minute: 2 }", |r| r).await;
+    h.set_json(calls(3));
+    let r = h.call(&tools_request(false)).await;
+    assert_eq!(r.status(), 403);
+    assert!(r.headers().get("retry-after").is_none());
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "too_many_tool_calls", "{e}");
+    assert!(!e.to_string().contains("call_0"), "{e}");
+    h.set_json(calls(2));
+    assert_eq!(
+        h.call(&tools_request(false)).await.status(),
+        200,
+        "nothing was counted"
+    );
+
+    h.set_stream(call_stream(3));
+    let r = h.call_as(OTHER_KEY, &tools_request(true)).await;
+    let body = r.text().await.unwrap();
+    let (chunks, done) = parse_sse(&body);
+    assert!(!done, "{body}");
+    assert_eq!(
+        chunks.last().unwrap()["error"]["code"],
+        "too_many_tool_calls",
+        "{body}"
+    );
+    assert!(!body.contains("call_2"), "{body}");
+
+    let evs = h.events("autonomy.tool_calls_per_minute").await;
+    assert!(
+        evs.iter().any(|e| e
+            .reason_text
+            .as_deref()
+            .is_some_and(|r| r.contains("with 3 tool calls"))),
+        "{evs:?}"
+    );
+}
+
 #[tokio::test]
 async fn alert_records_without_refusing() {
     let h = start("{ tool_calls_per_minute: 1, action: alert }", |r| r).await;
@@ -339,12 +384,14 @@ async fn alert_records_without_refusing() {
 }
 
 /// A kill switch that records the automatic halts asked for and halts
-/// the keys named in them.
+/// the keys named in them; keys in `exempt` are never halted
+/// automatically (like `never_block_keys`).
 #[derive(Default)]
 struct RecordingHalts {
     engaged: Mutex<Vec<AutoHalt>>,
     observers: Mutex<Vec<HaltObserver>>,
     generation: AtomicU64,
+    exempt: Mutex<Vec<String>>,
 }
 
 impl HaltSwitch for RecordingHalts {
@@ -363,6 +410,10 @@ impl HaltSwitch for RecordingHalts {
     }
     fn observe(&self, o: HaltObserver) {
         self.observers.lock().unwrap().push(o);
+    }
+    fn auto_target(&self, source: &Source) -> Option<Principal> {
+        let key = source.key_id.clone()?;
+        (!self.exempt.lock().unwrap().contains(&key)).then_some(Principal::Key(key))
     }
     fn engage_auto(&self, req: AutoHalt) -> bool {
         self.engaged.lock().unwrap().push(req);
@@ -419,6 +470,66 @@ async fn the_halt_action_halts_the_clients_agent_traffic() {
         h.state.tool_budget_stats().halts == 1
     })
     .await;
+}
+
+/// A client exempt from automatic action (`never_block_*`) is refused like
+/// with `block` and not halted.
+#[tokio::test]
+async fn the_halt_action_spares_exempt_clients() {
+    let halts = Arc::new(RecordingHalts::default());
+    halts.exempt.lock().unwrap().push("test-key".into());
+    let reg = halts.clone();
+    let h = start("{ tool_calls_per_minute: 2, action: halt }", move |r| {
+        r.with_halts(reg)
+    })
+    .await;
+    h.set_json(calls(1));
+    assert_eq!(h.call(&tools_request(false)).await.status(), 200);
+    h.set_json(calls(2));
+    let r = h.call(&tools_request(false)).await;
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "tool_call_budget_exceeded", "{e}");
+    let evs = h.events("autonomy.tool_calls_per_minute").await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].severity, Severity::Medium, "a refusal, not a halt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(halts.engaged.lock().unwrap().is_empty(), "not halted");
+    assert_eq!(h.state.tool_budget_stats().halts, 0);
+}
+
+/// `halt.budget.scope: all`: the halt the budget engages covers every
+/// request of the client.
+#[tokio::test]
+async fn the_halt_action_takes_the_configured_scope() {
+    let halts = Arc::new(RecordingHalts::default());
+    let reg = halts.clone();
+    let h = start(
+        "{ tool_calls_per_minute: 1, action: halt, scope: all }",
+        move |r| r.with_halts(reg),
+    )
+    .await;
+    h.set_json(calls(2));
+    let r = h.call(&tools_request(false)).await;
+    assert_eq!(r.status(), 403);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "service_halted", "{e}");
+    eventually("the halt is engaged", || {
+        !halts.engaged.lock().unwrap().is_empty()
+    })
+    .await;
+    let a = halts.engaged.lock().unwrap()[0].clone();
+    assert_eq!(a.scope, HaltScope::All);
+    assert_eq!(a.duration, Some(Duration::from_secs(86_400)), "a day");
+    h.set_json(text());
+    let r = h.call(&plain_request()).await;
+    assert_eq!(r.status(), 403, "plain chat is halted too");
+    assert_eq!(
+        h.call_as(OTHER_KEY, &plain_request()).await.status(),
+        200,
+        "other clients are served"
+    );
 }
 
 #[tokio::test]
@@ -499,8 +610,8 @@ async fn responses_function_and_builtin_calls_count() {
     assert_eq!(status, 429, "{v}");
     assert_eq!(v["error"]["code"], "tool_call_budget_exceeded", "{v}");
 
-    // Streamed (another client): the call that does not fit ends the
-    // stream with the budget's error.
+    // Streamed (another client): the call over the cap ends the stream
+    // with the budget's error (three calls: more than it allows at once).
     h.up.set_output(json!([
         function_call(0),
         shell_call(1, "cargo build"),
@@ -510,7 +621,7 @@ async fn responses_function_and_builtin_calls_count() {
     assert_eq!(status, 200);
     assert!(
         ev.iter()
-            .any(|e| e["type"] == "error" && e["code"] == "tool_call_budget_exceeded"),
+            .any(|e| e["type"] == "error" && e["code"] == "too_many_tool_calls"),
         "{raw}"
     );
     assert_eq!(
@@ -543,7 +654,7 @@ async fn a_responses_stream_ends_at_the_builtin_call_that_does_not_fit() {
         .iter()
         .find(|e| e["type"] == "error")
         .unwrap_or_else(|| panic!("an error event: {raw}"));
-    assert_eq!(error["code"], "tool_call_budget_exceeded", "{raw}");
+    assert_eq!(error["code"], "too_many_tool_calls", "{raw}");
     assert_eq!(
         responses_common::last(&ev)["type"],
         "response.failed",

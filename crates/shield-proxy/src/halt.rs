@@ -11,13 +11,15 @@
 //! one entry per request, shared by every configuration snapshot). When
 //! the halt state changes, or a block is applied (the binary wakes the
 //! switch then), one task sweeps the table: every request that a halt now
-//! covers, or whose principal is now blocked, is told to stop. Its
+//! covers, or whose principal is now blocked (an anonymous request's
+//! principal is its address), is told to stop. Its
 //! handler stops wherever it waits ([`RequestScope::race`]: in the
 //! inspection queue, during inspection, while the upstream answers or the
 //! answer is read), which drops the upstream connection so the model
 //! server stops generating, and the client gets the refusal. A streamed
 //! answer ([`Stopper`], in the stream inspector) ends with an error event
-//! at once, without waiting for the next chunk.
+//! at once, without waiting for the next chunk; its upstream connection is
+//! dropped by the sweep itself ([`Stopper::on_cut`]).
 //!
 //! The table costs a map insert and remove per request; nothing is done
 //! per chunk but polling a one-shot receiver of the request's own.
@@ -72,6 +74,9 @@ pub(crate) enum Stop {
     Budget {
         retry_after_s: u64,
     },
+    /// Its answer has more tool calls than a cap of the autonomy budget
+    /// allows at once: it never fits.
+    TooManyCalls,
 }
 
 impl Stop {
@@ -81,6 +86,7 @@ impl Stop {
             Self::Halted(hit) => refusal(hit, messages),
             Self::Blocked => ApiError::blocked(messages),
             Self::Budget { retry_after_s } => crate::autonomy::exceeded(*retry_after_s),
+            Self::TooManyCalls => crate::autonomy::too_many_calls(),
         }
     }
 
@@ -121,8 +127,11 @@ pub(crate) fn check(
 /// Whether a parsed request is agent traffic: it declares tools (function
 /// tools, or built-in tool types, which `tool_names` lists for the
 /// Responses API), or its conversation carries tool calls or tool
-/// results, or it continues a stored Responses conversation that did.
-/// Stops at the first sign, without allocating.
+/// results, or it continues a stored Responses conversation that did, or
+/// its text uses a known text tool-call format
+/// ([`shield_core::halt::text_tool_protocol`]: in any message, or the
+/// prompt of `/v1/completions`). Stops at the first sign, without
+/// allocating.
 pub(crate) fn agentic(
     body: &Map<String, Value>,
     tool_names: &[String],
@@ -140,10 +149,11 @@ pub(crate) fn agentic(
     if non_empty(body.get("tools")) || non_empty(body.get("functions")) {
         return true;
     }
-    let Some(Value::Array(messages)) = body.get("messages") else {
-        return false;
+    let messages = match body.get("messages") {
+        Some(Value::Array(m)) => m.as_slice(),
+        _ => &[],
     };
-    messages.iter().any(|m| {
+    let structured = messages.iter().any(|m| {
         let Some(m) = m.as_object() else {
             return false;
         };
@@ -152,7 +162,29 @@ pub(crate) fn agentic(
             Some("tool" | "function")
         ) || non_empty(m.get("tool_calls"))
             || non_empty(m.get("function_call"))
-    })
+    });
+    structured
+        || messages
+            .iter()
+            .any(|m| m.get("content").is_some_and(text_protocol))
+        || body.get("prompt").is_some_and(text_protocol)
+}
+
+/// Whether a message content or a prompt (a string, text parts, or a list
+/// of strings) uses a text tool-call format.
+fn text_protocol(v: &Value) -> bool {
+    match v {
+        Value::String(s) => shield_core::halt::text_tool_protocol(s),
+        Value::Array(parts) => parts.iter().any(|p| match p {
+            Value::String(s) => shield_core::halt::text_tool_protocol(s),
+            Value::Object(o) => o
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(shield_core::halt::text_tool_protocol),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a stored Responses conversation that a request continues
@@ -160,6 +192,9 @@ pub(crate) fn agentic(
 pub(crate) fn prior_tool_use(p: &crate::responses_store::ToolContext) -> bool {
     !p.called.is_empty() || !p.calls.is_empty() || !p.results.is_empty()
 }
+
+/// Drops the upstream of a streamed answer ([`Stopper::on_cut`]).
+type Cut = Box<dyn FnOnce() + Send>;
 
 /// One request in flight (see the module docs). Shared by its handler and
 /// its streamed answer; the entry leaves the table with the last of them.
@@ -173,6 +208,8 @@ pub(crate) struct Inflight {
     agentic: AtomicBool,
     stop: OnceLock<Stop>,
     waiters: Mutex<Vec<oneshot::Sender<()>>>,
+    /// What drops the upstream of its streamed answer; `None` once run.
+    cuts: Mutex<Option<Vec<Cut>>>,
 }
 
 impl Inflight {
@@ -183,6 +220,19 @@ impl Inflight {
         let waiters = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|e| e.into_inner()));
         for w in waiters {
             let _ = w.send(());
+        }
+    }
+
+    /// Drops the upstream of the request's streamed answer at once,
+    /// whatever its stream task is doing; the stream itself ends with the
+    /// stop's error event as before. Run by the sweep only, which never
+    /// holds the stream's lock; a stop asked for from inside the stream
+    /// (the autonomy budget of a Responses stream) is seen by the stream
+    /// itself at its next poll.
+    fn cut(&self) {
+        let cuts = self.cuts.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for c in cuts.into_iter().flatten() {
+            c();
         }
     }
 
@@ -213,11 +263,10 @@ impl Inflight {
         if let Some(hit) = halts.check(&HaltSubject::of(source), agentic) {
             return Some(Stop::Halted(hit));
         }
-        // Like the block check of a new request (step 6): only requests
-        // with an identity; address blocks of anonymous requests are
-        // checked before authentication.
-        let identified = source.key_id.is_some() || source.user_id.is_some();
-        if identified && blocklist.is_blocked(source).await.is_some() {
+        // Like the block checks of a new request: a request with an
+        // identity by that identity (step 6), an anonymous one by its
+        // address (as before authentication).
+        if blocklist.is_blocked(source).await.is_some() {
             return Some(Stop::Blocked);
         }
         None
@@ -330,6 +379,7 @@ impl HaltTable {
                 }
                 tracing::info!(target: "shield::halt", request_id = %r.id, reason = ?why, "request in flight stopped");
                 r.stop(why);
+                r.cut();
             }
         }
     }
@@ -343,6 +393,7 @@ impl HaltTable {
             agentic: AtomicBool::new(false),
             stop: OnceLock::new(),
             waiters: Mutex::new(Vec::new()),
+            cuts: Mutex::new(Some(Vec::new())),
         });
         self.map.insert(id, Arc::downgrade(&r));
         r
@@ -434,6 +485,21 @@ pub(crate) struct Stopper {
 }
 
 impl Stopper {
+    /// Registers what drops the stream's upstream when the sweep stops the
+    /// request (see `Inflight::cut`); run at once when it already did.
+    /// Must not block, and must not be called with the lock `cut` takes
+    /// held.
+    pub(crate) fn on_cut(&self, cut: impl FnOnce() + Send + 'static) {
+        let mut cuts = self.request.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        match cuts.as_mut() {
+            Some(list) => list.push(Box::new(cut)),
+            None => {
+                drop(cuts);
+                cut();
+            }
+        }
+    }
+
     /// Completes once the request must stop, with the reason. Cancel safe.
     pub(crate) async fn stopped(&mut self) -> Stop {
         if (&mut self.rx).await.is_err() {
@@ -496,6 +562,49 @@ mod tests {
     }
 
     #[test]
+    fn text_tool_formats_are_agent_traffic() {
+        let cline = "You are Cline.\n\nTOOL USE\n<execute_command>\n<command>ls</command>\n\
+                     </execute_command>";
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "system", "content": cline},
+                {"role": "user", "content": "fix the build"}]})),
+            &[],
+            false
+        ));
+        // Text parts, any role.
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "text", "text": "<tool_response>\n42\n</tool_response>"}]}]})),
+            &[],
+            false
+        ));
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "assistant",
+                "content": "<tool_call>\n{\"name\": \"f\"}\n</tool_call>"}]})),
+            &[],
+            false
+        ));
+        // The prompt of /v1/completions, a string or a list of strings.
+        let react = "Answer the question.\nThought: look it up\nAction: search\nAction Input: x";
+        assert!(agentic(&body(json!({"prompt": react})), &[], false));
+        assert!(agentic(&body(json!({"prompt": ["a", react]})), &[], false));
+        assert!(!agentic(&body(json!({"prompt": [1, 2, 3]})), &[], false));
+        assert!(!agentic(
+            &body(json!({"prompt": "Once upon a time"})),
+            &[],
+            false
+        ));
+        // A question about a format is plain chat.
+        assert!(!agentic(
+            &body(json!({"messages": [{"role": "user",
+                "content": "How do I parse the `<tool_call>` tag in Qwen output?"}]})),
+            &[],
+            false
+        ));
+    }
+
+    #[test]
     fn refusal_codes_and_texts() {
         let m = MessagesConfig::default();
         let all = refusal(
@@ -525,6 +634,11 @@ mod tests {
                 crate::autonomy::BUDGET_EXCEEDED,
                 Some(7)
             )
+        );
+        let over = Stop::TooManyCalls.error(&m);
+        assert_eq!(
+            (over.status, over.code, over.retry_after_s),
+            (StatusCode::FORBIDDEN, crate::autonomy::TOO_MANY_CALLS, None)
         );
     }
 

@@ -2513,13 +2513,21 @@ fn is_mutating(method: &Method, path: &str) -> bool {
 
 /// Engaging a halt (`POST /admin/halts`) runs even when its audit row
 /// cannot be written: an emergency stop must not wait for the audit
-/// database (a full disk is a common part of an incident), and a halt only
-/// takes service away. It is still logged here and reported as a
+/// database (a full disk is a common part of an incident). Only a halt
+/// that takes service away is accepted then: the route checks, under the
+/// board's lock, that it covers at least what the target's halt in effect
+/// covers ([`AuditUnavailable`]). It is still logged here, handed to the
+/// audit sink (SIEM) like every admin request, and reported as a
 /// `system.halted` event (SIEM, notifications). Releasing a halt, like
 /// every other change, is refused without its audit row.
 fn engages_halt(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == "/admin/halts"
 }
+
+/// Set on a request that runs although its audit row could not be written
+/// (see [`engages_halt`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuditUnavailable;
 
 async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {
     let facts = RequestFacts::of(&req);
@@ -2695,29 +2703,33 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             .await
         {
             if engages_halt(req.method(), req.uri().path()) {
+                // Runs, restricted to a halt at least as strict as the one
+                // in effect; the audit sink gets its record below.
                 tracing::error!(
                     target: "shield::audit",
                     error = %e,
                     admin_id = %admin_id,
                     endpoint = %endpoint,
-                    "cannot write the admin audit log; engaging the halt anyway"
+                    "cannot write the admin audit log; engaging the halt anyway (only one at \
+                     least as strict as the halt in effect)"
                 );
-                return next.run(req).await;
-            }
-            tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
-            let resp = ApiError::Unavailable(
-                "admin audit log unavailable; state-changing requests are refused",
-            )
-            .into_response();
-            st.emit(|| {
-                facts.record(
-                    st.history.store().now(),
-                    Some(&token),
-                    resp.status().as_u16(),
-                    AdminAuditOutcome::Allowed,
+                req.extensions_mut().insert(AuditUnavailable);
+            } else {
+                tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
+                let resp = ApiError::Unavailable(
+                    "admin audit log unavailable; state-changing requests are refused",
                 )
-            });
-            return resp;
+                .into_response();
+                st.emit(|| {
+                    facts.record(
+                        st.history.store().now(),
+                        Some(&token),
+                        resp.status().as_u16(),
+                        AdminAuditOutcome::Allowed,
+                    )
+                });
+                return resp;
+            }
         }
     }
     let resp = next.run(req).await;

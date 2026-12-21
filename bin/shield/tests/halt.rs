@@ -420,7 +420,7 @@ fn the_circuit_breaker_halts_agent_traffic_after_repeated_findings() {
     assert_eq!(h["target"], "key:default", "{v}");
     assert_eq!(h["scope"], "agents");
     assert_eq!(h["origin"], "auto");
-    assert_eq!(h["until"], Value::Null, "until released");
+    assert!(h["until"].is_string(), "a day by default: {v}");
     assert!(ok(cfg, &["halt"]).contains("the circuit breaker"));
     let (status, body) = chat(api, &key, &with_tools());
     assert_eq!(status, 403, "{body}");

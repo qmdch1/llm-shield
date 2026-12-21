@@ -30,7 +30,8 @@
 //!
 //! [`HaltBoard::check`] is lock-free: one atomic load when nothing is
 //! halted, else one `ArcSwap` load and at most three hash lookups in a
-//! view rebuilt on every change. Expired halts stop applying at their
+//! view rebuilt on every change (plus the `halt.agent_principals` list,
+//! [`HaltBoard::with_agent_principals`], when it is set). Expired halts stop applying at their
 //! expiry; [`HaltBoard::expire`] (called every second by the binary)
 //! removes them and reports the release.
 //!
@@ -43,7 +44,10 @@
 //! `all`, origin `failsafe`) on this instance; the file is kept as
 //! `<file>.rejected.<time>` and replaced by one that records the
 //! fail-safe, so a restart stays halted. Only a release of `global` lifts
-//! it.
+//! it. A record that the configured key does not verify but an earlier
+//! key does ([`HaltBoard::with_previous_key`], the key used before
+//! `history.raw_encryption_key_file` was set) is restored and sealed again
+//! with the configured key.
 //!
 //! # Replication
 //!
@@ -59,30 +63,53 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use shield_config::AgentPrincipal;
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{
     AutoHalt, HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal,
+    Source,
 };
 use shield_history::sealed::{self, SealKey};
 
-use crate::{aggregate_ip, DEFAULT_IPV6_PREFIX};
+use crate::{aggregate_ip, AutoBlock, DEFAULT_IPV6_PREFIX};
 
 /// File name of the halt record, next to the history database.
 pub const HALT_FILE: &str = "halt-state.json";
 /// Label the halt record's key is derived under.
 const SEAL_LABEL: &str = "halt-state";
-/// Largest halt record read.
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// Principal halts kept at most (the global halt always fits). Engaging
-/// more is refused; a peer's beyond it are not taken.
+/// Principal halts kept at most (the global halt always fits). When that
+/// many are in effect, an operator's halt (here or from a peer) releases
+/// the oldest automatic one to make room; an automatic halt is refused
+/// (here) or not taken (from a peer), counted and logged.
 pub const MAX_HALTS: usize = 10_000;
+/// Who releases an automatic halt to make room for an operator's.
+pub const EVICTION_ACTOR: &str = "shield";
+/// Between two warnings about a full halt table.
+const FULL_WARNING_INTERVAL_MS: u64 = 60_000;
 /// Release tombstones kept at most.
 const MAX_TOMBSTONES: usize = 20_000;
+/// Longest id of a `key:` or `user:` target, in characters (the proxy
+/// names no client with a longer one); control characters are refused.
+pub const MAX_TARGET_CHARS: usize = 128;
+/// Largest halt in the record (its JSON form, bytes): a longer note,
+/// actor or node name is refused.
+const MAX_RECORD_BYTES: usize = 4096;
+/// Largest release tombstone in the record (JSON, bytes): a target of
+/// [`MAX_TARGET_CHARS`] characters of four bytes and the time.
+const MAX_TOMBSTONE_BYTES: usize = 640;
+/// Largest halt record read: every halt and tombstone at its largest, so
+/// a record the board wrote is never too large to read back. A write
+/// that would exceed it is refused (and retried) instead.
+const MAX_FILE_BYTES: u64 = ((MAX_HALTS + 2) * (MAX_RECORD_BYTES + 1)
+    + MAX_TOMBSTONES * (MAX_TOMBSTONE_BYTES + 1)
+    + 64 * 1024) as u64;
+/// Bytes of a halt's JSON besides its strings (keys, scope, times, origin).
+const RECORD_FIXED_BYTES: usize = 160;
 /// How long releases are remembered against older versions from peers.
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Longest note kept with a halt (characters).
@@ -212,18 +239,97 @@ pub enum HaltError {
     InPast,
     TooMany,
     NoteTooLong,
+    /// The id of a `key:` or `user:` target is longer than
+    /// [`MAX_TARGET_CHARS`] characters or holds control characters.
+    InvalidTarget,
+    /// The halt is larger than a halt record keeps (its note, actor and
+    /// target together).
+    TooLarge,
     Failsafe,
+    /// [`HaltBoard::engage_unless_weaker`]: the halt would cover less than
+    /// the one in effect (a narrower scope or an earlier end).
+    Weaker,
 }
 
 impl std::fmt::Display for HaltError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InPast => f.write_str("the halt would end in the past"),
-            Self::TooMany => write!(f, "too many halts (at most {MAX_HALTS} principals)"),
+            Self::TooMany => write!(
+                f,
+                "too many halts (at most {MAX_HALTS} principals): release halts that are no \
+                 longer needed"
+            ),
             Self::NoteTooLong => write!(f, "the note is longer than {MAX_NOTE_CHARS} characters"),
+            Self::InvalidTarget => write!(
+                f,
+                "the target's id is longer than {MAX_TARGET_CHARS} characters or holds control \
+                 characters"
+            ),
+            Self::TooLarge => write!(
+                f,
+                "the halt is larger than {MAX_RECORD_BYTES} bytes (note, actor and target together)"
+            ),
             Self::Failsafe => f.write_str("a fail-safe halt is engaged only by Shield itself"),
+            Self::Weaker => f.write_str(
+                "the halt would cover less than the one in effect (a narrower scope or an \
+                 earlier end)",
+            ),
         }
     }
+}
+
+/// Whether `t` can be kept: the id of a `key:` or `user:` target has at
+/// most [`MAX_TARGET_CHARS`] characters and no control characters.
+fn target_ok(t: &HaltTarget) -> bool {
+    match t {
+        HaltTarget::Principal(Principal::Key(id) | Principal::User(id)) => {
+            id.chars().count() <= MAX_TARGET_CHARS && !id.chars().any(char::is_control)
+        }
+        _ => true,
+    }
+}
+
+/// The most bytes `s` takes as a JSON string (quotes and escapes).
+fn json_len(s: &str) -> usize {
+    2 + s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if u32::from(c) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
+/// The most bytes `r` takes in the record.
+fn record_len(r: &HaltRecord) -> usize {
+    RECORD_FIXED_BYTES
+        + json_len(&r.target.to_string())
+        + json_len(&r.actor)
+        + r.note.as_deref().map_or(0, json_len)
+        + r.node.as_deref().map_or(0, json_len)
+}
+
+/// Whether a halt can be kept in the record (see [`MAX_RECORD_BYTES`]).
+fn record_ok(r: &HaltRecord) -> bool {
+    target_ok(&r.target)
+        && r.note
+            .as_ref()
+            .is_none_or(|n| n.chars().count() <= MAX_NOTE_CHARS)
+        && record_len(r) <= MAX_RECORD_BYTES
+}
+
+/// Whether a halt of `scope` ending at `until_ms` (none: until released)
+/// covers at least what `cur` covers: a scope at least as wide and an end
+/// no earlier.
+fn at_least_as_strict(scope: HaltScope, until_ms: Option<i64>, cur: &HaltRecord) -> bool {
+    let ends_no_earlier = match (cur.until_ms, until_ms) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(a), Some(b)) => b >= a,
+    };
+    scope >= cur.scope && ends_no_earlier
 }
 
 impl std::error::Error for HaltError {}
@@ -249,7 +355,8 @@ pub struct Engaged {
     pub record: HaltRecord,
     /// The halt it replaced.
     pub replaced: Option<HaltRecord>,
-    /// False when an automatic halt left a stricter or longer one alone.
+    /// False when an automatic halt left one alone that covers at least
+    /// as much (scope as wide, ending no earlier).
     pub changed: bool,
     pub persistence: Persistence,
 }
@@ -298,6 +405,10 @@ pub enum RestoreOutcome {
     Empty,
     /// The record was read: halts restored (expired ones dropped).
     Restored { halts: usize, failsafe: bool },
+    /// The record was sealed with an earlier key
+    /// ([`HaltBoard::with_previous_key`]): halts restored as with
+    /// `Restored`, and the record sealed again with the configured key.
+    Rekeyed { halts: usize, failsafe: bool },
     /// The record was refused: the fail-safe halt is engaged.
     Failsafe {
         reason: String,
@@ -353,6 +464,18 @@ struct Store {
     /// `history.raw_encryption_key_file` is never created).
     key_file: PathBuf,
     create_key: bool,
+    /// Base key files the record may still be sealed with (tried at
+    /// startup when `key_file` does not verify it).
+    previous_keys: Vec<PathBuf>,
+}
+
+/// Opens `data` with a key derived from one of `files` (those that exist
+/// and can be read), in order.
+fn open_with_any(data: &[u8], files: &[PathBuf]) -> Option<FileBody> {
+    files.iter().find_map(|f| {
+        let base = shield_history::crypto::load_key_file(f).ok()?;
+        sealed::open::<FileBody>(data, &SealKey::derive(&base, SEAL_LABEL)).ok()
+    })
 }
 
 /// Refusals counted for the metrics, by (target kind, scope).
@@ -384,6 +507,19 @@ pub fn read_record(
     create_key: bool,
     now_ms: i64,
 ) -> Result<Option<RecordSummary>, String> {
+    read_record_with(path, key_file, create_key, &[], now_ms)
+}
+
+/// As [`read_record`], also trying `previous_keys` like
+/// [`HaltBoard::restore`] (a record they verify is read; the next start
+/// seals it again with `key_file`).
+pub fn read_record_with(
+    path: &std::path::Path,
+    key_file: &std::path::Path,
+    create_key: bool,
+    previous_keys: &[PathBuf],
+    now_ms: i64,
+) -> Result<Option<RecordSummary>, String> {
     let key = if create_key && std::fs::symlink_metadata(key_file).is_err() {
         None
     } else {
@@ -391,8 +527,16 @@ pub fn read_record(
             .map_err(|e| format!("its key file cannot be used ({e})"))?;
         Some(SealKey::derive(&base, SEAL_LABEL))
     };
-    let Some(body) = sealed::load::<FileBody>(path, key.as_ref(), MAX_FILE_BYTES)? else {
+    let Some(data) = sealed::read(path, MAX_FILE_BYTES)? else {
         return Ok(None);
+    };
+    let body = match key.as_ref() {
+        Some(k) => sealed::open::<FileBody>(&data, k),
+        None => Err("cannot be verified: its key file is missing".into()),
+    };
+    let body = match body {
+        Ok(b) => b,
+        Err(reason) => open_with_any(&data, previous_keys).ok_or(reason)?,
     };
     Ok(Some(RecordSummary {
         halts: body
@@ -421,6 +565,20 @@ pub struct HaltStats {
     /// Where the record is kept: `saved`, `failed` (last write failed) or
     /// `memory_only`.
     pub persistence: Persistence,
+    /// Halts not kept because [`MAX_HALTS`] principals were halted
+    /// (automatic ones refused here, a peer's not taken).
+    pub not_kept_full: u64,
+    /// A peer's halts and releases not taken because this board would not
+    /// keep them (target, note or halt too large).
+    pub not_kept_invalid: u64,
+    /// A peer's halts and releases the cluster could not read, or that
+    /// were stamped too far ahead of this clock ([`HaltBoard::note_unreadable`]).
+    pub not_kept_unreadable: u64,
+    /// Automatic halts released to make room for an operator's.
+    pub evicted: u64,
+    /// Writes of the record since the start, and how many failed.
+    pub writes: u64,
+    pub write_failures: u64,
 }
 
 /// The kill switch (see the module docs).
@@ -433,6 +591,13 @@ pub struct HaltBoard {
     /// Serialises writes of the record, so the last one holds the latest
     /// state.
     persist_lock: Mutex<()>,
+    /// Changes published so far, and how many of them the record written
+    /// last holds: a write that waited for another one is skipped when
+    /// that one already held its change (writes coalesce).
+    changes: AtomicU64,
+    written: AtomicU64,
+    writes: AtomicU64,
+    write_failures: AtomicU64,
     /// The last write failed (retried by [`HaltBoard::expire`]).
     dirty: AtomicBool,
     last_retry_ms: AtomicU64,
@@ -442,6 +607,23 @@ pub struct HaltBoard {
     refusals: Refusals,
     ipv6_prefix: u8,
     node: Option<String>,
+    /// `halt.egress_without_token: refuse` ([`HaltSwitch::egress_without_token`]).
+    refuse_tokenless_egress: bool,
+    /// Said with every principal halt the admin API engages, when principal
+    /// halts do not reach every egress connection ([`Self::with_egress_warning`]).
+    egress_warning: Option<String>,
+    /// `halt.agent_principals` ([`Self::with_agent_principals`]).
+    agent_principals: Vec<AgentPrincipal>,
+    /// Names the targets of automatic halts ([`Self::name_automatic_halts`]).
+    automatic_names: OnceLock<Weak<AutoBlock>>,
+    /// See [`HaltStats::not_kept_full`], [`HaltStats::not_kept_invalid`]
+    /// and [`HaltStats::evicted`].
+    not_kept_full: AtomicU64,
+    not_kept_invalid: AtomicU64,
+    not_kept_unreadable: AtomicU64,
+    evicted: AtomicU64,
+    /// When the last "halt table full" warning was logged (Unix ms).
+    full_warned_ms: AtomicU64,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -478,6 +660,10 @@ impl HaltBoard {
             generation: AtomicU64::new(0),
             entries: Mutex::new(Entries::default()),
             persist_lock: Mutex::new(()),
+            changes: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            write_failures: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             last_retry_ms: AtomicU64::new(0),
             store: None,
@@ -486,8 +672,59 @@ impl HaltBoard {
             refusals: Refusals::default(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             node: None,
+            refuse_tokenless_egress: false,
+            egress_warning: None,
+            agent_principals: Vec::new(),
+            automatic_names: OnceLock::new(),
+            not_kept_full: AtomicU64::new(0),
+            not_kept_invalid: AtomicU64::new(0),
+            not_kept_unreadable: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            full_warned_ms: AtomicU64::new(0),
             clock: Arc::new(system_now_ms),
         }
+    }
+
+    /// Automatic halts of clients ([`HaltSwitch::auto_target`]) are named
+    /// by `blocks` like automatic blocks, with their exemptions. Set once;
+    /// without it no client is halted automatically by name.
+    pub fn name_automatic_halts(&self, blocks: &Arc<AutoBlock>) {
+        let _ = self.automatic_names.set(Arc::downgrade(blocks));
+    }
+
+    /// `halt.agent_principals`: every request of these clients is agent
+    /// traffic for halts of scope `agents`, whatever its body looks like.
+    pub fn with_agent_principals(mut self, list: &[AgentPrincipal]) -> Self {
+        self.agent_principals = list.to_vec();
+        self
+    }
+
+    /// Whether `who` is listed in `halt.agent_principals`.
+    fn listed_agent(&self, who: &HaltSubject<'_>) -> bool {
+        self.agent_principals
+            .iter()
+            .any(|p| p.matches(who.ip, who.key_id, who.user_id))
+    }
+
+    /// `halt.egress_without_token: refuse`: while any principal halt is in
+    /// effect, egress connections that present no egress token are stopped
+    /// ([`HaltSwitch::egress_without_token`]).
+    pub fn refuse_tokenless_egress(mut self, refuse: bool) -> Self {
+        self.refuse_tokenless_egress = refuse;
+        self
+    }
+
+    /// A note for the operator who engages a principal halt (the admin API
+    /// returns it as a warning): the binary sets one when such a halt does
+    /// not reach every egress connection of its principal.
+    pub fn with_egress_warning(mut self, warning: Option<String>) -> Self {
+        self.egress_warning = warning;
+        self
+    }
+
+    /// See [`Self::with_egress_warning`].
+    pub fn egress_warning(&self) -> Option<&str> {
+        self.egress_warning.as_deref()
     }
 
     /// Persists the record at `path`, sealed with a key derived from
@@ -498,7 +735,21 @@ impl HaltBoard {
             path,
             key_file,
             create_key,
+            previous_keys: Vec::new(),
         });
+        self
+    }
+
+    /// A base key file the record may still be sealed with (the key used
+    /// before the configured one): at startup a record it verifies is
+    /// restored and sealed again with the configured key. Call after
+    /// [`Self::with_store`].
+    pub fn with_previous_key(mut self, key_file: PathBuf) -> Self {
+        if let Some(store) = &mut self.store {
+            if store.key_file != key_file {
+                store.previous_keys.push(key_file);
+            }
+        }
         self
     }
 
@@ -574,8 +825,10 @@ impl HaltBoard {
 
     // ------------------------------------------------------------ view
 
-    /// Rebuilds the read view from `e` and publishes it.
+    /// Rebuilds the read view from `e` and publishes it (`e` locked: a
+    /// change).
     fn publish(&self, e: &Entries) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
         let mut v = View::default();
         let strictest = |a: Option<Slot>, b: &HaltRecord| -> Option<Slot> {
             let s = Slot::of(b);
@@ -683,15 +936,110 @@ impl HaltBoard {
             refused_principal_all: self.refusals.principal_all.load(Ordering::Relaxed),
             refused_principal_agents: self.refusals.principal_agents.load(Ordering::Relaxed),
             persistence,
+            not_kept_full: self.not_kept_full.load(Ordering::Relaxed),
+            not_kept_invalid: self.not_kept_invalid.load(Ordering::Relaxed),
+            not_kept_unreadable: self.not_kept_unreadable.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+            write_failures: self.write_failures.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts `n` halts and releases from a peer that the cluster could not
+    /// read or that were stamped too far ahead of this clock (the cluster
+    /// logs them).
+    pub fn note_unreadable(&self, n: usize) {
+        self.not_kept_unreadable
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Counts a halt not kept because the table is full (an automatic one
+    /// here, or a peer's with no automatic halt to release), with a warning
+    /// at most once a minute.
+    fn full(&self, target: &HaltTarget, from: Option<&str>) {
+        self.not_kept_full.fetch_add(1, Ordering::Relaxed);
+        let now = u64::try_from(self.now_ms()).unwrap_or(0);
+        let last = self.full_warned_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= FULL_WARNING_INTERVAL_MS
+            && self
+                .full_warned_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                target: "shield::halt",
+                halted = %target,
+                peer = from.unwrap_or(""),
+                max = MAX_HALTS,
+                "halt table full: a halt is not kept (release halts that are no longer needed)"
+            );
+        }
+    }
+
+    /// Releases the automatic principal halt engaged first, to make room
+    /// for an operator's (a release like any other: a tombstone that peers
+    /// take too). `None` when every halt is an operator's.
+    fn evict_automatic(&self, e: &mut Entries, now: i64) -> Option<HaltChange> {
+        let p = e
+            .principals
+            .iter()
+            .filter(|(_, r)| r.origin == HaltOrigin::Auto)
+            .min_by_key(|(_, r)| r.since_ms)
+            .map(|(p, _)| p.clone())?;
+        let r = e.principals.remove(&p)?;
+        let target = HaltTarget::Principal(p);
+        let at = e
+            .tombstones
+            .get(&target)
+            .map(|t| t + 1)
+            .into_iter()
+            .fold(now.max(r.since_ms), i64::max);
+        Self::remember_tombstone(e, target, at, now);
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            target: "shield::halt",
+            released = %r.target,
+            max = MAX_HALTS,
+            "halt table full: the oldest automatic halt is released to make room for an \
+             operator's"
+        );
+        Some(HaltChange {
+            kind: HaltChangeKind::Released,
+            record: r,
+            replaced: None,
+            actor: EVICTION_ACTOR.into(),
+            note: Some(format!(
+                "released to make room for an operator's halt (at most {MAX_HALTS} principal \
+                 halts)"
+            )),
+            remote: None,
+        })
     }
 
     // ------------------------------------------------------------ write
 
     /// Engages a halt. An operator's halt replaces the target's halt in
-    /// effect (also to lower its scope); an automatic one never replaces a
-    /// stricter or longer one (`changed: false` then).
+    /// effect (also to lower its scope). An automatic one never cuts the
+    /// halt in effect short: over a halt covering at least as much (scope
+    /// as wide, ending no earlier) it changes nothing (`changed: false`),
+    /// else the halt engaged has the wider scope of the two until the
+    /// later end (an hour's `all` halt and a day's automatic `agents` one
+    /// make a day's `all` halt).
     pub fn engage(&self, req: Engage) -> Result<Engaged, HaltError> {
+        self.engage_with(req, false)
+    }
+
+    /// As [`Self::engage`], but refused ([`HaltError::Weaker`]) when the
+    /// halt would cover less than the target's halt in effect: a narrower
+    /// scope or an earlier end. Checked under the board's lock, so no
+    /// change in between can make it a release. For the admin API while
+    /// its audit log cannot be written: an emergency stop still works,
+    /// lifting or shortening a halt does not.
+    pub fn engage_unless_weaker(&self, req: Engage) -> Result<Engaged, HaltError> {
+        self.engage_with(req, true)
+    }
+
+    fn engage_with(&self, req: Engage, no_weaker: bool) -> Result<Engaged, HaltError> {
         if req.origin == HaltOrigin::Failsafe {
             return Err(HaltError::Failsafe);
         }
@@ -708,21 +1056,32 @@ impl HaltBoard {
             return Err(HaltError::InPast);
         }
         let target = self.canonical(&req.target);
-        let (record, replaced, changed) = {
+        if !target_ok(&target) {
+            return Err(HaltError::InvalidTarget);
+        }
+        let (record, replaced, evicted) = {
             let mut e = lock(&self.entries);
             let current = match &target {
                 HaltTarget::Global => e.global.clone(),
                 HaltTarget::Principal(p) => e.principals.get(p).cloned(),
             }
             .filter(|r| r.live(now));
+            if no_weaker
+                && current
+                    .as_ref()
+                    .is_some_and(|cur| !at_least_as_strict(req.scope, until_ms, cur))
+            {
+                return Err(HaltError::Weaker);
+            }
+            let (mut scope, mut until_ms) = (req.scope, until_ms);
             if req.origin == HaltOrigin::Auto {
                 if let Some(cur) = &current {
-                    let longer = match (cur.until_ms, until_ms) {
+                    let ends_later = match (cur.until_ms, until_ms) {
                         (None, _) => true,
                         (Some(_), None) => false,
                         (Some(a), Some(b)) => a >= b,
                     };
-                    if cur.scope > req.scope || (cur.scope == req.scope && longer) {
+                    if cur.scope >= req.scope && ends_later {
                         return Ok(Engaged {
                             record: cur.clone(),
                             replaced: None,
@@ -730,13 +1089,11 @@ impl HaltBoard {
                             persistence: self.persistence_now(),
                         });
                     }
-                }
-            }
-            if let HaltTarget::Principal(p) = &target {
-                if !e.principals.contains_key(p) {
-                    Self::prune_expired(&mut e, now);
-                    if e.principals.len() >= MAX_HALTS {
-                        return Err(HaltError::TooMany);
+                    // Neither halt is cut short: one halt with the wider
+                    // scope until the later end.
+                    scope = scope.max(cur.scope);
+                    if ends_later {
+                        until_ms = cur.until_ms;
                     }
                 }
             }
@@ -752,7 +1109,7 @@ impl HaltBoard {
             }
             let record = HaltRecord {
                 target: target.clone(),
-                scope: req.scope,
+                scope,
                 since_ms: since,
                 until_ms,
                 origin: req.origin,
@@ -760,6 +1117,27 @@ impl HaltBoard {
                 note: req.note,
                 node: self.node.clone(),
             };
+            if record_len(&record) > MAX_RECORD_BYTES {
+                return Err(HaltError::TooLarge);
+            }
+            let mut evicted = None;
+            if let HaltTarget::Principal(p) = &target {
+                if !e.principals.contains_key(p) {
+                    Self::prune_expired(&mut e, now);
+                    if e.principals.len() >= MAX_HALTS {
+                        if req.origin == HaltOrigin::Auto {
+                            drop(e);
+                            self.full(&target, None);
+                            return Err(HaltError::TooMany);
+                        }
+                        // An operator's halt releases the oldest automatic one.
+                        evicted = Some(
+                            self.evict_automatic(&mut e, now)
+                                .ok_or(HaltError::TooMany)?,
+                        );
+                    }
+                }
+            }
             match &target {
                 HaltTarget::Global => e.global = Some(record.clone()),
                 HaltTarget::Principal(p) => {
@@ -767,28 +1145,34 @@ impl HaltBoard {
                 }
             }
             self.publish(&e);
-            (record, current, true)
+            (record, current, evicted)
         };
         self.kick();
         let persistence = self.persist();
-        self.report(&[HaltChange {
+        let engaged = HaltChange {
             kind: HaltChangeKind::Engaged,
             record: record.clone(),
             replaced: replaced.clone(),
             actor: record.actor.clone(),
             note: record.note.clone(),
             remote: None,
-        }]);
+        };
+        self.report(&evicted.into_iter().chain([engaged]).collect::<Vec<_>>());
         Ok(Engaged {
             record,
             replaced,
-            changed,
+            changed: true,
             persistence,
         })
     }
 
-    /// Releases the halt of `target` (`global` also lifts the fail-safe
-    /// halt). `None` when nothing was halted.
+    /// Releases the halt of `target`. `None` when nothing was halted.
+    ///
+    /// On an instance halted fail-safe, `global` releases the fail-safe
+    /// halt only: it is this instance's own (no peer hears of its
+    /// release), while a global halt an operator engaged, here or on a
+    /// peer, is the cluster's and stays in effect until released by name
+    /// again.
     pub fn release(
         &self,
         target: &HaltTarget,
@@ -801,10 +1185,10 @@ impl HaltBoard {
             let mut e = lock(&self.entries);
             let mut records = Vec::new();
             match &target {
-                HaltTarget::Global => {
-                    records.extend(e.failsafe.take());
-                    records.extend(e.global.take());
-                }
+                HaltTarget::Global => match e.failsafe.take() {
+                    Some(f) => records.push(f),
+                    None => records.extend(e.global.take()),
+                },
                 HaltTarget::Principal(p) => records.extend(e.principals.remove(p)),
             }
             // An expired halt is released by its expiry, not by this call.
@@ -953,15 +1337,23 @@ impl HaltBoard {
     /// docs). Returns the number of changes applied here. The caller
     /// checks what it received first (the cluster protocol refuses
     /// entries stamped too far ahead and oversized fields); fail-safe
-    /// halts, expired halts and notes over [`MAX_NOTE_CHARS`] are skipped
+    /// halts, expired halts, and halts or releases this board would not
+    /// keep (a target over [`MAX_TARGET_CHARS`], a note over
+    /// [`MAX_NOTE_CHARS`], a halt over [`MAX_RECORD_BYTES`]) are skipped
     /// here too.
     pub fn merge_remote(&self, snap: &HaltSnapshot, from: &str) -> usize {
         let now = self.now_ms();
         let mut changes = Vec::new();
+        let mut skipped = 0usize;
+        let mut full = Vec::new();
         {
             let mut e = lock(&self.entries);
             for t in &snap.tombstones {
                 let target = self.canonical(&t.target);
+                if !target_ok(&target) {
+                    skipped += 1;
+                    continue;
+                }
                 let known = e.tombstones.get(&target).copied();
                 if known.is_some_and(|k| k >= t.at_ms) {
                     continue;
@@ -992,10 +1384,8 @@ impl HaltBoard {
                 if r.origin == HaltOrigin::Failsafe || !r.live(now) {
                     continue;
                 }
-                if r.note
-                    .as_ref()
-                    .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
-                {
+                if !record_ok(r) {
+                    skipped += 1;
                     continue;
                 }
                 let target = self.canonical(&r.target);
@@ -1012,7 +1402,15 @@ impl HaltBoard {
                 if !target.is_global() && current.is_none() && e.principals.len() >= MAX_HALTS {
                     Self::prune_expired(&mut e, now);
                     if e.principals.len() >= MAX_HALTS {
-                        continue;
+                        let room = match r.origin {
+                            HaltOrigin::Manual => self.evict_automatic(&mut e, now),
+                            _ => None,
+                        };
+                        let Some(ev) = room else {
+                            full.push(target.clone());
+                            continue;
+                        };
+                        changes.push(ev);
                     }
                 }
                 let mut rec = r.clone();
@@ -1035,6 +1433,19 @@ impl HaltBoard {
             if !changes.is_empty() {
                 self.publish(&e);
             }
+        }
+        if skipped > 0 {
+            self.not_kept_invalid
+                .fetch_add(skipped as u64, Ordering::Relaxed);
+            tracing::warn!(
+                target: "shield::halt",
+                peer = %from,
+                skipped,
+                "halts or releases from a peer not taken: a target, note or halt too large to keep"
+            );
+        }
+        for t in &full {
+            self.full(t, Some(from));
         }
         if !changes.is_empty() {
             self.kick();
@@ -1067,8 +1478,10 @@ impl HaltBoard {
             .map_err(|e| e.to_string())
     }
 
-    fn body(&self) -> FileBody {
+    /// What to write, and the changes it holds.
+    fn body(&self) -> (FileBody, u64) {
         let e = lock(&self.entries);
+        let changes = self.changes.load(Ordering::Acquire);
         let mut halts: Vec<HaltRecord> = e
             .global
             .iter()
@@ -1085,32 +1498,54 @@ impl HaltBoard {
             })
             .collect();
         tombstones.sort_by_key(|t| t.target.to_string());
-        FileBody {
-            halts,
-            tombstones,
-            failsafe: e.failsafe.clone(),
-        }
+        (
+            FileBody {
+                halts,
+                tombstones,
+                failsafe: e.failsafe.clone(),
+            },
+            changes,
+        )
     }
 
-    /// Writes the current state (see the module docs).
+    /// Writes the current state (see the module docs). Called after a
+    /// change, off the async workers (it writes and syncs the whole
+    /// record); calls that arrive while a write is in progress are served
+    /// by one write after it.
     fn persist(&self) -> Persistence {
         let Some(store) = &self.store else {
             return Persistence::MemoryOnly;
         };
+        let wanted = self.changes.load(Ordering::Acquire);
         let _g = lock(&self.persist_lock);
-        let body = self.body();
+        if self.written.load(Ordering::Acquire) >= wanted && !self.dirty.load(Ordering::Acquire) {
+            return Persistence::Saved;
+        }
+        let (body, holds) = self.body();
         let result = self
             .key(store, true)
             .and_then(|k| k.ok_or_else(|| "no key".to_string()))
-            .and_then(|k| sealed::store(&store.path, &k, &body).map_err(|e| e.to_string()));
+            .and_then(|k| sealed::seal(&body, &k))
+            .and_then(|data| {
+                // Never write what the next start could not read back.
+                if data.len() as u64 > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "the record would be larger than {MAX_FILE_BYTES} bytes"
+                    ));
+                }
+                sealed::write_atomic(&store.path, &data).map_err(|e| e.to_string())
+            });
+        self.writes.fetch_add(1, Ordering::Relaxed);
         match result {
             Ok(()) => {
+                self.written.fetch_max(holds, Ordering::AcqRel);
                 if self.dirty.swap(false, Ordering::AcqRel) {
                     tracing::info!(target: "shield::halt", path = %store.path.display(), "halt record written again");
                 }
                 Persistence::Saved
             }
             Err(err) => {
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
                 if !self.dirty.swap(true, Ordering::AcqRel) {
                     tracing::error!(target: "shield::halt", path = %store.path.display(), error = %err, "cannot write the halt record; halts are in effect but are lost on a restart until a write succeeds");
                 }
@@ -1129,14 +1564,29 @@ impl HaltBoard {
         if swept > 0 {
             tracing::info!(target: "shield::halt", removed = swept, "removed stale halt record temp files");
         }
-        let loaded = self
-            .key(store, false)
-            .map_err(|e| format!("its key file cannot be used ({e})"))
-            .and_then(|k| sealed::load::<FileBody>(&store.path, k.as_ref(), MAX_FILE_BYTES));
+        let loaded = sealed::read(&store.path, MAX_FILE_BYTES).and_then(|data| {
+            let Some(data) = data else {
+                return Ok(None);
+            };
+            let opened = self
+                .key(store, false)
+                .map_err(|e| format!("its key file cannot be used ({e})"))
+                .and_then(|k| match k {
+                    Some(k) => sealed::open::<FileBody>(&data, &k),
+                    None => Err("cannot be verified: its key file is missing".into()),
+                });
+            match opened {
+                Ok(body) => Ok(Some((body, false))),
+                Err(reason) => match open_with_any(&data, &store.previous_keys) {
+                    Some(body) => Ok(Some((body, true))),
+                    None => Err(reason),
+                },
+            }
+        });
         let now = self.now_ms();
         match loaded {
             Ok(None) => RestoreOutcome::Empty,
-            Ok(Some(body)) => {
+            Ok(Some((body, rekeyed))) => {
                 let mut e = lock(&self.entries);
                 let mut halts = 0;
                 for r in body.halts {
@@ -1163,6 +1613,17 @@ impl HaltBoard {
                 self.publish(&e);
                 drop(e);
                 self.kick();
+                if rekeyed {
+                    let persistence = self.persist();
+                    tracing::warn!(
+                        target: "shield::halt",
+                        path = %store.path.display(),
+                        ?persistence,
+                        "the halt record was sealed with the previous key; restored and sealed \
+                         again with the configured key"
+                    );
+                    return RestoreOutcome::Rekeyed { halts, failsafe };
+                }
                 RestoreOutcome::Restored { halts, failsafe }
             }
             Err(reason) => {
@@ -1171,12 +1632,7 @@ impl HaltBoard {
                 // that records the fail-safe halt, so a restart stays
                 // halted. When the new file cannot be written the refused
                 // one stays in place, with the same effect.
-                let kept = {
-                    let mut p = store.path.as_os_str().to_owned();
-                    p.push(format!(".rejected.{}", now.max(0) / 1000));
-                    let p = PathBuf::from(p);
-                    std::fs::copy(&store.path, &p).ok().map(|_| p)
-                };
+                let kept = sealed::copy_aside(&store.path).ok();
                 let record = HaltRecord {
                     target: HaltTarget::Global,
                     scope: HaltScope::All,
@@ -1210,6 +1666,7 @@ impl HaltSwitch for HaltBoard {
         if !self.engaged.load(Ordering::Acquire) {
             return None;
         }
+        let agentic = agentic || (!self.agent_principals.is_empty() && self.listed_agent(who));
         let v = self.view.load();
         let now = if v.expiring { self.now_ms() } else { 0 };
         let mut hit: Option<HaltHit> = None;
@@ -1242,6 +1699,34 @@ impl HaltSwitch for HaltBoard {
         self.generation.load(Ordering::Acquire)
     }
 
+    fn egress_without_token(&self) -> Option<HaltHit> {
+        if !self.refuse_tokenless_egress || !self.engaged.load(Ordering::Acquire) {
+            return None;
+        }
+        // The strictest principal halt in effect (every egress connection
+        // is agent traffic). Only for connections without a token, with
+        // this option on: a walk over the halts is fine.
+        let v = self.view.load();
+        let now = if v.expiring { self.now_ms() } else { 0 };
+        let mut hit: Option<HaltHit> = None;
+        for (k, s) in &v.keys {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::Key(k.clone()))
+            });
+        }
+        for (u, s) in &v.users {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::User(u.clone()))
+            });
+        }
+        for (ip, s) in &v.ips {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::Ip(*ip))
+            });
+        }
+        hit
+    }
+
     fn observe(&self, observer: HaltObserver) {
         lock(&self.observers).push(observer);
     }
@@ -1254,6 +1739,12 @@ impl HaltSwitch for HaltBoard {
             (false, HaltScope::Agents) => &self.refusals.principal_agents,
         };
         c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn auto_target(&self, source: &Source) -> Option<Principal> {
+        let blocks = self.automatic_names.get()?.upgrade()?;
+        let target = blocks.resolve_target(source)?;
+        (!blocks.never_automatic(source, &target)).then_some(target)
     }
 
     fn engage_auto(&self, req: AutoHalt) -> bool {
@@ -1305,5 +1796,61 @@ fn consider(
             target: target(),
             scope: s.scope,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes made while a write is in progress are written together,
+    /// by the first call that gets to write after it.
+    #[test]
+    fn writes_waiting_for_one_in_progress_are_coalesced() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Arc::new(HaltBoard::new().with_store(
+            dir.path().join(HALT_FILE),
+            dir.path().join("responses-state.key"),
+            true,
+        ));
+        assert_eq!(b.restore(), RestoreOutcome::Empty);
+        let in_progress = lock(&b.persist_lock);
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.engage(Engage {
+                        target: format!("key:k{i}").parse().unwrap(),
+                        scope: HaltScope::All,
+                        until: None,
+                        origin: HaltOrigin::Manual,
+                        actor: "ops".into(),
+                        note: None,
+                    })
+                    .unwrap()
+                    .persistence
+                })
+            })
+            .collect();
+        while b.list().len() < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(in_progress);
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Persistence::Saved);
+        }
+        assert_eq!(b.stats().writes, 1, "one write for the four changes");
+        let again = HaltBoard::new().with_store(
+            dir.path().join(HALT_FILE),
+            dir.path().join("responses-state.key"),
+            true,
+        );
+        assert_eq!(
+            again.restore(),
+            RestoreOutcome::Restored {
+                halts: 4,
+                failsafe: false
+            }
+        );
     }
 }

@@ -231,14 +231,16 @@ AI 에이전트가 오동작하거나 사고가 의심되면 Shield 프로세스
 | `global` | 서비스 전체 |
 | `key:<KEY_ID>` | API 키 하나(`auth.keys[].id`). SSO 조직은 조직에 연결된 정책 키를 지정합니다 |
 | `user:<USER_ID>` | 서명된 사용자 한 명 |
-| `ip:<주소>` 또는 주소 | 클라이언트 주소 하나(IPv6 는 차단과 같은 접두사 단위) |
+| `ip:<주소>` 또는 주소 | 클라이언트 주소 하나(IPv6 는 차단과 같은 접두사 단위). 신뢰 프록시(`auto_block.trusted_proxies`)를 거친 요청은 프록시가 전달한 클라이언트 주소(`X-Forwarded-For`)로 판단하므로, 게이트웨이·프록시 자신의 주소를 정지해도 그 게이트웨이가 전달하는 요청은 멈추지 않습니다. 게이트웨이 뒤의 모든 요청을 멈추려면 `global` 이나 해당 키를 정지합니다 |
 
 | 범위(`--scope`) | 거부되는 요청 |
 |---|---|
 | `all`(기본) | 모든 API 요청 |
-| `agents` | 에이전트 요청만 거부합니다. 도구를 선언했거나, 도구 호출·도구 결과가 들어 있거나, Responses 기본 제공 도구를 쓰는 요청과 egress 연결이 해당합니다. 도구를 쓰지 않는 일반 대화는 계속됩니다 |
+| `agents` | 에이전트 요청만 거부합니다. 도구를 선언했거나, 도구 호출·도구 결과가 들어 있거나, Responses 기본 제공 도구를 쓰는 요청, 알려진 텍스트 도구 호출 형식으로 쓴 요청, `halt.agent_principals` 에 지정한 클라이언트의 모든 요청과 egress 연결이 해당합니다. 도구를 쓰지 않는 일반 대화는 계속됩니다 |
 
 원인이 에이전트(도구 사용)로 좁혀지면 `agents` 를 쓰고, 데이터 유출이 의심되거나 원인을 모르면 `all` 을 씁니다.
+
+**에이전트 요청 판별.** 도구를 API 의 도구 필드가 아니라 대화 텍스트에 적는 에이전트(Cline, Roo Code, Aider, Hermes·Qwen·Llama·Mistral 형식의 `<tool_call>`, `<function=...>`, `[TOOL_CALLS]`, ReAct 의 `Action:`/`Action Input:` 줄 등)도 에이전트 요청으로 봅니다. 형식을 설명하는 일반 질문(예: "`<tool_call>` 태그는 어떻게 파싱하나요?")은 해당하지 않습니다. 이 밖의 방식(목록에 없는 텍스트 형식, JSON 출력이나 `response_format` 으로 다음 동작을 고르는 방식 등)은 일반 대화로 봅니다. 그런 에이전트를 쓰는 클라이언트는 `halt.agent_principals` 에 등록하면(`key:<KEY_ID>`, `user:<USER_ID>`, `ip:<주소 또는 CIDR>`, 재시작 후 적용) `agents` 정지에서 모든 요청이 멈춥니다. 긴급 상황에서는 범위를 지정하지 않는 것(기본값 `all`)을 권장합니다.
 
 #### 4.6.2 정지 [operator 이상 · 변경]
 
@@ -249,16 +251,18 @@ shield halt key:<KEY_ID> --for 2h --note "<사유>"                   # 키 하�
 shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --note "<사유>"
 ```
 
-- `--note` 는 필수이며 감사 추적에 기록됩니다. 기간(`--for`, `--until`)을 지정하지 않으면 해제할 때까지 유지됩니다.
+- `--note` 는 필수이며 감사 추적에 기록됩니다(500자까지). 기간(`--for`, `--until`)을 지정하지 않으면 해제할 때까지 유지됩니다.
+- `key:`, `user:` 대상의 ID 는 128자까지이며 제어 문자를 쓸 수 없습니다(Shield 가 클라이언트를 부르는 ID 와 같은 한도).
+- 대상별 정지는 10,000개까지 유지됩니다. 가득 찬 상태에서 운영자가 새 정지를 걸면 가장 먼저 걸린 자동 정지(4.6.6)를 해제하고 자리를 만듭니다(`system.resumed`, 해제자 `shield`). 자동 정지는 가득 차면 걸리지 않으며 로그와 `shield_halt_not_kept_total{reason="full"}` 에 남습니다. 운영자 정지만으로 가득 차면 새 정지는 거부되므로 필요 없는 정지를 해제하십시오.
 - 정지는 즉시 적용됩니다.
   - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
   - 검사를 기다리던 요청은 거부됩니다.
   - 진행 중인 응답은 1초 안에 끝납니다. 스트림은 오류 이벤트를 보낸 뒤 종료되고, 일반 응답은 정지 오류로 바뀝니다. 모델 서버와의 연결도 끊어 생성을 멈춥니다.
-  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다.
+  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다. 대상별 정지(`key:`, `user:`, `ip:`)는 요청의 egress 토큰을 낸 연결(`egress.binding: token`)에서 확실히 적용됩니다. `binding: any_active` 나 `require_request_context: false` 에서 토큰 없이 들어온 연결은 어느 클라이언트의 것인지 알 수 없으므로, 대상별 정지 중에 그런 연결을 모두 막으려면 `halt.egress_without_token: refuse`(재시작 후 적용)를 설정합니다. 해당 구성에서는 `shield doctor` 의 `halt.egress` 항목과 관리 API 정지 응답의 `warnings` 가 이를 알려 줍니다.
 - 사용자에게 보이는 문구는 `messages.halted`, `messages.agents_halted` 로 바꿀 수 있습니다. `messages.language: ko` 이면 한국어 기본 문구를 씁니다.
 - 웹 콘솔을 쓰는 경우 차단 화면의 "긴급 정지"에서 같은 작업을 할 수 있으며, 실행 전에 확인 단계를 거칩니다.
 - 클라이언트는 403 응답을 자동으로 재시도하지 않습니다. 사용자에게 정지 사실과 예상 해제 시각을 따로 공지하십시오.
-- 감사 DB 장애 중에도 정지는 실행됩니다. 해제는 감사 기록을 남길 수 있을 때만 됩니다.
+- 감사 DB 장애 중에도 정지는 실행됩니다. 단, 그 대상에 이미 걸린 정지보다 범위가 좁거나 일찍 끝나는 정지는 503 으로 거부되고, 실행된 정지의 응답에는 `"audit_logged": false` 가 붙으며 관리자 감사 기록은 SIEM 으로 전달됩니다. 해제는 감사 기록을 남길 수 있을 때만 됩니다.
 
 #### 4.6.3 확인 [읽기]
 
@@ -269,8 +273,12 @@ shield events --since 1h --type system.halted
 ```
 
 - 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다.
-- Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}` 입니다.
+- Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지), `shield_halt_record_write_failures_total`(정지 기록 파일 쓰기 실패. 정지는 적용되지만 쓰기에 성공할 때까지 재시작하면 사라집니다), 클러스터에서는 `shield_cluster_halts_received_total{peer}`, `shield_cluster_halt_failed_total{peer}` 입니다. `unreadable` 은 다른 인스턴스가 보낸 정지 중 읽을 수 없거나 이 서버 시계보다 너무 앞선 것입니다.
+- 롤링 업그레이드 중 정지 교환을 지원하지 않는 이전 버전 인스턴스는 404 로 답하므로 그 인스턴스와는 정지가 주고받아지지 않습니다(`shield_cluster_halt_failed_total` 증가, 로그 경고). 모든 인스턴스를 업그레이드한 뒤 정지가 전달되는지 확인하십시오.
 - 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
+- 클러스터에서는 정지·해제를 실행한 인스턴스가 이벤트를 남깁니다. 다른 인스턴스에서 전달받은 해제와 전체 정지의 변경은 전달받은 인스턴스도 이벤트로 남기며, 사유에 `taken from cluster peer <인스턴스>` 와 정지를 건 사람·인스턴스가 표시됩니다. 기간이 끝난 정지는 정지를 건 인스턴스가, 전체 정지는 모든 인스턴스가 `system.resumed` 로 남깁니다.
+- 해제 기록은 30일(최대 20,000건) 동안 보관됩니다. 그보다 오래 꺼져 있던 인스턴스가 다시 연결되면 그사이 해제된 정지를 다시 퍼뜨릴 수 있습니다. 이때 30일보다 오래전에 걸린 정지를 받은 인스턴스는 사유에 `engaged more than 30 days ago` 가 붙은 `system.halted` 이벤트를 남기므로, 해제된 정지였다면 다시 해제합니다. 30일 넘게 꺼져 있던 인스턴스는 정지 기록 파일(`halt-state.json`)을 옮겨 둔 뒤 시작하면 다른 인스턴스의 현재 정지만 받습니다.
+- 인스턴스 사이의 정지·해제는 변경한 인스턴스의 시계로 순서를 정합니다(나중 시각이 이깁니다). 서로 다른 인스턴스에서 같은 대상을 두 시계의 차이(클러스터가 허용하는 최대 30초)보다 짧은 간격으로 바꾸고 그 변경이 서로 전달되기 전이었다면(예: 네트워크 단절 중), 먼저 한 변경이 남을 수 있습니다. 모든 인스턴스의 시계를 NTP 로 맞추고, 같은 대상을 여러 인스턴스에서 잇달아 바꾼 뒤에는 각 인스턴스에서 `shield halt` 로 결과를 확인하십시오.
 
 #### 4.6.4 재개 [operator 이상 · 변경]
 
@@ -287,18 +295,25 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 - 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다.
 - 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
 - 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
+- 이 명령은 이 인스턴스의 fail-safe 정지만 해제합니다. 운영자가 건 전체 정지(이 인스턴스나 다른 인스턴스에서 건 것)가 함께 걸려 있으면 유지되며 `shield halt` 목록에 남습니다(관리 API 응답의 `still_halted`, `warnings`). 그 정지도 풀려면 같은 명령을 한 번 더 실행합니다.
 - 손상 전에 걸려 있던 대상별 정지는 복구되지 않습니다. 필요하면 다시 겁니다.
+- 시스템 시계가 이 파일을 마지막으로 저장한 시각보다 300초 넘게 뒤로 돌아간 상태로 시작하면 파일이 미래에 저장된 것으로 보여 검증에 실패하고 fail-safe 로 시작합니다. 시계를 맞추고 보관된 파일을 확인한 뒤 위와 같이 해제합니다.
+- 검증은 파일이 변조되지 않았는지만 확인하고 최신 파일인지는 확인하지 않습니다. 파일을 지우거나 이전 사본으로 바꾸면 다음 시작 때 경보 없이 정지가 풀리거나 그 사본 시점의 정지로 돌아갑니다. 백업에서 복구한 경우도 같으므로 복구 뒤 `shield halt` 로 확인합니다. 데이터 디렉터리의 쓰기 권한을 서비스 계정으로 제한하고 `halt-state.json` 을 파일 무결성 감시 대상에 넣으십시오. 클러스터에서는 다른 인스턴스가 현재 정지와 30일 안의 해제를 다시 전달합니다.
+- 원문 암호화 키(`history.raw_encryption_key_file`)를 바꾼 경우에도 같은 일이 생깁니다. 처음 추가하는 경우는 이전 키로 읽고 다시 저장하므로 해당하지 않습니다. 자세한 내용은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
 
 #### 4.6.6 자동 정지
 
 - **서킷 브레이커**(`halt.auto`, 기본 꺼짐)
-  - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다.
+  - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다. `scope: all` 이면 그 클라이언트의 모든 요청을 정지합니다(기본 `agents`).
   - 기본으로 세는 탐지는 `lethal_trifecta`, 미끼 도구 호출, 에이전트 설정 파일 쓰기, 유출 링크입니다.
   - `shield halt` 목록에 "by the circuit breaker" 로 표시되며, 해제 방법은 수동 정지와 같습니다.
+  - 정지 기간은 `duration`(기본 `24h`)입니다. `0s` 이면 운영자가 해제할 때까지 유지됩니다.
 - **자율 실행 예산**(`halt.budget`, 기본 꺼짐)
-  - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다.
+  - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다. 클라이언트는 자동 차단과 같은 기준으로 구분하며, 주소로 구분할 때 IPv6 는 정지·차단과 같은 /64 단위입니다(`inbound.rate_limit.ipv6_prefix` 와 무관). API 의 도구 호출(`tool_calls`, Responses 의 `*_call` 항목)만 셉니다. 텍스트 형식으로 도구를 부르는 에이전트의 호출은 세지 않으므로, 그런 클라이언트에는 요청 속도 제한(`inbound.rate_limit`)으로 호출 횟수를 함께 제한합니다(도구 결과를 돌려줄 때마다 요청이 한 번 갑니다).
   - `action: block`(기본)이면 상한을 넘는 응답과 그 뒤의 에이전트 요청이 429 `tool_call_budget_exceeded` 로 거부됩니다. 응답의 `Retry-After` 시간이 지나 예산이 다시 차면 자동으로 풀립니다.
-  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시). `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
+  - 응답 하나의 도구 호출 수가 상한(분당 또는 일당)보다 많으면 기다려도 통과할 수 없으므로 403 `too_many_tool_calls` 로 거부하고 `Retry-After` 를 보내지 않습니다(클라이언트가 재시도하지 않습니다). 사용자에게 한 번에 요청하는 도구 호출 수를 줄이도록(예: `parallel_tool_calls: false`) 안내하거나 상한을 늘립니다. `action: halt` 이면 이때도 정지합니다.
+  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시, `scope: all` 이면 모든 요청). 정지 대상은 서킷 브레이커와 같이 자동 차단 규칙으로 정하며, 자동 차단 예외(`never_block_*`, 신뢰 프록시 주소)에 해당하는 클라이언트는 정지하지 않고 `block` 처럼 429 로 거부합니다. 정지 기간은 `duration`(기본 `24h`, `0s` 이면 해제할 때까지)입니다. `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
+- 자동 정지는 이미 걸린 정지를 줄이지 않습니다. 걸린 정지가 범위와 기간 모두 같거나 크면 그대로 두고, 그렇지 않으면 둘 중 넓은 범위와 늦은 종료 시각을 갖는 정지 하나로 바꿉니다(예: 1시간 `all` 정지 중 하루짜리 자동 `agents` 정지가 걸리면 하루 동안 `all`).
 - 두 기능 모두 `shield reload` 로 켜고 끌 수 있습니다. 켜져 있으면 `shield doctor` 가 설정을 보여 줍니다.
 
 ## 5. 이벤트와 접속기록 조회

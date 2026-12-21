@@ -14,6 +14,7 @@ use std::time::Duration;
 use shield_block::breaker::Breaker;
 use shield_block::halt::{
     HaltBoard, HaltChange, HaltChangeKind, HaltOrigin, HaltRecord, RestoreOutcome, HALT_FILE,
+    TOMBSTONE_RETENTION,
 };
 use shield_config::Config;
 use shield_core::datetime;
@@ -30,23 +31,71 @@ const EXPIRY_TICK: Duration = Duration::from_secs(1);
 /// The board: persisted as `halt-state.json` in the state files'
 /// directory, sealed with a key derived from their base key
 /// (`history.raw_encryption_key_file` when set, never created; else
-/// `responses-state.key` there, created by the first write). In memory
+/// `responses-state.key` there, created by the first write). With the
+/// raw key set, a record still sealed with `responses-state.key` (written
+/// before the raw key was configured) is read and sealed again. In memory
 /// only with an in-memory history.
 pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
     // IPv6 halts aggregate like blocks (the block list's default prefix).
-    let mut b = HaltBoard::new().with_node(node);
+    let mut b = HaltBoard::new()
+        .with_node(node)
+        .refuse_tokenless_egress(
+            cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Refuse,
+        )
+        .with_egress_warning(egress_warning(cfg))
+        .with_agent_principals(&cfg.halt.agent_principals);
     if let Some(dir) = shield_proxy::halt_state_dir(cfg) {
-        let (key, create) = match &cfg.history.raw_encryption_key_file {
-            Some(raw) => (raw.clone(), false),
-            None => (dir.join(shield_proxy::STATE_KEY_FILE), true),
-        };
+        let (key, create, previous) = record_keys(cfg, &dir);
         b = b.with_store(dir.join(HALT_FILE), key, create);
+        for p in previous {
+            b = b.with_previous_key(p);
+        }
     }
     Arc::new(b)
 }
 
+/// The halt record's base key file in `dir`, whether it may be created,
+/// and the key files it may still be sealed with (see [`board`]).
+fn record_keys(
+    cfg: &Config,
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, bool, Vec<std::path::PathBuf>) {
+    let state_key = dir.join(shield_proxy::STATE_KEY_FILE);
+    match &cfg.history.raw_encryption_key_file {
+        Some(raw) => (raw.clone(), false, vec![state_key]),
+        None => (state_key, true, Vec::new()),
+    }
+}
+
+/// Egress connections that may carry no egress token: the egress listener
+/// runs and does not require the token of a request in flight
+/// (`egress.binding: any_active`, or `require_request_context: false`).
+fn tokenless_egress(cfg: &Config) -> bool {
+    cfg.listen.egress.is_some()
+        && (cfg.egress.binding == shield_config::EgressBinding::AnyActive
+            || !cfg.egress.require_request_context)
+}
+
+/// What a principal halt does not reach, said when one is engaged by hand
+/// (the admin API's `warnings`) and by `shield doctor`: `None` when every
+/// egress connection carries its request's token, or when
+/// `halt.egress_without_token: refuse` stops the others.
+fn egress_warning(cfg: &Config) -> Option<String> {
+    (tokenless_egress(cfg)
+        && cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Allow)
+        .then(|| {
+            "a principal halt reaches egress connections by their request's egress token \
+             (egress.binding: token); with egress.binding: any_active or \
+             egress.require_request_context: false only a global halt is sure to stop this \
+             principal's egress connections; set halt.egress_without_token: refuse to refuse \
+             every connection without a token while a principal halt is in effect"
+                .to_string()
+        })
+}
+
 /// The circuit breaker (`halt.auto`) on `board`, naming clients like the
-/// block list. It is an event sink: register it after the history.
+/// block list (so are the autonomy budget's halts). It is an event sink:
+/// register it after the history.
 pub(crate) fn breaker(
     cfg: &Config,
     board: &Arc<HaltBoard>,
@@ -62,6 +111,8 @@ pub(crate) fn breaker(
             "circuit breaker on: repeated critical agent findings halt a client's agent traffic"
         );
     }
+    // The autonomy budget's halts name clients like the breaker's.
+    board.name_automatic_halts(blocks);
     Arc::new(Breaker::new(a, board.clone(), blocks.clone()))
 }
 
@@ -78,7 +129,8 @@ pub(crate) fn restore(board: &HaltBoard) -> Option<SecurityEvent> {
             None
         }
         RestoreOutcome::Empty => None,
-        RestoreOutcome::Restored { halts, failsafe } => {
+        RestoreOutcome::Restored { halts, failsafe }
+        | RestoreOutcome::Rekeyed { halts, failsafe } => {
             if halts > 0 || failsafe {
                 tracing::warn!(
                     target: "shield::halt",
@@ -133,10 +185,16 @@ fn failsafe_event(r: &HaltRecord, why: Option<(String, Option<String>)>) -> Secu
 }
 
 /// Reports every change of the board: an event through `sinks` (history,
-/// notifications, SIEM, log), in order, from one task. Halts taken from a
-/// cluster peer are logged only: the instance that made the change
-/// published its event (as for blocks). An expiry is published by the
-/// instance that engaged the halt (`node`). Publishes `startup` first (the
+/// notifications, SIEM, log), in order, from one task. Of the changes
+/// taken from a cluster peer, releases, changes of the global halt and
+/// halts engaged longer ago than releases are remembered
+/// ([`TOMBSTONE_RETENTION`]: one released since may be brought back by an
+/// instance that missed the release) are published here too, marked as
+/// taken from that peer (they lift or change what this instance enforces,
+/// and their record must not depend on the peer); the others are logged
+/// only, as the instance that made them published their event. An expiry
+/// is published by the instance that engaged the halt (`node`), and on
+/// every instance for the global halt. Publishes `startup` first (the
 /// fail-safe event of [`restore`]), and starts the expiry task.
 pub(crate) fn start(
     board: &Arc<HaltBoard>,
@@ -151,7 +209,8 @@ pub(crate) fn start(
         let _ = tx.send(ev);
     }
     board.add_hook(Arc::new(move |c: &HaltChange| {
-        if let Some(ev) = event_of(c, node.as_deref()) {
+        let now = datetime::unix_millis(datetime::UtcDateTime::now());
+        if let Some(ev) = event_of(c, node.as_deref(), now) {
             let _ = tx.send(ev);
         }
     }));
@@ -169,7 +228,8 @@ pub(crate) fn start(
         loop {
             tick.tick().await;
             let Some(b) = board.upgrade() else { return };
-            b.expire();
+            // Expiry writes the halt record: off the async workers.
+            let _ = tokio::task::spawn_blocking(move || b.expire()).await;
         }
     });
 }
@@ -190,6 +250,31 @@ pub(crate) fn wake_on_block(board: &Arc<HaltBoard>) -> shield_block::ApplyHook {
 /// (the running Shield may hold newer changes; `shield halt` asks it).
 pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
     let mut out = vec![doctor_check(cfg)];
+    if let Some(warning) = egress_warning(cfg) {
+        let automatic = cfg.halt.auto.enabled
+            || (cfg.halt.budget.enabled()
+                && cfg.halt.budget.action == shield_config::BudgetAction::Halt);
+        out.push(crate::doctor::Check {
+            name: "halt.egress".into(),
+            status: crate::doctor::Status::Warn,
+            message: if automatic {
+                format!(
+                    "{warning} (the halts of the circuit breaker and of the autonomy budget are \
+                     principal halts too)"
+                )
+            } else {
+                warning
+            },
+        });
+    } else if tokenless_egress(cfg) {
+        out.push(crate::doctor::Check {
+            name: "halt.egress".into(),
+            status: crate::doctor::Status::Info,
+            message: "while a principal halt is in effect, egress connections without their \
+                      request's egress token are refused (halt.egress_without_token: refuse)"
+                .into(),
+        });
+    }
     let a = &cfg.halt.auto;
     if a.enabled {
         let lasts = if a.duration.0.is_zero() {
@@ -289,12 +374,9 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         );
     };
     let path = dir.join(HALT_FILE);
-    let (key, create) = match &cfg.history.raw_encryption_key_file {
-        Some(raw) => (raw.clone(), false),
-        None => (dir.join(shield_proxy::STATE_KEY_FILE), true),
-    };
+    let (key, create, previous) = record_keys(cfg, &dir);
     let now = datetime::unix_millis(datetime::UtcDateTime::now());
-    match shield_block::halt::read_record(&path, &key, create, now) {
+    match shield_block::halt::read_record_with(&path, &key, create, &previous, now) {
         Ok(None) => checked(Status::Ok, "no halt in effect".into()),
         Ok(Some(s)) if s.failsafe.is_some() => checked(
             Status::Fail,
@@ -334,8 +416,9 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     }
 }
 
-/// The event of a change, `None` when this instance does not report it.
-fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
+/// The event of a change at `now_ms`, `None` when this instance does not
+/// report it.
+fn event_of(c: &HaltChange, node: Option<&str>, now_ms: i64) -> Option<SecurityEvent> {
     let r = &c.record;
     if let Some(peer) = &c.remote {
         tracing::warn!(
@@ -346,9 +429,17 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
             change = kind_name(c.kind),
             "halt change taken from a cluster peer"
         );
-        return None;
+        if c.kind != HaltChangeKind::Released
+            && !r.target.is_global()
+            && !engaged_long_ago(r, now_ms)
+        {
+            return None;
+        }
     }
-    if c.kind == HaltChangeKind::Expired && r.node.as_deref().is_some_and(|n| Some(n) != node) {
+    if c.kind == HaltChangeKind::Expired
+        && !r.target.is_global()
+        && r.node.as_deref().is_some_and(|n| Some(n) != node)
+    {
         return None;
     }
     let global = r.target.is_global();
@@ -374,12 +465,32 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
         },
         HaltOrigin::Failsafe => "by Shield (halt record damaged)".into(),
     };
-    let mut reason = match c.kind {
-        HaltChangeKind::Engaged => format!("{} halted ({scope}) {by}, {until}", r.target),
-        HaltChangeKind::Released => {
+    let on = r
+        .node
+        .as_deref()
+        .map(|n| format!(" on {n}"))
+        .unwrap_or_default();
+    let mut reason = match (c.kind, &c.remote) {
+        (HaltChangeKind::Engaged, None) => format!("{} halted ({scope}) {by}, {until}", r.target),
+        (HaltChangeKind::Engaged, Some(peer)) if engaged_long_ago(r, now_ms) => format!(
+            "{} halted ({scope}) {by}{on}, {until}; taken from cluster peer {peer}, engaged more \
+             than {} days ago: if it was released since, an instance that missed the release \
+             brought it back; release it again",
+            r.target,
+            TOMBSTONE_RETENTION.as_secs() / 86_400
+        ),
+        (HaltChangeKind::Engaged, Some(peer)) => format!(
+            "{} halted ({scope}) {by}{on}, {until}; taken from cluster peer {peer}",
+            r.target
+        ),
+        (HaltChangeKind::Released, None) => {
             format!("halt of {} ({scope}) released by {}", r.target, c.actor)
         }
-        HaltChangeKind::Expired => format!("halt of {} ({scope}) expired", r.target),
+        (HaltChangeKind::Released, Some(peer)) => format!(
+            "halt of {} ({scope}, engaged {by}{on}) released on cluster peer {peer}",
+            r.target
+        ),
+        (HaltChangeKind::Expired, _) => format!("halt of {} ({scope}) expired", r.target),
     };
     if let Some(n) = &c.note {
         reason.push_str(": ");
@@ -395,6 +506,12 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
             .with_severity(severity)
             .with_reason(reason),
     )
+}
+
+/// Whether `r` was engaged longer ago than releases are remembered.
+fn engaged_long_ago(r: &HaltRecord, now_ms: i64) -> bool {
+    let retention = i64::try_from(TOMBSTONE_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    now_ms.saturating_sub(r.since_ms) > retention
 }
 
 /// The event source naming the halted principal (the unspecified address
@@ -431,6 +548,9 @@ mod tests {
     use shield_block::halt::Engage;
     use shield_core::HaltScope;
 
+    /// A second after the halts of [`change`] were engaged.
+    const NOW: i64 = 1_800_000_001_000;
+
     fn change(kind: HaltChangeKind, target: &str, remote: Option<&str>) -> HaltChange {
         HaltChange {
             kind,
@@ -456,6 +576,7 @@ mod tests {
         let ev = event_of(
             &change(HaltChangeKind::Engaged, "global", None),
             Some("shield-a"),
+            NOW,
         )
         .unwrap();
         assert_eq!(ev.kind, EventKind::Halted);
@@ -466,11 +587,21 @@ mod tests {
             "{text}"
         );
 
-        let ev = event_of(&change(HaltChangeKind::Engaged, "key:team-a", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Engaged, "key:team-a", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.severity, Severity::High);
         assert_eq!(ev.source.key_id.as_deref(), Some("team-a"));
 
-        let ev = event_of(&change(HaltChangeKind::Released, "user:kim", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Released, "user:kim", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.kind, EventKind::Resumed);
         assert_eq!(ev.source.user_id.as_deref(), Some("kim"));
         assert!(ev
@@ -478,7 +609,12 @@ mod tests {
             .unwrap()
             .contains("released by bob: all clear"));
 
-        let ev = event_of(&change(HaltChangeKind::Engaged, "ip:192.0.2.9", None), None).unwrap();
+        let ev = event_of(
+            &change(HaltChangeKind::Engaged, "ip:192.0.2.9", None),
+            None,
+            NOW,
+        )
+        .unwrap();
         assert_eq!(ev.source.client_ip.to_string(), "192.0.2.9");
 
         // Automatic halts are named by what engaged them.
@@ -496,30 +632,142 @@ mod tests {
             let mut c = change(HaltChangeKind::Engaged, "key:team-a", None);
             c.record.origin = HaltOrigin::Auto;
             c.record.actor = actor.into();
-            let text = event_of(&c, None).unwrap().reason_text.unwrap();
+            let text = event_of(&c, None, NOW).unwrap().reason_text.unwrap();
             assert!(
                 text.contains(&format!("key:team-a halted (all requests) {by}")),
                 "{text}"
             );
         }
 
-        // Taken from a peer: that peer reported it.
+        // Taken from a peer: a principal halt is that peer's to report; a
+        // release, or a change of the global halt, is reported here too.
         assert!(event_of(
+            &change(HaltChangeKind::Engaged, "key:team-a", Some("shield-b")),
+            None,
+            NOW
+        )
+        .is_none());
+        let ev = event_of(
             &change(HaltChangeKind::Engaged, "global", Some("shield-b")),
-            None
+            None,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            (ev.kind, ev.severity),
+            (EventKind::Halted, Severity::Critical)
+        );
+        let text = ev.reason_text.unwrap();
+        assert!(
+            text.contains("global halted (all requests) by alice on shield-a")
+                && text.contains("taken from cluster peer shield-b"),
+            "{text}"
+        );
+        let mut c = change(HaltChangeKind::Released, "key:team-a", Some("shield-b"));
+        c.actor = "peer:shield-b".into();
+        c.note = None;
+        let ev = event_of(&c, None, NOW).unwrap();
+        assert_eq!(ev.kind, EventKind::Resumed);
+        assert_eq!(ev.source.key_id.as_deref(), Some("team-a"));
+        let text = ev.reason_text.unwrap();
+        assert!(
+            text.contains(
+                "halt of key:team-a (all requests, engaged by alice on shield-a) released on \
+                 cluster peer shield-b"
+            ),
+            "{text}"
+        );
+        // An expiry is reported where the halt was engaged, and everywhere
+        // for the global halt.
+        assert!(event_of(
+            &change(HaltChangeKind::Expired, "key:team-a", None),
+            Some("shield-b"),
+            NOW
         )
         .is_none());
-        // An expiry is reported where the halt was engaged.
         assert!(event_of(
-            &change(HaltChangeKind::Expired, "global", None),
-            Some("shield-b")
-        )
-        .is_none());
-        assert!(event_of(
-            &change(HaltChangeKind::Expired, "global", None),
-            Some("shield-a")
+            &change(HaltChangeKind::Expired, "key:team-a", None),
+            Some("shield-a"),
+            NOW
         )
         .is_some());
+        assert!(event_of(
+            &change(HaltChangeKind::Expired, "global", None),
+            Some("shield-b"),
+            NOW
+        )
+        .is_some());
+
+        // A halt taken from a peer and engaged longer ago than releases
+        // are remembered is reported: it may have been released meanwhile.
+        let c = change(HaltChangeKind::Engaged, "key:team-a", Some("shield-b"));
+        let later = c.record.since_ms + TOMBSTONE_RETENTION.as_millis() as i64 + 1;
+        let text = event_of(&c, None, later).unwrap().reason_text.unwrap();
+        assert!(text.contains("more than 30 days ago"), "{text}");
+    }
+
+    fn config(yaml: &str) -> Config {
+        Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: \
+                 secret }} ] }}\nhistory: {{ url: 'sqlite::memory:' }}\n{yaml}"
+            ),
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    /// Principal halts and egress connections without a token: a warning
+    /// (doctor, and the admin API through the board) unless every
+    /// connection carries one or `halt.egress_without_token: refuse`.
+    #[test]
+    fn egress_connections_without_a_token_are_reported() {
+        let check = |yaml: &str| {
+            doctor_checks(&config(yaml))
+                .into_iter()
+                .find(|c| c.name == "halt.egress")
+        };
+        assert!(check("").is_none(), "no egress listener");
+        let listen = "listen: { egress: '127.0.0.1:3128' }\n";
+        let c = check(listen).expect("any_active is the default");
+        assert_eq!(c.status, crate::doctor::Status::Warn, "{}", c.message);
+        assert!(c.message.contains("egress.binding: token"), "{}", c.message);
+        assert!(!c.message.contains("circuit breaker"), "{}", c.message);
+        let c = check(&format!("{listen}halt: {{ auto: {{ enabled: true }} }}\n")).unwrap();
+        assert!(c.message.contains("circuit breaker"), "{}", c.message);
+        assert!(check(&format!("{listen}egress: {{ binding: token }}\n")).is_none());
+        let c = check(&format!(
+            "{listen}egress: {{ binding: token, require_request_context: false }}\n"
+        ))
+        .unwrap();
+        assert_eq!(c.status, crate::doctor::Status::Warn);
+        let c = check(&format!(
+            "{listen}halt: {{ egress_without_token: refuse }}\n"
+        ))
+        .unwrap();
+        assert_eq!(c.status, crate::doctor::Status::Info, "{}", c.message);
+
+        // The board says it when a principal halt is engaged.
+        let b = board(&config(listen), None);
+        assert!(b.egress_warning().is_some());
+        let b = board(
+            &config(&format!(
+                "{listen}halt: {{ egress_without_token: refuse }}\n"
+            )),
+            None,
+        );
+        assert!(b.egress_warning().is_none());
+        b.engage(Engage {
+            target: "key:team-a".parse().unwrap(),
+            scope: HaltScope::Agents,
+            until: None,
+            origin: HaltOrigin::Manual,
+            actor: "alice".into(),
+            note: None,
+        })
+        .unwrap();
+        use shield_core::HaltSwitch;
+        assert!(b.egress_without_token().is_some());
     }
 
     #[tokio::test]
