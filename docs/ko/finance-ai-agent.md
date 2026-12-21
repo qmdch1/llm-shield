@@ -380,13 +380,13 @@ curl -sS -H @<(AUTH_AUDITOR) -o events.csv \
 | 속도 제한, 자동·수동 차단 | T-10 ~ T-15 | `shield blocks`, `shield why` |
 | 감사 추적과 무결성 | T-20, T-21 | `GET /admin/audit/access-log`, `/admin/audit/verify` |
 | SIEM 전송 | T-27 | 수집기 |
-| 긴급 정지 | 시험용 키를 `shield halt key:<KEY_ID> --note "<사유>"` 로 정지하고 그 키로 요청한 뒤 `shield resume` | 403 `service_halted`, `shield events --type system.halted`, `GET /admin/audit/access-log` |
+| 긴급 정지 | T-36, T-37 | 403 `service_halted`, `shield events --type system.halted`, `GET /admin/audit/access-log` |
 | 키별 도구 제한 | 허용 목록 밖의 도구를 선언한 요청 | 403 `tool_not_allowed`, `shield events --rule tool_not_allowed` |
 | 미선언 도구 호출 차단 | 고객사 시험 환경에서 재현 | `shield events --rule undeclared_tool_call` |
 | 세션 흐름 차단 | 고객사 시험 환경에서 재현 | `shield events --rule lethal_trifecta` |
 | 도구 정의 고정 | `pinned` 와 다른 정의를 선언한 요청 | `shield events --rule tool_pin_mismatch` |
 
-검수 절차서에는 긴급 정지와 도구 호출 통제의 시험 항목이 없습니다. 고객사의 시험 환경에서 시험 항목을 만들어 확인하십시오. 위 표의 마지막 네 행(키별 도구 제한, 미선언 호출, 세션 흐름, 정의 고정)은 고객사의 에이전트와 시험용 도구가 필요합니다.
+검수 절차서에는 도구 호출 통제의 시험 항목이 없습니다. 고객사의 시험 환경에서 시험 항목을 만들어 확인하십시오. 위 표의 마지막 네 행(키별 도구 제한, 미선언 호출, 세션 흐름, 정의 고정)은 고객사의 에이전트와 시험용 도구가 필요합니다.
 
 ## 8. 출처
 
