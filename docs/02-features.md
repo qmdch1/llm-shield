@@ -41,7 +41,7 @@
 
 1. **Forward proxy listener** (HTTP CONNECT): all external communication from the LLM server, tool executors, and plugins must go through this listener to leave.
 2. **Domain/IP allowlist**: everything is blocked by default; only what is needed is allowed.
-3. **Request context binding**: external communication for tool calls is allowed only when there is an in-flight user request ID and a tool-call approval token. Any outbound traffic that occurs without an active request is unconditionally blocked and a Critical notification is sent.
+3. **Request context binding**: external communication for tool calls is allowed only when there is an in-flight user request ID. Any outbound traffic that occurs without an active request is unconditionally blocked and a Critical notification is sent.
 4. **SNI/Host mismatch and DNS tunneling detection**: traffic is forced through a built-in DNS resolver, and abnormal subdomains or query frequency are detected.
 5. **Unsolicited response blocking**: an upstream response that does not match a request-id issued by Shield is dropped.
 6. **Deployment guide**: provides nftables/iptables rule templates and a K8s NetworkPolicy example.

@@ -144,6 +144,10 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 | LLM09 Misinformation | 미대응 | 응답의 사실 여부는 검사하지 않습니다. |
 | LLM10 Unbounded Consumption | 대응 | 속도 제한, 토큰 할당량(일·월), `max_tokens` 상한, 동시 요청·연결 제한, 스트림 시간 제한, 반복 출력 차단 |
 
+### 4.4 금융권 AI 에이전트 보안 평가기준
+
+금융보안원 「금융분야 AI 에이전트 보안 평가기준」(2026-10, 17개 항목)과 「금융 AI 안전성·신뢰성 평가 프레임워크」(2026-08)의 항목별 대응, 범위 밖 항목, 제출할 수 있는 증적은 [finance-ai-agent.md](finance-ai-agent.md)에 정리했습니다.
+
 ## 5. 보유하지 않은 인증과 제약
 
 검토 시 다음을 전제로 판단하십시오.

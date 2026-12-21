@@ -508,6 +508,11 @@ tool_guard:
   # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
   # path traversal, file:// in arguments.
   injection_arguments: alert
+  # D53 (CWE-88): an argument that holds one value (model, name, ref, branch, path, url, id, ... or a
+  # string of the declared schema without free-text meaning) starts with a command-line option
+  # (--yolo, --upload-pack=..., -oProxyCommand=...). Free text, code, commands, file content and
+  # args / flags / options arguments are not judged. Rule toolguard.option_injection.
+  option_injection: alert
   # D55: maximum tool calls in one response (0 = unlimited) and the action. Function calls and the
   # built-in tool calls of the Responses API count together.
   max_tool_calls_per_response: 64
@@ -534,6 +539,19 @@ tool_guard:
   credential_files_private: true
   lethal_trifecta: block         # untrusted input + private data + external call in one session (fetch tools are judged on their arguments)
   tainted_external_calls: alert
+  # Sensitive personal attributes (age or birth date, sex or gender, income / salary / credit score,
+  # health, religion, political opinion, union membership, sexual orientation, criminal record, race or
+  # ethnicity, biometric or genetic data; Korean key names too) in the arguments of a tool that can send
+  # data out, in a session that holds untrusted input. Evidence lists the categories only.
+  sensitive_attributes: alert
+  sensitive_attributes_allowed_tools: []   # e.g. ["hr_*"]: tools that take such attributes by design
+  # The working tree or its history sent to another machine (git push to a URL or to a remote the
+  # conversation added or re-pointed, gh repo create --push, package publishes, archives or copies of the
+  # tree that leave) counts like credentials a call sends: a lethal_trifecta in a session that holds
+  # untrusted input. A push to a remote the conversation did not set is ordinary work.
+  repository_private: true
+  approved_transfer_hosts: []    # e.g. ["github.com/acme", "registry.npmjs.org", "*.git.example.com"]
+  unapproved_remote: alert       # while approved_transfer_hosts has entries: a remote or push outside it
   # Request-side hygiene (D55, D89, D90)
   max_tool_rounds: 500           # assistant tool-call rounds already in the conversation
   max_tool_rounds_action: alert  # off | alert | block (a block would end a long agent session for good)

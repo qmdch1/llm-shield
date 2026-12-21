@@ -89,6 +89,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | [data-protection.md](data-protection.md) | 개인정보·기밀 보호 |
 | [siem.md](siem.md) | SIEM 연동 |
 | [compliance.md](compliance.md) | 컴플라이언스 대응 |
+| [finance-ai-agent.md](finance-ai-agent.md) | 금융권 AI 에이전트 보안 평가기준 대응 |
 | [deployment-ha.md](deployment-ha.md) | 구성·이중화·용량 |
 
 영문 원문은 [docs/INSTALL.md](../INSTALL.md), [docs/01](../01-overview-architecture.md) ~ [docs/10](../10-guard-model.md), 설정 전체 목록은 [config/shield.example.yaml](../../config/shield.example.yaml) 입니다. 설정 키는 이 파일에 있는 이름을 그대로 사용하십시오.
