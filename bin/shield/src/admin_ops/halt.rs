@@ -10,8 +10,13 @@
 //!   duration or `--until` a time. New requests are refused and responses
 //!   in progress are ended.
 //! - `shield resume <TARGET> --note <TEXT>`: releases the halt of the
-//!   target (`global` also lifts the fail-safe halt Shield engages when
-//!   its halt record is damaged).
+//!   target. An instance whose halt record was damaged is halted fail-safe:
+//!   there `resume global` releases the fail-safe halt only, and an
+//!   operator's global halt in effect at the same time stays until
+//!   `global` is released again.
+//!
+//! The `warnings` of the admin API's answers are printed with the text
+//! output too.
 
 use super::*;
 
@@ -155,15 +160,7 @@ pub fn resume(args: ResumeArgs, global_config: Option<&Path>) -> i32 {
             println!("{} was not halted: nothing to release.", cell(&target, 200));
             return Ok(());
         }
-        let name = cell(v["released"].as_str().unwrap_or(&target), 200);
-        for r in v["records"].as_array().map_or(&[][..], Vec::as_slice) {
-            println!(
-                "Released the halt of {name} ({}).",
-                scope_text(str_of(r, "scope"), str_of(r, "origin"))
-            );
-        }
-        println!("Audit note: {note:?}");
-        persistence_warning(&v);
+        print!("{}", released_text(&v, &target, &note));
         Ok(())
     })())
 }
@@ -188,17 +185,39 @@ fn until_of(v: &Value, now: UtcDateTime) -> String {
     }
 }
 
-fn persistence_warning(v: &Value) {
+/// The `warnings` of an answer of the admin API, one line each.
+fn warning_lines(v: &Value) -> String {
+    v["warnings"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|w| format!("Warning: {}\n", cell(w, 1000)))
+        .collect()
+}
+
+/// The text answer of `shield resume <TARGET>` when a halt was released.
+fn released_text(v: &Value, target: &str, note: &str) -> String {
+    let name = cell(v["released"].as_str().unwrap_or(target), 200);
+    let mut out = String::new();
+    for r in v["records"].as_array().map_or(&[][..], Vec::as_slice) {
+        out.push_str(&format!(
+            "Released the halt of {name} ({}).\n",
+            scope_text(str_of(r, "scope"), str_of(r, "origin"))
+        ));
+    }
+    out.push_str(&format!("Audit note: {note:?}\n"));
     match v["persistence"].as_str() {
-        Some("failed") => println!(
+        Some("failed") => out.push_str(
             "Warning: the halt record could not be written (see the Shield log): this is in \
-             effect now, but a restart before the next successful write would lose it."
+             effect now, but a restart before the next successful write would lose it.\n",
         ),
-        Some("memory_only") => {
-            println!("Note: the history is in memory, so halts are not kept across a restart.")
-        }
+        Some("memory_only") => out
+            .push_str("Note: the history is in memory, so halts are not kept across a restart.\n"),
         _ => {}
     }
+    out.push_str(&warning_lines(v));
+    out
 }
 
 /// The text answer of `shield halt <TARGET>`.
@@ -238,6 +257,14 @@ fn engaged_text(v: &Value, now: UtcDateTime) -> String {
         }
         _ => {}
     }
+    if v["audit_logged"].as_bool() == Some(false) {
+        out.push_str(
+            "Warning: the admin audit log could not be written; the halt was applied because it \
+             keeps the halt in effect (its record is in the Shield log and goes to the SIEM if \
+             one is configured).\n",
+        );
+    }
+    out.push_str(&warning_lines(v));
     out
 }
 
@@ -340,6 +367,53 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("ends at a restart"), "{t}");
+        assert!(!t.contains("Warning"), "{t}");
+
+        // Engaged without its audit row, with a warning of the server.
+        let v = json!({"target": "key:team-a", "scope": "all", "until": null,
+            "persistence": "saved", "audit_logged": false,
+            "warnings": ["egress connections\u{202e} without a token pass"]});
+        let t = engaged_text(&v, now);
+        assert!(
+            t.contains("Warning: the admin audit log could not be written")
+                && t.contains("keeps the halt in effect")
+                && t.contains("SIEM"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("Warning: egress connections  without a token pass\n"),
+            "{t}"
+        );
+
+        // Releasing the fail-safe halt leaves an operator's global halt.
+        let v = json!({"released": "global", "persistence": "saved",
+            "records": [{"target": "global", "scope": "all", "origin": "failsafe"}],
+            "still_halted": {"target": "global", "scope": "all", "actor": "alice"},
+            "warnings": ["the fail-safe halt is released; the global halt engaged by alice \
+                (scope all) is still in effect: release global again to lift it"]});
+        let t = released_text(&v, "global", "checked");
+        assert!(
+            t.starts_with(
+                "Released the halt of global (all requests, fail-safe: the halt record was \
+                 damaged).\nAudit note: \"checked\"\n"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("is still in effect: release global again to lift it\n"),
+            "{t}"
+        );
+        let v = json!({"released": "key:team-a", "persistence": "memory_only",
+            "records": [{"scope": "agents", "origin": "manual"}]});
+        let t = released_text(&v, "key:team-a", "done");
+        assert!(
+            t.starts_with("Released the halt of key:team-a (agent traffic)."),
+            "{t}"
+        );
+        assert!(
+            t.contains("not kept across a restart") && !t.contains("Warning"),
+            "{t}"
+        );
 
         let v = json!({"items": [], "stats": {"failsafe": false, "refused": {}}});
         assert_eq!(status_text(&v, now), "Nothing is halted.\n");
