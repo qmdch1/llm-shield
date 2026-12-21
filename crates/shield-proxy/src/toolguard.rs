@@ -1432,7 +1432,7 @@ impl ToolPolicy {
         out: &mut Vec<Violation>,
     ) {
         let Some(p) = &self.packages else { return };
-        let used = packages_in(name, args, strict, other, p.source != GuardAction::Off);
+        let used = packages_in(name, args, strict, other, p);
         p.judge(name, &used, false, out);
     }
 
@@ -1450,7 +1450,7 @@ impl ToolPolicy {
         if code.is_empty() {
             return;
         }
-        let used = packages_in_code(&code, cut, p.source != GuardAction::Off);
+        let used = packages_in_code(&code, cut, p);
         p.judge("answer", &used, true, out);
     }
 
@@ -4735,6 +4735,8 @@ struct PackagePolicy {
     typosquat: GuardAction,
     source: GuardAction,
     require_known: GuardAction,
+    /// Names are judged: `typosquat` or `require_known` is on.
+    names: bool,
     /// Whether the code in answers is judged too ([`ToolPolicy::check_answer`]).
     answers: GuardAction,
     /// `allowed`: registry and entry, as names of the registry compare
@@ -4796,6 +4798,7 @@ impl PackagePolicy {
             typosquat: p.typosquat,
             source: p.source,
             require_known: p.require_known,
+            names,
             answers: p.answers,
             allowed,
             approved: Approved::new(official.chain(operator.iter().cloned()).collect()),
@@ -4811,6 +4814,7 @@ impl PackagePolicy {
             _ => a,
         };
         let what = if answer { "answer" } else { "call" };
+        let start = out.len();
         let mut items = Vec::new();
         let mut extra = false;
         for s in used.sources.iter().filter(|s| !self.approves(s)) {
@@ -4870,26 +4874,47 @@ impl PackagePolicy {
                 &package_evidence(who, &found),
             ));
         }
-        if act(self.require_known) == GuardAction::Off {
-            return;
-        }
         let in_part = format!("the {what} was read only in part");
-        let evidence = match (unknown.is_empty(), used.installs.first()) {
-            (false, _) if used.incomplete => {
-                format!("{}; {in_part}", package_evidence(who, &unknown))
+        if act(self.require_known) != GuardAction::Off {
+            let first = used.installs.first().map(|i| (i.eco, i.via)).or(used.known);
+            let evidence = match (unknown.is_empty(), first) {
+                (false, _) if used.incomplete => {
+                    Some(format!("{}; {in_part}", package_evidence(who, &unknown)))
+                }
+                (false, _) => Some(package_evidence(who, &unknown)),
+                (true, Some((eco, via))) if used.incomplete => {
+                    Some(format!("{who}: {} via {via}; {in_part}", eco.key()))
+                }
+                _ => None,
+            };
+            if let Some(evidence) = evidence {
+                out.push(violation(
+                    "toolguard.package_unknown",
+                    package_category(),
+                    act(self.require_known),
+                    &evidence,
+                ));
             }
-            (false, _) => package_evidence(who, &unknown),
-            (true, Some(i)) if used.incomplete => {
-                format!("{who}: {} via {}; {in_part}", i.eco.key(), i.via)
+        }
+        // What was not read may install anything: with a check that
+        // blocks, a call read only in part is refused, whatever was read.
+        let blocking = [
+            (self.require_known, "toolguard.package_unknown"),
+            (self.typosquat, "toolguard.package_typosquat"),
+            (self.source, "toolguard.package_source"),
+        ]
+        .into_iter()
+        .find(|(a, _)| act(*a) == GuardAction::Block);
+        if let Some((_, rule)) = blocking.filter(|_| used.incomplete) {
+            if !out[start..].iter().any(|v| v.block) {
+                out.push(violation(
+                    rule,
+                    package_category(),
+                    GuardAction::Block,
+                    &format!("{who}: {in_part}; what it installs was not all judged"),
+                ));
             }
-            _ => return,
-        };
-        out.push(violation(
-            "toolguard.package_unknown",
-            package_category(),
-            act(self.require_known),
-            &evidence,
-        ));
+        }
     }
 
     /// Whether `allowed` holds the package `name` (normalized) of `eco`.
@@ -4897,6 +4922,14 @@ impl PackagePolicy {
         self.allowed
             .iter()
             .any(|(e, p)| *e == eco && tool_glob_match(p, name))
+    }
+
+    /// Whether the package `name` (normalized) of `eco` is judged by name
+    /// at all: not when no check judges names, nor when it is popular or
+    /// allowed. The package walk does not keep such names
+    /// (`config_write::KnownNames`).
+    fn known(&self, eco: Ecosystem, name: &str) -> bool {
+        !self.names || self.allows(eco, name) || popular_name(eco, name)
     }
 
     /// Whether packages may come from the place `s`: an approved one, and
@@ -4967,6 +5000,9 @@ fn allowed_pattern(eco: Ecosystem, entry: &str) -> String {
 struct PackageUse {
     installs: Vec<Install>,
     sources: Vec<Source>,
+    /// The first install of a name that is not judged by name
+    /// ([`PackagePolicy::known`]): its registry and program.
+    known: Option<(Ecosystem, &'static str)>,
     /// The call was read only in part.
     incomplete: bool,
     seen: HashSet<Install>,
@@ -5002,15 +5038,17 @@ fn packages_in(
     args: &str,
     strict: Option<&Value>,
     other: &[Value],
-    files: bool,
+    policy: &Arc<PackagePolicy>,
 ) -> PackageUse {
+    let files = policy.source != GuardAction::Off;
     let mut out = PackageUse::default();
     let mut incomplete = false;
     let shell = || config_write::is_shell_tool(&name.to_ascii_lowercase());
     let text = (strict.is_none() && shell()).then(|| Value::from(args));
     for v in strict.into_iter().chain(other).chain(&text) {
-        let scan = config_write::package_installs(name, v);
+        let scan = config_write::package_installs(name, v, Some(policy.clone()));
         incomplete |= scan.incomplete;
+        out.known = out.known.or(scan.known);
         out.add(scan.installs, scan.sources);
     }
     if files {
@@ -5022,25 +5060,58 @@ fn packages_in(
         }
     }
     if incomplete {
+        // The text of the arguments, as the program gets it.
+        let text = match strict {
+            Some(v) => {
+                let mut t = String::new();
+                for v in std::iter::once(v).chain(other) {
+                    strings_of(v, &mut t, 0);
+                }
+                Cow::Owned(t)
+            }
+            None => Cow::Borrowed(args),
+        };
         let sources = match files {
-            true => config_write::package_sources_in_text(args),
+            true => config_write::package_sources_in_text(&text),
             false => Vec::new(),
         };
-        out.add(config_write::package_names_in_text(args), sources);
+        out.add(
+            config_write::package_names_in_text(&text, Some(policy)),
+            sources,
+        );
     }
     out.incomplete = incomplete;
     out
+}
+
+/// The strings of `v` at any depth, each on a line of its own, for a
+/// reading word by word.
+fn strings_of(v: &Value, out: &mut String, depth: usize) {
+    if depth > MAX_LENIENT_DEPTH {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Value::Array(a) => a.iter().for_each(|x| strings_of(x, out, depth + 1)),
+        Value::Object(m) => m.values().for_each(|x| strings_of(x, out, depth + 1)),
+        _ => {}
+    }
 }
 
 /// What the code of an answer installs and where it takes packages from
 /// ([`answer_code`]: its pieces, `cut`: it was cut short), as
 /// [`packages_in`] reads a call (`files`: the configuration files it
 /// writes too).
-fn packages_in_code(code: &[String], cut: bool, files: bool) -> PackageUse {
+fn packages_in_code(code: &[String], cut: bool, policy: &Arc<PackagePolicy>) -> PackageUse {
+    let files = policy.source != GuardAction::Off;
     let mut out = PackageUse::default();
     let mut incomplete = cut;
     for c in code {
-        let scan = config_write::package_installs_in_script(c);
+        let scan = config_write::package_installs_in_script(c, Some(policy.clone()));
+        out.known = out.known.or(scan.known);
         out.add(scan.installs, scan.sources);
         if files {
             let written = config_write::package_config_sources("shell", None, c);
@@ -5052,7 +5123,10 @@ fn packages_in_code(code: &[String], cut: bool, files: bool) -> PackageUse {
                 true => config_write::package_sources_in_text(c),
                 false => Vec::new(),
             };
-            out.add(config_write::package_names_in_text(c), sources);
+            out.add(
+                config_write::package_names_in_text(c, Some(policy)),
+                sources,
+            );
         }
     }
     out.incomplete = incomplete;
@@ -9374,6 +9448,115 @@ mod package_tests {
         }
     }
 
+    /// A call is judged past the limits of the package walk: popular and
+    /// allowed names do not count toward the names kept, what is nested or
+    /// long past the walk is read word by word for every installer, and
+    /// with a check that blocks a call read only in part is refused.
+    #[test]
+    fn calls_read_in_part() {
+        let alert = ToolGuardConfig::default();
+        let typo = |via: &str| {
+            format!(
+                r#"Bash: pypi "reqeusts" via {via} (typosquat of the popular package "requests")"#
+            )
+        };
+        // Popular names first.
+        let popular: Vec<&str> = POPULAR_PYPI
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .take(1100)
+            .collect();
+        let cmd = format!("pip install {} reqeusts", popular.join(" "));
+        assert_eq!(
+            found(&alert, &cmd),
+            [(
+                "toolguard.package_typosquat".to_string(),
+                false,
+                typo("pip")
+            )]
+        );
+        // Nested past the walk, or after more than it reads.
+        let nest = |c: &str, n: usize| {
+            (0..n).fold(c.to_string(), |c, _| {
+                format!("bash -c '{}'", c.replace('\'', "'\\''"))
+            })
+        };
+        let pad = format!("echo {}\n", "x".repeat(1_100_000));
+        for (cmd, via) in [
+            ("pdm add reqeusts", "pdm"),
+            ("pipx run reqeusts", "pipx"),
+            ("pipenv install reqeusts", "pipenv"),
+            ("pip3.12 install reqeusts", "pip"),
+            ("uv tool run reqeusts", "uv"),
+        ] {
+            for whole in [
+                nest(cmd, 6),
+                format!("{pad}{cmd}"),
+                format!("{pad}x=1; {cmd}"),
+            ] {
+                let v = found(&alert, &whole);
+                assert_eq!(
+                    v,
+                    [("toolguard.package_typosquat".to_string(), false, typo(via))],
+                    "{cmd}"
+                );
+            }
+        }
+        for (cmd, eco) in [
+            ("npm exec -- expresss", "npm"),
+            ("deno add npm:expresss", "npm"),
+            ("cargo-binstall serdee", "crates"),
+        ] {
+            let v = found(&alert, &format!("{pad}{cmd}"));
+            assert_eq!(v.len(), 1, "{cmd}: {v:?}");
+            assert_eq!(v[0].0, "toolguard.package_typosquat", "{cmd}");
+            assert!(v[0].2.contains(eco), "{cmd}: {v:?}");
+        }
+        let mut strict = ToolGuardConfig::default();
+        strict.packages.require_known = GuardAction::Alert;
+        for cmd in [
+            "go install example.com/acme/tool@latest",
+            "dotnet add package Acme.Widgets",
+            "nuget install Acme.Widgets",
+            "bundle add widgetry",
+        ] {
+            let v = found(&strict, &format!("{pad}{cmd}"));
+            assert!(
+                v.iter().any(|f| f.0 == "toolguard.package_unknown"),
+                "{cmd}: {v:?}"
+            );
+        }
+        // What the walk does not read and the words do not show: refused
+        // when a check blocks, else as before.
+        let hidden = format!("{pad}p\"\"ip install widget");
+        assert_eq!(found(&alert, &hidden), []);
+        for (cfg, rule) in [
+            ("source", "toolguard.package_source"),
+            ("typosquat", "toolguard.package_typosquat"),
+            ("require_known", "toolguard.package_unknown"),
+        ] {
+            let mut block = ToolGuardConfig::default();
+            match cfg {
+                "source" => block.packages.source = GuardAction::Block,
+                "typosquat" => block.packages.typosquat = GuardAction::Block,
+                _ => block.packages.require_known = GuardAction::Block,
+            }
+            let v = found(&block, &hidden);
+            assert_eq!(
+                v,
+                [(
+                    rule.to_string(),
+                    true,
+                    "Bash: the call was read only in part; what it installs was not all judged"
+                        .to_string()
+                )],
+                "{cfg}"
+            );
+            // A call the walk reads whole stays as it was.
+            assert_eq!(found(&block, "pip install requests"), [], "{cfg}");
+        }
+    }
+
     #[test]
     fn strict_mode() {
         let mut strict = ToolGuardConfig::default();
@@ -9433,14 +9616,19 @@ mod package_tests {
             rules,
             ["toolguard.package_typosquat", "toolguard.package_unknown"]
         );
-        // More packages than are read.
+        // Allowed and popular names do not count toward the packages read;
+        // past them, the call is read in part.
         let many: Vec<String> = (0..1100).map(|i| format!("acme-{i}")).collect();
-        assert_eq!(
-            unknown(&format!("pip install {}", many.join(" "))),
-            [(
-                true,
-                "Bash: pypi via pip; the call was read only in part".to_string()
-            )]
+        let cmd = format!("pip install {} requests", many.join(" "));
+        assert_eq!(unknown(&cmd), []);
+        let many: Vec<String> = (0..1100).map(|i| format!("widgetry{i}")).collect();
+        let v = unknown(&format!("pip install {}", many.join(" ")));
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].0, "{v:?}");
+        assert!(
+            v[0].1
+                .ends_with("; +1021 more; the call was read only in part"),
+            "{v:?}"
         );
         // Alert, or off (the default).
         let mut alert = strict.clone();
@@ -9625,7 +9813,8 @@ mod package_tests {
             let _ = config_write::package_config_sources("Bash", parsed.as_ref(), &args);
             let files = start.elapsed();
             let start = std::time::Instant::now();
-            let found = packages_in("Bash", &args, parsed.as_ref(), &[], true).installs;
+            let policy = Arc::new(PackagePolicy::new(&ToolGuardConfig::default()).unwrap());
+            let found = packages_in("Bash", &args, parsed.as_ref(), &[], &policy).installs;
             let walk = start.elapsed();
             let start = std::time::Instant::now();
             let like = found

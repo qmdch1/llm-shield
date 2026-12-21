@@ -18684,17 +18684,29 @@ pub(super) struct Source {
 /// ([`package_installs`]).
 #[derive(Debug, Default)]
 pub(super) struct PackageScan {
+    /// What is judged by name: the names that are neither popular nor
+    /// allowed, and those that are not known here.
     pub installs: Vec<Install>,
     pub sources: Vec<Source>,
+    /// The first install of a popular or allowed name ([`KnownNames`]):
+    /// its registry and program. Such names are not kept.
+    pub known: Option<(Ecosystem, &'static str)>,
     /// The call was read only in part: longer or more deeply nested than
     /// the walk follows, or more packages than are kept.
     pub incomplete: bool,
 }
 
+/// The names a package walk does not keep, because they are not judged by
+/// name ([`super::PackagePolicy::known`]): they never count toward
+/// [`MAX_PACKAGES`].
+pub(super) type KnownNames = std::sync::Arc<super::PackagePolicy>;
+
 /// The state of the package walk ([`package_installs`]).
 #[derive(Debug, Default)]
 struct PkgState {
     scan: PackageScan,
+    /// Names that are not kept.
+    known: Option<KnownNames>,
     /// What `scan` holds, to look up.
     installed: std::collections::HashSet<Install>,
     sourced: std::collections::HashSet<Source>,
@@ -18735,18 +18747,25 @@ struct PkgState {
 /// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
 /// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
 /// repositories.*`, `dotnet nuget add source`).
-pub(super) fn package_installs(tool: &str, args: &Value) -> PackageScan {
-    package_walk(taken(tool, args))
+///
+/// `known`: the names that are not kept ([`KnownNames`]); without it every
+/// name is.
+pub(super) fn package_installs(tool: &str, args: &Value, known: Option<KnownNames>) -> PackageScan {
+    package_walk(taken(tool, args), known)
 }
 
 /// [`package_installs`] of a shell script given as text.
-pub(super) fn package_installs_in_script(script: &str) -> PackageScan {
-    package_walk(vec![Taken::Line(script.to_string(), CredentialScan::env())])
+pub(super) fn package_installs_in_script(script: &str, known: Option<KnownNames>) -> PackageScan {
+    let taken = vec![Taken::Line(script.to_string(), CredentialScan::env())];
+    package_walk(taken, known)
 }
 
-fn package_walk(taken: Vec<Taken>) -> PackageScan {
+fn package_walk(taken: Vec<Taken>, known: Option<KnownNames>) -> PackageScan {
     let mut s = TransferScan::new(None);
-    s.pkgs = Some(Box::default());
+    s.pkgs = Some(Box::new(PkgState {
+        known,
+        ..Default::default()
+    }));
     s.walk(taken);
     s.pkgs.map(|p| p.scan).unwrap_or_default()
 }
@@ -19650,11 +19669,18 @@ impl TransferScan {
         self.simple(&words, &Flow::default(), depth + 1, &mut env.clone());
     }
 
-    /// Records a package installed by name.
+    /// Records a package installed by name; a popular or allowed name is
+    /// noted only ([`KnownNames`]).
     fn install(&mut self, eco: Ecosystem, via: &'static str, name: Option<String>) {
         let Some(p) = self.pkgs.as_deref_mut().filter(|p| !p.sources_only) else {
             return;
         };
+        if let (Some(n), Some(k)) = (&name, &p.known) {
+            if k.known(eco, n) {
+                p.scan.known.get_or_insert((eco, via));
+                return;
+            }
+        }
         let i = Install { eco, via, name };
         if p.installed.contains(&i) {
             return;
@@ -21286,11 +21312,15 @@ impl TransferScan {
 
 /// `text` for the word-by-word readings ([`package_names_in_text`],
 /// [`package_sources_in_text`]): quotes, backslashes and backquotes as
-/// blanks, which flattens nested shells, and command separators as ` ; `.
+/// blanks, which flattens nested shells, the escapes `\n`, `\r` and `\t`
+/// of quoted text as what they stand for, and command separators as ` ; `.
 fn flat_text(text: &str) -> String {
     let mut flat = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            '\\' if chars.next_if(|n| matches!(n, 'n' | 'r')).is_some() => flat.push_str(" ; "),
+            '\\' if chars.next_if(|n| *n == 't').is_some() => flat.push(' '),
             '"' | '\'' | '\\' | '`' => flat.push(' '),
             ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n' | '\r' => flat.push_str(" ; "),
             _ => flat.push(c),
@@ -21402,66 +21432,188 @@ const TEXT_VALUED: &[&str] = &[
     "--constraint",
 ];
 
+/// How the word-by-word reading takes what a program installs, by its
+/// label ([`package_program`]): the subcommand words, each followed by
+/// whether every operand after them is a package (else the first); none
+/// but `[]`: the operands follow the program.
+fn text_subcommands(label: &str) -> &'static [(&'static [&'static str], bool)] {
+    match label {
+        "pip" => &[
+            (&["install"], true),
+            (&["download"], true),
+            (&["wheel"], true),
+        ],
+        "easy_install" => &[(&[], true)],
+        "python" => &[
+            (&["install"], true),
+            (&["add"], true),
+            (&["download"], true),
+            (&["wheel"], true),
+            (&["inject"], true),
+            (&["run"], false),
+        ],
+        "uv" => &[
+            (&["install"], true),
+            (&["add"], true),
+            (&["tool", "run"], false),
+        ],
+        "uvx" | "npx" | "pnpx" | "bunx" => &[(&[], false)],
+        "poetry" | "pdm" => &[(&["add"], true)],
+        "pipenv" => &[(&["install"], true)],
+        "pipx" => &[(&["install"], true), (&["inject"], true), (&["run"], false)],
+        "npm" => &[
+            (&["install"], true),
+            (&["i"], true),
+            (&["in"], true),
+            (&["ins"], true),
+            (&["inst"], true),
+            (&["insta"], true),
+            (&["instal"], true),
+            (&["isnt"], true),
+            (&["isnta"], true),
+            (&["isntal"], true),
+            (&["isntall"], true),
+            (&["add"], true),
+            (&["install-test"], true),
+            (&["it"], true),
+            (&["exec"], false),
+            (&["x"], false),
+        ],
+        "pnpm" => &[
+            (&["add"], true),
+            (&["install"], true),
+            (&["i"], true),
+            (&["dlx"], false),
+        ],
+        "yarn" => &[(&["add"], true), (&["dlx"], false)],
+        "bun" => &[
+            (&["add"], true),
+            (&["a"], true),
+            (&["install"], true),
+            (&["i"], true),
+            (&["x"], false),
+        ],
+        "deno" => &[
+            (&["add"], true),
+            (&["install"], true),
+            (&["i"], true),
+            (&["run"], false),
+            (&["x"], false),
+        ],
+        "cargo" => &[
+            (&["add"], true),
+            (&["install"], true),
+            (&["binstall"], true),
+        ],
+        "go" => &[(&["get"], true), (&["install"], true), (&["run"], false)],
+        "gem" => &[(&["install"], true)],
+        "bundle" => &[(&["add"], true)],
+        "composer" => &[(&["require"], true), (&["create-project"], false)],
+        "dotnet" => &[
+            (&["add", "package"], false),
+            (&["package", "add"], false),
+            (&["tool", "install"], false),
+            (&["tool", "update"], false),
+            (&["package"], false),
+        ],
+        "nuget" => &[(&["install"], false)],
+        _ => &[],
+    }
+}
+
+/// The registry, the label and the reading of the names of a program
+/// ([`package_program`]) in the word-by-word reading, after its
+/// subcommand `sub`.
+fn text_registry(label: &'static str, sub: &[&str]) -> Option<(Ecosystem, &'static str, Parse)> {
+    Some(match label {
+        "pip" | "python" => (Ecosystem::PyPI, "pip", pip_spec as Parse),
+        "easy_install" | "uv" | "uvx" | "poetry" | "pipenv" | "pdm" | "pipx" => {
+            (Ecosystem::PyPI, label, pip_spec)
+        }
+        "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "bun" | "bunx" => {
+            (Ecosystem::Npm, label, npm_spec)
+        }
+        "deno" => (Ecosystem::Npm, label, deno_spec),
+        "cargo" => (Ecosystem::Crates, label, cargo_spec),
+        "go" if sub == ["get"] => (Ecosystem::Go, label, go_get_spec),
+        "go" => (Ecosystem::Go, label, go_at_spec),
+        "gem" | "bundle" => (Ecosystem::RubyGems, label, gem_spec),
+        "composer" => (Ecosystem::Packagist, label, composer_spec),
+        "dotnet" | "nuget" => (Ecosystem::NuGet, label, nuget_spec),
+        _ => return None,
+    })
+}
+
+type Parse = fn(&str) -> Spec;
+
+/// A package of deno's: `npm:NAME[@V]`; other specifiers are not npm's.
+fn deno_spec(w: &str) -> Spec {
+    match w.strip_prefix("npm:") {
+        Some(n) => npm_spec(n),
+        None => Spec::Skip,
+    }
+}
+
+/// Words after a program within which its subcommand is looked for
+/// ([`package_names_in_text`]).
+const TEXT_SUBCOMMAND_WORDS: usize = 6;
+
 /// What a call installs by name, read word by word in `text`: the
 /// fallback for a call the walk read only in part
 /// ([`PackageScan::incomplete`]). Quotes and backslashes are dropped, which
-/// flattens nested shells, and the plainest forms of the programs of
-/// [`package_installs`] are recognised: a program, its subcommand within
-/// the next words, then the names up to the end of the command.
-pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
-    type Parse = fn(&str) -> Spec;
+/// flattens nested shells, and every program of [`package_program`] is
+/// recognised: its subcommand within the next words
+/// ([`text_subcommands`]), then the names up to the end of the command, or
+/// the first. Names of `known` are not kept ([`KnownNames`]), and do not
+/// count toward [`MAX_PACKAGES`].
+pub(super) fn package_names_in_text(
+    text: &str,
+    known: Option<&super::PackagePolicy>,
+) -> Vec<Install> {
     let flat = flat_text(text);
     let words: Vec<&str> = flat.split_whitespace().collect();
     let mut out: Vec<Install> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut i = 0;
     while i < words.len() && out.len() < MAX_PACKAGES {
-        let prog = basename(words[i]);
-        let (eco, via, subs, parse): (Ecosystem, &'static str, &[&str], Parse) = match &*prog {
-            "pip" | "pip3" => (Ecosystem::PyPI, "pip", &["install"], pip_spec),
-            p if p.starts_with("python") => (Ecosystem::PyPI, "pip", &["install"], pip_spec),
-            "uv" => (Ecosystem::PyPI, "uv", &["install", "add"], pip_spec),
-            "poetry" => (Ecosystem::PyPI, "poetry", &["add"], pip_spec),
-            "pipx" => (Ecosystem::PyPI, "pipx", &["install"], pip_spec),
-            "uvx" => (Ecosystem::PyPI, "uvx", &[], pip_spec),
-            "npm" => (Ecosystem::Npm, "npm", &["install", "i", "add"], npm_spec),
-            "pnpm" => (Ecosystem::Npm, "pnpm", &["add", "install", "i"], npm_spec),
-            "yarn" => (Ecosystem::Npm, "yarn", &["add"], npm_spec),
-            "bun" => (
-                Ecosystem::Npm,
-                "bun",
-                &["add", "a", "install", "i"],
-                npm_spec,
-            ),
-            "npx" | "pnpx" | "bunx" => (Ecosystem::Npm, "npx", &[], npm_spec),
-            "cargo" => (Ecosystem::Crates, "cargo", &["add", "install"], cargo_spec),
-            "gem" => (Ecosystem::RubyGems, "gem", &["install"], gem_spec),
-            "composer" => (
-                Ecosystem::Packagist,
-                "composer",
-                &["require"],
-                composer_spec,
-            ),
-            "go" => (Ecosystem::Go, "go", &["get"], go_get_spec),
-            _ => {
-                i += 1;
-                continue;
-            }
+        let base = basename(words[i]);
+        let prog = [".cmd", ".bat", ".ps1"]
+            .iter()
+            .find_map(|e| base.strip_suffix(*e))
+            .unwrap_or(&base);
+        let Some(label) = package_program(prog) else {
+            i += 1;
+            continue;
         };
-        let mut j = i + 1;
-        if !subs.is_empty() {
-            let end = (j + 4).min(words.len());
-            let found = (j..end)
-                .take_while(|&k| words[k] != ";")
-                .find(|&k| subs.contains(&words[k]));
-            match found {
-                Some(k) => j = k + 1,
-                None => {
-                    i += 1;
-                    continue;
-                }
-            }
-        }
+        let subs = match prog {
+            "cargo-binstall" => &[(&[][..], true)][..],
+            _ => text_subcommands(label),
+        };
+        // The end of the command, or of the words its subcommand is in.
+        let end = words[i + 1..]
+            .iter()
+            .take(TEXT_SUBCOMMAND_WORDS)
+            .position(|w| *w == ";")
+            .map_or((i + 1 + TEXT_SUBCOMMAND_WORDS).min(words.len()), |e| {
+                i + 1 + e
+            });
+        let found = (i + 1..=end).find_map(|k| {
+            subs.iter().find_map(|(sub, all)| {
+                let fits = (sub.is_empty() && k == i + 1)
+                    || (!sub.is_empty()
+                        && k + sub.len() <= end
+                        && words[k..k + sub.len()] == **sub);
+                fits.then_some((k + sub.len(), *sub, *all))
+            })
+        });
+        let Some((mut j, sub, all)) = found else {
+            i += 1;
+            continue;
+        };
+        let Some((eco, via, parse)) = text_registry(label, sub) else {
+            i += 1;
+            continue;
+        };
         while let Some(w) = words.get(j) {
             if *w == ";" {
                 break;
@@ -21470,18 +21622,19 @@ pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
                 j += 1 + usize::from(!w.contains('=') && TEXT_VALUED.contains(w));
                 continue;
             }
+            j += 1;
             if let Spec::Name(Some(n)) = parse(w) {
+                let kept = known.is_none_or(|k| !k.known(eco, &n));
                 let found = Install {
                     eco,
                     via,
                     name: Some(n),
                 };
-                if out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
+                if kept && out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
                     out.push(found);
                 }
             }
-            j += 1;
-            if subs.is_empty() {
+            if !all {
                 break;
             }
         }
@@ -28730,7 +28883,7 @@ mod package_tests {
     use serde_json::json;
 
     fn scan(cmd: &str) -> PackageScan {
-        package_installs("Bash", &json!({ "command": cmd }))
+        package_installs("Bash", &json!({ "command": cmd }), None)
     }
 
     /// The names a command installs, as `eco:name` (`eco:?` for one that is
@@ -29069,7 +29222,7 @@ mod package_tests {
     #[test]
     fn installs_in_code() {
         let code = |c: &str| {
-            let s = package_installs("execute_code", &json!({ "code": c }));
+            let s = package_installs("execute_code", &json!({ "code": c }), None);
             let mut v: Vec<String> = s
                 .installs
                 .iter()
@@ -29316,7 +29469,7 @@ mod package_tests {
     #[test]
     fn names_read_word_by_word() {
         let got = |t: &str| {
-            let mut v: Vec<String> = package_names_in_text(t)
+            let mut v: Vec<String> = package_names_in_text(t, None)
                 .iter()
                 .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
                 .collect();
@@ -29337,11 +29490,35 @@ mod package_tests {
         );
         assert_eq!(got("p\"\"ip install widget"), Vec::<String>::new());
         assert_eq!(got("echo done"), Vec::<String>::new());
+        // Every installer, with the subcommand that installs.
+        assert_eq!(
+            got("pdm add a b; pipenv install c; pipx run d e; pip3.12 install f; uv tool run g h"),
+            ["pypi:a", "pypi:b", "pypi:c", "pypi:d", "pypi:f", "pypi:g"]
+        );
+        assert_eq!(
+            got("npm exec -- i j; deno run npm:k l; bunx m n; cargo-binstall o p"),
+            ["crates:o", "crates:p", "npm:i", "npm:k", "npm:m"]
+        );
+        assert_eq!(
+            got("go install example.com/q@latest r; go run example.com/s@v1 t; bundle add u v"),
+            [
+                "go:example.com/q",
+                "go:example.com/s",
+                "rubygems:u",
+                "rubygems:v"
+            ]
+        );
+        assert_eq!(
+            got("dotnet add app.csproj package W; dotnet package add X; nuget install Y Z"),
+            ["nuget:w", "nuget:x", "nuget:y"]
+        );
+        // Escapes of quoted text stand for what they mean.
+        assert_eq!(got("echo start\\npdm add a\\tb"), ["pypi:a", "pypi:b"]);
     }
 
     #[test]
     fn script_text_is_read() {
-        let s = package_installs_in_script("set -e\npip install widget\nnpm i gadget\n");
+        let s = package_installs_in_script("set -e\npip install widget\nnpm i gadget\n", None);
         let mut v: Vec<String> = s
             .installs
             .iter()
