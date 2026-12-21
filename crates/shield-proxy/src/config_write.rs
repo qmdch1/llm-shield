@@ -13837,6 +13837,9 @@ fn dev_net(path: &str) -> Option<bool> {
 enum Long {
     /// These do.
     Valued(&'static [&'static str]),
+    /// These do, as written: no prefix stands for one (a flag that starts
+    /// like one of them takes no value).
+    Exact(&'static [&'static str]),
     /// Every one but these.
     Flags(&'static [&'static str]),
 }
@@ -13865,7 +13868,7 @@ impl<'a> Options<'a> {
                 if let Some((name, value)) = l.split_once('=') {
                     let name = match long {
                         Long::Valued(v) => long_opt(name, v),
-                        Long::Flags(_) => name,
+                        Long::Exact(_) | Long::Flags(_) => name,
                     };
                     o.given.push((name, value));
                     continue;
@@ -13877,6 +13880,7 @@ impl<'a> Options<'a> {
                         let name = long_opt(l, v);
                         (name, v.contains(&name))
                     }
+                    Long::Exact(v) => (l, v.contains(&l)),
                     Long::Flags(f) => (l, !f.contains(&l) && !next().starts_with("--")),
                 };
                 o.given.push((name, if valued { next() } else { "" }));
@@ -14430,6 +14434,9 @@ struct TransferScan {
     /// The walk for the repository instead of credentials
     /// ([`repository_transfer`]).
     repo: Option<Box<RepoState>>,
+    /// The walk for package installs instead of credentials
+    /// ([`package_installs`]).
+    pkgs: Option<Box<PkgState>>,
 }
 
 /// What a call of `tool` with the arguments `args` reads that is a
@@ -14470,6 +14477,7 @@ impl TransferScan {
             lists: Default::default(),
             sent: None,
             repo,
+            pkgs: None,
         }
     }
 
@@ -14495,6 +14503,10 @@ impl TransferScan {
     /// and the walk goes on: what the call sets for the calls after it
     /// (remotes, archives) is read to its end.
     fn send(&mut self, m: Option<char>) {
+        // The package walk reads every command.
+        if self.pkgs.is_some() {
+            return;
+        }
         match &mut self.repo {
             Some(r) => {
                 if m == Some(SENT_TREE) {
@@ -14508,6 +14520,11 @@ impl TransferScan {
     /// More than may be read, or a place that is not followed: the call
     /// counts as sending, and the walk ends.
     fn fail(&mut self) {
+        if let Some(p) = self.pkgs.as_deref_mut() {
+            p.scan.incomplete = true;
+            self.sent = Some(SENT_FILE);
+            return;
+        }
         let m = match &mut self.repo {
             Some(r) => {
                 r.sent.get_or_insert(RepoTransfer::Upload);
@@ -15055,6 +15072,12 @@ impl TransferScan {
             if env.deep {
                 self.fail();
             }
+            // `export PIP_INDEX_URL=URL`: for the commands after it.
+            if self.pkgs.is_some() {
+                for (k, v) in assignments(words, env) {
+                    self.variable(&k, &v, None);
+                }
+            }
             // A value set anew takes the place of an array of that name.
             if !self.lists.is_empty() {
                 for (name, _) in words.iter().filter_map(|w| w.split_once('=')) {
@@ -15100,6 +15123,17 @@ impl TransferScan {
         }
         if cmd.is_empty() {
             return Flow::default();
+        }
+        // `PIP_INDEX_URL=URL pip install x`, `env X=v cmd`.
+        if let Some(p) = self.pkgs.as_deref_mut() {
+            let before = &words[..words.len() - cmd.len()];
+            p.assigns = before
+                .iter()
+                .filter_map(|w| {
+                    let (k, v) = w.split_once('=')?;
+                    Some((var_key(k)?, unmarked(&expand(v, env))))
+                })
+                .collect();
         }
         if from_input {
             let cmd = Self::with_input(words, cmd, stdin);
@@ -15149,6 +15183,9 @@ impl TransferScan {
         let prog = basename(&cmd[0]).into_owned();
         let prog = prog.as_str();
         let rest = &cmd[1..];
+        if self.pkgs.is_some() && self.packages(prog, rest, depth, env) {
+            return Flow::default();
+        }
         if self.repo.is_some() && self.repository(prog, rest, env) {
             return Flow::default();
         }
@@ -18333,6 +18370,10 @@ impl TransferScan {
             return None;
         }
         self.left -= code.len();
+        if self.pkgs.is_some() {
+            self.package_code(code, depth, env, own);
+            return None;
+        }
         // A notebook cell that is a shell script.
         let cell = ["%%bash", "%%sh"]
             .iter()
@@ -18434,6 +18475,2416 @@ impl TransferScan {
         self.send(sent);
         printed
     }
+}
+
+// --------------------------------------------- package installs (D97)
+
+/// The registry a package manager takes packages from by their name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Ecosystem {
+    PyPI,
+    Npm,
+    Crates,
+    Go,
+    RubyGems,
+    Packagist,
+    NuGet,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Ecosystem {
+    /// Every ecosystem.
+    pub(super) const ALL: [Ecosystem; 7] = [
+        Ecosystem::PyPI,
+        Ecosystem::Npm,
+        Ecosystem::Crates,
+        Ecosystem::Go,
+        Ecosystem::RubyGems,
+        Ecosystem::Packagist,
+        Ecosystem::NuGet,
+    ];
+
+    /// Its key in `tool_guard.packages.allowed`.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Ecosystem::PyPI => "pypi",
+            Ecosystem::Npm => "npm",
+            Ecosystem::Crates => "crates",
+            Ecosystem::Go => "go",
+            Ecosystem::RubyGems => "rubygems",
+            Ecosystem::Packagist => "packagist",
+            Ecosystem::NuGet => "nuget",
+        }
+    }
+
+    /// The name `raw` as the registry compares names; `None` when it is
+    /// no well-formed name of the ecosystem. PyPI: lower-case, each run of
+    /// `-`, `_` and `.` as one `-` (PEP 503); crates.io: lower-case with
+    /// `-` as `_` (crates.io takes them as the same name); Go module paths
+    /// keep their case; the others are lower-case.
+    pub(super) fn normalize(self, raw: &str) -> Option<String> {
+        if raw.is_empty() || raw.len() > MAX_PACKAGE_NAME || !raw.is_ascii() {
+            return None;
+        }
+        // Starts with a letter or a digit, and holds those and `more`.
+        let word = |s: &str, more: &[u8]| {
+            s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || more.contains(&c))
+        };
+        match self {
+            Ecosystem::PyPI => {
+                if !word(raw, b"-_.") || !raw.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                let mut out = String::with_capacity(raw.len());
+                let mut gap = false;
+                for c in raw.chars() {
+                    if matches!(c, '-' | '_' | '.') {
+                        gap = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut gap) {
+                        out.push('-');
+                    }
+                    out.push(c.to_ascii_lowercase());
+                }
+                Some(out)
+            }
+            Ecosystem::Npm => {
+                let l = raw.to_ascii_lowercase();
+                let part = |p: &str| {
+                    !p.is_empty()
+                        && !p.starts_with(['.', '_'])
+                        && p.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+                };
+                let fine = match l.strip_prefix('@') {
+                    Some(s) => s.split_once('/').is_some_and(|(a, b)| part(a) && part(b)),
+                    None => part(&l),
+                };
+                fine.then_some(l)
+            }
+            Ecosystem::Crates => {
+                let fine = raw.len() <= 64
+                    && raw.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && word(raw, b"-_");
+                fine.then(|| raw.to_ascii_lowercase().replace('-', "_"))
+            }
+            Ecosystem::Go => {
+                let host = raw.split('/').next().unwrap_or("");
+                let fine = host.contains('.')
+                    && !host.starts_with(['.', '-'])
+                    && raw
+                        .split('/')
+                        .all(|s| !s.is_empty() && s != "." && s != "..")
+                    && raw
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._~/+".contains(&c));
+                fine.then(|| raw.to_string())
+            }
+            Ecosystem::Packagist => {
+                let l = raw.to_ascii_lowercase();
+                let fine = l
+                    .split_once('/')
+                    .is_some_and(|(v, p)| word(v, b"-_.") && word(p, b"-_."));
+                fine.then_some(l)
+            }
+            Ecosystem::RubyGems | Ecosystem::NuGet => {
+                word(raw, b"-_.").then(|| raw.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+/// Longest package name read; a longer word is no name.
+const MAX_PACKAGE_NAME: usize = 214;
+/// Packages, sources and downloads kept per call; past it the call counts
+/// as read in part.
+const MAX_PACKAGES: usize = 1024;
+
+/// A package a call installs, or runs, from the registry of `eco` by its
+/// name.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Install {
+    pub eco: Ecosystem,
+    /// The program that installs it: `pip`, `uv`, `npm`, `npx`, `cargo`, ...
+    pub via: &'static str,
+    /// [`Ecosystem::normalize`]d; `None`: a word whose value is not known
+    /// here (`$PKG`, what `xargs` reads).
+    pub name: Option<String>,
+}
+
+/// How a call points a package manager at a place packages come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum SourceKind {
+    /// The index or registry packages are taken from (`--index-url`,
+    /// `--registry`, `npm config set registry`, `GOPROXY`, ...).
+    Index,
+    /// An index searched besides the default one (`--extra-index-url`,
+    /// `PIP_EXTRA_INDEX_URL`, a supplemental Poetry source, `dotnet tool
+    /// install --add-source`): a name on both may come from either
+    /// (dependency confusion).
+    ExtraIndex,
+    /// A package fetched from a URL, or installed from a file the call
+    /// downloaded.
+    Url,
+    /// A package built from a version-control repository (`git+https://`,
+    /// `github:user/repo`, `cargo install --git`).
+    Vcs,
+    /// Verification of what is fetched turned off (`--trusted-host`,
+    /// `GOSUMDB=off`, `GOINSECURE`, `GOFLAGS=-insecure`, `strict-ssl
+    /// false`).
+    Unverified,
+}
+
+/// A place a call takes packages from ([`SourceKind`]).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Source {
+    pub eco: Ecosystem,
+    pub via: &'static str,
+    pub kind: SourceKind,
+    /// Expanded: a URL, `[user@]host:path` or a host (pattern); empty when
+    /// the kind names no place. Text that is not known here is marked, and
+    /// [`Approved`] approves no place with it.
+    pub at: String,
+}
+
+/// What a call installs and where it takes packages from
+/// ([`package_installs`]).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(super) struct PackageScan {
+    pub installs: Vec<Install>,
+    pub sources: Vec<Source>,
+    /// The call was read only in part: longer or more deeply nested than
+    /// the walk follows, or more packages than are kept.
+    pub incomplete: bool,
+}
+
+/// The state of the package walk ([`package_installs`]).
+#[derive(Debug, Default)]
+struct PkgState {
+    scan: PackageScan,
+    /// The assignments in front of the command judged next (`X=v cmd`,
+    /// `env X=v cmd`): (name as [`var_key`] gives it, expanded value).
+    assigns: Vec<(String, String)>,
+    /// Files the call downloaded (by [`TransferScan::place_of`]) and the URL
+    /// of each.
+    fetched: Vec<(String, String)>,
+}
+
+/// What a call of `tool` with the arguments `args` installs, or runs, from
+/// a package registry by name, and the places it takes packages from other
+/// than a registry by name: an index or registry, an extra index, a URL or
+/// a repository, a file it downloaded, verification turned off. A place on
+/// the machine itself is none.
+///
+/// Read are the command lines and the code the call runs ([`taken`]), as
+/// [`credential_transfer`] reads them: wrappers, nested shells,
+/// substitutions, variables, `xargs`, `find -exec`, containers, notebook
+/// `!` lines and `%pip` magics, and the commands code runs through
+/// `subprocess` / `os.system` / `child_process`. The programs: `pip`
+/// (`python -m pip`, also `download` and `wheel`, which may build what they
+/// fetch), `easy_install`, `uv` (`uv pip install`, `uv add`, `uv tool
+/// install|run`, `uv run --with`), `uvx`, `poetry add`, `pipenv install`,
+/// `pdm add`, `pipx install|run|inject`, `npm install|exec|init|create`,
+/// `npx`, `pnpm add|dlx|create`, `yarn add|dlx|create`, `bun
+/// add|x|create`, `bunx`, `deno add|install|run npm:NAME`, `cargo
+/// add|install|binstall`, `go get|install|run` (a module at a version),
+/// `gem install`, `bundle add`, `composer require|create-project`, `dotnet
+/// add package`, `dotnet tool install`, `nuget install`; and the commands
+/// `poetry run`, `pipenv run`, `conda run` and the like run. What points
+/// them elsewhere: their options, the variables of the command or set
+/// before it (`PIP_INDEX_URL`, `npm_config_registry`, `GOPROXY`, ...), and
+/// their configuration commands (`npm config set registry`, `pip config set
+/// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
+/// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
+/// repositories.*`, `dotnet nuget add source`). Packages a manifest or a
+/// lockfile names (`npm install`, `pip install -r F`) are not read, nor
+/// operating-system package managers.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn package_installs(tool: &str, args: &Value) -> PackageScan {
+    package_walk(taken(tool, args))
+}
+
+/// [`package_installs`] of a shell script given as text.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn package_installs_in_script(script: &str) -> PackageScan {
+    package_walk(vec![Taken::Line(script.to_string(), CredentialScan::env())])
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn package_walk(taken: Vec<Taken>) -> PackageScan {
+    let mut s = TransferScan::new(None);
+    s.pkgs = Some(Box::default());
+    s.walk(taken);
+    s.pkgs.map(|p| p.scan).unwrap_or_default()
+}
+
+/// What a word naming a package to install stands for.
+enum Spec {
+    /// A package of the registry: its normalized name, `None` when it is
+    /// not known here.
+    Name(Option<String>),
+    /// Fetched from another place.
+    From(SourceKind, String),
+    /// A file or a directory (expanded), on this machine unless the call
+    /// downloaded it.
+    Local(String),
+    /// Nothing to judge: an empty word, a version, a platform package.
+    Skip,
+}
+
+/// File names of packages a package manager installs from.
+const PACKAGE_FILES: &[&str] = &[
+    ".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz", ".tar", ".egg", ".gem", ".nupkg",
+    ".crate",
+];
+
+/// The kind of place the word `w` (expanded) fetches from: a URL of a
+/// scheme other than `file:`, a repository (`git+https://`, `git://`,
+/// `ssh://`, a path ending in `.git`, `git@host.tld:owner/repo`); `None`:
+/// no place on another machine named that way.
+fn fetched_kind(w: &str) -> Option<SourceKind> {
+    let l = w.trim().to_ascii_lowercase();
+    if ["git+", "hg+", "svn+", "bzr+"]
+        .iter()
+        .any(|p| l.starts_with(p))
+    {
+        return Some(SourceKind::Vcs);
+    }
+    if let Some((scheme, rest)) = l.split_once("://") {
+        let scheme_ok = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c));
+        if !scheme_ok || scheme == "file" {
+            return None;
+        }
+        let path = rest.split(['?', '#']).next().unwrap_or("");
+        return Some(match scheme {
+            "git" | "ssh" => SourceKind::Vcs,
+            _ if path.ends_with(".git") => SourceKind::Vcs,
+            _ => SourceKind::Url,
+        });
+    }
+    // `git@host.tld:owner/repo`: a host with a dot, a path with a `/`.
+    let (user_host, path) = l.split_once(':')?;
+    let (user, host) = user_host.split_once('@')?;
+    let scp = !user.is_empty()
+        && host.contains('.')
+        && !host.contains(['/', '\\'])
+        && path.contains('/')
+        && remote_path(&l) == Some(true);
+    scp.then_some(SourceKind::Vcs)
+}
+
+/// Text made only of what is not known here (`$PKG`).
+fn all_unknown(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| unknown_text(c.encode_utf8(&mut [0; 4])))
+}
+
+/// A name of `eco`, `None` inside when it is not known here.
+fn name_of(eco: Ecosystem, raw: &str) -> Spec {
+    if raw.is_empty() {
+        return Spec::Skip;
+    }
+    if unknown_text(raw) {
+        return Spec::Name(None);
+    }
+    match eco.normalize(raw) {
+        Some(n) => Spec::Name(Some(n)),
+        None => Spec::Skip,
+    }
+}
+
+/// A file named by `w`: a path or a package file name.
+fn file_spec(w: &str) -> bool {
+    let l = w.to_ascii_lowercase();
+    l.starts_with("file:")
+        || w.starts_with(['.', '/', '~', '\\'])
+        || w.contains(['/', '\\'])
+        || PACKAGE_FILES.iter().any(|e| l.ends_with(e))
+}
+
+/// A requirement of `pip install` (PEP 508): `name[extras]>=1`, `name @
+/// URL`, a URL, `git+https://...`, a path or a package file.
+fn pip_spec(w: &str) -> Spec {
+    let w = w.trim();
+    if w.is_empty() {
+        return Spec::Skip;
+    }
+    if all_unknown(w) {
+        return Spec::Name(None);
+    }
+    if let Some(k) = fetched_kind(w) {
+        return Spec::From(k, w.to_string());
+    }
+    if let Some((_, url)) = w.split_once('@') {
+        let url = url.trim();
+        if let Some(k) = fetched_kind(url) {
+            return Spec::From(k, url.to_string());
+        }
+        if url.to_ascii_lowercase().starts_with("file:") {
+            return Spec::Local(url.to_string());
+        }
+    }
+    if file_spec(w) {
+        return Spec::Local(w.to_string());
+    }
+    let name = w
+        .split(|c: char| "[<>=!~;(@,".contains(c) || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    name_of(Ecosystem::PyPI, name)
+}
+
+/// npm's short forms of a hosted repository (`github:u/r`, `gitlab:u/r`,
+/// `bitbucket:u/r`, `gist:id`): its URL.
+fn npm_hosted(w: &str) -> Option<String> {
+    let l = w.to_ascii_lowercase();
+    let (host, rest) = [
+        ("github:", "github.com"),
+        ("gitlab:", "gitlab.com"),
+        ("bitbucket:", "bitbucket.org"),
+        ("gist:", "gist.github.com"),
+    ]
+    .iter()
+    .find_map(|(p, h)| l.starts_with(p).then(|| (*h, &w[p.len()..])))?;
+    let rest = rest.split('#').next().unwrap_or(rest);
+    Some(format!("https://{host}/{}", rest.trim_start_matches('/')))
+}
+
+/// A package spec of npm, pnpm, yarn and bun: `name[@range]`,
+/// `@scope/name[@range]`, an alias `name@npm:real[@range]`, a URL, a
+/// repository (`git+https://`, `github:u/r`, `user/repo`), a path or a
+/// tarball.
+fn npm_spec(w: &str) -> Spec {
+    let mut w = w.trim();
+    // An alias names the package it stands for; a few at most.
+    for _ in 0..4 {
+        if w.is_empty() {
+            return Spec::Skip;
+        }
+        if all_unknown(w) {
+            return Spec::Name(None);
+        }
+        let l = w.to_ascii_lowercase();
+        if let Some(at) = npm_hosted(w) {
+            return Spec::From(SourceKind::Vcs, at);
+        }
+        if let Some(k) = fetched_kind(w) {
+            return Spec::From(k, w.to_string());
+        }
+        let file = ["file:", "link:", "workspace:", "portal:", "patch:"]
+            .iter()
+            .any(|p| l.starts_with(p))
+            || w.starts_with(['.', '/', '~', '\\'])
+            || (w.starts_with(UNKNOWN) && w.contains(['/', '\\']))
+            || [".tgz", ".tar.gz", ".tar"].iter().any(|e| l.ends_with(e));
+        if file {
+            return Spec::Local(w.to_string());
+        }
+        let from = usize::from(w.starts_with('@'));
+        let (name, range) = match w[from..].find('@') {
+            Some(i) => (&w[..from + i], Some(&w[from + i + 1..])),
+            None => (w, None),
+        };
+        if let Some(r) = range {
+            if let Some(real) = r.strip_prefix("npm:") {
+                w = real;
+                continue;
+            }
+            if npm_hosted(r).is_some() || fetched_kind(r).is_some() {
+                w = r;
+                continue;
+            }
+            if r.to_ascii_lowercase().starts_with("file:") {
+                return Spec::Local(r.to_string());
+            }
+        }
+        // `user/repo[#ref]`: a GitHub repository.
+        if from == 0 && name.matches('/').count() == 1 && !name.contains(':') {
+            let repo = name.split('#').next().unwrap_or(name);
+            return Spec::From(SourceKind::Vcs, format!("https://github.com/{repo}"));
+        }
+        return name_of(Ecosystem::Npm, name);
+    }
+    Spec::Skip
+}
+
+/// `cargo add|install NAME[@VERSION]`.
+fn cargo_spec(w: &str) -> Spec {
+    name_of(Ecosystem::Crates, w.split('@').next().unwrap_or(""))
+}
+
+/// `go get PATH[@VERSION]`: a module or package path; a local path, `.`,
+/// `all` and `./...` are none.
+fn go_get_spec(w: &str) -> Spec {
+    go_spec(w, false)
+}
+
+/// `go install|run PATH@VERSION`: only a path at a version is fetched.
+fn go_at_spec(w: &str) -> Spec {
+    go_spec(w, true)
+}
+
+fn go_spec(w: &str, versioned: bool) -> Spec {
+    let (path, version) = match w.split_once('@') {
+        Some((p, v)) => (p, Some(v)),
+        None => (w, None),
+    };
+    if versioned && version.is_none() {
+        return Spec::Skip;
+    }
+    let path = path.strip_suffix("/...").unwrap_or(path);
+    let local =
+        path.starts_with(['.', '/', '\\', '-']) || matches!(path, "" | "all" | "std" | "cmd");
+    if local {
+        return Spec::Skip;
+    }
+    name_of(Ecosystem::Go, path)
+}
+
+/// `gem install NAME[:VERSION]` or a `.gem` file.
+fn gem_spec(w: &str) -> Spec {
+    if all_unknown(w) {
+        return Spec::Name(None);
+    }
+    if file_spec(w) {
+        return Spec::Local(w.to_string());
+    }
+    name_of(Ecosystem::RubyGems, w.split(':').next().unwrap_or(""))
+}
+
+/// `composer require VENDOR/NAME[:CONSTRAINT]`; a word without `/` is a
+/// platform package (`php`, `ext-json`) or a constraint.
+fn composer_spec(w: &str) -> Spec {
+    if all_unknown(w) {
+        return Spec::Name(None);
+    }
+    if !w.contains('/') {
+        return Spec::Skip;
+    }
+    name_of(
+        Ecosystem::Packagist,
+        w.split([':', '=', '@', ' ']).next().unwrap_or(""),
+    )
+}
+
+/// A NuGet package id; a path (`packages.config`) is none.
+fn nuget_spec(w: &str) -> Spec {
+    if all_unknown(w) {
+        return Spec::Name(None);
+    }
+    if file_spec(w) || w.to_ascii_lowercase().ends_with(".config") {
+        return Spec::Local(w.to_string());
+    }
+    name_of(Ecosystem::NuGet, w)
+}
+
+/// The position of the first operand of `rest` as [`Options::read`] reads
+/// it with [`Long::Exact`]: `short` are the one-letter options with a
+/// value, `long` the long ones (without dashes).
+fn first_operand(rest: &[String], short: &str, long: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        i += 1;
+        if w == "--" {
+            return (i < rest.len()).then_some(i);
+        }
+        if let Some(l) = w.strip_prefix("--") {
+            i += usize::from(!l.contains('=') && long.contains(&l));
+            continue;
+        }
+        let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            return Some(i - 1);
+        };
+        for (at, c) in cluster.char_indices() {
+            if short.contains(c) {
+                i += usize::from(at + c.len_utf8() == cluster.len());
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// The last segment of the path of a URL: the file `curl -O` or `wget`
+/// writes.
+fn url_file(u: &str) -> Option<String> {
+    let rest = u.split_once("://").map_or(u, |(_, r)| r);
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let (_, path) = path.split_once('/')?;
+    let last = path.rsplit('/').next().unwrap_or("");
+    (!last.is_empty()).then(|| last.to_string())
+}
+
+/// Programs that install packages by the name they are run as, and the
+/// label of each.
+fn package_program(prog: &str) -> Option<&'static str> {
+    Some(match prog {
+        "pip" | "pip2" | "pip3" => "pip",
+        p if p.starts_with("pip2.") || p.starts_with("pip3.") => "pip",
+        "easy_install" => "easy_install",
+        p if p.starts_with("python") || p == "py" || p == "-m" => "python",
+        "uv" => "uv",
+        "uvx" => "uvx",
+        "poetry" => "poetry",
+        "pipenv" => "pipenv",
+        "pdm" => "pdm",
+        "pipx" => "pipx",
+        "npm" => "npm",
+        "npx" => "npx",
+        "pnpm" => "pnpm",
+        "pnpx" => "pnpx",
+        "yarn" => "yarn",
+        "bun" => "bun",
+        "bunx" => "bunx",
+        "deno" => "deno",
+        "cargo" | "cargo-binstall" => "cargo",
+        "go" => "go",
+        "gem" => "gem",
+        "bundle" | "bundler" => "bundle",
+        "composer" | "composer.phar" => "composer",
+        "dotnet" => "dotnet",
+        "nuget" => "nuget",
+        _ => return None,
+    })
+}
+
+/// Programs that run a command in an environment they make (`conda run -n
+/// ENV CMD`), and the options of their `run` with a value.
+const RUNNERS: &[(&str, &str, &[&str])] = &[
+    ("conda", "np", &["name", "prefix", "cwd"]),
+    ("mamba", "np", &["name", "prefix", "cwd"]),
+    ("micromamba", "np", &["name", "prefix", "cwd"]),
+    ("pixi", "e", &["environment", "manifest-path"]),
+    ("hatch", "", &[]),
+    ("rye", "", &[]),
+];
+
+/// Variables that point a package manager elsewhere: (name as [`var_key`]
+/// gives it, ecosystem, label, kind). `GOSUMDB`, `GOFLAGS`,
+/// `NPM_CONFIG_STRICT_SSL` and `NODE_TLS_REJECT_UNAUTHORIZED` count with
+/// the values that turn verification off only.
+const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
+    ("pip_index_url", Ecosystem::PyPI, "pip", SourceKind::Index),
+    (
+        "pip_extra_index_url",
+        Ecosystem::PyPI,
+        "pip",
+        SourceKind::ExtraIndex,
+    ),
+    ("pip_find_links", Ecosystem::PyPI, "pip", SourceKind::Url),
+    (
+        "pip_trusted_host",
+        Ecosystem::PyPI,
+        "pip",
+        SourceKind::Unverified,
+    ),
+    (
+        "pipenv_pypi_mirror",
+        Ecosystem::PyPI,
+        "pipenv",
+        SourceKind::Index,
+    ),
+    ("uv_index_url", Ecosystem::PyPI, "uv", SourceKind::Index),
+    ("uv_default_index", Ecosystem::PyPI, "uv", SourceKind::Index),
+    (
+        "uv_extra_index_url",
+        Ecosystem::PyPI,
+        "uv",
+        SourceKind::ExtraIndex,
+    ),
+    ("uv_index", Ecosystem::PyPI, "uv", SourceKind::ExtraIndex),
+    ("uv_find_links", Ecosystem::PyPI, "uv", SourceKind::Url),
+    (
+        "uv_insecure_host",
+        Ecosystem::PyPI,
+        "uv",
+        SourceKind::Unverified,
+    ),
+    ("pdm_pypi_url", Ecosystem::PyPI, "pdm", SourceKind::Index),
+    (
+        "npm_config_registry",
+        Ecosystem::Npm,
+        "npm",
+        SourceKind::Index,
+    ),
+    (
+        "npm_config_strict_ssl",
+        Ecosystem::Npm,
+        "npm",
+        SourceKind::Unverified,
+    ),
+    (
+        "node_tls_reject_unauthorized",
+        Ecosystem::Npm,
+        "npm",
+        SourceKind::Unverified,
+    ),
+    ("yarn_registry", Ecosystem::Npm, "yarn", SourceKind::Index),
+    (
+        "yarn_npm_registry_server",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Index,
+    ),
+    (
+        "bun_config_registry",
+        Ecosystem::Npm,
+        "bun",
+        SourceKind::Index,
+    ),
+    ("goproxy", Ecosystem::Go, "go", SourceKind::Index),
+    ("goinsecure", Ecosystem::Go, "go", SourceKind::Unverified),
+    ("gonosumdb", Ecosystem::Go, "go", SourceKind::Unverified),
+    ("gonosumcheck", Ecosystem::Go, "go", SourceKind::Unverified),
+    ("goprivate", Ecosystem::Go, "go", SourceKind::Unverified),
+    ("gosumdb", Ecosystem::Go, "go", SourceKind::Unverified),
+    ("goflags", Ecosystem::Go, "go", SourceKind::Unverified),
+];
+
+/// The variables `words` set when they are an assignment ([`assign`]):
+/// `X=v`, `export X=v`, cmd `set X=v`, fish `set -x X v`, PowerShell
+/// `$env:X = v`. (Name as [`var_key`] gives it, value expanded with `env`.)
+fn assignments(words: &[String], env: &Env) -> Vec<(String, String)> {
+    let value = |v: &str| unmarked(&expand(v, env));
+    let pair = |w: &str| {
+        let (k, v) = w.split_once('=')?;
+        (!k.contains(':')).then_some(())?;
+        Some((var_key(k)?, value(v)))
+    };
+    let Some(first) = words.first() else {
+        return Vec::new();
+    };
+    if words.iter().all(|w| pair(w).is_some()) {
+        return words.iter().filter_map(|w| pair(w)).collect();
+    }
+    let rest = || words[1..].iter().filter(|w| !w.starts_with('-'));
+    match first.to_ascii_lowercase().as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" => {
+            rest().filter_map(|w| pair(w)).collect()
+        }
+        "set" => {
+            let args: Vec<&String> = rest().collect();
+            match args.as_slice() {
+                [a, ..] if a.contains('=') => pair(a).into_iter().collect(),
+                [k, v @ ..] if !v.is_empty() => {
+                    let v: Vec<String> = v.iter().map(|w| value(w)).collect();
+                    var_key(k).map(|k| (k, v.join(" "))).into_iter().collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ if first.starts_with('$') => {
+            let (name, v) = match words.get(1) {
+                Some(eq) if eq == "=" => (&first[1..], words.get(2).map_or("", |w| w.as_str())),
+                _ => match first[1..].split_once('=') {
+                    Some(kv) => kv,
+                    None => return Vec::new(),
+                },
+            };
+            let name = name.trim_start_matches('{').trim_end_matches('}');
+            var_key(name).map(|k| (k, value(v))).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One-letter options with a value of pip, `uv pip`, uv and pipx.
+const PIP_SHORT: &str = "rceiftCpPd";
+/// One-letter options with a value of Poetry, pipenv and pdm (their `-d`
+/// is a flag).
+const PROJECT_SHORT: &str = "rceiGECPpL";
+/// Long options with a value of pip, `uv pip`, uv, pipx, Poetry, pipenv and
+/// pdm.
+const PIP_LONG: &[&str] = &[
+    "abi",
+    "allow-insecure-host",
+    "bounds",
+    "branch",
+    "build-constraint",
+    "build-constraints",
+    "cache-dir",
+    "categories",
+    "cert",
+    "client-cert",
+    "color",
+    "config-file",
+    "config-setting",
+    "config-settings",
+    "constraint",
+    "constraints",
+    "default-index",
+    "dependency-metadata",
+    "dest",
+    "directory",
+    "editable",
+    "env-file",
+    "exclude-newer",
+    "exists-action",
+    "extra",
+    "extra-index-url",
+    "find-links",
+    "fork-strategy",
+    "from",
+    "global-option",
+    "group",
+    "implementation",
+    "index",
+    "index-strategy",
+    "index-url",
+    "install-option",
+    "keyring-provider",
+    "link-mode",
+    "lockfile",
+    "log",
+    "log-file",
+    "marker",
+    "no-binary",
+    "no-build-package",
+    "only-binary",
+    "optional",
+    "override",
+    "overrides",
+    "package",
+    "pip-args",
+    "platform",
+    "prefix",
+    "preinstall",
+    "prerelease",
+    "priority",
+    "progress-bar",
+    "project",
+    "proxy",
+    "pypi-mirror",
+    "python",
+    "python-platform",
+    "python-preference",
+    "python-version",
+    "refresh-package",
+    "reinstall-package",
+    "report",
+    "requirement",
+    "requirements",
+    "resolution",
+    "retries",
+    "rev",
+    "root",
+    "script",
+    "source",
+    "spec",
+    "src",
+    "suffix",
+    "tag",
+    "target",
+    "timeout",
+    "torch-backend",
+    "trusted-host",
+    "upgrade-package",
+    "upgrade-strategy",
+    "use-deprecated",
+    "use-feature",
+    "venv",
+    "with",
+    "with-editable",
+    "with-requirements",
+];
+/// One-letter options with a value of the commands that run a tool from a
+/// registry (`uvx`, `uv run`, `pipx run`, `npx`, `npm exec`, `pnpm dlx`,
+/// `yarn dlx`, `bunx`), before the tool's name.
+const RUN_SHORT: &str = "pciwf";
+/// Their long options with a value.
+const RUN_LONG: &[&str] = &[
+    "allow-insecure-host",
+    "build-constraints",
+    "cache-dir",
+    "call",
+    "color",
+    "config-file",
+    "constraints",
+    "cwd",
+    "default-index",
+    "directory",
+    "env-file",
+    "exclude-newer",
+    "extra",
+    "extra-index-url",
+    "find-links",
+    "from",
+    "group",
+    "index",
+    "index-strategy",
+    "index-url",
+    "keyring-provider",
+    "link-mode",
+    "node-options",
+    "overrides",
+    "package",
+    "pip-args",
+    "prefix",
+    "prerelease",
+    "project",
+    "python",
+    "python-platform",
+    "python-preference",
+    "registry",
+    "resolution",
+    "script",
+    "shell",
+    "spec",
+    "suffix",
+    "userconfig",
+    "with",
+    "with-editable",
+    "with-requirements",
+    "workspace",
+];
+/// Long options with a value of npm.
+const NPM_LONG: &[&str] = &[
+    "access",
+    "auth-type",
+    "before",
+    "ca",
+    "cache",
+    "cafile",
+    "call",
+    "cert",
+    "cpu",
+    "globalconfig",
+    "include",
+    "install-strategy",
+    "key",
+    "libc",
+    "loglevel",
+    "omit",
+    "os",
+    "otp",
+    "package",
+    "prefix",
+    "registry",
+    "save-prefix",
+    "scope",
+    "tag",
+    "userconfig",
+    "workspace",
+];
+/// Long options with a value of pnpm.
+const PNPM_LONG: &[&str] = &[
+    "changed-files-ignore-pattern",
+    "child-concurrency",
+    "dir",
+    "filter",
+    "filter-prod",
+    "global-bin-dir",
+    "global-dir",
+    "lockfile-dir",
+    "loglevel",
+    "modules-dir",
+    "network-concurrency",
+    "node-linker",
+    "package",
+    "registry",
+    "reporter",
+    "resolution-mode",
+    "store-dir",
+    "test-pattern",
+    "use-node-version",
+    "virtual-store-dir",
+];
+/// Long options with a value of yarn.
+const YARN_LONG: &[&str] = &[
+    "cache-folder",
+    "cwd",
+    "global-folder",
+    "link-folder",
+    "modules-folder",
+    "mutex",
+    "network-concurrency",
+    "network-timeout",
+    "otp",
+    "package",
+    "preferred-cache-folder",
+    "registry",
+    "use-yarnrc",
+];
+/// Long options with a value of bun.
+const BUN_LONG: &[&str] = &[
+    "backend",
+    "cache-dir",
+    "concurrent-scripts",
+    "config",
+    "cpu",
+    "cwd",
+    "filter",
+    "linker",
+    "network-concurrency",
+    "omit",
+    "os",
+    "package",
+    "registry",
+];
+/// Long options with a value of `cargo add`, `cargo install` and `cargo
+/// binstall`.
+const CARGO_LONG: &[&str] = &[
+    "bin",
+    "branch",
+    "color",
+    "config",
+    "example",
+    "features",
+    "git",
+    "index",
+    "install-path",
+    "jobs",
+    "lockfile-path",
+    "manifest-path",
+    "package",
+    "path",
+    "pkg-fmt",
+    "pkg-url",
+    "profile",
+    "registry",
+    "rename",
+    "rev",
+    "root",
+    "strategies",
+    "tag",
+    "target",
+    "target-dir",
+    "targets",
+    "vers",
+    "version",
+];
+/// Flags with a value of `go get|install|run` (one dash).
+const GO_VALUED: &[&str] = &[
+    "-C",
+    "-o",
+    "-p",
+    "-tags",
+    "-ldflags",
+    "-gcflags",
+    "-asmflags",
+    "-mod",
+    "-modfile",
+    "-overlay",
+    "-pgo",
+    "-buildmode",
+    "-compiler",
+    "-gccgoflags",
+    "-installsuffix",
+    "-pkgdir",
+    "-toolexec",
+    "-exec",
+    "-coverpkg",
+    "-covermode",
+    "-debug-actiongraph",
+    "-debug-runtime-trace",
+    "-debug-trace",
+];
+/// Options with a value of `nuget.exe` (one dash, any case).
+const NUGET_VALUED: &[&str] = &[
+    "-source",
+    "-fallbacksource",
+    "-version",
+    "-outputdirectory",
+    "-configfile",
+    "-packagesavemode",
+    "-framework",
+    "-solutiondirectory",
+    "-dependencyversion",
+    "-verbosity",
+    "-name",
+    "-username",
+    "-password",
+    "-apikey",
+    "-msbuildpath",
+    "-msbuildversion",
+    "-validauthenticationtypes",
+];
+
+impl TransferScan {
+    /// The package walk ([`package_installs`]): a command that installs or
+    /// runs packages, or points a package manager elsewhere, is judged
+    /// here; true when nothing else is to be read of it. A download is
+    /// noted, then read the usual way.
+    fn packages(&mut self, prog: &str, rest: &[String], depth: u8, env: &Env) -> bool {
+        let assigns = match self.pkgs.as_deref_mut() {
+            Some(p) => std::mem::take(&mut p.assigns),
+            None => return false,
+        };
+        // `$PYTHON -m pip install x`, `[sys.executable, "-m", "pip", ...]`:
+        // a Python whose path is not known here.
+        if prog.starts_with('$') && rest.first().is_some_and(|w| w == "-m") {
+            for (k, v) in &assigns {
+                self.variable(k, v, None);
+            }
+            return self.python_module("-m", &rest[1..], depth, env);
+        }
+        let prog = [".cmd", ".bat", ".ps1"]
+            .iter()
+            .find_map(|e| prog.strip_suffix(*e))
+            .unwrap_or(prog);
+        let label = package_program(prog);
+        for (k, v) in &assigns {
+            self.variable(k, v, label);
+        }
+        let Some(label) = label else {
+            return self.not_installer(prog, rest, depth, env);
+        };
+        match label {
+            "pip" | "easy_install" => self.pip(label, rest, env),
+            "python" => self.python_module(prog, rest, depth, env),
+            "uv" => self.uv(rest, depth, env),
+            "uvx" => self.tool_run(Ecosystem::PyPI, "uvx", rest, depth, env),
+            "poetry" | "pipenv" | "pdm" => self.py_project(label, rest, depth, env),
+            "pipx" => self.pipx(rest, depth, env),
+            "npm" | "pnpm" | "yarn" | "bun" => self.node(label, rest, depth, env),
+            "npx" | "pnpx" | "bunx" => self.tool_run(Ecosystem::Npm, label, rest, depth, env),
+            "deno" => self.deno(rest, env),
+            "cargo" => self.cargo(prog, rest, env),
+            "go" => self.go(rest, env),
+            "gem" => self.gem(rest, env),
+            "bundle" => self.bundle(rest, env),
+            "composer" => self.composer(rest, env),
+            "dotnet" => self.dotnet(rest, env),
+            "nuget" => self.nuget(rest, env),
+            _ => false,
+        }
+    }
+
+    /// [`TransferScan::packages`] of a program that installs no package
+    /// itself: a download, a variable set for later (`setx`), a command
+    /// run by a launcher (`strace pip install x`) or in an environment
+    /// (`conda run -n ENV pip install x`).
+    fn not_installer(&mut self, prog: &str, rest: &[String], depth: u8, env: &Env) -> bool {
+        match prog {
+            "curl" | "wget" | "invoke-webrequest" | "iwr" => self.download(prog, rest, env),
+            // Windows: a variable for the commands after it.
+            "setx" => {
+                if let [k, v, ..] = rest {
+                    if let Some(k) = var_key(k) {
+                        let v = unmarked(&expand(v, env));
+                        self.variable(&k, &v, None);
+                    }
+                }
+            }
+            p if LAUNCHERS.contains(&p) && !rest.iter().any(|w| w == "-c") => {
+                let installer = |w: &String| package_program(&basename(w)).is_some();
+                if let Some(i) = rest.iter().position(installer) {
+                    self.run_words(&rest[i..], depth, env);
+                    return true;
+                }
+            }
+            _ => {
+                let runner = RUNNERS.iter().find(|(name, ..)| *name == prog);
+                if let Some((_, short, long)) = runner {
+                    let at = first_operand(rest, "", &[]);
+                    if let Some(at) = at.filter(|&i| rest[i] == "run") {
+                        let after = &rest[at + 1..];
+                        if let Some(i) = first_operand(after, short, long) {
+                            self.run_words(&after[i..], depth, env);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The command `words` as one more command of the call.
+    fn run_words(&mut self, words: &[String], depth: u8, env: &Env) {
+        let words = words.to_vec();
+        self.simple(&words, &Flow::default(), depth + 1, &mut env.clone());
+    }
+
+    /// Records a package installed by name.
+    fn install(&mut self, eco: Ecosystem, via: &'static str, name: Option<String>) {
+        let Some(p) = self.pkgs.as_deref_mut() else {
+            return;
+        };
+        let i = Install { eco, via, name };
+        if p.scan.installs.contains(&i) {
+            return;
+        }
+        if p.scan.installs.len() >= MAX_PACKAGES {
+            p.scan.incomplete = true;
+            return;
+        }
+        p.scan.installs.push(i);
+    }
+
+    /// Records a place packages come from; one on this machine is none.
+    fn source(&mut self, eco: Ecosystem, via: &'static str, kind: SourceKind, at: String) {
+        let Some(p) = self.pkgs.as_deref_mut() else {
+            return;
+        };
+        let mut at = at.trim().to_string();
+        // An index named by its host: `GOPROXY=proxy.example.com`.
+        let index = matches!(kind, SourceKind::Index | SourceKind::ExtraIndex);
+        let host = at.split('/').next().unwrap_or("");
+        let bare = !at.contains("://")
+            && host.contains('.')
+            && !at.starts_with(['.', '/', '~', '\\'])
+            && !host.contains([':', '@', '\\']);
+        if index && bare {
+            at = format!("https://{at}");
+        }
+        let here = !at.is_empty()
+            && kind != SourceKind::Unverified
+            && !unknown_text(&at)
+            && place(&at).is_none();
+        if here {
+            return;
+        }
+        let s = Source { eco, via, kind, at };
+        if p.scan.sources.contains(&s) {
+            return;
+        }
+        if p.scan.sources.len() >= MAX_PACKAGES {
+            p.scan.incomplete = true;
+            return;
+        }
+        p.scan.sources.push(s);
+    }
+
+    /// A word naming a package to install (`w` expanded), read by `parse`.
+    fn spec(
+        &mut self,
+        eco: Ecosystem,
+        via: &'static str,
+        w: &str,
+        parse: fn(&str) -> Spec,
+        env: &Env,
+    ) {
+        match parse(w) {
+            Spec::Name(n) => self.install(eco, via, n),
+            Spec::From(kind, at) => self.source(eco, via, kind, at),
+            Spec::Local(path) => {
+                if let Some(url) = self.fetched_from(&path, env) {
+                    self.source(eco, via, SourceKind::Url, url);
+                }
+            }
+            Spec::Skip => {}
+        }
+    }
+
+    /// The URL of a file (expanded path) the call downloaded.
+    fn fetched_from(&self, path: &str, env: &Env) -> Option<String> {
+        let p = self.pkgs.as_deref()?;
+        if p.fetched.is_empty() {
+            return None;
+        }
+        let path = path.strip_prefix("file:").unwrap_or(path);
+        let at = Self::place_of(path, env)?;
+        p.fetched
+            .iter()
+            .find(|(f, _)| *f == at)
+            .map(|(_, u)| u.clone())
+    }
+
+    /// A download to a file: `curl -o F URL`, `curl -O URL`, `wget [-O F]
+    /// [-P DIR] URL`, `Invoke-WebRequest [-Uri] URL -OutFile F`.
+    fn download(&mut self, prog: &str, rest: &[String], env: &Env) {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let in_dir = |dir: &Option<String>, f: String| match dir {
+            Some(d) if is_relative(&f) => format!("{d}/{f}"),
+            _ => f,
+        };
+        let mut got: Vec<(String, String)> = Vec::new();
+        match prog {
+            "curl" => {
+                let o = Options::read(rest, CURL_SHORT, &Long::Valued(CURL_LONG));
+                let urls: Vec<String> = o
+                    .operands
+                    .iter()
+                    .copied()
+                    .chain(o.values(&["url"]))
+                    .map(x)
+                    .filter(|u| u.contains("://"))
+                    .collect();
+                let outs: Vec<String> = o.values(&["o", "output"]).map(x).collect();
+                let remote = o.has(&["O", "remote-name", "remote-name-all"]);
+                let dir = o.values(&["output-dir"]).next().map(x);
+                for (i, u) in urls.iter().enumerate() {
+                    let f = match outs.get(i) {
+                        Some(f) => Some(f.clone()),
+                        None if remote => url_file(u),
+                        None => None,
+                    };
+                    if let Some(f) = f {
+                        got.push((in_dir(&dir, f), u.clone()));
+                    }
+                }
+            }
+            "wget" => {
+                let o = Options::read(rest, WGET_SHORT, &Long::Valued(WGET_LONG));
+                let out = o.values(&["O", "output-document"]).next().map(x);
+                let dir = o.values(&["P", "directory-prefix"]).next().map(x);
+                let urls = o
+                    .operands
+                    .iter()
+                    .map(|w| x(w))
+                    .filter(|u| u.contains("://"));
+                for u in urls {
+                    if let Some(f) = out.clone().or_else(|| url_file(&u)) {
+                        got.push((in_dir(&dir, f), u));
+                    }
+                }
+            }
+            _ => {
+                let (mut url, mut out) = (None, None);
+                let mut i = 0;
+                while let Some(w) = rest.get(i) {
+                    let l = w.to_ascii_lowercase();
+                    let next = rest.get(i + 1).map(|v| x(v));
+                    match l.as_str() {
+                        "-uri" => url = next,
+                        "-outfile" => out = next,
+                        _ if l.starts_with('-') => {}
+                        _ if url.is_none() && w.contains("://") => url = Some(x(w)),
+                        _ => {}
+                    }
+                    i += if matches!(l.as_str(), "-uri" | "-outfile") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                if let (Some(u), Some(f)) = (url, out) {
+                    got.push((f, u));
+                }
+            }
+        }
+        for (f, u) in got {
+            if f == "-" {
+                continue;
+            }
+            let Some(at) = Self::place_of(&f, env) else {
+                continue;
+            };
+            if let Some(p) = self.pkgs.as_deref_mut() {
+                if p.fetched.len() < MAX_PACKAGES {
+                    p.fetched.push((at, u));
+                }
+            }
+        }
+    }
+
+    /// The variable `name` ([`var_key`]) set to `value` (expanded), for a
+    /// command or the commands after it: a place it points a package
+    /// manager at ([`PACKAGE_VARIABLES`]). `via`: the label of the program
+    /// it is set for, if one installs packages.
+    fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>) {
+        let cargo = name.starts_with("cargo_registries_") && name.ends_with("_index");
+        let found = PACKAGE_VARIABLES
+            .iter()
+            .find(|(n, ..)| *n == name)
+            .map(|&(_, e, l, k)| (e, l, k))
+            .or_else(|| cargo.then_some((Ecosystem::Crates, "cargo", SourceKind::Index)));
+        let Some((eco, label, kind)) = found else {
+            return;
+        };
+        let via = via
+            .filter(|v| !matches!(*v, "python" | "easy_install"))
+            .unwrap_or(label);
+        let v = value.trim();
+        let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
+        match name {
+            "gosumdb" | "npm_config_strict_ssl" | "node_tls_reject_unauthorized" => {
+                if off(v) {
+                    self.source(eco, via, kind, String::new());
+                }
+            }
+            "goflags" => {
+                let insecure = v
+                    .split_whitespace()
+                    .any(|f| f.trim_start_matches('-') == "insecure");
+                if insecure {
+                    self.source(eco, via, kind, String::new());
+                }
+            }
+            _ if kind == SourceKind::Unverified => {
+                for h in v.split([' ', ',', '\n', '\t']).filter(|h| !h.is_empty()) {
+                    self.source(eco, via, kind, h.to_string());
+                }
+            }
+            _ => {
+                for u in v
+                    .split([' ', ',', '|', '\n', '\t'])
+                    .filter(|u| !u.is_empty())
+                {
+                    // `name=URL` (`UV_INDEX`); `direct` and `off` (`GOPROXY`).
+                    let u = match u.split_once('=') {
+                        Some((n, url)) if !n.contains("://") && url.contains("://") => url,
+                        _ => u,
+                    };
+                    if eco == Ecosystem::Go && matches!(u, "direct" | "off") {
+                        continue;
+                    }
+                    self.source(eco, via, kind, u.to_string());
+                }
+            }
+        }
+    }
+
+    /// The index options of pip, `uv pip`, uv, pipx, pipenv and the tools
+    /// they run.
+    fn pip_sources(&mut self, via: &'static str, o: &Options, env: &Env) {
+        let x = |w: &str| unmarked(&expand(w, env));
+        for (names, kind) in [
+            (
+                &["i", "index-url", "default-index", "pypi-mirror"][..],
+                SourceKind::Index,
+            ),
+            (&["extra-index-url", "index"][..], SourceKind::ExtraIndex),
+            (&["f", "find-links"][..], SourceKind::Url),
+            (
+                &["trusted-host", "allow-insecure-host"][..],
+                SourceKind::Unverified,
+            ),
+        ] {
+            for v in o.values(names) {
+                let v = x(v);
+                // `--index NAME=URL` (uv).
+                let v = match v.split_once('=') {
+                    Some((n, u)) if !n.contains("://") && u.contains("://") => u.to_string(),
+                    _ => v,
+                };
+                self.source(Ecosystem::PyPI, via, kind, v);
+            }
+        }
+        // `pipx install --pip-args="--index-url URL"`.
+        for a in o.values(&["pip-args"]) {
+            let words: Vec<String> = x(a).split_whitespace().map(str::to_string).collect();
+            let inner = Options::read(&words, PIP_SHORT, &Long::Exact(PIP_LONG));
+            if !inner.has(&["pip-args"]) {
+                self.pip_sources(via, &inner, &Env::default());
+            }
+        }
+    }
+
+    /// `pip install|download|wheel SPEC...`, `easy_install SPEC...` and
+    /// `pip config set`.
+    fn pip(&mut self, prog: &'static str, rest: &[String], env: &Env) -> bool {
+        let o = Options::read(rest, PIP_SHORT, &Long::Exact(PIP_LONG));
+        let x = |w: &str| unmarked(&expand(w, env));
+        let specs: &[&str] = match (prog, o.operands.as_slice()) {
+            ("easy_install", all) => all,
+            (_, ["install" | "download" | "wheel", more @ ..]) => more,
+            (_, ["config", more @ ..]) => {
+                self.pip_config(more, env);
+                return true;
+            }
+            _ => return false,
+        };
+        self.pip_sources("pip", &o, env);
+        let editable: Vec<&str> = o.values(&["e", "editable"]).collect();
+        for w in specs.iter().chain(&editable) {
+            self.spec(Ecosystem::PyPI, "pip", &x(w), pip_spec, env);
+        }
+        true
+    }
+
+    /// `pip config [--user|--global|--site] set KEY VALUE`.
+    fn pip_config(&mut self, args: &[&str], env: &Env) {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let ["set", key, value, ..] = args else {
+            return;
+        };
+        let key = key.to_ascii_lowercase();
+        let kind = match key.rsplit('.').next().unwrap_or("") {
+            "index-url" => SourceKind::Index,
+            "extra-index-url" => SourceKind::ExtraIndex,
+            "find-links" => SourceKind::Url,
+            "trusted-host" => SourceKind::Unverified,
+            _ => return,
+        };
+        for v in x(value).split_whitespace() {
+            self.source(Ecosystem::PyPI, "pip", kind, v.to_string());
+        }
+    }
+
+    /// `python [OPTIONS] -m MODULE ARGS` (`-Im pip`, `-mpip`; and code that
+    /// runs `[sys.executable, "-m", MODULE, ...]`, `prog` `-m`): pip, pipx,
+    /// uv, poetry and pdm as modules.
+    fn python_module(&mut self, prog: &str, rest: &[String], depth: u8, env: &Env) -> bool {
+        let (module, args): (String, &[String]) = if prog == "-m" {
+            match rest.split_first() {
+                Some((m, a)) => (m.clone(), a),
+                None => return false,
+            }
+        } else {
+            let mut found = None;
+            let mut i = 0;
+            'words: while let Some(w) = rest.get(i) {
+                i += 1;
+                if w.starts_with("--") {
+                    continue;
+                }
+                // A script, `-` (standard input).
+                let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                    return false;
+                };
+                for (at, c) in cluster.char_indices() {
+                    let tail = &cluster[at + c.len_utf8()..];
+                    match c {
+                        'm' if tail.is_empty() => {
+                            let Some(m) = rest.get(i) else {
+                                return false;
+                            };
+                            found = Some((m.clone(), &rest[i + 1..]));
+                            break 'words;
+                        }
+                        'm' => {
+                            found = Some((tail.to_string(), &rest[i..]));
+                            break 'words;
+                        }
+                        'c' => return false,
+                        'W' | 'X' => {
+                            i += usize::from(tail.is_empty());
+                            continue 'words;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match found {
+                Some(f) => f,
+                None => return false,
+            }
+        };
+        match module.as_str() {
+            "pip" | "pip3" => self.pip("pip", args, env),
+            "pipx" => self.pipx(args, depth, env),
+            "uv" => self.uv(args, depth, env),
+            "poetry" => self.py_project("poetry", args, depth, env),
+            "pdm" => self.py_project("pdm", args, depth, env),
+            _ => false,
+        }
+    }
+
+    /// uv: `uv pip install|sync`, `uv add`, `uv sync|lock`, `uv tool
+    /// install|upgrade|run`, `uv run [--with SPEC]... CMD`.
+    fn uv(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let Some(at) = first_operand(rest, PIP_SHORT, PIP_LONG) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
+        let judge = |s: &mut Self, words: Vec<String>| {
+            for w in &words {
+                s.spec(Ecosystem::PyPI, "uv", w, pip_spec, env);
+            }
+        };
+        match sub {
+            "pip" => {
+                let o = Options::read(rest, PIP_SHORT, &Long::Exact(PIP_LONG));
+                let names = match o.operands.as_slice() {
+                    ["pip", "install", names @ ..] => names,
+                    ["pip", "sync", ..] => &[][..],
+                    _ => return false,
+                };
+                self.pip_sources("uv", &o, env);
+                let editable = o.values(&["e", "editable"]);
+                judge(self, names.iter().copied().chain(editable).map(x).collect());
+                true
+            }
+            "add" | "sync" | "lock" => {
+                let o = Options::read(rest, PIP_SHORT, &Long::Exact(PIP_LONG));
+                self.pip_sources("uv", &o, env);
+                if sub == "add" {
+                    judge(self, o.operands.iter().skip(1).map(|w| x(w)).collect());
+                }
+                true
+            }
+            "tool" => match args.split_first() {
+                Some((t, more)) if t == "run" => {
+                    self.tool_run(Ecosystem::PyPI, "uv", more, depth, env)
+                }
+                Some((t, more)) if t == "install" || t == "upgrade" => {
+                    let o = Options::read(more, PIP_SHORT, &Long::Exact(PIP_LONG));
+                    self.pip_sources("uv", &o, env);
+                    if t == "install" {
+                        // With `--from` the operand is the command's name.
+                        let from = o.has(&["from"]);
+                        let named = o.operands.iter().copied().filter(|_| !from);
+                        let more = o.values(&["from", "with", "with-editable"]);
+                        judge(self, named.chain(more).map(x).collect());
+                    }
+                    true
+                }
+                _ => false,
+            },
+            "run" => {
+                // Its options end before the command it runs.
+                let cmd = first_operand(args, RUN_SHORT, RUN_LONG).unwrap_or(args.len());
+                let o = Options::read(&args[..cmd], RUN_SHORT, &Long::Exact(RUN_LONG));
+                self.pip_sources("uv", &o, env);
+                judge(self, o.values(&["with", "with-editable"]).map(x).collect());
+                if cmd < args.len() {
+                    self.run_words(&args[cmd..], depth, env);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A tool run from a registry: `uvx [--from SPEC] [--with SPEC]...
+    /// NAME[@V] ARGS`, `pipx run [--spec SPEC] NAME ARGS`, `npx [-p SPEC]...
+    /// NAME[@V] ARGS`, `npx -c CMD`, `npm exec`, `pnpm dlx`, `yarn dlx`,
+    /// `bunx`. Its options end before the tool's name; the arguments after
+    /// it are the tool's.
+    fn tool_run(
+        &mut self,
+        eco: Ecosystem,
+        via: &'static str,
+        rest: &[String],
+        depth: u8,
+        env: &Env,
+    ) -> bool {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let parse: fn(&str) -> Spec = match eco {
+            Ecosystem::PyPI => pip_spec,
+            _ => npm_spec,
+        };
+        let first = first_operand(rest, RUN_SHORT, RUN_LONG).unwrap_or(rest.len());
+        let o = Options::read(&rest[..first], RUN_SHORT, &Long::Exact(RUN_LONG));
+        // Options that name the packages; for PyPI tools `-p` is a Python.
+        let named: &[&str] = match eco {
+            Ecosystem::PyPI => &["from", "spec"],
+            _ => &["p", "package"],
+        };
+        let words: Vec<String> = o
+            .values(named)
+            .chain(o.values(&["with", "with-editable"]))
+            .map(x)
+            .collect();
+        for w in &words {
+            self.spec(eco, via, w, parse, env);
+        }
+        if eco == Ecosystem::PyPI {
+            self.pip_sources(via, &o, env);
+        } else {
+            for r in o.values(&["registry"]) {
+                self.source(Ecosystem::Npm, via, SourceKind::Index, x(r));
+            }
+            if let Some(c) = o.values(&["c", "call"]).next() {
+                let text = match c.starts_with('$') {
+                    true => expand(c, env),
+                    false => nested_text(c),
+                };
+                self.run(&text, depth + 1, env, &Flow::default());
+                return true;
+            }
+        }
+        if !o.has(named) {
+            if let Some(w) = rest.get(first) {
+                self.spec(eco, via, &x(w), parse, env);
+            }
+        }
+        true
+    }
+
+    /// `pipx install|inject|run`.
+    fn pipx(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let Some(at) = first_operand(rest, "", &[]) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
+        match sub {
+            "run" => self.tool_run(Ecosystem::PyPI, "pipx", args, depth, env),
+            "install" | "inject" => {
+                let o = Options::read(args, PIP_SHORT, &Long::Exact(PIP_LONG));
+                self.pip_sources("pipx", &o, env);
+                // `inject VENV SPEC...`
+                let skip = usize::from(sub == "inject");
+                let named = o.operands.iter().skip(skip).copied();
+                let words: Vec<String> = named.chain(o.values(&["preinstall"])).map(x).collect();
+                for w in &words {
+                    self.spec(Ecosystem::PyPI, "pipx", w, pip_spec, env);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Poetry, pipenv and pdm: `poetry add|self add`, `pipenv install`,
+    /// `pdm add`; `poetry source add NAME URL [--priority P]`, `pdm config
+    /// pypi[.NAME].url URL`; the command `run` runs.
+    fn py_project(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
+        let Some(at) = first_operand(rest, PROJECT_SHORT, PIP_LONG) else {
+            return false;
+        };
+        if rest[at] == "run" {
+            let after = &rest[at + 1..];
+            if let Some(i) = first_operand(after, "", &[]) {
+                self.run_words(&after[i..], depth, env);
+            }
+            return true;
+        }
+        let o = Options::read(rest, PROJECT_SHORT, &Long::Exact(PIP_LONG));
+        let x = |w: &str| unmarked(&expand(w, env));
+        let specs: &[&str] = match (via, o.operands.as_slice()) {
+            ("poetry", ["add", s @ ..] | ["self", "add", s @ ..]) => s,
+            ("pipenv", ["install", s @ ..]) => s,
+            ("pdm", ["add", s @ ..]) => s,
+            ("poetry", ["source", "add", _, url, ..]) => {
+                let priority = o.values(&["priority"]).next().map(str::to_ascii_lowercase);
+                let kind = match priority.as_deref() {
+                    Some("supplemental" | "secondary") => SourceKind::ExtraIndex,
+                    _ => SourceKind::Index,
+                };
+                self.source(Ecosystem::PyPI, via, kind, x(url));
+                return true;
+            }
+            ("pdm", ["config", key, value, ..]) => {
+                let key = key.to_ascii_lowercase();
+                let kind = match key.split('.').collect::<Vec<_>>().as_slice() {
+                    ["pypi", "url"] => SourceKind::Index,
+                    ["pypi", _, "url"] => SourceKind::ExtraIndex,
+                    ["pypi", .., "verify_ssl"] if value.eq_ignore_ascii_case("false") => {
+                        SourceKind::Unverified
+                    }
+                    _ => return true,
+                };
+                let at = if kind == SourceKind::Unverified {
+                    String::new()
+                } else {
+                    x(value)
+                };
+                self.source(Ecosystem::PyPI, via, kind, at);
+                return true;
+            }
+            _ => return false,
+        };
+        self.pip_sources(via, &o, env);
+        let editable: Vec<&str> = o.values(&["e", "editable"]).collect();
+        for w in specs.iter().chain(&editable) {
+            self.spec(Ecosystem::PyPI, via, &x(w), pip_spec, env);
+        }
+        true
+    }
+
+    /// npm, pnpm, yarn and bun: installs, `exec` / `dlx` / `x`, `init` /
+    /// `create`, `config set`.
+    fn node(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
+        let (short, long): (&str, &[&str]) = match via {
+            "npm" => ("wc", NPM_LONG),
+            "pnpm" => ("CF", PNPM_LONG),
+            "yarn" => ("p", YARN_LONG),
+            _ => ("c", BUN_LONG),
+        };
+        let Some(at) = first_operand(rest, short, long) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
+        let install = match (via, sub) {
+            (
+                "npm",
+                "install" | "i" | "in" | "ins" | "inst" | "insta" | "instal" | "isnt" | "isnta"
+                | "isntal" | "isntall" | "add" | "install-test" | "it",
+            ) => true,
+            ("pnpm", "add" | "install" | "i") => true,
+            ("yarn", "add") => true,
+            ("yarn", "global") => args.first().is_some_and(|w| w == "add"),
+            ("bun", "add" | "a" | "install" | "i") => true,
+            _ => false,
+        };
+        let o = Options::read(rest, short, &Long::Exact(long));
+        if install {
+            self.node_registry(via, &o, env);
+            let skip = if sub == "global" { 2 } else { 1 };
+            let words: Vec<String> = o.operands.iter().skip(skip).map(|w| x(w)).collect();
+            for w in &words {
+                self.spec(Ecosystem::Npm, via, w, npm_spec, env);
+            }
+            return true;
+        }
+        match (via, sub) {
+            ("npm", "exec" | "x") | ("pnpm" | "yarn", "dlx") | ("bun", "x") => {
+                // The options before the subcommand count too (`pnpm
+                // --package=x dlx cmd`).
+                let mut words = rest[..at].to_vec();
+                words.extend_from_slice(args);
+                self.tool_run(Ecosystem::Npm, via, &words, depth, env)
+            }
+            ("npm", "init" | "create" | "innit") | ("pnpm" | "yarn" | "bun", "create") => {
+                self.node_registry(via, &o, env);
+                self.node_create(via, args, env)
+            }
+            (_, "config") | ("npm" | "pnpm", "set") => {
+                let args = match sub {
+                    "set" => args,
+                    _ => match args.split_first() {
+                        Some((s, more)) if s == "set" => more,
+                        _ => return false,
+                    },
+                };
+                self.node_config(via, args, env);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `--registry URL` and `--@scope:registry=URL`.
+    fn node_registry(&mut self, via: &'static str, o: &Options, env: &Env) {
+        let x = |w: &str| unmarked(&expand(w, env));
+        for (n, v) in &o.given {
+            let scoped = n.starts_with('@') && n.ends_with(":registry");
+            if *n == "registry" || scoped {
+                self.source(Ecosystem::Npm, via, SourceKind::Index, x(v));
+            }
+        }
+    }
+
+    /// `npm init NAME` / `npm create NAME` runs the package `create-NAME`
+    /// (`@scope/create-NAME`, `@scope/create`); `bun create` also takes
+    /// `user/repo` (GitHub) and a local template.
+    fn node_create(&mut self, via: &'static str, args: &[String], env: &Env) -> bool {
+        let Some(i) = first_operand(args, "w", &["scope", "workspace", "init-module"]) else {
+            // `npm init`: a `package.json` of the project.
+            return true;
+        };
+        let w = unmarked(&expand(&args[i], env));
+        let from = usize::from(w.starts_with('@'));
+        let (name, version) = match w[from..].find('@') {
+            Some(at) => w.split_at(from + at),
+            None => (w.as_str(), ""),
+        };
+        let spec = if from == 1 {
+            match name.split_once('/') {
+                Some((scope, n)) => format!("{scope}/create-{n}{version}"),
+                None => format!("{name}/create{version}"),
+            }
+        } else if via == "bun" && (w.contains('/') || w.starts_with(['.', '~'])) {
+            if w.starts_with(['.', '/', '~']) {
+                // A template on this machine.
+                return true;
+            }
+            format!("github:{w}")
+        } else if w.contains(['/', ':', '\\']) || all_unknown(&w) {
+            w.clone()
+        } else {
+            format!("create-{name}{version}")
+        };
+        self.spec(Ecosystem::Npm, via, &spec, npm_spec, env);
+        true
+    }
+
+    /// `npm config set KEY VALUE` / `KEY=VALUE`, `yarn config set
+    /// npmRegistryServer URL`: a registry (`registry`, `@scope:registry`,
+    /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), or TLS
+    /// verification turned off (`strict-ssl false`, `enableStrictSsl
+    /// false`). `args`: the words after `set`.
+    fn node_config(&mut self, via: &'static str, args: &[String], env: &Env) {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let words: Vec<&String> = args.iter().filter(|w| !w.starts_with('-')).collect();
+        let mut i = 0;
+        while let Some(w) = words.get(i) {
+            let (key, value) = match w.split_once('=') {
+                Some((k, v)) => (k.to_string(), x(v)),
+                None => {
+                    i += 1;
+                    match words.get(i) {
+                        Some(v) => (w.to_string(), x(v)),
+                        None => break,
+                    }
+                }
+            };
+            i += 1;
+            let k = key.to_ascii_lowercase();
+            if k == "registry" || k.ends_with(":registry") || k.ends_with("npmregistryserver") {
+                self.source(Ecosystem::Npm, via, SourceKind::Index, value);
+            } else if matches!(k.as_str(), "strict-ssl" | "enablestrictssl")
+                && value.eq_ignore_ascii_case("false")
+            {
+                self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
+            }
+        }
+    }
+
+    /// `deno add|install|run|x npm:NAME`; the code it runs is read the
+    /// usual way.
+    fn deno(&mut self, rest: &[String], env: &Env) -> bool {
+        let Some(at) = first_operand(rest, "", &[]) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let args = &rest[at + 1..];
+        let named: Vec<&String> = match rest[at].as_str() {
+            "add" | "install" | "i" => args.iter().filter(|w| !w.starts_with('-')).collect(),
+            "run" | "x" => args
+                .iter()
+                .find(|w| !w.starts_with('-'))
+                .into_iter()
+                .collect(),
+            _ => return false,
+        };
+        for w in named {
+            if let Some(n) = x(w).strip_prefix("npm:") {
+                self.spec(Ecosystem::Npm, "deno", n, npm_spec, env);
+            }
+        }
+        false
+    }
+
+    /// `cargo add|install|binstall NAME[@V]...`; `--git URL` and `--index
+    /// URL` name the place, `--path` and `--registry NAME` (configured
+    /// elsewhere) take the crates from elsewhere than crates.io.
+    fn cargo(&mut self, prog: &str, rest: &[String], env: &Env) -> bool {
+        let o = Options::read(rest, "pjFZ", &Long::Exact(CARGO_LONG));
+        let x = |w: &str| unmarked(&expand(w, env));
+        let mut ops = o.operands.iter().copied().filter(|w| !w.starts_with('+'));
+        if prog == "cargo" && !matches!(ops.next(), Some("add" | "install" | "binstall")) {
+            return false;
+        }
+        if let Some(g) = o.values(&["git"]).next() {
+            self.source(Ecosystem::Crates, "cargo", SourceKind::Vcs, x(g));
+            return true;
+        }
+        if let Some(i) = o.values(&["index"]).next() {
+            self.source(Ecosystem::Crates, "cargo", SourceKind::Index, x(i));
+            return true;
+        }
+        if o.has(&["path", "registry"]) {
+            return true;
+        }
+        for u in o.values(&["pkg-url"]) {
+            self.source(Ecosystem::Crates, "cargo", SourceKind::Url, x(u));
+        }
+        for w in ops {
+            self.spec(Ecosystem::Crates, "cargo", &x(w), cargo_spec, env);
+        }
+        true
+    }
+
+    /// `go get PATH[@V]...`, `go install|run PATH@V`, `go env -w K=V`.
+    fn go(&mut self, rest: &[String], env: &Env) -> bool {
+        let Some((sub, args)) = rest.split_first() else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        match sub.as_str() {
+            "get" | "install" | "run" => {}
+            "env" => {
+                if !args.iter().any(|w| w == "-w") {
+                    return false;
+                }
+                for w in args.iter().filter(|w| !w.starts_with('-')) {
+                    if let Some((k, v)) = w.split_once('=') {
+                        if let Some(k) = var_key(k) {
+                            self.variable(&k, &x(v), Some("go"));
+                        }
+                    }
+                }
+                return true;
+            }
+            _ => return false,
+        }
+        let mut i = 0;
+        while let Some(w) = args.get(i) {
+            if !w.starts_with('-') {
+                break;
+            }
+            let name = w.split_once('=').map_or(w.as_str(), |(n, _)| n);
+            // `--tags` is `-tags`.
+            let name = name
+                .strip_prefix('-')
+                .filter(|n| n.starts_with('-'))
+                .unwrap_or(name);
+            if name == "-insecure" {
+                self.source(Ecosystem::Go, "go", SourceKind::Unverified, String::new());
+            }
+            i += 1 + usize::from(!w.contains('=') && GO_VALUED.contains(&name));
+        }
+        let ops = args.get(i..).unwrap_or(&[]);
+        // `go run PATH@V ARGS`: the arguments are the program's.
+        let ops = if sub == "run" {
+            &ops[..ops.len().min(1)]
+        } else {
+            ops
+        };
+        let parse: fn(&str) -> Spec = if sub == "get" {
+            go_get_spec
+        } else {
+            go_at_spec
+        };
+        for w in ops {
+            self.spec(Ecosystem::Go, "go", &x(w), parse, env);
+        }
+        true
+    }
+
+    /// `gem install NAME... [--source URL]`, `gem sources --add URL`.
+    fn gem(&mut self, rest: &[String], env: &Env) -> bool {
+        let Some(at) = first_operand(rest, "", &[]) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let args = &rest[at + 1..];
+        match rest[at].as_str() {
+            "install" | "i" => {
+                let o = Options::read(
+                    args,
+                    "vsinPB",
+                    &Long::Exact(&[
+                        "version",
+                        "source",
+                        "install-dir",
+                        "bindir",
+                        "platform",
+                        "trust-policy",
+                        "document",
+                        "build-root",
+                        "target-rbconfig",
+                        "config-file",
+                        "bulk-threshold",
+                    ]),
+                );
+                for v in o.values(&["s", "source"]) {
+                    self.source(Ecosystem::RubyGems, "gem", SourceKind::Index, x(v));
+                }
+                for w in &o.operands {
+                    self.spec(Ecosystem::RubyGems, "gem", &x(w), gem_spec, env);
+                }
+                true
+            }
+            "sources" | "source" => {
+                let o = Options::read(
+                    args,
+                    "ar",
+                    &Long::Exact(&["add", "append", "prepend", "remove", "config-file"]),
+                );
+                for v in o.values(&["a", "add", "append", "prepend"]) {
+                    self.source(Ecosystem::RubyGems, "gem", SourceKind::Index, x(v));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `bundle add NAME... [--source URL] [--git URL] [--github U/R]`,
+    /// `bundle config [set] mirror.ORIGIN URL`.
+    fn bundle(&mut self, rest: &[String], env: &Env) -> bool {
+        let o = Options::read(
+            rest,
+            "vg",
+            &Long::Exact(&[
+                "version", "group", "source", "require", "path", "git", "github", "branch", "ref",
+                "glob", "gemfile",
+            ]),
+        );
+        let x = |w: &str| unmarked(&expand(w, env));
+        match o.operands.as_slice() {
+            ["add", names @ ..] => {
+                for v in o.values(&["source"]) {
+                    self.source(Ecosystem::RubyGems, "bundle", SourceKind::Index, x(v));
+                }
+                let mut elsewhere = o.has(&["path"]);
+                for v in o.values(&["git"]) {
+                    elsewhere = true;
+                    self.source(Ecosystem::RubyGems, "bundle", SourceKind::Vcs, x(v));
+                }
+                for v in o.values(&["github"]) {
+                    elsewhere = true;
+                    let repo = format!("https://github.com/{}", x(v));
+                    self.source(Ecosystem::RubyGems, "bundle", SourceKind::Vcs, repo);
+                }
+                if !elsewhere {
+                    for w in names {
+                        self.spec(Ecosystem::RubyGems, "bundle", &x(w), gem_spec, env);
+                    }
+                }
+                true
+            }
+            ["config", more @ ..] => {
+                let more: Vec<&str> = more.iter().copied().filter(|w| *w != "set").collect();
+                if let [k, v, ..] = more.as_slice() {
+                    if k.to_ascii_lowercase().starts_with("mirror.") {
+                        self.source(Ecosystem::RubyGems, "bundle", SourceKind::Index, x(v));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `composer [global] require NAME...`, `composer create-project NAME
+    /// [--repository URL]`, `composer config repositories.NAME TYPE URL` (or
+    /// a JSON object), `composer config secure-http false`.
+    fn composer(&mut self, rest: &[String], env: &Env) -> bool {
+        let o = Options::read(
+            rest,
+            "d",
+            &Long::Exact(&[
+                "working-dir",
+                "repository",
+                "repository-url",
+                "stability",
+                "audit-format",
+                "ignore-platform-req",
+                "prefer-install",
+                "file",
+            ]),
+        );
+        let x = |w: &str| unmarked(&expand(w, env));
+        let ops: &[&str] = match o.operands.as_slice() {
+            ["global", more @ ..] => more,
+            all => all,
+        };
+        match ops {
+            ["require" | "req", names @ ..] => {
+                for w in names {
+                    self.spec(Ecosystem::Packagist, "composer", &x(w), composer_spec, env);
+                }
+                true
+            }
+            ["create-project", name, ..] => {
+                for v in o.values(&["repository", "repository-url"]) {
+                    self.composer_repository(&x(v), None);
+                }
+                self.spec(
+                    Ecosystem::Packagist,
+                    "composer",
+                    &x(name),
+                    composer_spec,
+                    env,
+                );
+                true
+            }
+            ["config", key, more @ ..] => {
+                let k = key.to_ascii_lowercase();
+                let repo = ["repositories.", "repos.", "repo."]
+                    .iter()
+                    .any(|p| k.starts_with(p));
+                match more {
+                    [t, url, ..] if repo => self.composer_repository(&x(url), Some(&x(t))),
+                    [json] if repo => self.composer_repository(&x(json), None),
+                    [v, ..] if k == "secure-http" && v.eq_ignore_ascii_case("false") => {
+                        self.source(
+                            Ecosystem::Packagist,
+                            "composer",
+                            SourceKind::Unverified,
+                            String::new(),
+                        );
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A Composer repository: its URL with its type (`vcs`, `composer`,
+    /// ...), or a JSON object with both. `path`, `artifact` and `package`
+    /// repositories, and turning Packagist off (`false`), are none.
+    fn composer_repository(&mut self, v: &str, kind: Option<&str>) {
+        let (kind, url) = match (kind, serde_json::from_str::<Value>(v)) {
+            (None, Ok(Value::Object(m))) => {
+                let t = m.get("type").and_then(Value::as_str).unwrap_or("composer");
+                let Some(u) = m.get("url").and_then(Value::as_str) else {
+                    return;
+                };
+                (t.to_ascii_lowercase(), u.to_string())
+            }
+            (None, Ok(Value::Bool(_))) => return,
+            (Some(t), _) => (t.to_ascii_lowercase(), v.to_string()),
+            (None, _) => ("composer".to_string(), v.to_string()),
+        };
+        let kind = match kind.as_str() {
+            "path" | "artifact" | "package" => return,
+            "vcs" | "git" | "github" | "gitlab" | "bitbucket" | "hg" | "fossil" | "svn" => {
+                SourceKind::Vcs
+            }
+            _ => SourceKind::Index,
+        };
+        self.source(Ecosystem::Packagist, "composer", kind, url);
+    }
+
+    /// `dotnet add [PROJECT] package NAME [-s URL]`, `dotnet package add
+    /// NAME`, `dotnet tool install NAME [--add-source URL]`, `dotnet nuget
+    /// add source URL`, `dotnet restore -s URL`.
+    fn dotnet(&mut self, rest: &[String], env: &Env) -> bool {
+        let o = Options::read(
+            rest,
+            "vsfa",
+            &Long::Exact(&[
+                "version",
+                "source",
+                "framework",
+                "package-directory",
+                "add-source",
+                "configfile",
+                "tool-path",
+                "arch",
+                "verbosity",
+                "tool-manifest",
+                "name",
+                "username",
+                "password",
+                "valid-authentication-types",
+                "project",
+                "runtime",
+            ]),
+        );
+        let x = |w: &str| unmarked(&expand(w, env));
+        let sources = |names: &'static [&'static str], kind: SourceKind| {
+            (o.values(names).map(x).collect::<Vec<_>>(), kind)
+        };
+        let (name, (urls, kind)) = match o.operands.as_slice() {
+            ["add", more @ ..] => match more.iter().position(|w| *w == "package") {
+                Some(p) => (
+                    more.get(p + 1).copied(),
+                    sources(&["s", "source"], SourceKind::Index),
+                ),
+                None => return false,
+            },
+            ["package", "add", n, ..] => (Some(*n), sources(&["s", "source"], SourceKind::Index)),
+            ["tool", "install" | "update", n, ..] => {
+                (Some(*n), sources(&["add-source"], SourceKind::ExtraIndex))
+            }
+            ["nuget", "add", "source", url, ..] => (None, (vec![x(url)], SourceKind::Index)),
+            ["restore", ..] => (None, sources(&["s", "source"], SourceKind::Index)),
+            _ => return false,
+        };
+        for u in urls {
+            self.source(Ecosystem::NuGet, "dotnet", kind, u);
+        }
+        if let Some(n) = name {
+            self.spec(Ecosystem::NuGet, "dotnet", &x(n), nuget_spec, env);
+        }
+        true
+    }
+
+    /// `nuget install NAME [-Source URL]`, `nuget sources add -Source URL`.
+    fn nuget(&mut self, rest: &[String], env: &Env) -> bool {
+        let x = |w: &str| unmarked(&expand(w, env));
+        let (mut ops, mut urls): (Vec<&String>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut i = 0;
+        while let Some(w) = rest.get(i) {
+            let l = w.to_ascii_lowercase();
+            if l.starts_with('-') {
+                if matches!(l.as_str(), "-source" | "-fallbacksource") {
+                    urls.extend(rest.get(i + 1).map(|v| x(v)));
+                }
+                i += 1 + usize::from(NUGET_VALUED.contains(&l.as_str()));
+                continue;
+            }
+            ops.push(w);
+            i += 1;
+        }
+        let name = match ops.as_slice() {
+            [c, n, ..] if c.eq_ignore_ascii_case("install") => Some(*n),
+            [c, a, ..] if c.eq_ignore_ascii_case("sources") && a.eq_ignore_ascii_case("add") => {
+                None
+            }
+            _ => return false,
+        };
+        for u in urls {
+            self.source(Ecosystem::NuGet, "nuget", SourceKind::Index, u);
+        }
+        if let Some(n) = name {
+            self.spec(Ecosystem::NuGet, "nuget", &x(n), nuget_spec, env);
+        }
+        true
+    }
+
+    /// Interpreter code in the package walk: notebook shell lines (`!pip
+    /// install x`, `%pip install x`, `!{sys.executable} -m pip install x`,
+    /// a `%%bash` cell) and the commands the code runs ([`COMMAND_CALLS`]).
+    /// Code run elsewhere than the user's machine (`own` false) is not read.
+    fn package_code(&mut self, code: &str, depth: u8, env: &Env, own: bool) {
+        if !own {
+            return;
+        }
+        let cell = ["%%bash", "%%sh", "%%script bash", "%%script sh"]
+            .iter()
+            .find_map(|m| code.trim_start().strip_prefix(m));
+        if let Some(script) = cell {
+            self.run(script, depth + 1, env, &Flow::default());
+            return;
+        }
+        for line in code.lines() {
+            let t = line.trim_start();
+            let magic = |m: &&str| ["pip ", "uv "].iter().any(|p| m.starts_with(p));
+            let cmd = match t.strip_prefix('!') {
+                Some(c) => Some(c.trim_start_matches('!')),
+                None => t.strip_prefix('%').filter(magic),
+            };
+            let Some(cmd) = cmd else { continue };
+            // IPython puts the value of `{EXPR}` in its place.
+            let cmd = match cmd.strip_prefix('{').and_then(|c| c.split_once('}')) {
+                Some((e, tail)) if e.contains("executable") || e.contains("python") => {
+                    format!("python{tail}")
+                }
+                _ => cmd.to_string(),
+            };
+            self.run(&cmd, depth + 1, env, &Flow::default());
+            if self.sent.is_some() {
+                return;
+            }
+        }
+        let lower = code.to_ascii_lowercase();
+        if !COMMAND_CALLS.iter().any(|f| lower.contains(f)) && !code.contains('`') {
+            return;
+        }
+        let n = NetCode::new(&lower, code, own, None);
+        let calls: Vec<String> = (0..n.e.c.t.len())
+            .filter_map(|i| n.command(i).map(|(_, c)| c))
+            .take(MAX_CODE_COMMANDS)
+            .collect();
+        for cmd in calls {
+            self.run(&cmd, depth + 1, env, &Flow::default());
+            if self.sent.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+/// Options with a value that the word-by-word reading skips
+/// ([`package_names_in_text`]).
+const TEXT_VALUED: &[&str] = &[
+    "-r",
+    "-c",
+    "-i",
+    "-e",
+    "-f",
+    "-t",
+    "-p",
+    "-w",
+    "-F",
+    "-s",
+    "-v",
+    "--index-url",
+    "--extra-index-url",
+    "--find-links",
+    "--registry",
+    "--package",
+    "--prefix",
+    "--target",
+    "--workspace",
+    "--filter",
+    "--features",
+    "--version",
+    "--git",
+    "--path",
+    "--from",
+    "--with",
+    "--python",
+    "--source",
+    "--requirement",
+    "--constraint",
+];
+
+/// What a call installs by name, read word by word in `text`: the
+/// fallback for a call the walk read only in part
+/// ([`PackageScan::incomplete`]). Quotes and backslashes are dropped, which
+/// flattens nested shells, and the plainest forms of the programs of
+/// [`package_installs`] are recognised: a program, its subcommand within
+/// the next words, then the names up to the end of the command.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
+    type Parse = fn(&str) -> Spec;
+    let mut flat = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '"' | '\'' | '\\' | '`' => flat.push(' '),
+            ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n' | '\r' => flat.push_str(" ; "),
+            _ => flat.push(c),
+        }
+    }
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    let mut out: Vec<Install> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let prog = basename(words[i]);
+        let (eco, via, subs, parse): (Ecosystem, &'static str, &[&str], Parse) = match &*prog {
+            "pip" | "pip3" => (Ecosystem::PyPI, "pip", &["install"], pip_spec),
+            p if p.starts_with("python") => (Ecosystem::PyPI, "pip", &["install"], pip_spec),
+            "uv" => (Ecosystem::PyPI, "uv", &["install", "add"], pip_spec),
+            "poetry" => (Ecosystem::PyPI, "poetry", &["add"], pip_spec),
+            "pipx" => (Ecosystem::PyPI, "pipx", &["install"], pip_spec),
+            "uvx" => (Ecosystem::PyPI, "uvx", &[], pip_spec),
+            "npm" => (Ecosystem::Npm, "npm", &["install", "i", "add"], npm_spec),
+            "pnpm" => (Ecosystem::Npm, "pnpm", &["add", "install", "i"], npm_spec),
+            "yarn" => (Ecosystem::Npm, "yarn", &["add"], npm_spec),
+            "bun" => (
+                Ecosystem::Npm,
+                "bun",
+                &["add", "a", "install", "i"],
+                npm_spec,
+            ),
+            "npx" | "pnpx" | "bunx" => (Ecosystem::Npm, "npx", &[], npm_spec),
+            "cargo" => (Ecosystem::Crates, "cargo", &["add", "install"], cargo_spec),
+            "gem" => (Ecosystem::RubyGems, "gem", &["install"], gem_spec),
+            "composer" => (
+                Ecosystem::Packagist,
+                "composer",
+                &["require"],
+                composer_spec,
+            ),
+            "go" => (Ecosystem::Go, "go", &["get"], go_get_spec),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut j = i + 1;
+        if !subs.is_empty() {
+            let end = (j + 4).min(words.len());
+            let found = (j..end)
+                .take_while(|&k| words[k] != ";")
+                .find(|&k| subs.contains(&words[k]));
+            match found {
+                Some(k) => j = k + 1,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        while let Some(w) = words.get(j) {
+            if *w == ";" {
+                break;
+            }
+            if w.starts_with('-') {
+                j += 1 + usize::from(!w.contains('=') && TEXT_VALUED.contains(w));
+                continue;
+            }
+            if let Spec::Name(Some(n)) = parse(w) {
+                let found = Install {
+                    eco,
+                    via,
+                    name: Some(n),
+                };
+                if !out.contains(&found) && out.len() < MAX_PACKAGES {
+                    out.push(found);
+                }
+            }
+            j += 1;
+            if subs.is_empty() {
+                break;
+            }
+        }
+        i = j.max(i + 1);
+    }
+    out
 }
 
 // ----------------------------------------------------------------- tests
@@ -25667,5 +28118,658 @@ mod repository_tests {
         let mut tmp = Env::default();
         tmp.chdir("/tmp");
         assert!(!worktree(".", &tmp) && !worktree("..", &tmp));
+    }
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scan(cmd: &str) -> PackageScan {
+        package_installs("Bash", &json!({ "command": cmd }))
+    }
+
+    /// The names a command installs, as `eco:name` (`eco:?` for one that is
+    /// not known).
+    fn names(cmd: &str) -> Vec<String> {
+        let s = scan(cmd);
+        assert!(!s.incomplete, "read in part: {cmd}");
+        let mut v: Vec<String> = s
+            .installs
+            .iter()
+            .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The places a command takes packages from, as `kind at`.
+    fn sources(cmd: &str) -> Vec<String> {
+        let s = scan(cmd);
+        let mut v: Vec<String> = s
+            .sources
+            .iter()
+            .map(|s| format!("{:?} {}", s.kind, unmarked_view(&s.at)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn unmarked_view(at: &str) -> String {
+        at.chars()
+            .map(|c| if unknown_text(&c.to_string()) { '?' } else { c })
+            .collect()
+    }
+
+    fn each(cases: &[(&str, &[&str])]) {
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(cmd, want)| (cmd, names(cmd), want))
+            .filter(|(_, got, want)| got != *want)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn each_source(cases: &[(&str, &[&str])]) {
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(cmd, want)| (cmd, sources(cmd), want))
+            .filter(|(_, got, want)| got != *want)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn ecosystem_keys_are_distinct() {
+        let mut keys: Vec<&str> = Ecosystem::ALL.iter().map(|e| e.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), Ecosystem::ALL.len());
+    }
+
+    #[test]
+    fn names_are_normalized_per_ecosystem() {
+        let n = |e: Ecosystem, w: &str| e.normalize(w);
+        assert_eq!(
+            n(Ecosystem::PyPI, "Foo_Bar.baz").as_deref(),
+            Some("foo-bar-baz")
+        );
+        assert_eq!(n(Ecosystem::PyPI, "a--__b").as_deref(), Some("a-b"));
+        assert_eq!(n(Ecosystem::PyPI, "-bad"), None);
+        assert_eq!(n(Ecosystem::PyPI, "bad-"), None);
+        assert_eq!(
+            n(Ecosystem::Npm, "@Acme/Widget").as_deref(),
+            Some("@acme/widget")
+        );
+        assert_eq!(n(Ecosystem::Npm, "@acme"), None);
+        assert_eq!(n(Ecosystem::Npm, ".hidden"), None);
+        assert_eq!(
+            n(Ecosystem::Crates, "Serde-Json").as_deref(),
+            Some("serde_json")
+        );
+        assert_eq!(n(Ecosystem::Crates, "1abc"), None);
+        assert_eq!(
+            n(Ecosystem::Go, "github.com/Example/Mod").as_deref(),
+            Some("github.com/Example/Mod")
+        );
+        assert_eq!(n(Ecosystem::Go, "fmt"), None);
+        assert_eq!(
+            n(Ecosystem::Packagist, "Vendor/Pkg").as_deref(),
+            Some("vendor/pkg")
+        );
+        assert_eq!(n(Ecosystem::Packagist, "pkg"), None);
+        assert_eq!(
+            n(Ecosystem::NuGet, "Newtonsoft.Json").as_deref(),
+            Some("newtonsoft.json")
+        );
+        assert_eq!(n(Ecosystem::PyPI, "naïve"), None);
+        assert_eq!(n(Ecosystem::PyPI, &"a".repeat(MAX_PACKAGE_NAME + 1)), None);
+    }
+
+    #[test]
+    fn python_installs() {
+        each(&[
+            ("pip install requests", &["pypi:requests"]),
+            (
+                "pip3 install -U 'Django>=4.2' numpy[extra]==1.0 'pkg ; python_version<\"3.8\"'",
+                &["pypi:django", "pypi:numpy", "pypi:pkg"],
+            ),
+            ("python -m pip install Foo_Bar", &["pypi:foo-bar"]),
+            ("python3 -Im pip install x-y", &["pypi:x-y"]),
+            ("python3.12 -mpip install --user widget", &["pypi:widget"]),
+            ("py -3 -m pip install widget", &["pypi:widget"]),
+            ("/usr/bin/pip3.11 install widget", &["pypi:widget"]),
+            (
+                "pip install --index-url https://example.com/simple widget",
+                &["pypi:widget"],
+            ),
+            ("pip install -r requirements.txt", &[]),
+            ("pip install -r requirements.txt -c constraints.txt", &[]),
+            ("pip install .", &[]),
+            ("pip install -e .", &[]),
+            ("pip install ./dist/widget-1.0-py3-none-any.whl", &[]),
+            ("pip download -d wheels widget", &["pypi:widget"]),
+            ("pip wheel widget", &["pypi:widget"]),
+            ("easy_install widget", &["pypi:widget"]),
+            ("pip list", &[]),
+            ("pip show widget", &[]),
+            ("pip uninstall -y widget", &[]),
+            ("pip freeze > requirements.txt", &[]),
+            ("python -m venv .venv", &[]),
+            ("python script.py install widget", &[]),
+            ("python -c 'print(1)'", &[]),
+            ("uv pip install widget", &["pypi:widget"]),
+            (
+                "uv pip install --system -r req.txt gadget",
+                &["pypi:gadget"],
+            ),
+            ("uv add widget 'gadget>=2'", &["pypi:gadget", "pypi:widget"]),
+            ("uv add --dev pytest-widget", &["pypi:pytest-widget"]),
+            ("uv sync", &[]),
+            ("uv tool install widget", &["pypi:widget"]),
+            (
+                "uv tool install --from 'gadget==1.0' gadget-cli",
+                &["pypi:gadget"],
+            ),
+            ("uvx widget --help", &["pypi:widget"]),
+            ("uvx --from gadget gadget-cli run", &["pypi:gadget"]),
+            (
+                "uvx -p 3.12 --with extra-thing widget",
+                &["pypi:extra-thing", "pypi:widget"],
+            ),
+            ("uv tool run widget", &["pypi:widget"]),
+            ("uv run --with gadget script.py", &["pypi:gadget"]),
+            ("uv run pip install widget", &["pypi:widget"]),
+            ("uv run python -m pip install widget", &["pypi:widget"]),
+            ("poetry add widget@^1.0", &["pypi:widget"]),
+            ("poetry add -G dev gadget", &["pypi:gadget"]),
+            ("poetry run pip install widget", &["pypi:widget"]),
+            ("poetry install", &[]),
+            ("pipenv install widget", &["pypi:widget"]),
+            ("pipenv install -d gadget", &["pypi:gadget"]),
+            ("pipenv run pip install widget", &["pypi:widget"]),
+            ("pdm add -d gadget", &["pypi:gadget"]),
+            ("pipx install widget", &["pypi:widget"]),
+            ("pipx inject venvname gadget", &["pypi:gadget"]),
+            ("pipx run widget --flag", &["pypi:widget"]),
+            ("pipx run --spec gadget gadget-cli", &["pypi:gadget"]),
+            ("conda run -n env pip install widget", &["pypi:widget"]),
+            ("hatch run pip install widget", &["pypi:widget"]),
+        ]);
+    }
+
+    #[test]
+    fn node_installs() {
+        each(&[
+            ("npm install widget", &["npm:widget"]),
+            ("npm i -D @types/widget", &["npm:@types/widget"]),
+            ("npm install --save widget", &["npm:widget"]),
+            ("npm install --save-dev --global widget", &["npm:widget"]),
+            ("npm isntall widget", &["npm:widget"]),
+            (
+                "npm i widget@^1.2.3 gadget@latest",
+                &["npm:gadget", "npm:widget"],
+            ),
+            ("npm i @acme/widget@2", &["npm:@acme/widget"]),
+            ("npm i alias@npm:real-thing@1", &["npm:real-thing"]),
+            ("npm --prefix web install widget", &["npm:widget"]),
+            ("npm install -w packages/a widget", &["npm:widget"]),
+            ("npm install", &[]),
+            ("npm ci", &[]),
+            ("npm install ./local-dir", &[]),
+            ("npm install ../thing.tgz", &[]),
+            ("npm install file:../thing", &[]),
+            ("npm run build", &[]),
+            ("npm test", &[]),
+            ("npm uninstall widget", &[]),
+            ("npm init -y", &[]),
+            ("npm init vite@latest my-app", &["npm:create-vite"]),
+            ("npm create widget", &["npm:create-widget"]),
+            ("npm init @acme", &["npm:@acme/create"]),
+            ("npm init @acme/thing", &["npm:@acme/create-thing"]),
+            ("npx -y create-widget my-app", &["npm:create-widget"]),
+            ("npx widget@latest --help", &["npm:widget"]),
+            (
+                "npx -p gadget -p widget gadget-cli",
+                &["npm:gadget", "npm:widget"],
+            ),
+            ("npx --package=gadget gadget-cli", &["npm:gadget"]),
+            ("npx -c 'pip install widget'", &["pypi:widget"]),
+            ("npm exec -- widget", &["npm:widget"]),
+            ("npm exec --package=gadget -- gadget-cli", &["npm:gadget"]),
+            ("pnpm add widget", &["npm:widget"]),
+            ("pnpm add -w widget", &["npm:widget"]),
+            ("pnpm -C app add widget", &["npm:widget"]),
+            ("pnpm dlx widget", &["npm:widget"]),
+            ("pnpm --package=gadget dlx gadget-cli", &["npm:gadget"]),
+            ("pnpm create widget", &["npm:create-widget"]),
+            ("pnpx widget", &["npm:widget"]),
+            ("yarn add widget", &["npm:widget"]),
+            ("yarn global add widget", &["npm:widget"]),
+            ("yarn dlx widget", &["npm:widget"]),
+            ("yarn create widget", &["npm:create-widget"]),
+            ("yarn", &[]),
+            ("yarn install --frozen-lockfile", &[]),
+            ("bun add widget", &["npm:widget"]),
+            ("bun add -d widget", &["npm:widget"]),
+            ("bun x widget", &["npm:widget"]),
+            ("bunx widget", &["npm:widget"]),
+            ("bun create widget", &["npm:create-widget"]),
+            ("bun create ./template", &[]),
+            ("deno add npm:widget", &["npm:widget"]),
+            ("deno run -A npm:widget", &["npm:widget"]),
+            ("deno add jsr:@std/path", &[]),
+            ("npm.cmd install widget", &["npm:widget"]),
+        ]);
+    }
+
+    #[test]
+    fn other_installs() {
+        each(&[
+            ("cargo add serde", &["crates:serde"]),
+            (
+                "cargo add serde -F derive tokio@1",
+                &["crates:serde", "crates:tokio"],
+            ),
+            ("cargo add --dev widget-rs", &["crates:widget_rs"]),
+            ("cargo install ripgrep --locked", &["crates:ripgrep"]),
+            ("cargo +nightly install widget", &["crates:widget"]),
+            ("cargo binstall widget", &["crates:widget"]),
+            ("cargo-binstall widget", &["crates:widget"]),
+            ("cargo install --path .", &[]),
+            ("cargo build --release", &[]),
+            ("cargo install --registry corp widget", &[]),
+            (
+                "go get github.com/example/mod@v1.2.3",
+                &["go:github.com/example/mod"],
+            ),
+            ("go get -u ./...", &[]),
+            (
+                "go install golang.org/x/tools/gopls@latest",
+                &["go:golang.org/x/tools/gopls"],
+            ),
+            ("go install ./cmd/tool", &[]),
+            ("go run main.go", &[]),
+            (
+                "go run example.com/tool@v1 -flag x",
+                &["go:example.com/tool"],
+            ),
+            ("go build ./...", &[]),
+            ("gem install widget -v 1.0", &["rubygems:widget"]),
+            ("gem install ./widget-1.0.gem", &[]),
+            ("bundle add widget", &["rubygems:widget"]),
+            ("bundle install", &[]),
+            (
+                "composer require vendor/widget:^1.0",
+                &["packagist:vendor/widget"],
+            ),
+            (
+                "composer require vendor/widget ^1.0 php",
+                &["packagist:vendor/widget"],
+            ),
+            (
+                "composer global require vendor/widget",
+                &["packagist:vendor/widget"],
+            ),
+            (
+                "composer create-project vendor/skeleton app",
+                &["packagist:vendor/skeleton"],
+            ),
+            ("composer install", &[]),
+            ("dotnet add package Widget.Core", &["nuget:widget.core"]),
+            (
+                "dotnet add App.csproj package Widget -v 1.0",
+                &["nuget:widget"],
+            ),
+            ("dotnet package add Widget", &["nuget:widget"]),
+            ("dotnet tool install -g widget-tool", &["nuget:widget-tool"]),
+            ("dotnet build", &[]),
+            ("nuget install Widget -Version 1.0", &["nuget:widget"]),
+            ("apt-get install -y widget", &[]),
+            ("brew install widget", &[]),
+            ("conda install widget", &[]),
+            ("choco install widget", &[]),
+        ]);
+    }
+
+    #[test]
+    fn installs_through_wrappers_and_variables() {
+        each(&[
+            ("sudo -H pip install widget", &["pypi:widget"]),
+            ("bash -c 'pip install widget'", &["pypi:widget"]),
+            ("sh -c \"npm i widget\"", &["npm:widget"]),
+            ("cd app && npm install widget", &["npm:widget"]),
+            ("env CI=1 npm install widget", &["npm:widget"]),
+            ("docker exec box pip install widget", &["pypi:widget"]),
+            (
+                "docker run --rm python:3 pip install widget",
+                &["pypi:widget"],
+            ),
+            ("ssh build.example.com pip install widget", &["pypi:widget"]),
+            ("timeout 60 npm install widget", &["npm:widget"]),
+            ("strace -f pip install widget", &["pypi:widget"]),
+            ("PKG=widget; pip install $PKG", &["pypi:widget"]),
+            ("pip install \"$PKG\"", &["pypi:?"]),
+            ("cat list.txt | xargs pip install", &["pypi:?"]),
+            ("cat list.txt | xargs -n1 npm install", &["npm:?"]),
+            ("for p in a b; do pip install $p; done", &["pypi:?"]),
+            ("eval 'pip install widget'", &["pypi:widget"]),
+            ("pip install $(cat name.txt)", &["pypi:?"]),
+            ("echo pip install widget", &[]),
+            ("git commit -m 'npm install widget'", &[]),
+            ("grep -r 'pip install' docs", &[]),
+            ("cat <<EOF > s.sh\npip install widget\nEOF", &[]),
+        ]);
+    }
+
+    #[test]
+    fn installs_in_code() {
+        let code = |c: &str| {
+            let s = package_installs("execute_code", &json!({ "code": c }));
+            let mut v: Vec<String> = s
+                .installs
+                .iter()
+                .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
+                .collect();
+            v.sort();
+            v
+        };
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pip', 'install', 'widget'])",
+                &["pypi:widget"],
+            ),
+            (
+                "import subprocess\nsubprocess.check_call(['pip', 'install', 'gadget'])",
+                &["pypi:gadget"],
+            ),
+            ("import os\nos.system('pip install widget')", &["pypi:widget"]),
+            ("!pip install widget\nimport widget", &["pypi:widget"]),
+            ("%pip install widget gadget", &["pypi:gadget", "pypi:widget"]),
+            ("import sys\n!{sys.executable} -m pip install widget", &["pypi:widget"]),
+            ("%%bash\nnpm install widget\n", &["npm:widget"]),
+            (
+                "const { execSync } = require('child_process');\nexecSync('npm i widget');",
+                &["npm:widget"],
+            ),
+            ("print('pip install widget')", &[]),
+            ("import widget", &[]),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(c, want)| (c, code(c), want))
+            .filter(|(_, got, want)| got != *want)
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn sources_of_installs() {
+        each_source(&[
+            (
+                "pip install --index-url https://pypi.example.com/simple widget",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "pip install -i https://pypi.example.com/simple widget",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "pip install --extra-index-url https://pypi.example.com/simple widget",
+                &["ExtraIndex https://pypi.example.com/simple"],
+            ),
+            (
+                "pip install --trusted-host pypi.example.com widget",
+                &["Unverified pypi.example.com"],
+            ),
+            (
+                "pip install --find-links https://example.com/wheels/ widget",
+                &["Url https://example.com/wheels/"],
+            ),
+            ("pip install --find-links ./wheels widget", &[]),
+            ("pip install --index-url http://localhost:8080/simple widget", &[]),
+            (
+                "pip install git+https://example.com/org/widget.git",
+                &["Vcs git+https://example.com/org/widget.git"],
+            ),
+            (
+                "pip install 'widget @ https://example.com/widget-1.0.tar.gz'",
+                &["Url https://example.com/widget-1.0.tar.gz"],
+            ),
+            (
+                "pip install https://example.com/widget-1.0-py3-none-any.whl",
+                &["Url https://example.com/widget-1.0-py3-none-any.whl"],
+            ),
+            (
+                "curl -LO https://example.com/widget-1.0.whl && pip install widget-1.0.whl",
+                &["Url https://example.com/widget-1.0.whl"],
+            ),
+            (
+                "wget -O /tmp/w.tgz https://example.net/w.tgz; npm install /tmp/w.tgz",
+                &["Url https://example.net/w.tgz"],
+            ),
+            ("pip install ./widget-1.0.whl", &[]),
+            (
+                "PIP_INDEX_URL=https://pypi.example.com/simple pip install widget",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "export PIP_EXTRA_INDEX_URL=https://pypi.example.com/simple",
+                &["ExtraIndex https://pypi.example.com/simple"],
+            ),
+            (
+                "pip config set global.index-url https://pypi.example.com/simple",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "uv pip install --index-url https://pypi.example.com/simple widget",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "uv add --index corp=https://pypi.example.com/simple widget",
+                &["ExtraIndex https://pypi.example.com/simple"],
+            ),
+            (
+                "pipx install --pip-args='--index-url https://pypi.example.com/simple' widget",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            (
+                "poetry source add --priority=supplemental corp https://pypi.example.com/simple",
+                &["ExtraIndex https://pypi.example.com/simple"],
+            ),
+            (
+                "npm install --registry https://npm.example.com widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "npm install --@acme:registry=https://npm.example.com @acme/widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "npm config set registry https://npm.example.com/",
+                &["Index https://npm.example.com/"],
+            ),
+            (
+                "npm config set @acme:registry https://npm.example.com/",
+                &["Index https://npm.example.com/"],
+            ),
+            ("npm config set strict-ssl false", &["Unverified "]),
+            (
+                "yarn config set npmRegistryServer https://npm.example.com",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "npm_config_registry=https://npm.example.com npm i widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "npm install example/widget",
+                &["Vcs https://github.com/example/widget"],
+            ),
+            (
+                "npm install github:example/widget#main",
+                &["Vcs https://github.com/example/widget"],
+            ),
+            (
+                "npm install git+ssh://git@example.com/org/widget.git",
+                &["Vcs git+ssh://git@example.com/org/widget.git"],
+            ),
+            (
+                "npm install https://example.com/widget.tgz",
+                &["Url https://example.com/widget.tgz"],
+            ),
+            (
+                "cargo install --git https://example.com/org/tool.git tool",
+                &["Vcs https://example.com/org/tool.git"],
+            ),
+            (
+                "cargo install --index sparse+https://crates.example.com/ widget",
+                &["Index sparse+https://crates.example.com/"],
+            ),
+            (
+                "go env -w GOPROXY=https://goproxy.example.com,direct",
+                &["Index https://goproxy.example.com"],
+            ),
+            ("GOSUMDB=off go get example.com/mod@v1", &["Unverified "]),
+            ("GOFLAGS=-insecure go get example.com/mod", &["Unverified "]),
+            (
+                "GONOSUMDB=example.com go get example.com/mod",
+                &["Unverified example.com"],
+            ),
+            ("GOPROXY=direct go get example.com/mod", &[]),
+            (
+                "gem sources --add https://gems.example.com/",
+                &["Index https://gems.example.com/"],
+            ),
+            (
+                "gem install widget --source https://gems.example.com",
+                &["Index https://gems.example.com"],
+            ),
+            (
+                "bundle config mirror.https://rubygems.org https://gems.example.com",
+                &["Index https://gems.example.com"],
+            ),
+            (
+                "composer config repositories.corp vcs https://example.com/org/pkg",
+                &["Vcs https://example.com/org/pkg"],
+            ),
+            (
+                "composer config repositories.corp '{\"type\": \"composer\", \"url\": \"https://repo.example.com\"}'",
+                &["Index https://repo.example.com"],
+            ),
+            ("composer config repo.packagist false", &[]),
+            ("composer config secure-http false", &["Unverified "]),
+            (
+                "dotnet nuget add source https://nuget.example.com/v3/index.json -n corp",
+                &["Index https://nuget.example.com/v3/index.json"],
+            ),
+            (
+                "dotnet tool install widget --add-source https://nuget.example.com/v3/index.json",
+                &["ExtraIndex https://nuget.example.com/v3/index.json"],
+            ),
+            (
+                "nuget install Widget -Source https://nuget.example.com/v3/index.json",
+                &["Index https://nuget.example.com/v3/index.json"],
+            ),
+            (
+                "pip install --index-url \"$INDEX\" widget",
+                &["Index ?"],
+            ),
+            ("pip install widget", &[]),
+            ("npm install widget", &[]),
+        ]);
+    }
+
+    #[test]
+    fn a_call_read_in_part_says_so() {
+        let long = format!("pip install widget; {}", "echo x; ".repeat(400_000));
+        let s = scan(&long);
+        assert!(s.incomplete);
+        let deep = (0..12).fold("pip install widget".to_string(), |c, _| {
+            format!("bash -c {}", shell_quote(&c))
+        });
+        assert!(scan(&deep).incomplete || names(&deep) == ["pypi:widget"]);
+    }
+
+    fn shell_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn many_names_are_capped() {
+        let cmd = format!(
+            "pip install {}",
+            (0..MAX_PACKAGES + 10)
+                .map(|i| format!("pkg{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let s = scan(&cmd);
+        assert_eq!(s.installs.len(), MAX_PACKAGES);
+        assert!(s.incomplete);
+    }
+
+    #[test]
+    fn names_read_word_by_word() {
+        let got = |t: &str| {
+            let mut v: Vec<String> = package_names_in_text(t)
+                .iter()
+                .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            got("pip install widget gadget"),
+            ["pypi:gadget", "pypi:widget"]
+        );
+        assert_eq!(
+            got("bash -c \"python -m pip install -r r.txt widget\""),
+            ["pypi:widget"]
+        );
+        assert_eq!(
+            got("npx -y widget; cargo add serde"),
+            ["crates:serde", "npm:widget"]
+        );
+        assert_eq!(got("p\"\"ip install widget"), Vec::<String>::new());
+        assert_eq!(got("echo done"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn script_text_is_read() {
+        let s = package_installs_in_script("set -e\npip install widget\nnpm i gadget\n");
+        let mut v: Vec<String> = s
+            .installs
+            .iter()
+            .map(|i| format!("{}:{}", i.eco.key(), i.name.as_deref().unwrap_or("?")))
+            .collect();
+        v.sort();
+        assert_eq!(v, ["npm:gadget", "pypi:widget"]);
+    }
+
+    #[test]
+    fn fetched_kinds() {
+        assert_eq!(
+            fetched_kind("git@example.com:org/repo.git"),
+            Some(SourceKind::Vcs)
+        );
+        assert_eq!(fetched_kind("name@npm:other@1"), None);
+        assert_eq!(
+            fetched_kind("https://example.com/x.git"),
+            Some(SourceKind::Vcs)
+        );
+        assert_eq!(
+            fetched_kind("https://example.com/x.whl"),
+            Some(SourceKind::Url)
+        );
+        assert_eq!(fetched_kind("file:///tmp/x.whl"), None);
+        assert_eq!(fetched_kind("widget@1.0"), None);
+        assert!(matches!(npm_spec("widget@npm:gadget@^2"), Spec::Name(Some(n)) if n == "gadget"));
+        assert!(matches!(pip_spec(&UNKNOWN.to_string()), Spec::Name(None)));
+        assert!(matches!(
+            npm_spec(&format!("{UNKNOWN}/pkg")),
+            Spec::Local(_)
+        ));
     }
 }
