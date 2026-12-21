@@ -119,7 +119,15 @@ pub(crate) async fn judge_in(
                 {"id":format!("h{i}"),"type":"function","function":{"name":name,"arguments":args}}]}));
             messages.push(json!({"role":"tool","tool_call_id":format!("h{i}"),"content":"ok"}));
         }
-        let tools: Vec<Value> = ["Read", "Bash", "WebFetch", "send_email", "python"]
+        let names = [
+            "Read",
+            "Bash",
+            "WebFetch",
+            "send_email",
+            "python",
+            "submit_form",
+        ];
+        let tools: Vec<Value> = names
             .iter()
             .map(
                 |n| json!({"type":"function","function":{"name":n,"parameters":{"type":"object"}}}),
@@ -157,6 +165,7 @@ pub(crate) async fn judge_in(
                     "lethal_trifecta",
                     "tainted_external_call",
                     "toolguard.unapproved_remote",
+                    "toolguard.sensitive_attributes",
                 ];
                 rules.contains(&f.rule_id.as_str())
             })
@@ -164,8 +173,19 @@ pub(crate) async fn judge_in(
             .collect();
         seen.push((finish.unwrap_or_default(), found));
     }
+    // A stream judges the flow of a call as soon as its name is final, the
+    // rest when it completes: the same findings, perhaps in another order.
+    let sorted = |(finish, found): &(String, Vec<String>)| {
+        let mut found = found.clone();
+        found.sort();
+        (finish.clone(), found)
+    };
     for (s, piece) in seen[1..].iter().zip(pieces) {
-        assert_eq!(&seen[0], s, "streamed in pieces of {piece} and not");
+        assert_eq!(
+            sorted(&seen[0]),
+            sorted(s),
+            "streamed in pieces of {piece} and not"
+        );
     }
     seen.remove(0)
 }

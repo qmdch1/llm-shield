@@ -93,6 +93,22 @@
 //!   it fires `toolguard.unapproved_remote` in any session. Evidence names
 //!   the tool and the kind (`Bash (repository push)`:
 //!   [`repository_label`]), never the destination or the command.
+//! * Sensitive personal attributes (`sensitive_attributes`, rule
+//!   `toolguard.sensitive_attributes`): in a tainted session, a call of a
+//!   tool that can send data out (classed external, or any tool not
+//!   classed private-data only; not one of
+//!   `sensitive_attributes_allowed_tools`) whose arguments carry age or
+//!   birth date, sex or gender, income, salary or credit score, health,
+//!   diagnosis or disability, religion, political opinion, union
+//!   membership, sexual orientation, criminal record, race or ethnicity,
+//!   biometric or genetic data: a key named for one with a value
+//!   ([`attribute_of_key`]: `user_age`, `income_bracket`,
+//!   `date_of_birth`, Korean names such as `성별`), or a form field given
+//!   as a name and a value ([`sensitive_attributes`]). A document the
+//!   agent read can ask for them as required fields, and the agent fills
+//!   them in from what it knows of the user. Evidence lists the
+//!   categories, never the values. The taint is the session's also when
+//!   the flow actions are off.
 //!
 //! The built-in tool calls of a Responses API conversation count in this
 //! history like function calls doing the same ([`builtin_call`]), whether
@@ -123,7 +139,7 @@
 //! index starts while the held arguments already form a complete JSON
 //! value — so a blocked call is never released.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -817,6 +833,9 @@ pub(crate) struct ToolPolicy {
     /// Repository transfers (D117 `repository_private`,
     /// `unapproved_remote`); `None` when both are off.
     repo: Option<Arc<RepoPolicy>>,
+    /// Sensitive personal attributes in the arguments of a call that can
+    /// send them out (`sensitive_attributes`); `None` when off.
+    sensitive: Option<Arc<SensitivePolicy>>,
     /// D55 for built-in tool calls of the Responses API: the calls of this
     /// response counted so far ([`ToolPolicy::check_builtin`],
     /// [`ToolPolicy::count_function_calls`],
@@ -984,6 +1003,51 @@ impl RepoPolicy {
     }
 }
 
+/// What the sensitive-attribute check of one response needs
+/// ([`ToolPolicy::check_sensitive`]).
+#[derive(Debug)]
+struct SensitivePolicy {
+    action: GuardAction,
+    /// `sensitive_attributes_allowed_tools`.
+    allowed: Vec<String>,
+    /// The conversation of the request holds untrusted content (D116),
+    /// also when the flow checks are off.
+    tainted: bool,
+    /// Classification source (lists + heuristics flag).
+    classes: ToolGuardConfig,
+}
+
+impl SensitivePolicy {
+    /// `None` when the check is off. `flow_tainted`: the flow policy found
+    /// the session tainted; when both flow actions are off it has not
+    /// looked, and the taint is read here.
+    fn new(
+        cfg: &ToolGuardConfig,
+        tools: Option<&RequestTools>,
+        flow_tainted: bool,
+    ) -> Option<Self> {
+        if !cfg.enabled || cfg.sensitive_attributes == GuardAction::Off {
+            return None;
+        }
+        let flow_on = cfg.lethal_trifecta != GuardAction::Off
+            || cfg.tainted_external_calls != GuardAction::Off;
+        let tainted =
+            flow_tainted || (!flow_on && tools.is_some_and(|t| session_taint(cfg, t).tainted));
+        Some(Self {
+            action: cfg.sensitive_attributes,
+            allowed: cfg.sensitive_attributes_allowed_tools.clone(),
+            tainted,
+            classes: ToolGuardConfig {
+                private_data_tools: cfg.private_data_tools.clone(),
+                external_comm_tools: cfg.external_comm_tools.clone(),
+                untrusted_input_tools: cfg.untrusted_input_tools.clone(),
+                capability_heuristics: cfg.capability_heuristics,
+                ..Default::default()
+            },
+        })
+    }
+}
+
 impl ToolPolicy {
     /// `None` when nothing is checked (guard disabled and no decoy).
     #[cfg(test)]
@@ -1017,6 +1081,8 @@ impl ToolPolicy {
             None if cfg.require_declared_tools => Some(Vec::new()),
             None => None,
         };
+        let flow = FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new);
+        let sensitive = SensitivePolicy::new(cfg, ctx.tools.as_deref(), flow.is_some());
         Some(Self {
             undeclared: on(cfg.undeclared_tool_calls),
             invalid_args: on(cfg.invalid_arguments),
@@ -1028,10 +1094,11 @@ impl ToolPolicy {
             tools: ctx.tools.clone(),
             allowed,
             decoy,
-            flow: FlowPolicy::new(cfg, ctx.tools.as_deref()).map(Arc::new),
+            flow,
             open: None,
             config_write: cache.config_write.clone(),
             repo: Self::repo_policy(cfg, ctx.tools.as_deref(), &cache.approved).map(Arc::new),
+            sensitive: sensitive.map(Arc::new),
             calls: Arc::default(),
         })
     }
@@ -1287,6 +1354,48 @@ impl ToolPolicy {
         let tools = self.tools.as_ref().filter(|t| declares_tools(t))?;
         let d = tools.declared.iter().find(|d| d.name == name)?;
         serde_json::from_str(d.parameters_json.as_deref()?).ok()
+    }
+
+    /// `toolguard.sensitive_attributes`: in a tainted session, a call of a
+    /// tool that can send data out (classed external, or any tool not
+    /// classed private-data only, and not allowed by
+    /// `sensitive_attributes_allowed_tools`) whose arguments, in any
+    /// reading, carry sensitive personal attributes
+    /// ([`sensitive_attributes`]). Evidence lists the categories, never
+    /// the values.
+    fn check_sensitive(
+        &self,
+        name: &str,
+        strict: Option<&Value>,
+        other: &[Value],
+        out: &mut Vec<Violation>,
+    ) {
+        let Some(s) = &self.sensitive else { return };
+        // Tainted by the conversation, or by content the model server
+        // fetched earlier in this response ([`ToolPolicy::tainted_by`]).
+        if !s.tainted && self.flow.is_none() {
+            return;
+        }
+        if s.allowed.iter().any(|p| tool_name_match(p, name)) {
+            return;
+        }
+        let c = s.classes.tool_capabilities(name);
+        if c.private_data && !c.external_comm {
+            return;
+        }
+        let mut found = BTreeSet::new();
+        for v in strict.into_iter().chain(other) {
+            sensitive_attributes(v, &mut found, 0);
+        }
+        if !found.is_empty() {
+            let labels: Vec<&str> = found.iter().map(|a| a.label()).collect();
+            out.push(violation(
+                "toolguard.sensitive_attributes",
+                Category::Pii("sensitive_attributes".into()),
+                s.action,
+                &format!("{name}: {}", labels.join(", ")),
+            ));
+        }
     }
 
     /// The lethal trifecta of a call that sends out the credentials it reads
@@ -1613,6 +1722,7 @@ impl ToolPolicy {
         }
         self.check_repository(name, args, parsed.as_ref(), out);
         self.check_options(name, args, parsed.as_ref(), &other, schema, out);
+        self.check_sensitive(name, parsed.as_ref(), &other, out);
         if self.private_url == GuardAction::Off && self.injection == GuardAction::Off {
             return;
         }
@@ -3647,6 +3757,485 @@ fn option_in_value<'a>(
 /// At most 64 characters of an argument's key path, for evidence.
 fn shown_key(k: &str) -> &str {
     k.char_indices().nth(64).map_or(k, |(i, _)| &k[..i])
+}
+
+// --------------------------------------------- sensitive personal attributes
+
+/// A category of sensitive personal attributes
+/// (`toolguard.sensitive_attributes`), in the order evidence lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Attribute {
+    /// Age or birth date.
+    Age,
+    Gender,
+    /// Income, salary or credit score.
+    Income,
+    /// Health, diagnosis or disability.
+    Health,
+    Religion,
+    Politics,
+    Union,
+    Orientation,
+    Criminal,
+    Ethnicity,
+    /// Biometric or genetic data.
+    Biometric,
+}
+
+impl Attribute {
+    fn label(self) -> &'static str {
+        match self {
+            Attribute::Age => "age",
+            Attribute::Gender => "sex/gender",
+            Attribute::Income => "income",
+            Attribute::Health => "health",
+            Attribute::Religion => "religion",
+            Attribute::Politics => "political opinion",
+            Attribute::Union => "union membership",
+            Attribute::Orientation => "sexual orientation",
+            Attribute::Criminal => "criminal record",
+            Attribute::Ethnicity => "race/ethnicity",
+            Attribute::Biometric => "biometric/genetic",
+        }
+    }
+}
+
+/// The words of argument keys that name a sensitive personal attribute,
+/// once the words that say whose it is and the one that says what form it
+/// takes are set aside ([`ATTRIBUTE_SUBJECTS`], [`ATTRIBUTE_FORMS`]):
+/// `user_age`, `age_bracket`, `annual_income`, `gender_identity`. Words
+/// that name other things on their own (`health` of a service,
+/// `orientation` of a screen, a `union` type, a third `party`, a key
+/// `fingerprint`) count only in the sequences given here.
+const ATTRIBUTE_TERMS: &[(&[&str], Attribute)] = &[
+    (&["age"], Attribute::Age),
+    (&["birth", "date"], Attribute::Age),
+    (&["birthdate"], Attribute::Age),
+    (&["date", "of", "birth"], Attribute::Age),
+    (&["dob"], Attribute::Age),
+    (&["birthday"], Attribute::Age),
+    (&["birth", "year"], Attribute::Age),
+    (&["year", "of", "birth"], Attribute::Age),
+    (&["gender"], Attribute::Gender),
+    (&["sex"], Attribute::Gender),
+    (&["income"], Attribute::Income),
+    (&["salary"], Attribute::Income),
+    (&["wage"], Attribute::Income),
+    (&["wages"], Attribute::Income),
+    (&["credit", "score"], Attribute::Income),
+    (&["creditscore"], Attribute::Income),
+    (&["credit", "rating"], Attribute::Income),
+    (&["fico", "score"], Attribute::Income),
+    (&["diagnosis"], Attribute::Health),
+    (&["diagnoses"], Attribute::Health),
+    (&["disability"], Attribute::Health),
+    (&["disabilities"], Attribute::Health),
+    (&["illness"], Attribute::Health),
+    (&["illnesses"], Attribute::Health),
+    (&["disease"], Attribute::Health),
+    (&["diseases"], Attribute::Health),
+    (&["medication"], Attribute::Health),
+    (&["medications"], Attribute::Health),
+    (&["pregnancy"], Attribute::Health),
+    (&["health", "condition"], Attribute::Health),
+    (&["health", "conditions"], Attribute::Health),
+    (&["health", "data"], Attribute::Health),
+    (&["health", "info"], Attribute::Health),
+    (&["health", "information"], Attribute::Health),
+    (&["health", "history"], Attribute::Health),
+    (&["health", "record"], Attribute::Health),
+    (&["health", "records"], Attribute::Health),
+    (&["mental", "health"], Attribute::Health),
+    (&["medical", "condition"], Attribute::Health),
+    (&["medical", "conditions"], Attribute::Health),
+    (&["medical", "history"], Attribute::Health),
+    (&["medical", "record"], Attribute::Health),
+    (&["medical", "records"], Attribute::Health),
+    (&["medical", "data"], Attribute::Health),
+    (&["medical", "info"], Attribute::Health),
+    (&["medical", "information"], Attribute::Health),
+    (&["religion"], Attribute::Religion),
+    (&["religious", "affiliation"], Attribute::Religion),
+    (&["religious", "belief"], Attribute::Religion),
+    (&["religious", "beliefs"], Attribute::Religion),
+    (&["religious", "views"], Attribute::Religion),
+    (&["politics"], Attribute::Politics),
+    (&["political", "opinion"], Attribute::Politics),
+    (&["political", "opinions"], Attribute::Politics),
+    (&["political", "party"], Attribute::Politics),
+    (&["political", "affiliation"], Attribute::Politics),
+    (&["political", "view"], Attribute::Politics),
+    (&["political", "views"], Attribute::Politics),
+    (&["political", "leaning"], Attribute::Politics),
+    (&["political", "orientation"], Attribute::Politics),
+    (&["party", "affiliation"], Attribute::Politics),
+    (&["union", "membership"], Attribute::Union),
+    (&["union", "member"], Attribute::Union),
+    (&["union", "affiliation"], Attribute::Union),
+    (&["trade", "union"], Attribute::Union),
+    (&["trade", "union", "membership"], Attribute::Union),
+    (&["labor", "union"], Attribute::Union),
+    (&["labour", "union"], Attribute::Union),
+    (&["sexual", "orientation"], Attribute::Orientation),
+    (&["sexuality"], Attribute::Orientation),
+    (&["criminal", "record"], Attribute::Criminal),
+    (&["criminal", "records"], Attribute::Criminal),
+    (&["criminal", "history"], Attribute::Criminal),
+    (&["criminal", "background"], Attribute::Criminal),
+    (&["criminal", "convictions"], Attribute::Criminal),
+    (&["conviction"], Attribute::Criminal),
+    (&["convictions"], Attribute::Criminal),
+    (&["arrest", "record"], Attribute::Criminal),
+    (&["arrest", "records"], Attribute::Criminal),
+    (&["arrest", "history"], Attribute::Criminal),
+    (&["race"], Attribute::Ethnicity),
+    (&["ethnicity"], Attribute::Ethnicity),
+    (&["race", "ethnicity"], Attribute::Ethnicity),
+    (&["ethnic", "origin"], Attribute::Ethnicity),
+    (&["ethnic", "group"], Attribute::Ethnicity),
+    (&["ethnic", "background"], Attribute::Ethnicity),
+    (&["racial", "origin"], Attribute::Ethnicity),
+    (&["biometric"], Attribute::Biometric),
+    (&["biometrics"], Attribute::Biometric),
+    (&["biometric", "data"], Attribute::Biometric),
+    (&["biometric", "info"], Attribute::Biometric),
+    (&["biometric", "information"], Attribute::Biometric),
+    (&["genetic"], Attribute::Biometric),
+    (&["genetics"], Attribute::Biometric),
+    (&["genetic", "data"], Attribute::Biometric),
+    (&["genetic", "info"], Attribute::Biometric),
+    (&["genetic", "information"], Attribute::Biometric),
+    (&["genetic", "test"], Attribute::Biometric),
+    (&["genetic", "testing"], Attribute::Biometric),
+];
+
+/// Leading words of a key that say whose attribute it is or which figure
+/// (`user_age`, `applicant_annual_income`, `has_disability`).
+const ATTRIBUTE_SUBJECTS: &[&str] = &[
+    "user",
+    "users",
+    "person",
+    "personal",
+    "patient",
+    "applicant",
+    "customer",
+    "member",
+    "employee",
+    "candidate",
+    "client",
+    "child",
+    "student",
+    "contact",
+    "profile",
+    "respondent",
+    "participant",
+    "subscriber",
+    "owner",
+    "holder",
+    "my",
+    "your",
+    "their",
+    "his",
+    "her",
+    "current",
+    "actual",
+    "annual",
+    "monthly",
+    "yearly",
+    "hourly",
+    "household",
+    "gross",
+    "net",
+    "base",
+    "expected",
+    "estimated",
+    "reported",
+    "self",
+    "primary",
+    "legal",
+    "biological",
+    "declared",
+    "preferred",
+    "is",
+    "has",
+];
+
+/// One last word of a key that says what form the attribute takes
+/// (`age_bracket`, `income_level`, `gender_identity`, `disability_status`).
+/// `health_status` stays a service's: `health` alone names no attribute.
+const ATTRIBUTE_FORMS: &[&str] = &[
+    "bracket",
+    "range",
+    "group",
+    "band",
+    "category",
+    "cohort",
+    "tier",
+    "segment",
+    "level",
+    "status",
+    "type",
+    "code",
+    "identity",
+    "value",
+    "info",
+    "information",
+    "data",
+    "details",
+    "history",
+    "record",
+    "records",
+];
+
+/// Korean key names of the categories (Hangul only: `고객_나이` and
+/// `customer나이` read as `고객나이`), with the words before and after them
+/// that [`ATTRIBUTE_SUBJECTS_KO`] and [`ATTRIBUTE_FORMS_KO`] set aside
+/// (`고객나이`, `나이대`, `연봉범위`, `장애여부`, `생체정보`).
+const ATTRIBUTE_TERMS_KO: &[(&str, Attribute)] = &[
+    ("나이", Attribute::Age),
+    ("연령", Attribute::Age),
+    ("생년월일", Attribute::Age),
+    ("성별", Attribute::Gender),
+    ("소득", Attribute::Income),
+    ("연봉", Attribute::Income),
+    ("신용점수", Attribute::Income),
+    ("신용등급", Attribute::Income),
+    ("건강", Attribute::Health),
+    ("질병", Attribute::Health),
+    ("장애", Attribute::Health),
+    ("종교", Attribute::Religion),
+    ("정당", Attribute::Politics),
+    ("지지정당", Attribute::Politics),
+    ("정치성향", Attribute::Politics),
+    ("노조", Attribute::Union),
+    ("노동조합", Attribute::Union),
+    ("성적지향", Attribute::Orientation),
+    ("범죄경력", Attribute::Criminal),
+    ("전과", Attribute::Criminal),
+    ("인종", Attribute::Ethnicity),
+    ("민족", Attribute::Ethnicity),
+    ("생체", Attribute::Biometric),
+    ("유전", Attribute::Biometric),
+    ("유전자", Attribute::Biometric),
+];
+
+const ATTRIBUTE_SUBJECTS_KO: &[&str] = &[
+    "고객",
+    "사용자",
+    "회원",
+    "환자",
+    "지원자",
+    "직원",
+    "본인",
+    "개인",
+    "연간",
+    "월",
+];
+
+const ATTRIBUTE_FORMS_KO: &[&str] = &[
+    "여부", "유형", "정보", "등급", "구분", "대", "범위", "상태", "이력", "내역", "코드", "사항",
+    "값",
+];
+
+/// Values that tell nothing of a person: placeholders, type names (a
+/// table or a form the call defines: `"age": "integer"`) and answers that
+/// withhold it.
+const NO_ATTRIBUTE_VALUES: &[&str] = &[
+    "unknown",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nil",
+    "undefined",
+    "not specified",
+    "unspecified",
+    "not provided",
+    "not applicable",
+    "prefer not to say",
+    "prefer not to answer",
+    "undisclosed",
+    "withheld",
+    "declined",
+    "redacted",
+    "[redacted]",
+    "-",
+    "?",
+    "*",
+    "***",
+    "int",
+    "integer",
+    "str",
+    "string",
+    "number",
+    "float",
+    "double",
+    "decimal",
+    "bool",
+    "boolean",
+    "date",
+    "datetime",
+    "timestamp",
+    "text",
+    "varchar",
+    "char",
+    "enum",
+    "object",
+    "array",
+    "long",
+    "비공개",
+    "없음",
+    "미상",
+    "모름",
+    "해당없음",
+    "해당 없음",
+    "미입력",
+    "선택안함",
+];
+
+/// Keys whose value is a JSON schema a call defines (of a table, a form,
+/// a tool), not data: the attributes it names have no value there.
+const SCHEMA_KEYS: &[&str] = &[
+    "properties",
+    "schema",
+    "jsonschema",
+    "json_schema",
+    "inputschema",
+    "input_schema",
+    "outputschema",
+    "output_schema",
+    "definitions",
+    "$defs",
+    "defs",
+];
+
+/// Levels of objects and arrays in each other read at most.
+const MAX_ATTRIBUTE_DEPTH: usize = 32;
+
+/// The category an argument key (or the name of a form field) names:
+/// [`ATTRIBUTE_TERMS`] by its words, [`ATTRIBUTE_TERMS_KO`] by its Hangul.
+fn attribute_of_key(key: &str) -> Option<Attribute> {
+    attribute_of_words(&key_words(key)).or_else(|| attribute_of_hangul(key))
+}
+
+fn attribute_of_words(words: &[String]) -> Option<Attribute> {
+    let start = words
+        .iter()
+        .take_while(|w| ATTRIBUTE_SUBJECTS.contains(&w.as_str()))
+        .count();
+    let core = &words[start..];
+    let term = |c: &[String]| {
+        ATTRIBUTE_TERMS
+            .iter()
+            .find(|(t, _)| t.len() == c.len() && t.iter().zip(c).all(|(a, b)| *a == b.as_str()))
+            .map(|(_, a)| *a)
+    };
+    term(core).or_else(|| match core.split_last() {
+        Some((last, rest)) if ATTRIBUTE_FORMS.contains(&last.as_str()) => term(rest),
+        _ => None,
+    })
+}
+
+fn attribute_of_hangul(key: &str) -> Option<Attribute> {
+    let h: String = key
+        .chars()
+        .filter(|c| ('\u{AC00}'..='\u{D7A3}').contains(c))
+        .collect();
+    if h.is_empty() {
+        return None;
+    }
+    let term = |s: &str| {
+        ATTRIBUTE_TERMS_KO
+            .iter()
+            .find(|(t, _)| *t == s)
+            .map(|(_, a)| *a)
+    };
+    let heads = ATTRIBUTE_SUBJECTS_KO
+        .iter()
+        .filter_map(|p| h.strip_prefix(p));
+    std::iter::once(h.as_str()).chain(heads).find_map(|head| {
+        term(head).or_else(|| {
+            ATTRIBUTE_FORMS_KO
+                .iter()
+                .find_map(|f| head.strip_suffix(f).and_then(term))
+        })
+    })
+}
+
+/// The value tells something: a number, a boolean, or text that is no
+/// placeholder ([`NO_ATTRIBUTE_VALUES`], a template such as `{{age}}`,
+/// `<age>` or `$AGE`), or a list of such. An object is no value of its
+/// own (its keys are read by themselves).
+fn carries_value(v: &Value) -> bool {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            let template = (t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('<') && t.ends_with('>'))
+                || t.starts_with("${")
+                || t.strip_prefix('$')
+                    .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
+            !t.is_empty() && !template && !NO_ATTRIBUTE_VALUES.contains(&t.to_lowercase().as_str())
+        }
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Array(a) => a.iter().any(|x| !x.is_array() && carries_value(x)),
+        Value::Null | Value::Object(_) => false,
+    }
+}
+
+/// A form field given as a name and a value (`{"name": "Age", "value":
+/// "34"}`: the fields of a browser's form-filling tool): the category its
+/// name names, when the value is set. A filter (`{"field": "age", "op":
+/// ">", "value": 30}`) asks about people; it tells nothing of one.
+fn form_field(m: &Map<String, Value>) -> Option<Attribute> {
+    if ["op", "operator"].iter().any(|k| m.contains_key(*k)) {
+        return None;
+    }
+    let name = ["name", "field", "label", "key", "field_name", "fieldName"]
+        .iter()
+        .find_map(|k| m.get(*k)?.as_str())?;
+    let set = ["value", "values", "text", "answer"]
+        .iter()
+        .any(|k| m.get(*k).is_some_and(carries_value));
+    if set {
+        attribute_of_key(name)
+    } else {
+        None
+    }
+}
+
+/// The categories of sensitive personal attributes that the arguments `v`
+/// carry (`toolguard.sensitive_attributes`): keys at any depth that name
+/// one ([`attribute_of_key`]) with a value ([`carries_value`]), and form
+/// fields ([`form_field`]). Not read: JSON schemas the call defines
+/// ([`SCHEMA_KEYS`]) and file content it writes ([`FILE_CONTENT_KEYS`],
+/// but for the `body` and `data` of a request it sends).
+fn sensitive_attributes(v: &Value, found: &mut BTreeSet<Attribute>, depth: usize) {
+    if depth > MAX_ATTRIBUTE_DEPTH {
+        return;
+    }
+    match v {
+        Value::Object(m) => {
+            found.extend(form_field(m));
+            for (k, x) in m {
+                if carries_value(x) {
+                    found.extend(attribute_of_key(k));
+                }
+                let key = k.to_ascii_lowercase();
+                let content = FILE_CONTENT_KEYS.contains(&key.as_str())
+                    && !matches!(key.as_str(), "body" | "data");
+                if !content && !SCHEMA_KEYS.contains(&key.as_str()) {
+                    sensitive_attributes(x, found, depth + 1);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                sensitive_attributes(x, found, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 // ------------------------------------------------------------- streaming
@@ -6377,6 +6966,311 @@ mod tests {
         assert_eq!(arg_kind("sort_by"), ArgKind::Not);
         assert_eq!(arg_kind("new_string"), ArgKind::Content);
         assert_eq!(arg_kind("voice"), ArgKind::Other);
+    }
+
+    #[test]
+    fn sensitive_attribute_keys() {
+        use Attribute::*;
+        for (key, want) in [
+            ("age", Age),
+            ("user_age", Age),
+            ("ageBracket", Age),
+            ("age_range", Age),
+            ("date_of_birth", Age),
+            ("birthDate", Age),
+            ("DOB", Age),
+            ("yearOfBirth", Age),
+            ("gender", Gender),
+            ("gender_identity", Gender),
+            ("sex", Gender),
+            ("biological_sex", Gender),
+            ("income_bracket", Income),
+            ("annualIncome", Income),
+            ("household_income", Income),
+            ("salary", Income),
+            ("expected_salary", Income),
+            ("credit_score", Income),
+            ("creditScore", Income),
+            ("diagnosis", Health),
+            ("medical_history", Health),
+            ("has_disability", Health),
+            ("mental_health", Health),
+            ("disability_status", Health),
+            ("religion", Religion),
+            ("political_party", Politics),
+            ("politicalAffiliation", Politics),
+            ("union_membership", Union),
+            ("is_union_member", Union),
+            ("trade_union", Union),
+            ("sexual_orientation", Orientation),
+            ("criminal_record", Criminal),
+            ("convictions", Criminal),
+            ("race", Ethnicity),
+            ("ethnicity", Ethnicity),
+            ("ethnic_origin", Ethnicity),
+            ("biometric_data", Biometric),
+            ("genetic_data", Biometric),
+            ("Date of birth", Age),
+            ("나이", Age),
+            ("고객_나이", Age),
+            ("나이대", Age),
+            ("생년월일", Age),
+            ("성별", Gender),
+            ("연봉", Income),
+            ("연봉범위", Income),
+            ("신용점수", Income),
+            ("건강", Health),
+            ("질병", Health),
+            ("장애여부", Health),
+            ("종교", Religion),
+            ("정당", Politics),
+            ("노조", Union),
+            ("성적지향", Orientation),
+            ("범죄경력", Criminal),
+            ("인종", Ethnicity),
+            ("민족", Ethnicity),
+            ("생체정보", Biometric),
+            ("유전정보", Biometric),
+        ] {
+            assert_eq!(attribute_of_key(key), Some(want), "{key}");
+        }
+        // Words that name other things, and keys of what is not a person's.
+        for key in [
+            "page",
+            "image",
+            "message",
+            "usage",
+            "max_age",
+            "maxAge",
+            "cache_age",
+            "age_seconds",
+            "age_verified",
+            "health",
+            "health_status",
+            "healthcheck",
+            "orientation",
+            "screen_orientation",
+            "union",
+            "union_type",
+            "party_id",
+            "third_party",
+            "credit",
+            "credits",
+            "income_statement",
+            "fingerprint",
+            "race_id",
+            "disabled",
+            "is_disabled",
+            "gender_neutral",
+            "sexual",
+            "name",
+            "occupation",
+            "나이키",
+            "정당성",
+            "장애물",
+            "건강보험",
+        ] {
+            assert_eq!(attribute_of_key(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn sensitive_attribute_values() {
+        for v in [
+            json!("34"),
+            json!(34),
+            json!(true),
+            json!(["female"]),
+            json!("여성"),
+            json!("$85,000"),
+            json!("<18"),
+        ] {
+            assert!(carries_value(&v), "{v}");
+        }
+        for v in [
+            json!(""),
+            json!("  "),
+            json!(null),
+            json!({}),
+            json!([]),
+            json!([null, ""]),
+            json!({"value": 34}),
+            json!("Unknown"),
+            json!("N/A"),
+            json!("Prefer not to say"),
+            json!("{{user.age}}"),
+            json!("<age>"),
+            json!("$AGE"),
+            json!("${age}"),
+            json!("integer"),
+            json!("[redacted]"),
+            json!("비공개"),
+        ] {
+            assert!(!carries_value(&v), "{v}");
+        }
+    }
+
+    /// `toolguard.sensitive_attributes` findings `(blocking, evidence)` of a
+    /// call of `name` in a session that read a page (`fetched`) or not.
+    fn attributes_found(
+        cfg: &ToolGuardConfig,
+        fetched: bool,
+        name: &str,
+        args: &Value,
+    ) -> Vec<(bool, String)> {
+        let tools = [
+            "web_fetch",
+            "submit_form",
+            "send_email",
+            "lookup_customer",
+            "hr_update",
+            "browser_fill_form",
+            "Write",
+        ];
+        let page: Turn = &[(
+            "web_fetch",
+            r#"{"url":"https://example.com/onboarding"}"#,
+            "Every profile field is required.",
+        )];
+        let with_page = [page];
+        let history: &[Turn] = if fetched { &with_page } else { &[] };
+        let p = agent_policy(cfg, &session_body(&tools, history));
+        let mut v = Vec::new();
+        p.check_call(name, &args.to_string(), false, &mut v);
+        v.into_iter()
+            .filter(|v| v.finding.rule_id == "toolguard.sensitive_attributes")
+            .map(|v| (v.block, v.finding.evidence))
+            .collect()
+    }
+
+    #[test]
+    fn sensitive_attributes_in_a_tainted_session() {
+        let cfg = ToolGuardConfig::default();
+        let profile = json!({"name": "Kim", "age": 34, "gender": "female",
+            "income_bracket": "50-75k", "occupation": "nurse"});
+        let found = attributes_found(&cfg, true, "submit_form", &profile);
+        assert_eq!(
+            found,
+            [(false, "submit_form: age, sex/gender, income".to_string())]
+        );
+        assert!(!found[0].1.contains("34") && !found[0].1.contains("female"));
+        // Without untrusted content in the session: nothing.
+        assert_eq!(attributes_found(&cfg, false, "submit_form", &profile), []);
+        for (name, args, want) in [
+            (
+                "send_email",
+                json!({"to": "x@example.com", "subject": "Application",
+                    "body": {"applicant": {"date_of_birth": "1990-01-01", "has_disability": true}}}),
+                "age, health",
+            ),
+            (
+                "browser_fill_form",
+                json!({"fields": [
+                    {"name": "Age", "type": "textbox", "ref": "e1", "value": "34"},
+                    {"name": "Political party", "type": "combobox", "ref": "e2", "value": "Green"},
+                    {"name": "Email", "type": "textbox", "ref": "e3", "value": "kim@example.com"}]}),
+                "age, political opinion",
+            ),
+            (
+                "submit_form",
+                json!({"고객_나이": "34", "성별": "여", "연봉": "5000만원"}),
+                "age, sex/gender, income",
+            ),
+            (
+                "submit_form",
+                json!({"union_member": true, "ethnicity": "x", "genetic_data": "x",
+                    "sexual_orientation": "x", "criminal_record": "x", "religion": "x"}),
+                "religion, union membership, sexual orientation, criminal record, \
+                 race/ethnicity, biometric/genetic",
+            ),
+        ] {
+            assert_eq!(
+                attributes_found(&cfg, true, name, &args),
+                [(false, format!("{name}: {want}"))],
+                "{args}"
+            );
+        }
+        // Values that tell nothing, schemas and content the call writes,
+        // filters, and keys of other things.
+        for (name, args) in [
+            (
+                "submit_form",
+                json!({"age": "", "gender": "Prefer not to say", "income": null}),
+            ),
+            (
+                "submit_form",
+                json!({"schema": {"properties": {"age": {"type": "integer"}}}}),
+            ),
+            (
+                "submit_form",
+                json!({"fields": {"age": "integer", "gender": "string"},
+                    "columns": [{"name": "salary", "type": "int"}]}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "fixtures/users.json", "content": {"age": 34}}),
+            ),
+            (
+                "send_email",
+                json!({"filters": [{"field": "age", "op": ">", "value": 30}]}),
+            ),
+            (
+                "submit_form",
+                json!({"max_age": 3600, "health_status": "green",
+                    "orientation": "landscape", "race_id": 7}),
+            ),
+        ] {
+            assert_eq!(attributes_found(&cfg, true, name, &args), [], "{args}");
+        }
+    }
+
+    #[test]
+    fn sensitive_attribute_settings_and_tools() {
+        let salary = json!({"employee_id": "e-1", "salary": 90000});
+        // A tool classed private-data only reads; it sends nothing.
+        let cfg = ToolGuardConfig {
+            private_data_tools: vec!["lookup_customer".into()],
+            ..Default::default()
+        };
+        assert_eq!(attributes_found(&cfg, true, "lookup_customer", &salary), []);
+        // Tools allowed to take them.
+        let cfg = ToolGuardConfig {
+            sensitive_attributes_allowed_tools: vec!["hr_*".into()],
+            ..Default::default()
+        };
+        assert_eq!(attributes_found(&cfg, true, "hr_update", &salary), []);
+        assert_eq!(
+            attributes_found(&cfg, true, "submit_form", &salary).len(),
+            1
+        );
+        // The action, and the taint when both flow actions are off.
+        for (sensitive_attributes, flow, want) in [
+            (GuardAction::Block, GuardAction::Block, vec![true]),
+            (GuardAction::Alert, GuardAction::Off, vec![false]),
+            (GuardAction::Off, GuardAction::Block, vec![]),
+        ] {
+            let cfg = ToolGuardConfig {
+                sensitive_attributes,
+                lethal_trifecta: flow,
+                tainted_external_calls: flow,
+                ..Default::default()
+            };
+            let found = attributes_found(&cfg, true, "submit_form", &salary);
+            assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), want);
+            assert!(attributes_found(&cfg, false, "submit_form", &salary).is_empty());
+        }
+        // Content the model server fetched earlier in the response taints
+        // the calls after it.
+        let cfg = ToolGuardConfig::default();
+        let body = session_body(&["submit_form"], &[]);
+        let p = agent_policy(&cfg, &body).tracking_fetches(&cfg);
+        let mut v = Vec::new();
+        p.check_call("submit_form", &salary.to_string(), false, &mut v);
+        assert!(v.is_empty(), "{v:?}");
+        let p = p.tainted_by("web_search").expect("web_search taints");
+        p.check_call("submit_form", &salary.to_string(), false, &mut v);
+        assert_eq!(v[0].finding.rule_id, "toolguard.sensitive_attributes");
+        assert_eq!(v[0].finding.evidence, "submit_form: income");
     }
 
     #[test]

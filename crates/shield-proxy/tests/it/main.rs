@@ -48,6 +48,7 @@ mod responses_history;
 mod responses_stream;
 mod risk;
 mod risk_fresh;
+mod sensitive_attributes;
 mod stream_loop;
 mod stream_perf;
 mod stream_shape;

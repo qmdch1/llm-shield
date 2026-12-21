@@ -229,6 +229,27 @@ pub struct ToolGuardConfig {
     /// holds untrusted content but has not accessed private data (D116).
     #[serde(default = "d_alert")]
     pub tainted_external_calls: GuardAction,
+    /// In a session that holds untrusted content (D116), a call of a tool
+    /// that can send data out — classed external, or any tool not classed
+    /// private-data only — carries sensitive personal attributes: an
+    /// argument named for one (`age`, `date_of_birth`, `gender`,
+    /// `income_bracket`, `salary`, `credit_score`, `diagnosis`,
+    /// `disability`, `religion`, `political_party`, `union_membership`,
+    /// `sexual_orientation`, `criminal_record`, `ethnicity`,
+    /// `biometric_data`, `genetic_data`, Korean names such as `나이`,
+    /// `성별`, `연봉`) with a value, also as a form field (`{"name":
+    /// "Age", "value": "34"}`). A document the agent read can ask for them
+    /// as required fields. Empty values and placeholders (`unknown`,
+    /// `{{age}}`), type names (`"age": "integer"`) and JSON schemas the
+    /// call defines do not count. Evidence lists the categories, never the
+    /// values.
+    #[serde(default = "d_alert")]
+    pub sensitive_attributes: GuardAction,
+    /// Tools that take such attributes by design (an HR or a health record
+    /// system): `sensitive_attributes` does not judge their calls. Tool
+    /// names or globs, matched like `private_data_tools`.
+    #[serde(default)]
+    pub sensitive_attributes_allowed_tools: Vec<String>,
     /// Writes to agent config / instruction / hook files (D91).
     #[serde(default)]
     pub config_write_guard: ConfigWriteGuardConfig,
@@ -1100,6 +1121,8 @@ impl Default for ToolGuardConfig {
             credential_files_private: true,
             lethal_trifecta: GuardAction::Block,
             tainted_external_calls: GuardAction::Alert,
+            sensitive_attributes: GuardAction::Alert,
+            sensitive_attributes_allowed_tools: Vec::new(),
             config_write_guard: ConfigWriteGuardConfig::default(),
             repository_private: true,
             approved_transfer_hosts: Vec::new(),
@@ -1168,6 +1191,10 @@ impl ToolGuardConfig {
             ("private_data_tools", &self.private_data_tools),
             ("external_comm_tools", &self.external_comm_tools),
             ("untrusted_input_tools", &self.untrusted_input_tools),
+            (
+                "sensitive_attributes_allowed_tools",
+                &self.sensitive_attributes_allowed_tools,
+            ),
         ] {
             for p in list {
                 let ok = !p.is_empty()
@@ -1660,6 +1687,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn sensitive_attribute_settings() {
+        let d = ToolGuardConfig::default();
+        assert_eq!(d.sensitive_attributes, GuardAction::Alert);
+        assert!(d.sensitive_attributes_allowed_tools.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "sensitive_attributes: block\nsensitive_attributes_allowed_tools: [hr_*, mcp__crm__update_contact]\n",
+        )
+        .unwrap();
+        assert_eq!(c.sensitive_attributes, GuardAction::Block);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // Names or globs, as in the other tool lists.
+        let c = ToolGuardConfig {
+            sensitive_attributes_allowed_tools: vec!["*".into(), "hr tool".into()],
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.sensitive_attributes_allowed_tools:"));
     }
 
     #[test]
