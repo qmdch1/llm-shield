@@ -14,6 +14,10 @@
 //! disconnected or stopped reading (`stream.client_stall_s`) even while
 //! the connection is not polling the body, and sends `: keepalive` SSE
 //! comments after `stream.keepalive_s` without output.
+//!
+//! Install commands in answers (D97, `tool_guard.packages.answers`): the
+//! content of each choice is copied as it is released and judged once the
+//! choice is complete, as a buffered answer is; no text waits for it.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -302,6 +306,49 @@ pub(crate) const KEEPALIVE: &[u8] = b": keepalive\n\n";
 #[error("client stopped reading the stream")]
 struct ClientStalled;
 
+/// Bytes of one choice's answer text kept for the check of its install
+/// commands ([`StreamInspector::judge_answer`]).
+const MAX_ANSWER_TEXT: usize = 256 * 1024;
+/// The same over all unfinished choices of a stream, so that what is kept
+/// does not grow with the number of choices the model server sends.
+const MAX_ANSWER_TEXTS: usize = 4 * 1024 * 1024;
+
+/// The answer text of the unfinished choices, as it is released to the
+/// client (after masking, as a buffered answer is judged). A copy for
+/// reading once the choice is complete: no text waits for it.
+#[derive(Debug, Default)]
+struct AnswerTexts {
+    /// (text, cut: nothing more is added, so the text never has a gap)
+    choices: BTreeMap<u64, (String, bool)>,
+    bytes: usize,
+}
+
+impl AnswerTexts {
+    fn push(&mut self, index: u64, more: &str) {
+        if more.is_empty() {
+            return;
+        }
+        let (text, cut) = self.choices.entry(index).or_default();
+        if *cut {
+            return;
+        }
+        let room = (MAX_ANSWER_TEXT - text.len()).min(MAX_ANSWER_TEXTS - self.bytes);
+        let mut n = more.len().min(room);
+        while !more.is_char_boundary(n) {
+            n -= 1;
+        }
+        *cut = n < more.len();
+        text.push_str(&more[..n]);
+        self.bytes += n;
+    }
+
+    fn take(&mut self, index: u64) -> Option<String> {
+        let (text, _) = self.choices.remove(&index)?;
+        self.bytes -= text.len();
+        Some(text)
+    }
+}
+
 pub(crate) struct StreamInspector {
     state: AppState,
     endpoint: Endpoint,
@@ -337,6 +384,9 @@ pub(crate) struct StreamInspector {
     /// Finishing choice objects waiting for their final moderation.
     stash: BTreeMap<u64, Value>,
     tool_policy: Option<ToolPolicy>,
+    /// Answer texts for the install commands in their code (D97,
+    /// `tool_guard.packages.answers`); none when those are not judged.
+    answers: Option<AnswerTexts>,
     /// Tool calls per choice (argument text held until complete).
     calls: BTreeMap<u64, StreamCalls>,
     /// Heads (id, type, name) of streamed tool calls held until the name
@@ -387,6 +437,11 @@ impl StreamInspector {
             Endpoint::Completions => None,
             _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
         };
+        let guard_cfg = &state.config().tool_guard;
+        let answers = (tool_policy.is_some()
+            && guard_cfg.enabled
+            && guard_cfg.packages.answers != GuardAction::Off)
+            .then(AnswerTexts::default);
         let halt = state.inner.halt.stopper(&ctx.request_id);
         let budget = match endpoint {
             Endpoint::Completions => None,
@@ -418,6 +473,7 @@ impl StreamInspector {
             stash: BTreeMap::new(),
             loops_on,
             tool_policy,
+            answers,
             calls: BTreeMap::new(),
             heads: BTreeMap::new(),
             heads_released: std::collections::BTreeSet::new(),
@@ -782,6 +838,7 @@ impl StreamInspector {
     }
 
     async fn publish(&mut self) {
+        self.judge_unfinished_answers();
         let redacted = self.choices.values().any(ChoiceState::redacted);
         if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             self.state.registry().publish(&ev).await;
@@ -1102,6 +1159,12 @@ impl StreamInspector {
         for t in &raw {
             self.combined.feed(t, shadow, &mut self.tracker)?;
         }
+        if let Some(a) = self.answers.as_mut() {
+            let content = c.get("delta").and_then(|d| d.get("content"));
+            if let Some(t) = content.and_then(Value::as_str) {
+                a.push(index, t);
+            }
+        }
         let mut stripped = false;
         if self.tool_policy.is_some() {
             if let Some(Value::Object(d)) = c.get_mut("delta") {
@@ -1321,8 +1384,33 @@ impl StreamInspector {
         Ok(out)
     }
 
+    /// D97 in the text of an answer: the check a buffered answer gets, on
+    /// what was kept of it. It only reports (`check_answer` makes every
+    /// finding an alert); the text has been released or is about to be.
+    fn judge_answer(&mut self, text: &str) -> Result<(), Blocked> {
+        let Some(policy) = self.tool_policy.as_ref() else {
+            return Ok(());
+        };
+        let mut v = Vec::new();
+        policy.check_answer(text, &mut v);
+        toolguard::apply(v, self.shadow, &mut self.tracker)
+    }
+
+    /// The answers of choices that never finished (the stream was blocked
+    /// or halted, or the client left): the client may have their commands.
+    fn judge_unfinished_answers(&mut self) {
+        let Some(answers) = self.answers.take() else {
+            return;
+        };
+        for (text, _) in answers.choices.into_values() {
+            // Alerts only, and the stream is over: nothing left to block.
+            let _ = self.judge_answer(&text);
+        }
+    }
+
     /// Finishes a choice: flushes every inspector field, completes its tool
-    /// calls and passes the released text through the moderation gate.
+    /// calls, judges the code of its answer and passes the released text
+    /// through the moderation gate.
     fn finish_fields(&mut self, index: u64) -> Result<Vec<(FieldKey, String)>, Blocked> {
         let shadow = self.shadow;
         self.combined.checkpoint(shadow, &mut self.tracker)?;
@@ -1348,6 +1436,15 @@ impl StreamInspector {
                 let released = self.complete_calls(index, &keys)?;
                 flushed.extend(released);
             }
+        }
+        if let Some(a) = self.answers.as_mut() {
+            // The text the inspectors held back until now.
+            for (_, t) in flushed.iter().filter(|(k, _)| *k == FieldKey::Content) {
+                a.push(index, t);
+            }
+        }
+        if let Some(text) = self.answers.as_mut().and_then(|a| a.take(index)) {
+            self.judge_answer(&text)?;
         }
         if let Some(m) = self.moderation.as_mut() {
             flushed = gate_pieces(m, index, flushed);
@@ -1711,6 +1808,7 @@ fn merge_emit(delta: &mut Map<String, Value>, key: FieldKey, text: &str) {
 impl Drop for StreamInspector {
     fn drop(&mut self) {
         // Client disconnected before the end: still record what was found.
+        self.judge_unfinished_answers();
         let redacted = self.choices.values().any(ChoiceState::redacted);
         if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1724,6 +1822,27 @@ impl Drop for StreamInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_texts_are_bounded_and_cut_without_gaps() {
+        let mut a = AnswerTexts::default();
+        a.push(0, &"a".repeat(MAX_ANSWER_TEXT - 1));
+        // A character that does not fit whole is left out, and so is
+        // everything after it, even what would fit.
+        a.push(0, "é");
+        a.push(0, "b");
+        assert_eq!(a.take(0).unwrap(), "a".repeat(MAX_ANSWER_TEXT - 1));
+        assert_eq!(a.bytes, 0);
+
+        let chunk = "x".repeat(MAX_ANSWER_TEXT);
+        for i in 0..100 {
+            a.push(i, &chunk);
+        }
+        assert_eq!(a.bytes, MAX_ANSWER_TEXTS);
+        assert_eq!(a.take(0).unwrap().len(), MAX_ANSWER_TEXT);
+        assert_eq!(a.take(99).unwrap(), "");
+        assert_eq!(a.bytes, MAX_ANSWER_TEXTS - MAX_ANSWER_TEXT);
+    }
 
     #[test]
     fn parser_handles_split_and_crlf() {
