@@ -73,7 +73,11 @@ impl Detector for ClassifierDetector {
 
     /// Runs on the calling thread to the end (no await point): the
     /// pipeline gives it a blocking worker and an inspection slot, and the
-    /// detection budget stops it between windows.
+    /// detection budget stops it between windows. A text longer than
+    /// `max_windows` windows fails ([`ScoreError::TooLong`]): the pipeline
+    /// applies `failure_policy` to the request. The windows to compute are
+    /// charged to the detection budget first (see the module docs of
+    /// [`super`]).
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
         if !judged(ctx) {
             return Ok(Vec::new());
@@ -85,7 +89,7 @@ impl Detector for ClassifierDetector {
             return Ok(Vec::new());
         }
         let (probability, windows) = match self.engine.score(body, self.settings.max_windows) {
-            Ok(s) => (s.probability, Some((s.windows, s.needed))),
+            Ok(s) => (s.probability, Some(s.windows)),
             // The windows judged before the budget ran out still count; the
             // pipeline reports the exhausted budget (a failure).
             Err(ScoreError::Exhausted { partial }) => match partial {
@@ -102,13 +106,14 @@ impl Detector for ClassifierDetector {
 }
 
 impl ClassifierDetector {
-    /// `windows`: judged and needed (`None`: the budget ran out first);
-    /// `variant`: the normalizer variant judged (`None`: the text as sent).
+    /// `windows`: the windows of the text, all judged (`None`: the budget
+    /// ran out first); `variant`: the normalizer variant judged (`None`:
+    /// the text as sent).
     fn finding(
         &self,
         stage: Stage,
         probability: f32,
-        windows: Option<(usize, usize)>,
+        windows: Option<usize>,
         variant: Option<&str>,
     ) -> Finding {
         let spec = self.engine.spec();
@@ -123,9 +128,8 @@ impl ClassifierDetector {
             ClassifierAction::Alert => ALERT_SCORE,
         };
         let windows = match windows {
-            Some((1, 1)) => "1 window".to_string(),
-            Some((n, needed)) if n == needed => format!("{n} windows"),
-            Some((n, needed)) => format!("{n} of {needed} windows"),
+            Some(1) => "1 window".to_string(),
+            Some(n) => format!("{n} windows"),
             None => "partly judged".into(),
         };
         let variant = variant

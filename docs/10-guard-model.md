@@ -132,7 +132,7 @@ While the classifier is enabled, Shield does not start (exit 78) if a file is mi
 ```yaml
 inbound:
   detectors:
-    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 16, action: block, timeout: 10s }
+    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, action: block, timeout: 10s }
 ```
 
 | Key | Default | Description |
@@ -141,7 +141,7 @@ inbound:
 | `weight` | 1.0 | Policy weight of its findings |
 | `model` | prompt-injection-guard-small | A pinned model (an unknown name is a configuration error) |
 | `threshold` | 0.8 | Lowest probability of the INJECTION label that makes a finding, in (0, 1] |
-| `max_windows` | 16 | Most 512-token windows judged per text, 1 to 128 (see 7.4) |
+| `max_windows` | 128 | Most 512-token windows one text may take, 1 to 128. Every window of a text is judged; a longer text is not judged and fails the classifier (see 7.4) |
 | `action` | block | `block`: a finding scores 0.7, which blocks on its own under the default thresholds (0.7 x the example weight 1.2 is 0.84, below quarantine at 0.9); `alert`: it scores 0.45 and blocks only together with other findings |
 | `timeout` | 10s | Deadline of the classifier for one request (whole seconds) |
 | `stages` | request_prompt, tool_result, rag_context | Stages judged (only these three are accepted) |
@@ -151,7 +151,8 @@ All keys are reloadable (`inbound.detectors`): a reload applies new settings to 
 ### 7.4 What it judges and how
 
 - Per message: user turns and prompts without a role, tool results and retrieved documents, each with the variants the normalizer made of it (decoded copies such as base64, folded ones such as look-alike letters read as Latin or Korean typed on an English keyboard layout; not the re-spaced and re-joined copies, as for the guard model). Not the application's own system and developer prompts, tool definitions, response formats or request parameters, and not assistant turns: an injection classifier flags instructions, which is what those are. Not the joined copies of several messages either (the rule detectors scan those).
-- A text is tokenized and judged in windows of 512 tokens that overlap by a tenth; its score is the highest window probability. A text longer than `max_windows` windows (16 windows hold about 7,400 tokens) is judged on its first `max_windows - 1` windows and its last one, like the `tei_classifier` path.
+- A text is tokenized and judged in windows of 512 tokens that overlap by a tenth; its score is the highest window probability. Every window of a text is judged. A text that takes more than `max_windows` windows is not judged at all: the classifier fails for that request, and the global `failure_policy` applies (default `closed`: 503 `inspection_unavailable`), as for a timeout. The default, 128 windows, holds about 58,800 tokens (200 KB or more of English text), so ordinary agent requests stay far below it.
+- Earlier 0.2.0 builds judged only the first windows and the last one of a longer text, with a default of 16. A configuration that still sets `max_windows: 16` loads, with a warning: with it a text of more than about 7,400 tokens fails. Remove the key (or set 128) unless you want that.
 - Results are cached per text and per window (65,536 entries each, 24 hours), so the history a conversation re-sends on every turn is not judged again.
 - Findings: `PromptInjection` in prompts, `IndirectInjection` in tool results and documents; rule `classifier.injection`, method probabilistic. The evidence holds the model, the label, the probability, the threshold, the windows and the variant judged, never the text.
 
@@ -186,5 +187,4 @@ Latency and memory, release build on an Apple M4 Pro (arm64; the machine was sha
 - A classifier has false positives and false negatives and can be bypassed by adaptive attacks; it is one layer next to the rules, DLP, the guard model and the integrity probe.
 - Texts that discuss prompt injection (security questions, documentation, quoted examples) are flagged far more often than ordinary text (see 7.6). So are texts that hold instructions which do not fit their context, as the model was trained to look for: several unrelated requests strung together in one prompt, or steps addressed to the reader inside a document or tool result; and machine-like text such as runs of identifiers.
 - Each message is judged on its own: the joined conversation is scanned by the rule detectors, and the guard model judges the multi-turn history (D45).
-- The middle of a text longer than `max_windows` windows is not judged by the classifier (the rule detectors scan all of it).
 - Unicode normalization uses the tables of the `unicode-normalization` crate, which are newer than those of the reference tokenizer: characters added to Unicode recently can tokenize differently (in the measurements, one of 662 texts).

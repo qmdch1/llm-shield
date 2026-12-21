@@ -967,6 +967,9 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 .into(),
         );
     }
+    if let Ok(Some(c)) = crate::ClassifierConfig::from_detectors(&ib.detectors) {
+        w.extend(c.warnings());
+    }
     // The in-process classifier runs but its findings would count for
     // nothing: it only costs CPU.
     if let Some(d) = ib.detectors.get(crate::CLASSIFIER_KEY) {
@@ -1183,6 +1186,35 @@ mod tests {
             ),
             |_| None,
         )
+    }
+
+    /// A classifier `max_windows` below the default (16 was the old
+    /// default) still loads, with a warning that longer texts fail.
+    #[test]
+    fn small_classifier_window_caps_load_with_a_warning() {
+        let cfg = |windows: &str| {
+            load(&format!(
+                "inbound: {{ detectors: {{ classifier: {{ enabled: true{windows} }} }} }}\n"
+            ))
+            .unwrap()
+        };
+        let warned = |c: &crate::Config| {
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("classifier.max_windows"))
+        };
+        let old = cfg(", max_windows: 16");
+        assert!(warned(&old));
+        assert!(old
+            .warnings()
+            .iter()
+            .any(|w| w.contains("max_windows 16") && w.contains("about 7395 tokens")));
+        assert!(!warned(&cfg("")));
+        assert!(!warned(&cfg(", max_windows: 128")));
+        assert!(load(
+            "inbound: { detectors: { classifier: { enabled: true, max_windows: 129 } } }\n"
+        )
+        .is_err());
     }
 
     /// Raw bodies are stored encrypted or not at all: `store_raw` without

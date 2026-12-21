@@ -247,10 +247,17 @@ pub const CLASSIFIER_KEY: &str = "classifier";
 /// Each one is pinned (files, sizes, SHA-256) in `shield_guard::classifier`.
 pub const CLASSIFIER_MODELS: &[&str] = &["prompt-injection-guard-small"];
 
-/// Most 512-token windows one text may need (`max_windows` above it is an
-/// error): at about 0.1 to 0.5 s of CPU per window, more would hold an
-/// inspection slot for minutes.
+/// Most 512-token windows one text may take (`max_windows` above it is an
+/// error, and its default): about 58,800 tokens, 200 KB or more of English
+/// text. At about 0.1 to 0.3 s of CPU per window, more would hold a core
+/// for minutes. The guard's TEI classifier path has the same cap
+/// (`shield_guard::HARD_MAX_WINDOWS`).
 pub const CLASSIFIER_MAX_WINDOWS: usize = 128;
+
+/// Tokens of text in one classifier window (512 less the two special
+/// tokens) and the step between windows (a tenth overlap), for messages.
+const CLASSIFIER_WINDOW_BODY: usize = 510;
+const CLASSIFIER_WINDOW_STEP: usize = 459;
 
 /// What a positive verdict of the in-process classifier does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -289,8 +296,14 @@ pub struct ClassifierConfig {
     /// Minimum probability of the injection label for a finding.
     #[serde(default = "d_threshold")]
     pub threshold: f32,
-    /// Most 512-token windows judged per text: a longer text is judged on
-    /// its first `max_windows - 1` windows and its last one.
+    /// Most 512-token windows one text may take, 1 to
+    /// [`CLASSIFIER_MAX_WINDOWS`]. Every window of a text is judged; a
+    /// longer text is not judged at all and fails the classifier (the
+    /// global `failure_policy` applies to the request). Earlier 0.2.0
+    /// builds judged at most this many windows of a longer text (the first
+    /// ones and the last) and defaulted to 16; a configuration that still
+    /// sets 16 loads, with a warning, and refuses texts of more than about
+    /// 7,400 tokens.
     #[serde(default = "d_classifier_windows")]
     pub max_windows: usize,
     #[serde(default)]
@@ -340,6 +353,23 @@ impl ClassifierConfig {
             .ok()
             .flatten()
             .map(|c| c.timeout.0)
+    }
+
+    /// Non-fatal warnings of enabled settings.
+    pub fn warnings(&self) -> Vec<String> {
+        let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
+        let mut w = Vec::new();
+        if (1..CLASSIFIER_MAX_WINDOWS).contains(&self.max_windows) {
+            w.push(format!(
+                "{p}.max_windows {}: a text that takes more windows (about {} tokens) is not \
+                 judged and fails the classifier, so failure_policy applies to its request \
+                 (closed: 503 inspection_unavailable); the default is {CLASSIFIER_MAX_WINDOWS} \
+                 (every window of a text is judged, none is skipped)",
+                self.max_windows,
+                CLASSIFIER_WINDOW_BODY + (self.max_windows - 1) * CLASSIFIER_WINDOW_STEP
+            ));
+        }
+        w
     }
 
     /// Fatal errors of enabled settings.
@@ -449,7 +479,7 @@ fn d_classifier_model() -> String {
     CLASSIFIER_MODELS[0].into()
 }
 fn d_classifier_windows() -> usize {
-    16
+    CLASSIFIER_MAX_WINDOWS
 }
 fn d_classifier_timeout() -> DurationSpec {
     DurationSpec(Duration::from_secs(10))

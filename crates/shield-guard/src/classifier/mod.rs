@@ -7,11 +7,20 @@
 //! A text is tokenized with the model's own tokenizer ([`tokenizer`]) and
 //! judged in windows of 512 tokens that overlap by a tenth (51 tokens), so
 //! text at a window's end is also read with what follows it; the text's
-//! score is the highest window probability. A text that needs more than
-//! `max_windows` windows is judged on its first `max_windows - 1` windows
-//! and its last one, like the guard's TEI classifier path (the rule
-//! detectors scan all of it). Window results are cached by their token
-//! ids, so text a conversation re-sends is not judged again.
+//! score is the highest window probability. Every window of a text is
+//! judged: a text that needs more than `max_windows` windows is not judged
+//! at all and fails the classifier ([`ScoreError::TooLong`]; the proxy
+//! applies `failure_policy`), never judged in part. Window results are
+//! cached by their token ids and text results by the text, so text a
+//! conversation re-sends is not judged again.
+//!
+//! Work is charged before it is done: [`Engine::score`] charges the
+//! windows it has to compute for a text (those not in the cache) to the
+//! detection budget ([`budget::charge`]), all at once, before it computes
+//! any, and checks the budget's deadline between windows. The proxy's
+//! pipeline relies on this to count the windows a request needs before
+//! any inference: it offers each text in a budget scope with no allowance,
+//! where the charge fails and the scope's counter holds the count.
 //!
 //! What is judged: per message, the text of user turns (and prompts
 //! without a role), tool results and retrieved documents, with the variants
@@ -29,6 +38,7 @@ mod tokenizer;
 mod detector;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,6 +87,8 @@ pub struct Engine {
     /// Score per text, and probability per window (keyed by token ids).
     texts: VerdictCache<Score>,
     windows: VerdictCache<f32>,
+    /// Windows run through the model since load (diagnostics, tests).
+    inferences: AtomicU64,
 }
 
 impl std::fmt::Debug for Engine {
@@ -91,21 +103,35 @@ impl std::fmt::Debug for Engine {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Score {
     pub probability: f32,
-    /// Windows judged.
+    /// Windows the text takes, all of them judged.
     pub windows: usize,
-    /// Windows the whole text takes (more than `windows` when it is
-    /// longer than `max_windows` windows).
-    pub needed: usize,
 }
 
 /// Why a text was not scored.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum ScoreError {
-    /// The detection budget ran out after `partial` (the windows judged
-    /// so far; `None` when none was).
+    /// The text takes more windows than the cap: nothing of it was judged.
+    TooLong { needed: usize, cap: usize },
+    /// The detection budget ran out (its deadline passed, or the windows
+    /// to compute did not fit its allowance) after `partial`: the highest
+    /// probability of the windows already judged (`None`: none).
     Exhausted { partial: Option<f32> },
     /// The model failed (an error, or an output that is not a number).
     Failed(String),
+}
+
+impl std::fmt::Display for ScoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScoreError::TooLong { needed, cap } => write!(
+                f,
+                "classifier: a text needs {needed} windows, more than \
+                 inbound.detectors.classifier.max_windows ({cap}); it was not judged"
+            ),
+            ScoreError::Exhausted { .. } => f.write_str("classifier: detection budget exhausted"),
+            ScoreError::Failed(m) => write!(f, "classifier: {m}"),
+        }
+    }
 }
 
 impl Engine {
@@ -146,6 +172,7 @@ impl Engine {
             eos,
             texts: VerdictCache::new(CACHE_ENTRIES, CACHE_TTL),
             windows: VerdictCache::new(CACHE_ENTRIES, CACHE_TTL),
+            inferences: AtomicU64::new(0),
         };
         // One inference now: a graph that loads but cannot run fails here,
         // not on the first request.
@@ -174,54 +201,80 @@ impl Engine {
         windows_needed(tokens, self.body())
     }
 
-    /// Scores `text` in at most `max_windows` windows (see the module
-    /// docs). Checks the detection budget before each window
-    /// ([`budget::check`]).
-    pub fn score(&self, text: &str, max_windows: usize) -> Result<Score, ScoreError> {
-        // Which windows are judged depends on the limit.
-        let limit = max_windows.to_string();
-        let text_key = cache::key(&[self.spec.name, &limit, text]);
+    /// Windows run through the model since the engine was loaded (cache
+    /// hits are not counted).
+    #[doc(hidden)]
+    pub fn inferences(&self) -> u64 {
+        self.inferences.load(Ordering::Relaxed)
+    }
+
+    /// Scores `text` on all its windows, or refuses it when it takes more
+    /// than `cap` (see the module docs). The windows not in the cache are
+    /// charged to the detection budget before any is computed
+    /// ([`budget::charge`]), and its deadline is checked before each.
+    pub fn score(&self, text: &str, cap: usize) -> Result<Score, ScoreError> {
+        let text_key = cache::key(&[self.spec.name, text]);
         if let Some(s) = self.texts.get(&text_key) {
+            // The cap holds whatever the cache knows: a text judged under a
+            // larger cap is refused like a new one.
+            if s.windows > cap {
+                return Err(ScoreError::TooLong {
+                    needed: s.windows,
+                    cap,
+                });
+            }
             return Ok(s);
         }
         let ids = self.tokenizer.encode(text);
-        let all = window_bounds(ids.len(), self.body());
-        let needed = all.len();
-        let judged = judged_windows(all, max_windows);
-        let windows = judged.len();
+        let needed = self.windows_needed(ids.len());
+        if needed > cap {
+            return Err(ScoreError::TooLong { needed, cap });
+        }
         let mut best: Option<f32> = None;
-        for w in judged {
-            if budget::check().is_err() {
-                return Err(ScoreError::Exhausted { partial: best });
-            }
+        // Windows already judged come from the cache; each other distinct
+        // window is computed once.
+        let mut todo: Vec<(cache::Key, Vec<u32>)> = Vec::new();
+        let mut queued = std::collections::HashSet::new();
+        for w in window_bounds(ids.len(), self.body()) {
             let mut window = Vec::with_capacity(w.len() + 2);
             window.push(self.bos);
             window.extend_from_slice(&ids[w]);
             window.push(self.eos);
-            let p = self.cached_window(&window).map_err(ScoreError::Failed)?;
-            best = Some(best.map_or(p, |b| b.max(p)));
+            let key = self.window_key(&window);
+            match self.windows.get(&key) {
+                Some(p) => best = highest(best, p),
+                None if queued.insert(key) => todo.push((key, window)),
+                None => {}
+            }
+        }
+        if budget::charge(todo.len()).is_err() {
+            return Err(ScoreError::Exhausted { partial: best });
+        }
+        for (key, window) in todo {
+            if budget::check().is_err() {
+                return Err(ScoreError::Exhausted { partial: best });
+            }
+            let p = self
+                .window_probability(&window)
+                .map_err(ScoreError::Failed)?;
+            self.windows.put(key, p);
+            best = highest(best, p);
         }
         let score = Score {
             probability: best.unwrap_or(0.0),
-            windows,
-            needed,
+            windows: needed,
         };
         self.texts.put(text_key, score);
         Ok(score)
     }
 
-    fn cached_window(&self, window: &[u32]) -> Result<f32, String> {
+    fn window_key(&self, window: &[u32]) -> cache::Key {
         let bytes: Vec<u8> = window.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let key = cache::key_bytes(&[self.spec.name.as_bytes(), &bytes]);
-        if let Some(p) = self.windows.get(&key) {
-            return Ok(p);
-        }
-        let p = self.window_probability(window)?;
-        self.windows.put(key, p);
-        Ok(p)
+        cache::key_bytes(&[self.spec.name.as_bytes(), &bytes])
     }
 
     fn window_probability(&self, window: &[u32]) -> Result<f32, String> {
+        self.inferences.fetch_add(1, Ordering::Relaxed);
         let p = self.model.probability(window)?;
         if p.is_finite() {
             Ok(p)
@@ -229,6 +282,10 @@ impl Engine {
             Err(format!("the model returned {p} for a window"))
         }
     }
+}
+
+fn highest(best: Option<f32>, p: f32) -> Option<f32> {
+    Some(best.map_or(p, |b| b.max(p)))
 }
 
 /// Windows of `body` tokens with a tenth overlap needed for `tokens`.
@@ -241,18 +298,6 @@ fn windows_needed(tokens: usize, body: usize) -> usize {
     }
     let step = (body - body / 10).max(1);
     1 + (tokens - body).div_ceil(step)
-}
-
-/// The windows judged when there are more than `max`: the first `max - 1`
-/// and the last.
-fn judged_windows(mut all: Vec<std::ops::Range<usize>>, max: usize) -> Vec<std::ops::Range<usize>> {
-    let max = max.max(1);
-    if all.len() > max {
-        let last = all.pop();
-        all.truncate(max - 1);
-        all.extend(last);
-    }
-    all
 }
 
 /// Token ranges of the windows over `tokens` (see [`windows_needed`]).
@@ -339,7 +384,7 @@ impl From<ScoreError> for DetectorError {
     fn from(e: ScoreError) -> Self {
         match e {
             ScoreError::Exhausted { .. } => DetectorError::Timeout,
-            ScoreError::Failed(m) => DetectorError::Failed(format!("classifier: {m}")),
+            e => DetectorError::Failed(e.to_string()),
         }
     }
 }
@@ -370,15 +415,36 @@ mod tests {
         assert_eq!(windows_needed(510 + 15 * 459 + 1, 510), 17);
     }
 
+    /// The cap counts every window a text takes: 128 windows hold about
+    /// 58,800 tokens.
     #[test]
-    fn a_long_text_is_judged_at_its_start_and_its_end() {
-        let all = window_bounds(5000, 510);
-        assert_eq!(all.len(), 11);
-        let judged = judged_windows(all.clone(), 4);
-        assert_eq!(judged, [&all[..3], &all[10..]].concat());
-        assert_eq!(judged.last().unwrap().end, 5000);
-        assert_eq!(judged_windows(all.clone(), 1), [all[10].clone()]);
-        assert_eq!(judged_windows(all.clone(), 11), all);
-        assert_eq!(judged_windows(all.clone(), 128), all);
+    fn the_cap_covers_whole_texts() {
+        let cap = shield_config::CLASSIFIER_MAX_WINDOWS;
+        assert_eq!(windows_needed(510 + (cap - 1) * 459, 510), cap);
+        assert_eq!(windows_needed(510 + (cap - 1) * 459 + 1, 510), cap + 1);
+        assert_eq!(
+            window_bounds(510 + (cap - 1) * 459, 510).len(),
+            windows_needed(510 + (cap - 1) * 459, 510)
+        );
+    }
+
+    #[test]
+    fn score_errors_name_the_setting() {
+        let e = DetectorError::from(ScoreError::TooLong {
+            needed: 140,
+            cap: 128,
+        });
+        assert!(
+            matches!(&e, DetectorError::Failed(m) if m.contains("140 windows") && m.contains("max_windows (128)")),
+            "{e:?}"
+        );
+        assert!(matches!(
+            DetectorError::from(ScoreError::Exhausted { partial: None }),
+            DetectorError::Timeout
+        ));
+        assert!(matches!(
+            DetectorError::from(ScoreError::Failed("nan".into())),
+            DetectorError::Failed(m) if m == "classifier: nan"
+        ));
     }
 }
