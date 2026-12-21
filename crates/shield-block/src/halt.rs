@@ -79,13 +79,28 @@ use crate::{aggregate_ip, AutoBlock, DEFAULT_IPV6_PREFIX};
 pub const HALT_FILE: &str = "halt-state.json";
 /// Label the halt record's key is derived under.
 const SEAL_LABEL: &str = "halt-state";
-/// Largest halt record read.
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Principal halts kept at most (the global halt always fits). Engaging
 /// more is refused; a peer's beyond it are not taken.
 pub const MAX_HALTS: usize = 10_000;
 /// Release tombstones kept at most.
 const MAX_TOMBSTONES: usize = 20_000;
+/// Longest id of a `key:` or `user:` target, in characters (the proxy
+/// names no client with a longer one); control characters are refused.
+pub const MAX_TARGET_CHARS: usize = 128;
+/// Largest halt in the record (its JSON form, bytes): a longer note,
+/// actor or node name is refused.
+const MAX_RECORD_BYTES: usize = 4096;
+/// Largest release tombstone in the record (JSON, bytes): a target of
+/// [`MAX_TARGET_CHARS`] characters of four bytes and the time.
+const MAX_TOMBSTONE_BYTES: usize = 640;
+/// Largest halt record read: every halt and tombstone at its largest, so
+/// a record the board wrote is never too large to read back. A write
+/// that would exceed it is refused (and retried) instead.
+const MAX_FILE_BYTES: u64 = ((MAX_HALTS + 2) * (MAX_RECORD_BYTES + 1)
+    + MAX_TOMBSTONES * (MAX_TOMBSTONE_BYTES + 1)
+    + 64 * 1024) as u64;
+/// Bytes of a halt's JSON besides its strings (keys, scope, times, origin).
+const RECORD_FIXED_BYTES: usize = 160;
 /// How long releases are remembered against older versions from peers.
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Longest note kept with a halt (characters).
@@ -215,6 +230,12 @@ pub enum HaltError {
     InPast,
     TooMany,
     NoteTooLong,
+    /// The id of a `key:` or `user:` target is longer than
+    /// [`MAX_TARGET_CHARS`] characters or holds control characters.
+    InvalidTarget,
+    /// The halt is larger than a halt record keeps (its note, actor and
+    /// target together).
+    TooLarge,
     Failsafe,
     /// [`HaltBoard::engage_unless_weaker`]: the halt would cover less than
     /// the one in effect (a narrower scope or an earlier end).
@@ -227,6 +248,15 @@ impl std::fmt::Display for HaltError {
             Self::InPast => f.write_str("the halt would end in the past"),
             Self::TooMany => write!(f, "too many halts (at most {MAX_HALTS} principals)"),
             Self::NoteTooLong => write!(f, "the note is longer than {MAX_NOTE_CHARS} characters"),
+            Self::InvalidTarget => write!(
+                f,
+                "the target's id is longer than {MAX_TARGET_CHARS} characters or holds control \
+                 characters"
+            ),
+            Self::TooLarge => write!(
+                f,
+                "the halt is larger than {MAX_RECORD_BYTES} bytes (note, actor and target together)"
+            ),
             Self::Failsafe => f.write_str("a fail-safe halt is engaged only by Shield itself"),
             Self::Weaker => f.write_str(
                 "the halt would cover less than the one in effect (a narrower scope or an \
@@ -234,6 +264,47 @@ impl std::fmt::Display for HaltError {
             ),
         }
     }
+}
+
+/// Whether `t` can be kept: the id of a `key:` or `user:` target has at
+/// most [`MAX_TARGET_CHARS`] characters and no control characters.
+fn target_ok(t: &HaltTarget) -> bool {
+    match t {
+        HaltTarget::Principal(Principal::Key(id) | Principal::User(id)) => {
+            id.chars().count() <= MAX_TARGET_CHARS && !id.chars().any(char::is_control)
+        }
+        _ => true,
+    }
+}
+
+/// The most bytes `s` takes as a JSON string (quotes and escapes).
+fn json_len(s: &str) -> usize {
+    2 + s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if u32::from(c) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
+/// The most bytes `r` takes in the record.
+fn record_len(r: &HaltRecord) -> usize {
+    RECORD_FIXED_BYTES
+        + json_len(&r.target.to_string())
+        + json_len(&r.actor)
+        + r.note.as_deref().map_or(0, json_len)
+        + r.node.as_deref().map_or(0, json_len)
+}
+
+/// Whether a halt can be kept in the record (see [`MAX_RECORD_BYTES`]).
+fn record_ok(r: &HaltRecord) -> bool {
+    target_ok(&r.target)
+        && r.note
+            .as_ref()
+            .is_none_or(|n| n.chars().count() <= MAX_NOTE_CHARS)
+        && record_len(r) <= MAX_RECORD_BYTES
 }
 
 /// Whether a halt of `scope` ending at `until_ms` (none: until released)
@@ -799,6 +870,9 @@ impl HaltBoard {
             return Err(HaltError::InPast);
         }
         let target = self.canonical(&req.target);
+        if !target_ok(&target) {
+            return Err(HaltError::InvalidTarget);
+        }
         let (record, replaced, changed) = {
             let mut e = lock(&self.entries);
             let current = match &target {
@@ -858,6 +932,9 @@ impl HaltBoard {
                 note: req.note,
                 node: self.node.clone(),
             };
+            if record_len(&record) > MAX_RECORD_BYTES {
+                return Err(HaltError::TooLarge);
+            }
             match &target {
                 HaltTarget::Global => e.global = Some(record.clone()),
                 HaltTarget::Principal(p) => {
@@ -1051,15 +1128,22 @@ impl HaltBoard {
     /// docs). Returns the number of changes applied here. The caller
     /// checks what it received first (the cluster protocol refuses
     /// entries stamped too far ahead and oversized fields); fail-safe
-    /// halts, expired halts and notes over [`MAX_NOTE_CHARS`] are skipped
+    /// halts, expired halts, and halts or releases this board would not
+    /// keep (a target over [`MAX_TARGET_CHARS`], a note over
+    /// [`MAX_NOTE_CHARS`], a halt over [`MAX_RECORD_BYTES`]) are skipped
     /// here too.
     pub fn merge_remote(&self, snap: &HaltSnapshot, from: &str) -> usize {
         let now = self.now_ms();
         let mut changes = Vec::new();
+        let mut skipped = 0usize;
         {
             let mut e = lock(&self.entries);
             for t in &snap.tombstones {
                 let target = self.canonical(&t.target);
+                if !target_ok(&target) {
+                    skipped += 1;
+                    continue;
+                }
                 let known = e.tombstones.get(&target).copied();
                 if known.is_some_and(|k| k >= t.at_ms) {
                     continue;
@@ -1090,10 +1174,8 @@ impl HaltBoard {
                 if r.origin == HaltOrigin::Failsafe || !r.live(now) {
                     continue;
                 }
-                if r.note
-                    .as_ref()
-                    .is_some_and(|n| n.chars().count() > MAX_NOTE_CHARS)
-                {
+                if !record_ok(r) {
+                    skipped += 1;
                     continue;
                 }
                 let target = self.canonical(&r.target);
@@ -1133,6 +1215,14 @@ impl HaltBoard {
             if !changes.is_empty() {
                 self.publish(&e);
             }
+        }
+        if skipped > 0 {
+            tracing::warn!(
+                target: "shield::halt",
+                peer = %from,
+                skipped,
+                "halts or releases from a peer not taken: a target, note or halt too large to keep"
+            );
         }
         if !changes.is_empty() {
             self.kick();
@@ -1200,7 +1290,16 @@ impl HaltBoard {
         let result = self
             .key(store, true)
             .and_then(|k| k.ok_or_else(|| "no key".to_string()))
-            .and_then(|k| sealed::store(&store.path, &k, &body).map_err(|e| e.to_string()));
+            .and_then(|k| sealed::seal(&body, &k))
+            .and_then(|data| {
+                // Never write what the next start could not read back.
+                if data.len() as u64 > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "the record would be larger than {MAX_FILE_BYTES} bytes"
+                    ));
+                }
+                sealed::write_atomic(&store.path, &data).map_err(|e| e.to_string())
+            });
         match result {
             Ok(()) => {
                 if self.dirty.swap(false, Ordering::AcqRel) {

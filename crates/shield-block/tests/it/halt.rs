@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shield_block::halt::{
-    read_record, Engage, HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin,
+    read_record, Engage, HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin, HaltRecord,
     HaltSnapshot, Persistence, RestoreOutcome, HALT_FILE,
 };
 use shield_core::datetime::{self, UtcDateTime};
@@ -807,4 +807,95 @@ fn text_tool_formats_spare_the_detector_corpora() {
         benign_hits.len() * 100 <= benign,
         "more than 1% of the benign cases: {benign_hits:?}"
     );
+}
+
+/// Whatever the board keeps, the next start reads it back: target ids and
+/// halts are capped, and the read limit covers the most halts at their
+/// largest (here 10,000 halts with 500-character Korean notes, more than
+/// 8 MiB).
+#[test]
+fn the_record_is_never_too_large_to_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(HALT_FILE);
+    let keyf = dir.path().join("responses-state.key");
+    let a = HaltBoard::new().with_store(path.clone(), keyf.clone(), true);
+    assert_eq!(a.restore(), RestoreOutcome::Empty);
+    let now = datetime::unix_millis(UtcDateTime::now());
+    let note = "가".repeat(500);
+    let snap = HaltSnapshot {
+        halts: (0..10_000)
+            .map(|i| HaltRecord {
+                target: target(&format!("key:k{i}")),
+                scope: HaltScope::Agents,
+                since_ms: now,
+                until_ms: None,
+                origin: HaltOrigin::Manual,
+                actor: "alice".into(),
+                note: Some(note.clone()),
+                node: None,
+            })
+            .collect(),
+        tombstones: vec![],
+    };
+    assert_eq!(a.merge_remote(&snap, "b"), 10_000);
+    assert_eq!(a.stats().persistence, Persistence::Saved);
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > 8 * 1024 * 1024, "{size}");
+    let b = HaltBoard::new().with_store(path, keyf, true);
+    assert_eq!(
+        b.restore(),
+        RestoreOutcome::Restored {
+            halts: 10_000,
+            failsafe: false
+        }
+    );
+    assert!(!b.stats().failsafe);
+}
+
+/// Target ids longer than the proxy names clients, or with control
+/// characters, and halts too large for the record are refused, and not
+/// taken from peers either.
+#[test]
+fn oversized_targets_and_halts_are_refused() {
+    let (b, _) = board();
+    let long = format!("user:{}", "u".repeat(129));
+    assert_eq!(
+        b.engage(engage(HaltScope::Agents, &long)).unwrap_err(),
+        HaltError::InvalidTarget
+    );
+    assert_eq!(
+        b.engage(engage(HaltScope::Agents, "key:a\u{7}b"))
+            .unwrap_err(),
+        HaltError::InvalidTarget
+    );
+    let ok = format!("user:{}", "가".repeat(128));
+    b.engage(engage(HaltScope::Agents, &ok)).unwrap();
+    let mut big = engage(HaltScope::Agents, &ok);
+    big.actor = "가".repeat(300);
+    big.note = Some("\u{1}".repeat(500));
+    assert_eq!(b.engage(big).unwrap_err(), HaltError::TooLarge);
+    let now = T0;
+    let snap = HaltSnapshot {
+        halts: vec![HaltRecord {
+            target: target(&format!("user:{}", "u".repeat(2_000_000))),
+            scope: HaltScope::All,
+            since_ms: now,
+            until_ms: None,
+            origin: HaltOrigin::Manual,
+            actor: "alice".into(),
+            note: None,
+            node: None,
+        }],
+        tombstones: vec![shield_block::halt::HaltTombstone {
+            target: target(&long),
+            at_ms: now,
+        }],
+    };
+    assert_eq!(b.merge_remote(&snap, "peer"), 0);
+    assert_eq!(b.list().len(), 1);
+    assert!(b
+        .replication_snapshot()
+        .tombstones
+        .iter()
+        .all(|t| t.target != target(&long)));
 }
