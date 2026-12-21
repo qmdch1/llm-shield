@@ -10,8 +10,10 @@
 //! built-in tool items of a Responses stream, where it is translated), the
 //! calls of a buffered response once it is complete. The client is named
 //! like an automatic block (`auto_block.identity_priority`: the verified
-//! user, the API key, or the client address with IPv6 aggregated like the
-//! rate limits); a request without such an identity is not counted. The
+//! user, the API key, or the client address with IPv6 aggregated like
+//! blocks and halts, `shield_core::halt::IPV6_PREFIX`, so a halt covers
+//! every address counted under its name); a request without such an
+//! identity is not counted. The
 //! budget is a volume limit like the rate limits: the exemptions of
 //! automatic blocks (`never_block_*`) do not apply.
 //!
@@ -175,7 +177,6 @@ enum Outcome {
 pub(crate) struct ToolBudget {
     cfg: ToolBudgetConfig,
     identity: Vec<Identity>,
-    v6_prefix: u8,
     minute: Option<Arc<Gcra<String>>>,
     day: Option<Arc<Gcra<String>>>,
     share: Arc<Share>,
@@ -213,7 +214,6 @@ impl ToolBudget {
         Self {
             cfg: b.clone(),
             identity: config.auto_block.identity_priority.clone(),
-            v6_prefix: config.inbound.rate_limit.ipv6_prefix,
             minute: bucket(Period::Minute, b.tool_calls_per_minute),
             day: bucket(Period::Day, b.tool_calls_per_day),
             share,
@@ -235,7 +235,6 @@ impl ToolBudget {
         Self {
             cfg: b.clone(),
             identity: config.auto_block.identity_priority.clone(),
-            v6_prefix: config.inbound.rate_limit.ipv6_prefix,
             minute: keep(
                 &self.minute,
                 self.cfg.tool_calls_per_minute,
@@ -285,7 +284,10 @@ impl ToolBudget {
                     }
                 }
                 Identity::Ip => {
-                    return Some(Principal::Ip(ip_key(&source.client_ip, self.v6_prefix)));
+                    return Some(Principal::Ip(ip_key(
+                        &source.client_ip,
+                        shield_core::halt::IPV6_PREFIX,
+                    )));
                 }
             }
         }
@@ -709,6 +711,20 @@ mod tests {
             Some(Principal::Key("k".into()))
         );
         assert_eq!(b.principal(&source(None, Some("u"))), None);
+    }
+
+    /// IPv6 clients are counted per the networks halts and blocks name,
+    /// whatever prefix the rate limits use.
+    #[test]
+    fn ipv6_clients_are_counted_like_halts_name_them() {
+        let b = budget(
+            "halt: { budget: { tool_calls_per_minute: 5 } }\n\
+             inbound: { rate_limit: { ipv6_prefix: 56 } }",
+        );
+        assert_eq!(
+            b.principal(&source(None, None)).map(|p| p.to_string()),
+            Some("ip:2001:db8:1:2::".into())
+        );
     }
 
     #[test]

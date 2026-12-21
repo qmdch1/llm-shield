@@ -28,6 +28,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Principal, Source};
 
+/// IPv6 clients are halted, blocked and counted by the autonomy budget per
+/// network of this prefix length (an `ip:` target names its network).
+pub const IPV6_PREFIX: u8 = 64;
+
 /// What a halt stops.
 ///
 /// Ordered by strictness: [`HaltScope::All`] covers everything
