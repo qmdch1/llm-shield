@@ -60,8 +60,13 @@ pub fn stats_json(s: &HaltStats) -> Value {
         "not_kept": {
             "full": s.not_kept_full,
             "invalid": s.not_kept_invalid,
+            "unreadable": s.not_kept_unreadable,
         },
         "evicted": s.evicted,
+        "record": {
+            "writes": s.writes,
+            "write_failures": s.write_failures,
+        },
     })
 }
 

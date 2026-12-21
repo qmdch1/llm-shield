@@ -571,6 +571,9 @@ pub struct HaltStats {
     /// A peer's halts and releases not taken because this board would not
     /// keep them (target, note or halt too large).
     pub not_kept_invalid: u64,
+    /// A peer's halts and releases the cluster could not read, or that
+    /// were stamped too far ahead of this clock ([`HaltBoard::note_unreadable`]).
+    pub not_kept_unreadable: u64,
     /// Automatic halts released to make room for an operator's.
     pub evicted: u64,
     /// Writes of the record since the start, and how many failed.
@@ -617,6 +620,7 @@ pub struct HaltBoard {
     /// and [`HaltStats::evicted`].
     not_kept_full: AtomicU64,
     not_kept_invalid: AtomicU64,
+    not_kept_unreadable: AtomicU64,
     evicted: AtomicU64,
     /// When the last "halt table full" warning was logged (Unix ms).
     full_warned_ms: AtomicU64,
@@ -674,6 +678,7 @@ impl HaltBoard {
             automatic_names: OnceLock::new(),
             not_kept_full: AtomicU64::new(0),
             not_kept_invalid: AtomicU64::new(0),
+            not_kept_unreadable: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             full_warned_ms: AtomicU64::new(0),
             clock: Arc::new(system_now_ms),
@@ -933,10 +938,19 @@ impl HaltBoard {
             persistence,
             not_kept_full: self.not_kept_full.load(Ordering::Relaxed),
             not_kept_invalid: self.not_kept_invalid.load(Ordering::Relaxed),
+            not_kept_unreadable: self.not_kept_unreadable.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
             writes: self.writes.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts `n` halts and releases from a peer that the cluster could not
+    /// read or that were stamped too far ahead of this clock (the cluster
+    /// logs them).
+    pub fn note_unreadable(&self, n: usize) {
+        self.not_kept_unreadable
+            .fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// Counts a halt not kept because the table is full (an automatic one

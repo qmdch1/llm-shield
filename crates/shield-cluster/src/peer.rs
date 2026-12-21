@@ -651,7 +651,15 @@ pub(crate) async fn run_halts(
                 link.sync_interval
             }
             Err(e) => {
-                peer.halt_down(&e.message());
+                if matches!(e, CallError::Status(404, _)) {
+                    peer.halt_down(&format!(
+                        "{}: the peer does not take halt exchanges (an earlier version?); halts \
+                         are not replicated with it until it is upgraded",
+                        e.message()
+                    ));
+                } else {
+                    peer.halt_down(&e.message());
+                }
                 if e.permanent() {
                     link.sync_interval
                 } else {
@@ -691,6 +699,7 @@ async fn halts_once(link: &Link, peer: &Peer, board: Arc<HaltBoard>) -> Result<u
     }
     let (remote, bad) = read_halts_at(&resp.halts, &resp.tombstones, unix_ms_now());
     if bad > 0 {
+        board.note_unreadable(bad);
         tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
     }
     // Taking halts writes the halt record: off the async workers.

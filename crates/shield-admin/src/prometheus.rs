@@ -238,14 +238,21 @@ const FAMILIES: &[Family] = &[
     Family {
         name: "shield_halt_not_kept_total",
         kind: "counter",
-        help: "Halts not kept by the kill switch: full (the principal halt table was full) or invalid (a peer's halt or release this node would not keep).",
+        help: "Halts not kept by the kill switch: full (the principal halt table was full), invalid (a peer's halt or release this node would not keep) or unreadable (a peer's halt or release that could not be read or was stamped too far ahead of this clock).",
         sample: Sample::Labelled {
             label: "reason",
             samples: &[
                 ("full", "/halt/not_kept/full"),
                 ("invalid", "/halt/not_kept/invalid"),
+                ("unreadable", "/halt/not_kept/unreadable"),
             ],
         },
+    },
+    Family {
+        name: "shield_halt_record_write_failures_total",
+        kind: "counter",
+        help: "Failed writes of the halt record (halts stay in effect but are lost on a restart until a write succeeds; retried).",
+        sample: Sample::Number("/halt/record/write_failures"),
     },
     Family {
         name: "shield_halt_evicted_total",
@@ -470,6 +477,28 @@ const FAMILIES: &[Family] = &[
             id: "name",
             label: "peer",
             field: "restarts",
+        },
+    },
+    Family {
+        name: "shield_cluster_halts_received_total",
+        kind: "counter",
+        help: "Halt changes taken from a cluster peer.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "halts_received",
+        },
+    },
+    Family {
+        name: "shield_cluster_halt_failed_total",
+        kind: "counter",
+        help: "Failed halt exchanges with a cluster peer (retried). A peer of an earlier version without the exchange answers 404: halts are not replicated with it.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "halt_failed",
         },
     },
     Family {
@@ -907,7 +936,8 @@ mod tests {
                      "principals_all": 2, "principals_agents": 0,
                      "refused": {"global_all": 0, "global_agents": 7, "principal_all": 1,
                                  "principal_agents": 0},
-                     "not_kept": {"full": 5, "invalid": 0}, "evicted": 2},
+                     "not_kept": {"full": 5, "invalid": 0, "unreadable": 3}, "evicted": 2,
+                     "record": {"writes": 9, "write_failures": 1}},
             "autonomy": {"circuit_breaker": {"enabled": true, "tracked": 4, "halts": 1,
                                              "dropped": 0},
                          "tool_budget": {"enabled": true, "calls": 12, "refused": 3,
@@ -937,6 +967,8 @@ mod tests {
             "shield_halt_not_kept_total{reason=\"full\"} 5",
             "shield_halt_not_kept_total{reason=\"invalid\"} 0",
             "shield_halt_evicted_total 2",
+            "shield_halt_not_kept_total{reason=\"unreadable\"} 3",
+            "shield_halt_record_write_failures_total 1",
             "shield_halt_breaker_halts_total 1",
             "shield_halt_breaker_clients 4",
             "shield_halt_breaker_dropped_total 0",
@@ -968,5 +1000,19 @@ mod tests {
         let text = render(&json!({}));
         assert!(text.contains("# TYPE shield_active_blocks gauge\n"));
         assert!(!text.contains("\nshield_active_blocks "));
+    }
+
+    /// Halt replication per cluster peer: what was taken and what failed.
+    #[test]
+    fn halt_exchanges_per_peer() {
+        let text = render(&json!({"cluster": {"peers": [
+            {"name": "shield-b", "halts_received": 4, "halt_failed": 2}
+        ]}}));
+        for line in [
+            "shield_cluster_halts_received_total{peer=\"shield-b\"} 4",
+            "shield_cluster_halt_failed_total{peer=\"shield-b\"} 2",
+        ] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
+        }
     }
 }

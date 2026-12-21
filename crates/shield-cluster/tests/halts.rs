@@ -400,6 +400,7 @@ async fn halts_a_peer_must_not_send_are_refused() {
     assert!(a.get(&HaltTarget::Global).is_none());
     assert!(halted(&a, "fine"));
     assert_eq!(received(&na, "shield-1"), 1);
+    assert_eq!(a.stats().not_kept_unreadable, 4, "counted");
 
     // The same request again changes nothing; with the right digest the
     // answer is `same`.

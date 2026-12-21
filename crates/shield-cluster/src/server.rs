@@ -505,6 +505,7 @@ fn halt_list(
     }
     let (remote, bad) = read_halts_at(&req.halts, &req.tombstones, unix_ms_now());
     if bad > 0 {
+        board.note_unreadable(bad);
         tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
     }
     let applied = board.merge_remote(&remote, &peer.name);
