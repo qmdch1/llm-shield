@@ -13860,25 +13860,50 @@ enum Long {
     /// These do, as written: no prefix stands for one (a flag that starts
     /// like one of them takes no value).
     Exact(&'static [&'static str]),
-    /// The first do, as written; a prefix of at least three characters of
-    /// one of the second (where a program takes its packages from) stands
-    /// for it, the first one it starts, as the option parsers of pip and
-    /// pipx (optparse, argparse) and of npm and pnpm (nopt) read
-    /// abbreviations. The second take a value too.
-    Abbrev(&'static [&'static str], &'static [&'static str]),
+    /// The first do, as written; a long enough prefix of one of the second
+    /// (where a program takes its packages from) stands for it, as the
+    /// option parsers of pip and pipx (optparse, argparse) and of npm
+    /// (nopt) read abbreviations ([`abbrev`]). The second take a value too.
+    Abbrev(&'static [&'static str], &'static [SourceOption]),
     /// Every one but these.
     Flags(&'static [&'static str]),
 }
 
+/// A long option (without dashes) that names where packages come from,
+/// and the length of the shortest prefix of it that the program reads as
+/// it ([`abbrev`]; [`EXACT`]: none).
+type SourceOption = (&'static str, usize);
+
+/// The shortest prefix ([`SourceOption`]) of an option that its program
+/// reads only as written.
+const EXACT: usize = usize::MAX;
+
+/// Whether `name` is one of `sources`.
+fn is_source(name: &str, sources: &[SourceOption]) -> bool {
+    sources.iter().any(|&(s, _)| s == name)
+}
+
 /// The option `name` (without dashes) as [`Long::Abbrev`] reads it: one of
-/// `sources`, or the first of them it is a prefix of (at least three
-/// characters), else as written.
-fn abbrev<'a>(name: &'a str, sources: &[&'a str]) -> &'a str {
-    if name.len() < 3 || sources.contains(&name) {
+/// `sources` as written, or the first of them it is a prefix of, at least
+/// as long as that one's shortest prefix, else as written.
+fn abbrev<'a>(name: &'a str, sources: &[SourceOption]) -> &'a str {
+    if is_source(name, sources) {
         return name;
     }
-    let mut of = sources.iter().filter(|s| s.starts_with(name));
-    of.next().copied().unwrap_or(name)
+    sources
+        .iter()
+        .find(|&&(s, min)| name.len() >= min.max(1) && s.starts_with(name))
+        .map_or(name, |&(s, _)| s)
+}
+
+/// A long option `name` of one letter as `word` gives it (`--i`): another
+/// option than the one-letter one (`-i`).
+fn apart<'a>(name: &'a str, word: &'a str) -> &'a str {
+    if name.len() == 1 {
+        word
+    } else {
+        name
+    }
 }
 
 /// The words of a command, read as options and operands.
@@ -13905,7 +13930,9 @@ impl<'a> Options<'a> {
                 if let Some((name, value)) = l.split_once('=') {
                     let name = match long {
                         Long::Valued(v) => long_opt(name, v),
-                        Long::Abbrev(_, sources) => abbrev(name, sources),
+                        Long::Abbrev(_, sources) => {
+                            apart(abbrev(name, sources), &w[..2 + name.len()])
+                        }
                         Long::Exact(_) | Long::Flags(_) => name,
                     };
                     o.given.push((name, value));
@@ -13920,8 +13947,8 @@ impl<'a> Options<'a> {
                     }
                     Long::Exact(v) => (l, v.contains(&l)),
                     Long::Abbrev(v, sources) => {
-                        let name = abbrev(l, sources);
-                        (name, v.contains(&name) || sources.contains(&name))
+                        let name = apart(abbrev(l, sources), w);
+                        (name, v.contains(&name) || is_source(name, sources))
                     }
                     Long::Flags(f) => (l, !f.contains(&l) && !next().starts_with("--")),
                 };
@@ -19664,7 +19691,7 @@ fn first_operand_abbrev(
     rest: &[String],
     short: &str,
     long: &[&str],
-    sources: &[&str],
+    sources: &[SourceOption],
 ) -> Option<usize> {
     let mut i = 0;
     while let Some(w) = rest.get(i) {
@@ -19674,7 +19701,7 @@ fn first_operand_abbrev(
         }
         if let Some(l) = w.strip_prefix("--") {
             let name = abbrev(l, sources);
-            let valued = long.contains(&name) || sources.contains(&name);
+            let valued = long.contains(&name) || is_source(name, sources);
             i += usize::from(!l.contains('=') && valued);
             continue;
         }
@@ -19973,11 +20000,148 @@ const PIP_LONG: &[&str] = &[
     "with-editable",
     "with-requirements",
 ];
-/// The long options of pip and pipx that name where packages come from,
-/// in the order their abbreviations are read ([`Long::Abbrev`]).
-const PIP_SOURCES: &[&str] = &["index-url", "extra-index-url", "find-links", "trusted-host"];
-/// The same of npm and pnpm.
-const NODE_SOURCES: &[&str] = &["registry"];
+/// pip's general options, the only ones it reads before its command, and
+/// whether each takes a value (pip 26).
+const PIP_GENERAL: &[(&str, bool)] = &[
+    ("cache-dir", true),
+    ("cert", true),
+    ("client-cert", true),
+    ("debug", false),
+    ("default-timeout", true),
+    ("disable-pip-version-check", false),
+    ("exists-action", true),
+    ("help", false),
+    ("isolated", false),
+    ("keyring-provider", true),
+    ("local-log", true),
+    ("log", true),
+    ("log-file", true),
+    ("no-cache-dir", false),
+    ("no-color", false),
+    ("no-input", false),
+    ("no-proxy-env", false),
+    ("no-python-version-warning", false),
+    ("proxy", true),
+    ("python", true),
+    ("quiet", false),
+    ("require-venv", false),
+    ("require-virtualenv", false),
+    ("resume-retries", true),
+    ("retries", true),
+    ("timeout", true),
+    ("trusted-host", true),
+    ("use-deprecated", true),
+    ("use-feature", true),
+    ("verbose", false),
+    ("version", false),
+];
+
+/// pip's commands (pip 26).
+const PIP_COMMANDS: &[&str] = &[
+    "cache",
+    "check",
+    "completion",
+    "config",
+    "debug",
+    "download",
+    "freeze",
+    "hash",
+    "help",
+    "index",
+    "inspect",
+    "install",
+    "list",
+    "lock",
+    "search",
+    "show",
+    "uninstall",
+    "wheel",
+];
+
+/// Where pip's command is in `rest`, and the hosts the options before it
+/// trust (`--trusted-host`). pip reads its general options there
+/// ([`PIP_GENERAL`]), a long one by any prefix that starts it alone (`--i`:
+/// `--isolated`; `--e`: `--exists-action`, with a value); none of its
+/// one-letter ones takes a value. A word there that is not a command is
+/// taken as the value of an option pip has and this list does not.
+fn pip_command(rest: &[String]) -> Option<(usize, Vec<&str>)> {
+    let mut trusted = Vec::new();
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        i += 1;
+        if w == "--" {
+            let at = rest[i..]
+                .iter()
+                .position(|w| PIP_COMMANDS.contains(&w.as_str()));
+            return at.map(|at| (i + at, trusted));
+        }
+        let Some(long) = w.strip_prefix("--") else {
+            if PIP_COMMANDS.contains(&w.as_str()) {
+                return Some((i - 1, trusted));
+            }
+            continue;
+        };
+        let (name, inline) = match long.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (long, None),
+        };
+        let exact = PIP_GENERAL.iter().find(|(n, _)| *n == name);
+        let mut of = PIP_GENERAL.iter().filter(|(n, _)| n.starts_with(name));
+        let Some(&(opt, valued)) = exact.or(match (of.next(), of.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let value = match inline {
+            Some(v) => Some(v),
+            None if valued => {
+                i += 1;
+                rest.get(i - 1).map(String::as_str)
+            }
+            None => None,
+        };
+        if opt == "trusted-host" {
+            trusted.extend(value);
+        }
+    }
+    None
+}
+
+/// The long options of pip that name where packages come from, in the
+/// order their abbreviations are read ([`Long::Abbrev`]), each from the
+/// shortest prefix pip reads as it on its command line (pip 26). pip
+/// (optparse) reads a prefix that starts one of its options only as that
+/// option and refuses one that starts several; before the command, where
+/// it reads its general options only, `--i` is `--isolated` and `--e`,
+/// `--ex` are `--exists-action`.
+const PIP_SOURCES: &[SourceOption] = &[
+    ("index-url", 2),
+    ("extra-index-url", 3),
+    ("find-links", 1),
+    ("trusted-host", 2),
+];
+/// The same in pip's requirements files, which have fewer options.
+const REQUIREMENTS_SOURCES: &[SourceOption] = &[
+    ("index-url", 1),
+    ("extra-index-url", 2),
+    ("find-links", 1),
+    ("trusted-host", 1),
+];
+/// The same of pipx (argparse), which has `--index-url` of them only and
+/// refuses the others (pipx 1.22); a prefix of one of those is another
+/// option of pipx (`--e`: `--editable`).
+const PIPX_SOURCES: &[SourceOption] = &[
+    ("index-url", 1),
+    ("extra-index-url", EXACT),
+    ("find-links", EXACT),
+    ("trusted-host", EXACT),
+];
+/// The same of npm and npx (nopt), which take a prefix that starts
+/// several options as an unknown flag: `--reg` is the shortest that
+/// starts only this one (npm 11). pnpm is read the same way (pnpm 12
+/// reads no prefix).
+const NODE_SOURCES: &[SourceOption] = &[("registry", 3)];
 
 /// One-letter options with a value of the commands that run a tool from a
 /// registry (`uvx`, `uv run`, `pipx run`, `npx`, `npm exec`, `pnpm dlx`,
@@ -20598,8 +20762,16 @@ impl TransferScan {
     /// `pip install|download|wheel SPEC...`, `easy_install SPEC...` and
     /// `pip config set`.
     fn pip(&mut self, prog: &'static str, rest: &[String], env: &Env) -> bool {
-        let o = Options::read(rest, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
         let x = |w: &str| unmarked(&expand(w, env));
+        // The command, past pip's general options ([`pip_command`]).
+        let (at, trusted) = match prog {
+            "easy_install" => (0, Vec::new()),
+            _ => match pip_command(rest) {
+                Some(found) => found,
+                None => return false,
+            },
+        };
+        let o = Options::read(&rest[at..], PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
         let specs: &[&str] = match (prog, o.operands.as_slice()) {
             ("easy_install", all) => all,
             (_, ["install" | "download" | "wheel", more @ ..]) => more,
@@ -20610,6 +20782,9 @@ impl TransferScan {
             _ => return false,
         };
         self.pip_sources("pip", &o, env);
+        for host in trusted {
+            self.source(Ecosystem::PyPI, "pip", SourceKind::Unverified, x(host));
+        }
         let editable: Vec<&str> = o.values(&["e", "editable"]).collect();
         for w in specs.iter().chain(&editable) {
             self.spec(Ecosystem::PyPI, "pip", &x(w), pip_spec, env);
@@ -20783,7 +20958,7 @@ impl TransferScan {
         // The programs that read abbreviated options ([`Long::Abbrev`]).
         let sources = match via {
             "npm" | "npx" | "pnpm" | "pnpx" => NODE_SOURCES,
-            "pipx" => PIP_SOURCES,
+            "pipx" => PIPX_SOURCES,
             _ => &[],
         };
         let first = first_operand_abbrev(rest, RUN_SHORT, RUN_LONG, sources).unwrap_or(rest.len());
@@ -20834,7 +21009,7 @@ impl TransferScan {
         match sub {
             "run" => self.tool_run(Ecosystem::PyPI, "pipx", args, depth, env),
             "install" | "inject" => {
-                let o = Options::read(args, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
+                let o = Options::read(args, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIPX_SOURCES));
                 self.pip_sources("pipx", &o, env);
                 // `inject VENV SPEC...`
                 let skip = usize::from(sub == "inject");
@@ -20909,7 +21084,7 @@ impl TransferScan {
     /// npm, pnpm, yarn and bun: installs, `exec` / `dlx` / `x`, `init` /
     /// `create`, `config set`.
     fn node(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
-        let (short, long, sources): (&str, &'static [&str], &'static [&str]) = match via {
+        let (short, long, sources): (&str, &'static [&str], &'static [SourceOption]) = match via {
             "npm" => ("wc", NPM_LONG, NODE_SOURCES),
             "pnpm" => ("CF", PNPM_LONG, NODE_SOURCES),
             "yarn" => ("p", YARN_LONG, &[]),
@@ -21848,7 +22023,11 @@ impl TransferScan {
             let env = Env::default();
             let x = |w: &str| unmarked(&expand(w, &env));
             // Read by pip's own option parser.
-            let o = Options::read(&words, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIP_SOURCES));
+            let o = Options::read(
+                &words,
+                PIP_SHORT,
+                &Long::Abbrev(PIP_LONG, REQUIREMENTS_SOURCES),
+            );
             self.pip_sources(via, &o, &env);
             let editable = o.values(&["e", "editable"]);
             let specs: Vec<String> = o.operands.iter().copied().chain(editable).map(x).collect();
@@ -22034,10 +22213,15 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
             Some((o, v)) if o.starts_with("--") => (o, Some(v)),
             _ => (*w, None),
         };
-        // Abbreviated as pip and npm read them ([`Long::Abbrev`]).
+        let value = inline.or_else(|| words.get(i + 1).copied());
+        // Abbreviated as pip and npm read them ([`Long::Abbrev`]); options
+        // of their own as written: `--index` (uv: an extra index), `--git`
+        // (cargo) and `--extra NAME` (uv: extras of the project; pip reads
+        // `--extra URL` as `--extra-index-url`).
         let opt = match opt.strip_prefix("--") {
-            Some(n) if !matches!(n, "index" | "git") => abbrev(n, TEXT_SOURCES),
-            Some(n) => n,
+            Some(n @ ("index" | "git")) => n,
+            Some("extra") if !value.is_some_and(|v| v.contains("://")) => "extra",
+            Some(n) => abbrev(n, TEXT_SOURCES),
             None => "",
         };
         let found = match opt {
@@ -22050,7 +22234,7 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
             _ => None,
         };
         if let Some((eco, via, kind)) = found {
-            if let Some(v) = inline.or_else(|| words.get(i + 1).copied()) {
+            if let Some(v) = value {
                 s.source(eco, via, kind, known(v));
             }
         } else if w.starts_with("git+") {
@@ -22066,16 +22250,19 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
 
 /// The long options the word-by-word reading of places takes
 /// ([`package_sources_in_text`]), in the order their abbreviations are
-/// read.
-const TEXT_SOURCES: &[&str] = &[
-    "index-url",
-    "extra-index-url",
-    "find-links",
-    "trusted-host",
-    "registry",
-    "default-index",
-    "pypi-mirror",
-    "allow-insecure-host",
+/// read, each from the shortest prefix that a command line or a
+/// requirements file reads as it: pip's ([`PIP_SOURCES`],
+/// [`REQUIREMENTS_SOURCES`]), npm's ([`NODE_SOURCES`]), and those of uv
+/// and pipenv (clap, click), which read none.
+const TEXT_SOURCES: &[SourceOption] = &[
+    ("index-url", 1),
+    ("extra-index-url", 2),
+    ("find-links", 1),
+    ("trusted-host", 1),
+    ("registry", 3),
+    ("default-index", EXACT),
+    ("pypi-mirror", EXACT),
+    ("allow-insecure-host", EXACT),
 ];
 
 /// Options with a value that the word-by-word reading skips

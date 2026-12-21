@@ -10365,6 +10365,111 @@ mod package_tests {
         }
     }
 
+    /// Each tool's own reading of a prefix of an option that names a place,
+    /// down to the shortest one it reads as that option: pip's command
+    /// line, pip's requirements files, pipx, npm (`--reg`); before pip's
+    /// command, pip's general options. In the word-by-word reading of a
+    /// call read in part as well.
+    #[test]
+    fn option_prefixes_as_each_tool_reads_them() {
+        let alert = ToolGuardConfig::default();
+        let net = "https://files.example.net/simple";
+        let host = "files.example.net";
+        let sources = |v: Vec<(String, bool, String)>| -> Vec<String> {
+            v.into_iter()
+                .filter(|f| f.0 == "toolguard.package_source")
+                .map(|f| f.2)
+                .collect()
+        };
+        let index = "pypi index via pip";
+        let extra = "pypi extra index via pip";
+        let links = "pypi package from a URL via pip";
+        let trusted = "pypi verification off via pip";
+        // The evidence without the call's tool and the note on extra
+        // indexes.
+        let bare = |v: Vec<String>| -> Vec<String> {
+            v.into_iter()
+                .map(|e| e.split_once(": ").map_or(e.clone(), |(_, e)| e.to_string()))
+                .map(|e| {
+                    e.split(DEPENDENCY_CONFUSION)
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect()
+        };
+        // Command lines.
+        for (cmd, want) in [
+            (format!("pip install --in={net} requests"), index),
+            (format!("pip install --in {net} requests"), index),
+            (format!("pip install --ext={net} requests"), extra),
+            (format!("pip install --fi={net} requests"), links),
+            (format!("pip download --f {net} requests"), links),
+            (format!("pip install --tr {host} requests"), trusted),
+            (format!("pip --tr {host} install requests"), trusted),
+            (format!("pipx run --i {net} cowsay"), "pypi index via pipx"),
+            (format!("pipx run --in={net} cowsay"), "pypi index via pipx"),
+        ] {
+            assert_eq!(bare(sources(found(&alert, &cmd))), [want], "{cmd}");
+        }
+        // Requirements files the call writes.
+        for (line, want) in [
+            (format!("--i {net}"), index),
+            (format!("--i={net}"), index),
+            (format!("--in {net}"), index),
+            (format!("--ex {net}"), extra),
+            (format!("--f {net}"), links),
+            (format!("--fi={net}"), links),
+            (format!("--t {host}"), trusted),
+            (format!("--tr {host}"), trusted),
+        ] {
+            let req = json!({"path": "requirements.txt", "content": format!("{line}\nrequests\n")});
+            let v = bare(sources(found_in(&alert, "write_file", &req.to_string())));
+            let want = want.replace("via pip", "via requirements file");
+            assert_eq!(v, [want], "{line}");
+        }
+        // Prefixes a tool reads as other options or ignores: the package
+        // after them is read.
+        for cmd in [
+            "pip --i install reqeusts",
+            "pip --e i install reqeusts",
+            "pipx install --e reqeusts",
+            "pipx inject tools --f reqeusts",
+            "npm install --re lodahs",
+        ] {
+            let v = found(&alert, cmd);
+            let kinds: Vec<&str> = v.iter().map(|f| f.0.as_str()).collect();
+            assert_eq!(kinds, ["toolguard.package_typosquat"], "{cmd}: {v:?}");
+        }
+        for cmd in [
+            "npm install --re=https://files.example.net/ lodash",
+            "npm --r https://files.example.net/ install lodash",
+            "uv sync --extra dev",
+            "uv pip install --all-extras -r requirements.txt",
+        ] {
+            assert_eq!(sources(found(&alert, cmd)), [] as [String; 0], "{cmd}");
+        }
+        // Read word by word, past the walk.
+        let pad = format!("echo {}\n", "x".repeat(1_100_000));
+        for (cmd, want) in [
+            (format!("pip install --in {net} requests"), vec![index]),
+            (format!("pip install --fi={net} requests"), vec![links]),
+            (format!("pip install --tr {host} requests"), vec![trusted]),
+            (format!("pip install --extra {net} requests"), vec![extra]),
+            (format!("echo --i {net} > requirements.txt"), vec![index]),
+            ("pip --i install requests".into(), vec![]),
+            ("git push --all origin".into(), vec![]),
+            ("uv sync --extra dev".into(), vec![]),
+            (
+                "git config --default main init.defaultBranch".into(),
+                vec![],
+            ),
+        ] {
+            let v = bare(sources(found(&alert, &format!("{pad}{cmd}"))));
+            assert_eq!(v, want, "{cmd}");
+        }
+    }
+
     /// A call is judged past the limits of the package walk: popular and
     /// allowed names do not count toward the names kept, what is nested or
     /// long past the walk is read word by word for every installer, and
