@@ -1188,8 +1188,8 @@ mod tests {
         )
     }
 
-    /// A classifier `max_windows` below the default (16 was the old
-    /// default) still loads, with a warning that longer texts fail.
+    /// A classifier `max_windows` below the default loads, with a warning
+    /// that longer texts fail.
     #[test]
     fn small_classifier_window_caps_load_with_a_warning() {
         let cfg = |windows: &str| {
@@ -1203,9 +1203,9 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("classifier.max_windows"))
         };
-        let old = cfg(", max_windows: 16");
-        assert!(warned(&old));
-        assert!(old
+        let low = cfg(", max_windows: 16");
+        assert!(warned(&low));
+        assert!(low
             .warnings()
             .iter()
             .any(|w| w.contains("max_windows 16") && w.contains("about 7395 tokens")));

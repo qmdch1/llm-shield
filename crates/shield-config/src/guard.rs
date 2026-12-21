@@ -297,13 +297,11 @@ pub struct ClassifierConfig {
     #[serde(default = "d_threshold")]
     pub threshold: f32,
     /// Most 512-token windows one text may take, 1 to
-    /// [`CLASSIFIER_MAX_WINDOWS`]. Every window of a text is judged; a
-    /// longer text is not judged at all and fails the classifier (the
-    /// global `failure_policy` applies to the request). Earlier 0.2.0
-    /// builds judged at most this many windows of a longer text (the first
-    /// ones and the last) and defaulted to 16; a configuration that still
-    /// sets 16 loads, with a warning, and refuses texts of more than about
-    /// 7,400 tokens.
+    /// [`CLASSIFIER_MAX_WINDOWS`] (the default). Every window of a text is
+    /// judged; a longer text is not judged at all and fails the classifier
+    /// (the global `failure_policy` applies to the request). A value below
+    /// the default loads with a warning: it refuses shorter texts (16
+    /// windows hold about 7,400 tokens).
     #[serde(default = "d_classifier_windows")]
     pub max_windows: usize,
     #[serde(default)]
@@ -361,12 +359,13 @@ impl ClassifierConfig {
         let mut w = Vec::new();
         if (1..CLASSIFIER_MAX_WINDOWS).contains(&self.max_windows) {
             w.push(format!(
-                "{p}.max_windows {}: a text that takes more windows (about {} tokens) is not \
-                 judged and fails the classifier, so failure_policy applies to its request \
-                 (closed: 503 inspection_unavailable); the default is {CLASSIFIER_MAX_WINDOWS} \
-                 (every window of a text is judged, none is skipped)",
+                "{p}.max_windows {}: a text longer than about {} tokens is not judged and fails \
+                 the classifier, so failure_policy applies to its request (closed: 503 \
+                 inspection_unavailable); the default, {CLASSIFIER_MAX_WINDOWS}, takes texts of \
+                 about {} tokens",
                 self.max_windows,
-                CLASSIFIER_WINDOW_BODY + (self.max_windows - 1) * CLASSIFIER_WINDOW_STEP
+                CLASSIFIER_WINDOW_BODY + (self.max_windows - 1) * CLASSIFIER_WINDOW_STEP,
+                CLASSIFIER_WINDOW_BODY + (CLASSIFIER_MAX_WINDOWS - 1) * CLASSIFIER_WINDOW_STEP
             ));
         }
         w
