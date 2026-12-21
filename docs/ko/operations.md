@@ -291,6 +291,7 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 - 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
 - 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
 - 손상 전에 걸려 있던 대상별 정지는 복구되지 않습니다. 필요하면 다시 겁니다.
+- 원문 암호화 키(`history.raw_encryption_key_file`)를 바꾼 경우에도 같은 일이 생깁니다. 처음 추가하는 경우는 이전 키로 읽고 다시 저장하므로 해당하지 않습니다. 자세한 내용은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
 
 #### 4.6.6 자동 정지
 

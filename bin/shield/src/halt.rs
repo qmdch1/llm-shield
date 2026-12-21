@@ -30,7 +30,9 @@ const EXPIRY_TICK: Duration = Duration::from_secs(1);
 /// The board: persisted as `halt-state.json` in the state files'
 /// directory, sealed with a key derived from their base key
 /// (`history.raw_encryption_key_file` when set, never created; else
-/// `responses-state.key` there, created by the first write). In memory
+/// `responses-state.key` there, created by the first write). With the
+/// raw key set, a record still sealed with `responses-state.key` (written
+/// before the raw key was configured) is read and sealed again. In memory
 /// only with an in-memory history.
 pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
     // IPv6 halts aggregate like blocks (the block list's default prefix).
@@ -42,13 +44,26 @@ pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
         .with_egress_warning(egress_warning(cfg))
         .with_agent_principals(&cfg.halt.agent_principals);
     if let Some(dir) = shield_proxy::halt_state_dir(cfg) {
-        let (key, create) = match &cfg.history.raw_encryption_key_file {
-            Some(raw) => (raw.clone(), false),
-            None => (dir.join(shield_proxy::STATE_KEY_FILE), true),
-        };
+        let (key, create, previous) = record_keys(cfg, &dir);
         b = b.with_store(dir.join(HALT_FILE), key, create);
+        for p in previous {
+            b = b.with_previous_key(p);
+        }
     }
     Arc::new(b)
+}
+
+/// The halt record's base key file in `dir`, whether it may be created,
+/// and the key files it may still be sealed with (see [`board`]).
+fn record_keys(
+    cfg: &Config,
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, bool, Vec<std::path::PathBuf>) {
+    let state_key = dir.join(shield_proxy::STATE_KEY_FILE);
+    match &cfg.history.raw_encryption_key_file {
+        Some(raw) => (raw.clone(), false, vec![state_key]),
+        None => (state_key, true, Vec::new()),
+    }
 }
 
 /// Egress connections that may carry no egress token: the egress listener
@@ -113,7 +128,8 @@ pub(crate) fn restore(board: &HaltBoard) -> Option<SecurityEvent> {
             None
         }
         RestoreOutcome::Empty => None,
-        RestoreOutcome::Restored { halts, failsafe } => {
+        RestoreOutcome::Restored { halts, failsafe }
+        | RestoreOutcome::Rekeyed { halts, failsafe } => {
             if halts > 0 || failsafe {
                 tracing::warn!(
                     target: "shield::halt",
@@ -349,12 +365,9 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         );
     };
     let path = dir.join(HALT_FILE);
-    let (key, create) = match &cfg.history.raw_encryption_key_file {
-        Some(raw) => (raw.clone(), false),
-        None => (dir.join(shield_proxy::STATE_KEY_FILE), true),
-    };
+    let (key, create, previous) = record_keys(cfg, &dir);
     let now = datetime::unix_millis(datetime::UtcDateTime::now());
-    match shield_block::halt::read_record(&path, &key, create, now) {
+    match shield_block::halt::read_record_with(&path, &key, create, &previous, now) {
         Ok(None) => checked(Status::Ok, "no halt in effect".into()),
         Ok(Some(s)) if s.failsafe.is_some() => checked(
             Status::Fail,

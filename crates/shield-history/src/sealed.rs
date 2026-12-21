@@ -4,12 +4,15 @@
 //! written without the key is refused instead of trusted.
 //!
 //! Layout, byte for byte:
-//! `{"version":1,"saved":<unix seconds>,"body":<JSON>,"mac":"<64 hex>"}`.
+//! `{"version":1,"saved":<unix seconds>,"key":"<16 hex>","body":<JSON>,"mac":"<64 hex>"}`.
 //! The MAC is HMAC-SHA256 over every byte before `,"mac"`, keyed with a key
 //! derived from a base key (a 32-byte key file) under a label of its own
 //! ([`SealKey::derive`]): one label per kind of file, so a file of one kind
 //! can never be passed off as another, and the base key itself never
-//! authenticates anything directly.
+//! authenticates anything directly. `key` is the fingerprint of that key
+//! ([`SealKey::fingerprint`], which reveals nothing of it): a file whose
+//! MAC fails is reported as sealed with another key when its fingerprint
+//! differs (files written before it was added have none).
 //!
 //! Reading ([`load`]) refuses anything but a regular file that group and
 //! others cannot write, a file over the size cap, a file without a valid
@@ -69,6 +72,13 @@ impl SealKey {
         )
     }
 
+    /// A short name of the key (16 hex digits of a MAC under it), written
+    /// in every sealed file: tells "sealed with another key" from
+    /// "edited" when a file is refused.
+    pub fn fingerprint(&self) -> String {
+        hex::encode(&self.mac(b"shield.sealed-state.fingerprint")[..8])
+    }
+
     fn mac(&self, signed: &[u8]) -> [u8; 32] {
         let mut m = self.0.clone();
         m.update(signed);
@@ -94,7 +104,12 @@ pub fn seal<T: Serialize>(body: &T, key: &SealKey) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(body).map_err(|e| format!("cannot encode state: {e}"))?;
     let mut out = Vec::with_capacity(body.len() + 64 + TRAILER_LEN);
     out.extend_from_slice(
-        format!(r#"{{"version":{VERSION},"saved":{},"body":"#, now_s()).as_bytes(),
+        format!(
+            r#"{{"version":{VERSION},"saved":{},"key":"{}","body":"#,
+            now_s(),
+            key.fingerprint()
+        )
+        .as_bytes(),
     );
     out.extend_from_slice(&body);
     let mac = key.mac(&out);
@@ -121,7 +136,22 @@ pub fn open<T: DeserializeOwned>(data: &[u8], key: &SealKey) -> Result<T, String
     let mut mac = [0u8; 32];
     hex::decode_to_slice(digits, &mut mac).map_err(|_| FAILED.to_string())?;
     if !key.verify(signed, &mac) {
-        return Err(FAILED.into());
+        // Not authenticated, so only a hint for the message: the
+        // fingerprint the file claims.
+        let mut doc = signed.to_vec();
+        doc.push(b'}');
+        let claimed = serde_json::from_slice::<Value>(&doc)
+            .ok()
+            .and_then(|v| v.get("key").and_then(Value::as_str).map(str::to_string));
+        let ours = key.fingerprint();
+        return Err(match claimed {
+            Some(theirs) if theirs != ours => format!(
+                "was sealed with another key (key {}, the configured key is {ours}): the key \
+                 file changed or was replaced",
+                theirs.chars().take(16).collect::<String>()
+            ),
+            _ => FAILED.into(),
+        });
     }
     let mut doc = signed.to_vec();
     doc.push(b'}');
@@ -316,7 +346,39 @@ mod tests {
         let data = seal(&body(), &key("a")).unwrap();
         assert!(open::<Body>(&data, &key("b")).is_err());
         let other = SealKey::derive(&[8u8; 32], "a");
-        assert!(open::<Body>(&data, &other).is_err());
+        let err = open::<Body>(&data, &other).unwrap_err();
+        assert!(err.contains("sealed with another key"), "{err}");
+        assert!(err.contains(&key("a").fingerprint()), "{err}");
+        assert!(err.contains(&other.fingerprint()), "{err}");
+    }
+
+    #[test]
+    fn the_fingerprint_names_the_key_only() {
+        let (a, b) = (key("a"), key("b"));
+        assert_eq!(a.fingerprint(), key("a").fingerprint());
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint().len(), 16);
+        let data = seal(&body(), &a).unwrap();
+        let text = String::from_utf8(data.clone()).unwrap();
+        assert!(
+            text.contains(&format!(r#""key":"{}""#, a.fingerprint())),
+            "{text}"
+        );
+        // Edited, same key: not taken for a key change.
+        let mut d = data.clone();
+        let at = text.find(r#""n":3"#).unwrap() + 4;
+        d[at] = b'4';
+        let err = open::<Body>(&d, &a).unwrap_err();
+        assert!(err.contains("fails its authentication check"), "{err}");
+        // A file without a fingerprint (written before it was added).
+        let mut old = br#"{"version":1,"saved":1,"body":{"n":1,"name":"y"}"#.to_vec();
+        let mac = a.mac(&old);
+        old.extend_from_slice(MAC_FIELD);
+        old.extend_from_slice(hex::encode(mac).as_bytes());
+        old.extend_from_slice(END);
+        assert_eq!(open::<Body>(&old, &a).unwrap().n, 1);
+        let err = open::<Body>(&old, &b).unwrap_err();
+        assert!(err.contains("fails its authentication check"), "{err}");
     }
 
     #[test]

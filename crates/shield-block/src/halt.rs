@@ -44,7 +44,10 @@
 //! `all`, origin `failsafe`) on this instance; the file is kept as
 //! `<file>.rejected.<time>` and replaced by one that records the
 //! fail-safe, so a restart stays halted. Only a release of `global` lifts
-//! it.
+//! it. A record that the configured key does not verify but an earlier
+//! key does ([`HaltBoard::with_previous_key`], the key used before
+//! `history.raw_encryption_key_file` was set) is restored and sealed again
+//! with the configured key.
 //!
 //! # Replication
 //!
@@ -391,6 +394,10 @@ pub enum RestoreOutcome {
     Empty,
     /// The record was read: halts restored (expired ones dropped).
     Restored { halts: usize, failsafe: bool },
+    /// The record was sealed with an earlier key
+    /// ([`HaltBoard::with_previous_key`]): halts restored as with
+    /// `Restored`, and the record sealed again with the configured key.
+    Rekeyed { halts: usize, failsafe: bool },
     /// The record was refused: the fail-safe halt is engaged.
     Failsafe {
         reason: String,
@@ -446,6 +453,18 @@ struct Store {
     /// `history.raw_encryption_key_file` is never created).
     key_file: PathBuf,
     create_key: bool,
+    /// Base key files the record may still be sealed with (tried at
+    /// startup when `key_file` does not verify it).
+    previous_keys: Vec<PathBuf>,
+}
+
+/// Opens `data` with a key derived from one of `files` (those that exist
+/// and can be read), in order.
+fn open_with_any(data: &[u8], files: &[PathBuf]) -> Option<FileBody> {
+    files.iter().find_map(|f| {
+        let base = shield_history::crypto::load_key_file(f).ok()?;
+        sealed::open::<FileBody>(data, &SealKey::derive(&base, SEAL_LABEL)).ok()
+    })
 }
 
 /// Refusals counted for the metrics, by (target kind, scope).
@@ -477,6 +496,19 @@ pub fn read_record(
     create_key: bool,
     now_ms: i64,
 ) -> Result<Option<RecordSummary>, String> {
+    read_record_with(path, key_file, create_key, &[], now_ms)
+}
+
+/// As [`read_record`], also trying `previous_keys` like
+/// [`HaltBoard::restore`] (a record they verify is read; the next start
+/// seals it again with `key_file`).
+pub fn read_record_with(
+    path: &std::path::Path,
+    key_file: &std::path::Path,
+    create_key: bool,
+    previous_keys: &[PathBuf],
+    now_ms: i64,
+) -> Result<Option<RecordSummary>, String> {
     let key = if create_key && std::fs::symlink_metadata(key_file).is_err() {
         None
     } else {
@@ -484,8 +516,16 @@ pub fn read_record(
             .map_err(|e| format!("its key file cannot be used ({e})"))?;
         Some(SealKey::derive(&base, SEAL_LABEL))
     };
-    let Some(body) = sealed::load::<FileBody>(path, key.as_ref(), MAX_FILE_BYTES)? else {
+    let Some(data) = sealed::read(path, MAX_FILE_BYTES)? else {
         return Ok(None);
+    };
+    let body = match key.as_ref() {
+        Some(k) => sealed::open::<FileBody>(&data, k),
+        None => Err("cannot be verified: its key file is missing".into()),
+    };
+    let body = match body {
+        Ok(b) => b,
+        Err(reason) => open_with_any(&data, previous_keys).ok_or(reason)?,
     };
     Ok(Some(RecordSummary {
         halts: body
@@ -646,7 +686,21 @@ impl HaltBoard {
             path,
             key_file,
             create_key,
+            previous_keys: Vec::new(),
         });
+        self
+    }
+
+    /// A base key file the record may still be sealed with (the key used
+    /// before the configured one): at startup a record it verifies is
+    /// restored and sealed again with the configured key. Call after
+    /// [`Self::with_store`].
+    pub fn with_previous_key(mut self, key_file: PathBuf) -> Self {
+        if let Some(store) = &mut self.store {
+            if store.key_file != key_file {
+                store.previous_keys.push(key_file);
+            }
+        }
         self
     }
 
@@ -1326,14 +1380,29 @@ impl HaltBoard {
         if swept > 0 {
             tracing::info!(target: "shield::halt", removed = swept, "removed stale halt record temp files");
         }
-        let loaded = self
-            .key(store, false)
-            .map_err(|e| format!("its key file cannot be used ({e})"))
-            .and_then(|k| sealed::load::<FileBody>(&store.path, k.as_ref(), MAX_FILE_BYTES));
+        let loaded = sealed::read(&store.path, MAX_FILE_BYTES).and_then(|data| {
+            let Some(data) = data else {
+                return Ok(None);
+            };
+            let opened = self
+                .key(store, false)
+                .map_err(|e| format!("its key file cannot be used ({e})"))
+                .and_then(|k| match k {
+                    Some(k) => sealed::open::<FileBody>(&data, &k),
+                    None => Err("cannot be verified: its key file is missing".into()),
+                });
+            match opened {
+                Ok(body) => Ok(Some((body, false))),
+                Err(reason) => match open_with_any(&data, &store.previous_keys) {
+                    Some(body) => Ok(Some((body, true))),
+                    None => Err(reason),
+                },
+            }
+        });
         let now = self.now_ms();
         match loaded {
             Ok(None) => RestoreOutcome::Empty,
-            Ok(Some(body)) => {
+            Ok(Some((body, rekeyed))) => {
                 let mut e = lock(&self.entries);
                 let mut halts = 0;
                 for r in body.halts {
@@ -1360,6 +1429,17 @@ impl HaltBoard {
                 self.publish(&e);
                 drop(e);
                 self.kick();
+                if rekeyed {
+                    let persistence = self.persist();
+                    tracing::warn!(
+                        target: "shield::halt",
+                        path = %store.path.display(),
+                        ?persistence,
+                        "the halt record was sealed with the previous key; restored and sealed \
+                         again with the configured key"
+                    );
+                    return RestoreOutcome::Rekeyed { halts, failsafe };
+                }
                 RestoreOutcome::Restored { halts, failsafe }
             }
             Err(reason) => {

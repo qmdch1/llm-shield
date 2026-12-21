@@ -899,3 +899,74 @@ fn oversized_targets_and_halts_are_refused() {
         .iter()
         .all(|t| t.target != target(&long)));
 }
+
+/// Setting `history.raw_encryption_key_file` after install changes the
+/// record's key: a record still sealed with the earlier key is restored
+/// and sealed again; a record sealed with a key that is gone is refused
+/// (fail-safe) and the reason says the key changed.
+#[test]
+fn a_record_sealed_with_the_previous_key_is_sealed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(HALT_FILE);
+    let state_key = dir.path().join("responses-state.key");
+    let raw = dir.path().join("raw.key");
+    let other = dir.path().join("other.key");
+    shield_history::crypto::load_or_create_key_file(&raw).unwrap();
+    shield_history::crypto::load_or_create_key_file(&other).unwrap();
+
+    let (_, c) = clock();
+    let a =
+        HaltBoard::new()
+            .with_clock(c.clone())
+            .with_store(path.clone(), state_key.clone(), true);
+    assert_eq!(a.restore(), RestoreOutcome::Empty);
+    a.engage(engage(HaltScope::All, "key:team-a")).unwrap();
+
+    // The doctor reads it with the earlier key as well.
+    assert!(read_record(&path, &raw, false, T0).is_err());
+    let s = shield_block::halt::read_record_with(
+        &path,
+        &raw,
+        false,
+        std::slice::from_ref(&state_key),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.halts.len(), 1);
+
+    let b = HaltBoard::new()
+        .with_clock(c.clone())
+        .with_store(path.clone(), raw.clone(), false)
+        .with_previous_key(state_key.clone());
+    assert_eq!(
+        b.restore(),
+        RestoreOutcome::Rekeyed {
+            halts: 1,
+            failsafe: false
+        }
+    );
+    assert!(b.get(&target("key:team-a")).is_some());
+    // Sealed again with the raw key: read without the earlier one.
+    let c2 = HaltBoard::new()
+        .with_clock(c.clone())
+        .with_store(path.clone(), raw.clone(), false);
+    assert_eq!(
+        c2.restore(),
+        RestoreOutcome::Restored {
+            halts: 1,
+            failsafe: false
+        }
+    );
+
+    // A key that never sealed it: refused, and the reason says why.
+    let d = HaltBoard::new()
+        .with_clock(c)
+        .with_store(path, other, false)
+        .with_previous_key(state_key);
+    let RestoreOutcome::Failsafe { reason, .. } = d.restore() else {
+        panic!("refused");
+    };
+    assert!(reason.contains("sealed with another key"), "{reason}");
+    assert!(d.stats().failsafe);
+}
