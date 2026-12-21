@@ -198,6 +198,12 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/autonomy/circuit_breaker/tracked"),
     },
     Family {
+        name: "shield_halt_breaker_dropped_total",
+        kind: "counter",
+        help: "Clients the circuit breaker stopped following to make room for others (at most 50000 are followed).",
+        sample: Sample::Number("/autonomy/circuit_breaker/dropped"),
+    },
+    Family {
         name: "shield_tool_calls_total",
         kind: "counter",
         help: "Tool calls in model responses counted by the autonomy budget (halt.budget), refused ones included.",
@@ -933,6 +939,7 @@ mod tests {
             "shield_halt_evicted_total 2",
             "shield_halt_breaker_halts_total 1",
             "shield_halt_breaker_clients 4",
+            "shield_halt_breaker_dropped_total 0",
             "shield_tool_calls_total 12",
             "shield_tool_budget_refused_total 3",
             "shield_tool_budget_halts_total 0",
