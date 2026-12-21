@@ -280,6 +280,15 @@ impl Stream for Watchdog {
     }
 }
 
+/// Resolves once the request of the stream must stop (never without a
+/// stopper).
+async fn halted(h: &mut Option<crate::halt::Stopper>) -> crate::halt::Stop {
+    match h {
+        Some(s) => s.stopped().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Stream items queued between the inspector task and the connection.
 /// Small: a client that stops reading is noticed once the socket buffers
 /// and this queue are full.
@@ -345,6 +354,12 @@ pub(crate) struct StreamInspector {
     /// The client asked for the usage chunk; otherwise Shield's forced
     /// `include_usage` chunk is consumed by the meter and not forwarded.
     client_usage: bool,
+    /// Ends the stream when a halt or a block covers the request (kill
+    /// switch, `crate::halt`); none outside a request.
+    halt: Option<crate::halt::Stopper>,
+    /// Counts the tool calls against the autonomy budget
+    /// (`crate::autonomy`); none when it is off.
+    budget: Option<crate::autonomy::CallMeter>,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -371,6 +386,11 @@ impl StreamInspector {
         let tool_policy = match endpoint {
             Endpoint::Completions => None,
             _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
+        };
+        let halt = state.inner.halt.stopper(&ctx.request_id);
+        let budget = match endpoint {
+            Endpoint::Completions => None,
+            _ => crate::autonomy::CallMeter::new(&state, &ctx, Stage::ResponseChunk),
         };
         Self {
             state,
@@ -405,6 +425,8 @@ impl StreamInspector {
             combined,
             meter: None,
             client_usage: true,
+            halt,
+            budget,
             _guard: guard,
             _permit: permit,
         }
@@ -533,8 +555,10 @@ impl StreamInspector {
                 let reading = !st.closing;
                 let checking = st.moderation.as_ref().is_some_and(|m| m.has_inflight());
                 let deadline = st.coalescer.as_ref().and_then(Coalescer::deadline);
+                let halting = st.halt.is_some();
                 tokio::select! {
                     biased;
+                    why = halted(&mut st.halt), if halting => st.halt_now(&why),
                     r = next_check(&mut st.moderation), if checking => st.on_check(r).await,
                     _ = sleep_until(deadline), if deadline.is_some() => st.flush_coalesced(),
                     item = st.upstream.next(), if reading => {
@@ -672,6 +696,27 @@ impl StreamInspector {
                 }
             }
         }
+    }
+
+    /// A halt or a block covers the request (`crate::halt`): the upstream
+    /// body is dropped at once, which closes its connection so the model
+    /// server stops generating; held text and pending checks are given up
+    /// and the stream ends with an error event (no `[DONE]`).
+    fn halt_now(&mut self, why: &crate::halt::Stop) {
+        self.halt = None;
+        if self.done {
+            return;
+        }
+        let id = self.ctx.request_id;
+        tracing::info!(request_id = %id, reason = ?why, "stream ended: request stopped");
+        self.upstream = Box::pin(futures::stream::empty());
+        self.moderation = None;
+        self.stash.clear();
+        self.closing = false;
+        self.error_event = None;
+        let event = why.event(&self.state.config().messages);
+        self.push_data(&event);
+        self.done = true;
     }
 
     /// Upstream failed: release what passed inspection, then end with
@@ -948,6 +993,10 @@ impl StreamInspector {
                     self.stash.insert(index, choice);
                 }
             }
+            if self.done {
+                // Ended while the choice was inspected (autonomy budget).
+                return;
+            }
         }
         // Nothing left to say in this chunk (all text held back).
         if had_choices && kept.is_empty() && chunk.get("usage").is_none_or(Value::is_null) {
@@ -1018,6 +1067,12 @@ impl StreamInspector {
                     && !self.heads_released.contains(&(index, *k))
             })
             .collect();
+        // Autonomy budget: a call that does not fit ends the stream before
+        // any of it is passed on.
+        if let Some(Err(why)) = self.budget.as_ref().map(|m| m.count(new_calls.len())) {
+            self.halt_now(&why);
+            return Ok(Emit::Skip);
+        }
         // Raw text of every field, taken before per-field masking and fed
         // to the cross-field scan after it (RSP-7).
         let raw = self.combined.raw_texts(c, chat);

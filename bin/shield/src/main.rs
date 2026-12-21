@@ -13,6 +13,7 @@ mod compliance;
 mod doctor;
 mod fdlimit;
 mod fsafe;
+mod halt;
 mod hardening;
 mod health;
 mod init;
@@ -113,6 +114,10 @@ enum Command {
     Unblock(admin_ops::UnblockArgs),
     /// Block a client: `--for 24h` or `--until <RFC 3339>`, `--reason` required.
     Block(admin_ops::BlockArgs),
+    /// Kill switch: halt `global` or a client (`--scope all|agents`, `--note` required); no target: what is halted.
+    Halt(admin_ops::halt::HaltArgs),
+    /// Release a halt: `shield resume global --note <why>`.
+    Resume(admin_ops::halt::ResumeArgs),
     /// Recent security events: `--since 1h`, `--ip`, `--rule`, `--limit`.
     Events(admin_ops::EventsArgs),
     /// Access records, one per finished API request: `--since 1h`, `--user`, `--verdict block`.
@@ -146,6 +151,8 @@ struct Services {
     admin_sso: Option<Arc<admin_sso::JwtAdminSso>>,
     /// The block list (also in the registry), for release hooks.
     auto_block: Arc<shield_block::AutoBlock>,
+    /// The circuit breaker (also a sink of the registry), for reloads.
+    breaker: Arc<shield_block::breaker::Breaker>,
     /// The guard model's registry parts (kept by reloads).
     guard: reload::GuardParts,
     /// Syslog forwarding (`siem`), when a target is configured.
@@ -264,6 +271,19 @@ async fn build_registry(
         }
     };
 
+    // Kill switch (`shield halt`): restored before anything is served, so a
+    // halt survives a restart (a damaged record halts everything).
+    let node = cluster
+        .as_ref()
+        .map(|c| c.stats().node)
+        .or_else(|| cfg.notify.node.clone());
+    let halts = halt::board(cfg, node.clone());
+    let halt_startup = halt::restore(&halts);
+    auto_block.add_apply_hook(halt::wake_on_block(&halts));
+    if let Some(c) = &cluster {
+        c.share_halts(halts.clone()).await;
+    }
+
     let notify = shield_notify::spawn(&cfg.notify, history_sink.clone())
         .await
         .context("starting notifier")?;
@@ -320,7 +340,13 @@ async fn build_registry(
             registry = registry.with_recorder(r);
         }
     }
-    let registry = registry.with_sink(Arc::new(TracingSink));
+    // The circuit breaker (`halt.auto`) judges the events as recorded.
+    let breaker = halt::breaker(cfg, &halts, &auto_block);
+    let registry = registry
+        .with_sink(Arc::new(TracingSink))
+        .with_sink(breaker.clone())
+        .with_halts(halts.clone());
+    halt::start(&halts, registry.sinks.clone(), node, halt_startup);
     let registry =
         register_dlp(registry, &cfg.response_dlp, pf, degraded).map_err(service::refused)?;
     // Request-side DLP (`inbound.dlp`): personal data, credentials and
@@ -361,6 +387,7 @@ async fn build_registry(
         Some(_) if !pf.is_disabled(ADMIN) => {
             match shield_admin::AdminState::new(history_sink.clone())
                 .with_blocks(auto_block.clone())
+                .with_halts(halts.clone())
                 .with_notifier(notify.notifier().clone())
                 .with_access_config_report(&cfg.admin)
             {
@@ -461,6 +488,7 @@ async fn build_registry(
             admin,
             admin_sso,
             auto_block,
+            breaker,
             guard,
             siem,
             cluster,
@@ -516,6 +544,9 @@ fn cluster_status(
             "usage_last_error": p.usage_last_error,
             "usage_received": p.usage_received,
             "usage_refused": p.usage_refused,
+            "halts_received": p.halts_received,
+            "halt_failed": p.halt_failed,
+            "halt_last_error": p.halt_last_error,
         })).collect::<Vec<_>>(),
     })
 }
@@ -848,6 +879,12 @@ fn cli_main() -> anyhow::Result<()> {
         Some(Command::Block(args)) => {
             std::process::exit(admin_ops::block(args, cli.config.as_deref()))
         }
+        Some(Command::Halt(args)) => {
+            std::process::exit(admin_ops::halt::halt(args, cli.config.as_deref()))
+        }
+        Some(Command::Resume(args)) => {
+            std::process::exit(admin_ops::halt::resume(args, cli.config.as_deref()))
+        }
         Some(Command::Events(args)) => {
             std::process::exit(admin_ops::events(args, cli.config.as_deref()))
         }
@@ -1038,6 +1075,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         admin,
         admin_sso,
         auto_block,
+        breaker,
         guard,
         siem,
         cluster,
@@ -1164,6 +1202,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         history: sink,
         notifier: Some(notify.notifier().clone()),
         blocks: Some(auto_block),
+        breaker: Some(breaker.clone()),
     }));
     let admin_task = match admin {
         Some((addr, admin_state, tls)) => {
@@ -1187,6 +1226,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                     let live = live.clone();
                     Arc::new(move || inspect_slots_status(&live.state()))
                 })
+                .with_status_source("autonomy", halt::status_source(&breaker, &live))
                 .with_status_source("access_records", {
                     let live = live.clone();
                     Arc::new(move || {

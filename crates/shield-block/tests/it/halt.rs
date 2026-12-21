@@ -1,0 +1,583 @@
+//! Kill switch state (`shield_block::halt`): scopes and targets, expiry,
+//! automatic versus operator halts, the sealed record and its fail-safe,
+//! and convergence of replicated halts.
+
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use shield_block::halt::{
+    read_record, Engage, HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin,
+    HaltSnapshot, Persistence, RestoreOutcome, HALT_FILE,
+};
+use shield_core::datetime::{self, UtcDateTime};
+use shield_core::{AutoHalt, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
+
+const T0: i64 = 1_900_000_000_000;
+
+fn clock() -> (Arc<AtomicI64>, Arc<dyn Fn() -> i64 + Send + Sync>) {
+    let now = Arc::new(AtomicI64::new(T0));
+    let n = now.clone();
+    (now, Arc::new(move || n.load(Ordering::SeqCst)))
+}
+
+fn board() -> (HaltBoard, Arc<AtomicI64>) {
+    let (now, c) = clock();
+    (HaltBoard::new().with_clock(c), now)
+}
+
+fn target(s: &str) -> HaltTarget {
+    s.parse().unwrap()
+}
+
+fn engage(scope: HaltScope, t: &str) -> Engage {
+    Engage {
+        target: target(t),
+        scope,
+        until: None,
+        origin: HaltOrigin::Manual,
+        actor: "ops".into(),
+        note: Some("incident 42".into()),
+    }
+}
+
+fn at(ms: i64) -> UtcDateTime {
+    datetime::from_unix_millis(ms).unwrap()
+}
+
+fn who<'a>(ip: &str, key: Option<&'a str>, user: Option<&'a str>) -> HaltSubject<'a> {
+    HaltSubject {
+        ip: Some(ip.parse().unwrap()),
+        key_id: key,
+        user_id: user,
+    }
+}
+
+#[test]
+fn nothing_halted_by_default() {
+    let (b, _) = board();
+    assert_eq!(b.check(&who("192.0.2.1", Some("k"), Some("u")), true), None);
+    assert!(b.list().is_empty());
+    assert_eq!(b.stats().global, None);
+}
+
+#[test]
+fn global_scopes() {
+    let (b, _) = board();
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    let w = who("192.0.2.1", Some("k"), None);
+    assert_eq!(b.check(&w, false), None, "plain chat goes on");
+    let hit = b.check(&w, true).unwrap();
+    assert_eq!(hit.target, HaltTarget::Global);
+    assert_eq!(hit.scope, HaltScope::Agents);
+    // Raising the scope replaces the record.
+    let r = b.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(r.replaced.unwrap().scope, HaltScope::Agents);
+    assert_eq!(b.check(&w, false).unwrap().scope, HaltScope::All);
+    assert_eq!(
+        b.check(&HaltSubject::default(), false).unwrap().target,
+        HaltTarget::Global
+    );
+    let rel = b.release(&HaltTarget::Global, "ops", None).unwrap();
+    assert_eq!(rel.records.len(), 1);
+    assert_eq!(b.check(&w, true), None);
+    assert!(
+        b.release(&HaltTarget::Global, "ops", None).is_none(),
+        "nothing left"
+    );
+}
+
+#[test]
+fn principal_targets_match_their_requests_only() {
+    let (b, _) = board();
+    b.engage(engage(HaltScope::All, "key:team-a")).unwrap();
+    b.engage(engage(HaltScope::Agents, "user:kim")).unwrap();
+    b.engage(engage(HaltScope::All, "ip:2001:db8:1:2::5"))
+        .unwrap();
+    assert_eq!(
+        b.check(&who("192.0.2.1", Some("team-a"), None), false)
+            .unwrap()
+            .target,
+        target("key:team-a")
+    );
+    assert_eq!(b.check(&who("192.0.2.1", Some("team-b"), None), true), None);
+    assert_eq!(
+        b.check(&who("192.0.2.1", Some("team-b"), Some("kim")), false),
+        None
+    );
+    assert_eq!(
+        b.check(&who("192.0.2.1", Some("team-b"), Some("kim")), true)
+            .unwrap()
+            .target,
+        target("user:kim")
+    );
+    // IPv6: the /64 of the halted address, like blocks.
+    let hit = b
+        .check(&who("2001:db8:1:2::99", None, None), false)
+        .unwrap();
+    assert_eq!(hit.target, target("ip:2001:db8:1:2::"));
+    assert_eq!(b.check(&who("2001:db8:1:3::5", None, None), true), None);
+    // The strictest halt that applies wins.
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    let hit = b
+        .check(&who("192.0.2.1", Some("team-a"), None), true)
+        .unwrap();
+    assert_eq!(hit.scope, HaltScope::All);
+    assert_eq!(hit.target, target("key:team-a"));
+    let stats = b.stats();
+    assert_eq!(stats.principals_all, 2);
+    assert_eq!(stats.principals_agents, 1);
+    assert_eq!(stats.global, Some(HaltScope::Agents));
+}
+
+#[test]
+fn expiry_stops_at_once_and_is_reported() {
+    let (b, now) = board();
+    let changes = Arc::new(Mutex::new(Vec::<HaltChange>::new()));
+    let c = changes.clone();
+    b.add_hook(Arc::new(move |ch: &HaltChange| {
+        c.lock().unwrap().push(ch.clone())
+    }));
+    let mut e = engage(HaltScope::All, "key:k");
+    e.until = Some(at(T0 + 60_000));
+    b.engage(e).unwrap();
+    let w = who("192.0.2.1", Some("k"), None);
+    assert!(b.check(&w, false).is_some());
+    now.store(T0 + 60_000, Ordering::SeqCst);
+    assert_eq!(
+        b.check(&w, false),
+        None,
+        "ends at its expiry, before the sweep"
+    );
+    assert_eq!(b.expire(), 1);
+    assert!(b.list().is_empty());
+    let kinds: Vec<HaltChangeKind> = changes.lock().unwrap().iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![HaltChangeKind::Engaged, HaltChangeKind::Expired]
+    );
+    // In the past: refused.
+    let mut e = engage(HaltScope::All, "key:k");
+    e.until = Some(at(T0));
+    assert_eq!(b.engage(e).unwrap_err(), HaltError::InPast);
+}
+
+#[test]
+fn automatic_halt_never_weakens_an_operator_halt() {
+    let (b, _) = board();
+    b.engage(engage(HaltScope::All, "key:k")).unwrap();
+    let auto = Engage {
+        origin: HaltOrigin::Auto,
+        actor: "auto".into(),
+        until: Some(at(T0 + 3_600_000)),
+        ..engage(HaltScope::Agents, "key:k")
+    };
+    let r = b.engage(auto.clone()).unwrap();
+    assert!(!r.changed);
+    assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::All);
+    // Over a shorter halt of the same scope it extends it.
+    let mut short = engage(HaltScope::Agents, "key:j");
+    short.until = Some(at(T0 + 60_000));
+    b.engage(short).unwrap();
+    let r = b
+        .engage(Engage {
+            target: target("key:j"),
+            ..auto
+        })
+        .unwrap();
+    assert!(r.changed);
+    assert_eq!(b.get(&target("key:j")).unwrap().origin, HaltOrigin::Auto);
+    // An operator may lower a scope.
+    b.engage(engage(HaltScope::Agents, "key:k")).unwrap();
+    assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::Agents);
+}
+
+/// The proxy's limits ask for halts through the trait: an automatic
+/// halt with an end, a long note shortened, never over a stricter halt.
+#[test]
+fn automatic_halts_through_the_switch() {
+    let (b, _) = board();
+    let req = |p: &str, duration| AutoHalt {
+        principal: p.parse().unwrap(),
+        scope: HaltScope::Agents,
+        duration,
+        actor: "autonomy_budget".into(),
+        note: "n".repeat(900),
+    };
+    assert!(b.engage_auto(req("key:k", Some(std::time::Duration::from_secs(600)))));
+    let r = b.get(&target("key:k")).unwrap();
+    assert_eq!(r.origin, HaltOrigin::Auto);
+    assert_eq!(r.actor, "autonomy_budget");
+    assert_eq!(r.until_ms, Some(T0 + 600_000));
+    assert_eq!(r.note.as_deref().map(|n| n.chars().count()), Some(500));
+    assert!(b.check(&who("192.0.2.1", Some("k"), None), true).is_some());
+    assert!(b.check(&who("192.0.2.1", Some("k"), None), false).is_none());
+    // Not over an operator's stricter halt.
+    b.engage(engage(HaltScope::All, "user:u")).unwrap();
+    assert!(!b.engage_auto(req("user:u", None)));
+    assert_eq!(b.get(&target("user:u")).unwrap().scope, HaltScope::All);
+}
+
+#[test]
+fn notes_are_bounded_and_failsafe_is_internal() {
+    let (b, _) = board();
+    let mut e = engage(HaltScope::All, "global");
+    e.note = Some("x".repeat(501));
+    assert_eq!(b.engage(e).unwrap_err(), HaltError::NoteTooLong);
+    let mut e = engage(HaltScope::All, "global");
+    e.origin = HaltOrigin::Failsafe;
+    assert_eq!(b.engage(e).unwrap_err(), HaltError::Failsafe);
+}
+
+#[test]
+fn observers_are_woken_and_generation_moves() {
+    let (b, _) = board();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    b.observe(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    // A dropped observer is pruned.
+    b.observe(Arc::new(|| false));
+    let g0 = b.generation();
+    b.engage(engage(HaltScope::All, "key:k")).unwrap();
+    assert!(b.generation() > g0);
+    b.kick();
+    b.release(&target("key:k"), "ops", None).unwrap();
+    assert_eq!(woken.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn refusals_are_counted() {
+    let (b, _) = board();
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    let hit = b.check(&HaltSubject::default(), true).unwrap();
+    b.refused(&hit);
+    b.refused(&hit);
+    assert_eq!(b.stats().refused_global_agents, 2);
+    assert_eq!(b.stats().refused_principal_all, 0);
+}
+
+fn stored(dir: &std::path::Path) -> HaltBoard {
+    let (_, c) = clock();
+    HaltBoard::new().with_clock(c).with_store(
+        dir.join(HALT_FILE),
+        dir.join("responses-state.key"),
+        true,
+    )
+}
+
+#[test]
+fn record_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    assert_eq!(b.restore(), RestoreOutcome::Empty);
+    let r = b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    assert_eq!(r.persistence, Persistence::Saved);
+    b.engage(engage(HaltScope::All, "user:kim")).unwrap();
+    b.engage(engage(HaltScope::All, "key:gone")).unwrap();
+    b.release(&target("key:gone"), "ops", None).unwrap();
+    drop(b);
+    let again = stored(dir.path());
+    assert_eq!(
+        again.restore(),
+        RestoreOutcome::Restored {
+            halts: 2,
+            failsafe: false
+        }
+    );
+    assert_eq!(
+        again.get(&HaltTarget::Global).unwrap().scope,
+        HaltScope::Agents
+    );
+    assert!(again.get(&target("user:kim")).is_some());
+    assert!(again.get(&target("key:gone")).is_none());
+    assert_eq!(
+        again.replication_snapshot().tombstones.len(),
+        1,
+        "release kept"
+    );
+    assert_eq!(again.stats().persistence, Persistence::Saved);
+}
+
+#[test]
+fn damaged_record_fails_closed_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::All, "key:k")).unwrap();
+    drop(b);
+    let path = dir.path().join(HALT_FILE);
+    let mut data = std::fs::read(&path).unwrap();
+    let i = data.len() / 2;
+    data[i] ^= 0x01;
+    std::fs::write(&path, &data).unwrap();
+
+    let b = stored(dir.path());
+    let RestoreOutcome::Failsafe { reason, kept } = b.restore() else {
+        panic!("expected the fail-safe halt");
+    };
+    assert!(reason.contains("authentication"), "{reason}");
+    assert!(kept.unwrap().exists(), "the refused file is kept");
+    let hit = b.check(&HaltSubject::default(), false).unwrap();
+    assert_eq!(
+        (hit.target, hit.scope),
+        (HaltTarget::Global, HaltScope::All)
+    );
+    assert!(b.stats().failsafe);
+    assert!(
+        b.replication_snapshot().halts.is_empty(),
+        "the fail-safe halt stays on this instance"
+    );
+    drop(b);
+
+    // A restart stays halted.
+    let b = stored(dir.path());
+    assert_eq!(
+        b.restore(),
+        RestoreOutcome::Restored {
+            halts: 0,
+            failsafe: true
+        }
+    );
+    assert!(b.check(&HaltSubject::default(), false).is_some());
+    // Released by an operator; that is persisted too.
+    let rel = b.release(&HaltTarget::Global, "ops", None).unwrap();
+    assert_eq!(rel.records[0].origin, HaltOrigin::Failsafe);
+    assert_eq!(b.check(&HaltSubject::default(), true), None);
+    drop(b);
+    let b = stored(dir.path());
+    b.restore();
+    assert_eq!(b.check(&HaltSubject::default(), true), None);
+}
+
+#[test]
+fn missing_key_or_foreign_file_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    drop(b);
+    std::fs::remove_file(dir.path().join("responses-state.key")).unwrap();
+    let b = stored(dir.path());
+    assert!(matches!(b.restore(), RestoreOutcome::Failsafe { .. }));
+    assert_eq!(
+        b.check(&HaltSubject::default(), false).unwrap().scope,
+        HaltScope::All
+    );
+
+    // A file that is not a halt record at all.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(HALT_FILE), b"{\"halts\":[]}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.path().join(HALT_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let b = stored(dir.path());
+    assert!(matches!(b.restore(), RestoreOutcome::Failsafe { .. }));
+}
+
+#[test]
+fn unwritable_store_still_halts_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file where the directory should be: nothing can be
+    // created below it.
+    let missing = dir.path().join("not-a-dir");
+    std::fs::write(&missing, b"x").unwrap();
+    let (_, c) = clock();
+    let b = HaltBoard::new().with_clock(c).with_store(
+        missing.join(HALT_FILE),
+        missing.join("responses-state.key"),
+        true,
+    );
+    let r = b.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(r.persistence, Persistence::Failed);
+    assert!(b.check(&HaltSubject::default(), false).is_some());
+    assert_eq!(b.stats().persistence, Persistence::Failed);
+    // Memory only without a store.
+    let (m, _) = board();
+    let r = m.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(r.persistence, Persistence::MemoryOnly);
+}
+
+/// Two boards exchanging snapshots end with the same halts, whatever
+/// the order, and a release wins over the version it released.
+#[test]
+fn replication_converges() {
+    let (a, now) = board();
+    let (_, c) = clock();
+    let b = HaltBoard::new().with_clock(c);
+    a.engage(engage(HaltScope::All, "global")).unwrap();
+    a.engage(engage(HaltScope::Agents, "key:k")).unwrap();
+    assert_eq!(b.merge_remote(&a.replication_snapshot(), "peer-x"), 2);
+    assert_eq!(b.get(&HaltTarget::Global).unwrap().scope, HaltScope::All);
+    assert_eq!(
+        b.merge_remote(&a.replication_snapshot(), "peer-x"),
+        0,
+        "idempotent"
+    );
+
+    // Released on b, then a hears of it.
+    now.store(T0 + 10, Ordering::SeqCst);
+    b.release(&HaltTarget::Global, "ops", None).unwrap();
+    assert_eq!(a.merge_remote(&b.replication_snapshot(), "peer-x"), 1);
+    assert!(a.get(&HaltTarget::Global).is_none());
+    // The older version does not come back from a stale snapshot.
+    let stale = HaltSnapshot {
+        halts: vec![b.get(&target("key:k")).unwrap(), {
+            let mut r = a.get(&target("key:k")).unwrap();
+            r.target = HaltTarget::Global;
+            r.since_ms = T0;
+            r
+        }],
+        tombstones: Vec::new(),
+    };
+    a.merge_remote(&stale, "peer-x");
+    assert!(a.get(&HaltTarget::Global).is_none());
+
+    // A new halt after the release replicates (stamped past the tombstone).
+    a.engage(engage(HaltScope::Agents, "global")).unwrap();
+    b.merge_remote(&a.replication_snapshot(), "peer-x");
+    assert_eq!(b.get(&HaltTarget::Global).unwrap().scope, HaltScope::Agents);
+    assert_eq!(a.replication_snapshot(), b.replication_snapshot());
+
+    // Remote changes are reported as remote.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    a.add_hook(Arc::new(move |c: &HaltChange| {
+        s.lock().unwrap().push((c.remote.clone(), c.actor.clone()))
+    }));
+    b.release(&target("key:k"), "ops", None).unwrap();
+    a.merge_remote(&b.replication_snapshot(), "peer-x");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(Some("peer-x".to_string()), "peer:peer-x".to_string())]
+    );
+    assert!(a.get(&target("key:k")).is_none());
+}
+
+#[test]
+fn simultaneous_versions_pick_the_same_winner() {
+    let (a, _) = board();
+    let (b, _) = board();
+    a.engage(engage(HaltScope::Agents, "key:k")).unwrap();
+    b.engage(engage(HaltScope::All, "key:k")).unwrap();
+    let (sa, sb) = (a.replication_snapshot(), b.replication_snapshot());
+    a.merge_remote(&sb, "peer-x");
+    b.merge_remote(&sa, "peer-x");
+    assert_eq!(a.get(&target("key:k")).unwrap().scope, HaltScope::All);
+    assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::All);
+}
+
+#[test]
+fn principal_target_names_are_canonical() {
+    let (b, _) = board();
+    b.engage(engage(HaltScope::All, "ip:::ffff:192.0.2.9"))
+        .unwrap();
+    assert!(b.get(&target("ip:192.0.2.9")).is_some());
+    assert!(b.check(&who("192.0.2.9", None, None), false).is_some_and(
+        |h| h.target == HaltTarget::Principal(Principal::Ip("192.0.2.9".parse().unwrap()))
+    ));
+}
+
+/// `read_record` (for `shield doctor`) says what a start would find,
+/// without changing the record or engaging anything.
+#[test]
+fn the_record_is_read_without_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(HALT_FILE);
+    let key = dir.path().join("responses-state.key");
+    assert_eq!(
+        read_record(&path, &key, true, T0),
+        Ok(None),
+        "no record yet"
+    );
+    let b = stored(dir.path());
+    b.engage(engage(HaltScope::Agents, "key:k")).unwrap();
+    let mut short = engage(HaltScope::All, "user:u");
+    short.until = Some(at(T0 + 60_000));
+    b.engage(short).unwrap();
+    let s = read_record(&path, &key, true, T0).unwrap().unwrap();
+    assert_eq!(s.halts.len(), 2);
+    assert_eq!(s.failsafe, None);
+    // Expired halts are left out.
+    let s = read_record(&path, &key, true, T0 + 120_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.halts.len(), 1);
+
+    // Damaged: the reason, and nothing changed on disk.
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("key:k", "key:x");
+    std::fs::write(&path, &text).unwrap();
+    let err = read_record(&path, &key, true, T0).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.contains(".rejected.")), "{names:?}");
+    // A key that is required but missing.
+    assert!(read_record(&path, &dir.path().join("nope.key"), false, T0).is_err());
+}
+
+/// Cost of the check every request makes: nothing halted (one atomic
+/// load), then with the most principal halts allowed, for a caller that
+/// is not halted and for one that is.
+#[test]
+#[ignore = "timing; run in release with --ignored --nocapture"]
+fn check_timing() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    const N: u32 = 20_000_000;
+    let time = |label: &str, b: &HaltBoard, w: &HaltSubject<'_>, agentic: bool| {
+        for _ in 0..N / 10 {
+            black_box(black_box(b).check(black_box(w), agentic));
+        }
+        let start = Instant::now();
+        let mut hits = 0u32;
+        for _ in 0..N {
+            hits += u32::from(black_box(b).check(black_box(w), agentic).is_some());
+        }
+        let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(N);
+        println!("{label}: {ns:.2} ns per check ({hits} hits)");
+    };
+    let b = HaltBoard::new();
+    let caller = who("192.0.2.7", Some("team-a"), Some("kim"));
+    time("nothing halted", &b, &caller, true);
+    let n = shield_block::halt::MAX_HALTS;
+    for i in 0..n {
+        let t = match i % 3 {
+            0 => format!("key:k{i}"),
+            1 => format!("user:u{i}"),
+            _ => format!("ip:10.{}.{}.{}", i / 65536 % 256, i / 256 % 256, i % 256),
+        };
+        b.engage(engage(HaltScope::Agents, &t)).unwrap();
+    }
+    time(
+        &format!("{n} principal halts, caller not halted"),
+        &b,
+        &caller,
+        true,
+    );
+    let halted = who("192.0.2.7", Some("k3"), Some("kim"));
+    time(
+        &format!("{n} principal halts, caller halted"),
+        &b,
+        &halted,
+        true,
+    );
+    time(
+        &format!("{n} principal halts, plain chat of a halted caller"),
+        &b,
+        &halted,
+        false,
+    );
+}

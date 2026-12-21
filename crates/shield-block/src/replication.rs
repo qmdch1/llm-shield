@@ -714,6 +714,7 @@ impl AutoBlock {
             }
         }
         self.kernel_touch(st, &key, prev.as_ref(), Some(&block), now);
+        self.applied();
         cap_queue_map(&mut st.blocks, self.max_tracked, window_start);
         self.cap_active(st);
         tracing::warn!(

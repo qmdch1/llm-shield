@@ -27,6 +27,7 @@ pub mod health;
 mod integrity;
 pub mod model;
 pub mod record;
+pub mod sealed;
 mod store;
 mod writer;
 

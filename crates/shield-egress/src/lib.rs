@@ -81,6 +81,19 @@ impl Builder {
             self.cfg.max_tunnels_per_request,
             self.cfg.max_upload_bytes_per_request,
         );
+        // Open connections wait on this; the kill switch bumps it after
+        // every change (a weak reference: the switch outlives the proxy).
+        let halt_wake = Arc::new(tokio::sync::watch::channel(0u64).0);
+        let wake = Arc::downgrade(&halt_wake);
+        self.registry
+            .halts
+            .observe(Arc::new(move || match wake.upgrade() {
+                Some(w) => {
+                    w.send_modify(|g| *g = g.wrapping_add(1));
+                    true
+                }
+                None => false,
+            }));
         Ok(EgressProxy {
             inner: Arc::new(Inner {
                 cfg: self.cfg,
@@ -89,6 +102,7 @@ impl Builder {
                 resolver: self.resolver,
                 events: Aggregator::new(window),
                 budgets,
+                halt_wake,
             }),
         })
     }

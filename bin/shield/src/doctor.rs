@@ -1246,6 +1246,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         }
         checks.push(check_media(cfg));
         checks.push(check_classifier(cfg));
+        checks.extend(crate::halt::doctor_checks(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in

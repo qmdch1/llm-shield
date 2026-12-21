@@ -119,6 +119,8 @@ pub enum End {
     RequestUploadCap,
     /// The request the connection was bound to is no longer in flight.
     ContextEnded,
+    /// A halt covers the connection (kill switch).
+    Halted,
     Error(io::Error),
 }
 
@@ -131,6 +133,7 @@ impl End {
             End::TotalCap => "total_cap".into(),
             End::RequestUploadCap => "request_upload_cap".into(),
             End::ContextEnded => "request_context_ended".into(),
+            End::Halted => "halted".into(),
             End::Error(e) => format!("error: {e}"),
         }
     }

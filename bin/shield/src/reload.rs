@@ -19,7 +19,8 @@
 //! 4. only when all of that worked, swaps everything in (nothing can fail
 //!    any more at that point): the snapshot, the certificates, the block
 //!    list settings (`AutoBlock::reconfigure`), the notifier settings
-//!    (`Notifier::reconfigure`) and the admin tokens, `Host` names and
+//!    (`Notifier::reconfigure`), the circuit breaker
+//!    (`Breaker::reconfigure`) and the admin tokens, `Host` names and
 //!    networks (`AdminAccessHandle::install`), then stores the webhook
 //!    targets (best effort, as at startup).
 //!
@@ -116,6 +117,8 @@ pub struct Controller {
     notifier: Option<shield_notify::Notifier>,
     /// The block list (its reloadable settings, `auto_block.*`).
     blocks: Option<Arc<shield_block::AutoBlock>>,
+    /// The circuit breaker (`halt.auto`).
+    breaker: Option<Arc<shield_block::breaker::Breaker>>,
     /// Set once the admin listener runs (its tokens and `Host` names are
     /// swapped by reloads from then on).
     admin_access: OnceLock<shield_admin::AdminAccessHandle>,
@@ -138,6 +141,7 @@ pub struct Parts {
     pub history: Arc<shield_history::HistorySink>,
     pub notifier: Option<shield_notify::Notifier>,
     pub blocks: Option<Arc<shield_block::AutoBlock>>,
+    pub breaker: Option<Arc<shield_block::breaker::Breaker>>,
 }
 
 /// A checked new configuration, ready to be swapped in.
@@ -174,6 +178,7 @@ impl Controller {
             history: p.history,
             notifier: p.notifier,
             blocks: p.blocks,
+            breaker: p.breaker,
             admin_access: OnceLock::new(),
             admin_sso: OnceLock::new(),
             hup_queued: AtomicBool::new(false),
@@ -286,6 +291,11 @@ impl Controller {
                 if changed("notify.") {
                     if let Some(n) = &self.notifier {
                         n.reconfigure(&p.config.notify);
+                    }
+                }
+                if changed("halt.") {
+                    if let Some(b) = &self.breaker {
+                        b.reconfigure(&p.config.halt.auto);
                     }
                 }
                 if let Some((handle, access)) = p.admin_access {

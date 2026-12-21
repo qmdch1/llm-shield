@@ -398,7 +398,11 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let mut cors_app = None;
     // The error code of a refusal (the access record's verdict).
     let mut refused = None;
-    let mut resp = match handle_inner(&state, request_id, &guard, req, &mut cors_app).await {
+    // Kill switch: the request stops wherever it waits once a halt or a
+    // block covers it (`crate::halt`).
+    let scope = crate::halt::RequestScope::new(&state.inner.halt, request_id, peer_of(&req));
+    let handler = handle_inner(&state, request_id, &guard, req, &mut cors_app, &scope);
+    let mut resp = match scope.race(handler, &state.config().messages).await {
         Ok(r) => r,
         Err(e) => {
             refused = Some(e.code);
@@ -1047,6 +1051,7 @@ async fn handle_inner(
     guard: &BrowserGuard,
     req: Request,
     cors_app: &mut Option<HeaderValue>,
+    scope: &crate::halt::RequestScope,
 ) -> Result<Response, ApiError> {
     // 0. Liveness: answered before anything that can emit an event or
     // touch per-client state, so container health checks (from loopback,
@@ -1531,7 +1536,12 @@ async fn handle_inner(
         t.set_source(&source);
     }
 
-    // 6. Block list with identity.
+    // 6. Kill switch (scope `all`; agent traffic is checked once the body
+    // is parsed), then the block list with identity.
+    scope.identify(&source);
+    if let Some(e) = crate::halt::check(&*state.registry().halts, &source, false, &cfg.messages) {
+        return Err(e);
+    }
     if (source.key_id.is_some() || source.user_id.is_some())
         && state
             .registry()
@@ -1832,6 +1842,36 @@ async fn handle_inner(
         if let Err(rej) = n.complete(&mut prepared) {
             let e = crate::responses_api::Refusal::Invalid(rej);
             return Err(responses_refused(&cx, e).await);
+        }
+    }
+    // Kill switch, scope `agents`: tools declared (built-in ones listed in
+    // `tool_names` by now), or tool calls or results in the conversation.
+    let agent_traffic = crate::halt::agentic(
+        &prepared.body,
+        &prepared.tool_names,
+        resp_native
+            .as_ref()
+            .and_then(|n| n.prior_tools())
+            .is_some_and(|p| crate::halt::prior_tool_use(p)),
+    );
+    scope.set_agentic(agent_traffic);
+    if agent_traffic {
+        if let Some(e) = crate::halt::check(&*state.registry().halts, &source, true, &cfg.messages)
+        {
+            return Err(e);
+        }
+        // Autonomy budget (`halt.budget`): while it has no room, agent
+        // requests wait.
+        if let Some((rule, e)) = state.inner.budget.refusal(&source) {
+            cx.transport_event(
+                Category::RateLimit,
+                rule,
+                Severity::Low,
+                "tool-call budget used up",
+                false,
+            )
+            .await;
+            return Err(e);
         }
     }
     if !prepared.stripped_server_fields.is_empty() {
@@ -4059,6 +4099,11 @@ async fn forward_generation(
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
     }
+    // Autonomy budget (`halt.budget`): the tool calls of this answer.
+    if let Err(e) = crate::autonomy::charge_answer(state, &ctx, crate::autonomy::chat_calls(&v)) {
+        drop(held);
+        return Err(e);
+    }
     if endpoint.generates_text()
         && inspect_json_response(state, endpoint, &ctx, &mut v)
             .await
@@ -4262,6 +4307,12 @@ async fn forward_responses(
                 .saturating_add(crate::responses_out::estimate_output_tokens(&v))
         });
         r.settle(actual);
+    }
+    if let Err(e) =
+        crate::autonomy::charge_answer(state, &ctx, crate::autonomy::responses_calls(&v))
+    {
+        drop(held);
+        return Err(e);
     }
     let out = crate::responses_out::finish_created(state, &ctx, &fwd, v).await;
     drop(held);

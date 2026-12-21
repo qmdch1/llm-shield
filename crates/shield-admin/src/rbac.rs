@@ -30,6 +30,7 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
     ("GET", "/admin/stats/top-attackers", AdminRole::Auditor),
     ("GET", "/admin/blocks", AdminRole::Auditor),
     ("GET", "/admin/blocks/history", AdminRole::Auditor),
+    ("GET", "/admin/halts", AdminRole::Auditor),
     ("GET", "/admin/deliveries", AdminRole::Auditor),
     ("GET", "/admin/audit/verify", AdminRole::Auditor),
     // Verification against a supplied anchor: reads only.
@@ -56,6 +57,12 @@ pub const PERMISSIONS: &[(&str, &str, AdminRole)] = &[
         "/admin/blocks/{target}/forgive",
         AdminRole::Operator,
     ),
+    // Kill switch: engaging and releasing are both operator actions, like
+    // a block and its release (the operator on duty can undo a mistaken
+    // halt at once; every call is audited).
+    ("POST", "/admin/halts", AdminRole::Operator),
+    ("DELETE", "/admin/halts/{target}", AdminRole::Operator),
+    ("POST", "/admin/halts/{target}/release", AdminRole::Operator),
     ("POST", "/admin/deliveries/{id}/retry", AdminRole::Operator),
     (
         "POST",

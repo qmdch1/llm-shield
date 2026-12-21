@@ -112,12 +112,13 @@ impl ShareKey for (String, String) {
 /// Lock stripes per bucket table.
 const SHARDS: usize = 16;
 
-/// Keyed GCRA buckets (see the module docs).
-struct Gcra<K> {
+/// Keyed GCRA buckets (see the module docs). Also the buckets of the
+/// autonomy budget (`crate::autonomy`), where one cell is one tool call.
+pub(crate) struct Gcra<K> {
     /// Emission interval: one request.
-    cell: Duration,
+    pub(crate) cell: Duration,
     /// `burst * cell`: how far ahead of now the TAT may be after a request.
-    tau: Duration,
+    pub(crate) tau: Duration,
     hasher: RandomState,
     shards: Vec<Mutex<HashMap<K, Instant>>>,
 }
@@ -138,6 +139,18 @@ impl<K: Hash + Eq + Clone> Gcra<K> {
         Self {
             cell,
             tau: cell.saturating_mul(burst),
+            hasher: RandomState::new(),
+            shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    /// `n` per `period`, up to `n` at once.
+    pub(crate) fn per(period: Duration, n: u32) -> Self {
+        let n = n.max(1);
+        let cell = (period / n).max(Duration::from_nanos(1));
+        Self {
+            cell,
+            tau: cell.saturating_mul(n),
             hasher: RandomState::new(),
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
         }
@@ -166,10 +179,38 @@ impl<K: Hash + Eq + Clone> Gcra<K> {
         Ok(())
     }
 
+    /// `Err(wait)` when `k` has no room for `n` more at `now`; changes
+    /// nothing either way.
+    pub(crate) fn fits(&self, k: &K, n: u32, now: Instant) -> Result<(), Duration> {
+        let m = self.shard(k);
+        let tat = m.get(k).map_or(now, |t| (*t).max(now));
+        let ahead = (tat + self.cell.saturating_mul(n)) - now;
+        if ahead > self.tau {
+            return Err(ahead - self.tau);
+        }
+        Ok(())
+    }
+
+    /// Counts `n` that happened at `now`, room or not, keeping the TAT at
+    /// most `cap` ahead of `now`. Returns how far the bucket is now over
+    /// its limit (zero when within).
+    pub(crate) fn add(&self, k: &K, n: u32, now: Instant, cap: Duration) -> Duration {
+        let mut m = self.shard(k);
+        let tat = m.get(k).map_or(now, |t| (*t).max(now));
+        let next = (tat + self.cell.saturating_mul(n)).min(now + cap.max(self.tau));
+        match m.get_mut(k) {
+            Some(t) => *t = next,
+            None => {
+                m.insert(k.clone(), next);
+            }
+        }
+        (next - now).saturating_sub(self.tau)
+    }
+
     /// Adds `n` requests served elsewhere whose own fold ended at `v`:
     /// `TAT = max(TAT + n * cell, v)`, at most `cap` ahead of `now`. A
     /// key that is not in the table counts as fully refilled.
-    fn charge(
+    pub(crate) fn charge(
         &self,
         k: K,
         n: u32,
@@ -202,8 +243,16 @@ impl<K: Hash + Eq + Clone> Gcra<K> {
         Charged::Applied
     }
 
+    /// Keys with a bucket that is not full.
+    pub(crate) fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
     /// Drops keys whose bucket is full again.
-    fn retain_recent(&self, now: Instant) {
+    pub(crate) fn retain_recent(&self, now: Instant) {
         for s in &self.shards {
             let mut m = s.lock().unwrap_or_else(|e| e.into_inner());
             m.retain(|_, t| *t > now);
@@ -376,6 +425,8 @@ impl RateLimits {
             Limiter::User => go(&self.per_user, r, now, instances, max_keys),
             Limiter::JwtUser => go(&self.per_jwt_user, r, now, instances, max_keys),
             Limiter::JwtOrg => go(self.jwt_org.as_ref()?, r, now, instances, max_keys),
+            // The autonomy budget's buckets (`crate::autonomy`).
+            Limiter::ToolCallsMinute | Limiter::ToolCallsDay => None,
         }
     }
 

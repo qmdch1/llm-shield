@@ -13,11 +13,13 @@
 
 mod access;
 pub mod auth;
+pub mod autonomy;
 pub mod client_ip;
 pub(crate) mod clock;
 mod decode;
 pub mod error;
 mod event_gate;
+mod halt;
 mod handler;
 mod inspect_cache;
 mod inspect_gate;
@@ -58,6 +60,7 @@ mod toolguard;
 
 pub use auth::hash_key;
 pub use error::{ApiError, BLOCKED_MESSAGE, MODEL_UNAVAILABLE_MESSAGE, RESPONSE_BLOCKED_MESSAGE};
+pub use halt::{state_dir as halt_state_dir, AGENTS_HALTED, SERVICE_HALTED, STATE_KEY_FILE};
 pub use handler::{ConnInfo, HEALTH_PATH, RULE_KEY_IP_NOT_ALLOWED};
 pub use inspect_gate::InspectSlotStats;
 pub use media_inspect::{

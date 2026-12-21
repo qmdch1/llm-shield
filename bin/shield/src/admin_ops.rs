@@ -1,6 +1,7 @@
 //! Operator commands on the running Shield's admin API: `shield blocks`,
 //! `shield why`, `shield unblock`, `shield block`, `shield events`,
-//! `shield reload`.
+//! `shield reload`, and the kill switch (`shield halt`, `shield resume`,
+//! in [`halt`]).
 //!
 //! They make the same requests an operator would make with curl, so they
 //! also work inside the container (`docker compose exec shield shield
@@ -64,6 +65,8 @@ use shield_config::Config;
 use shield_core::datetime::{self, SignedDuration, UtcDateTime};
 use shield_core::{Principal, Severity};
 use url::Url;
+
+pub mod halt;
 
 /// Env var holding the admin token (also read by the server).
 pub const TOKEN_ENV: &str = "SHIELD_ADMIN_TOKEN";

@@ -41,6 +41,9 @@ pub enum Reason {
     RequestTunnelCap,
     /// The attributed request used up `max_upload_bytes_per_request`.
     RequestUploadCap,
+    /// The service, or the principal of the attributed request, is halted
+    /// (kill switch): no new connection, and open ones are closed.
+    Halted,
 }
 
 impl Reason {
@@ -63,6 +66,7 @@ impl Reason {
             Reason::TooManyConnections => "max_tunnels",
             Reason::RequestTunnelCap => "request_tunnel_cap",
             Reason::RequestUploadCap => "request_upload_cap",
+            Reason::Halted => "halted",
         }
     }
 

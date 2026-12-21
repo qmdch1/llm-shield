@@ -1,5 +1,5 @@
 //! One peer: its change queue, the sender task that pushes changes, the
-//! comparison task that repairs, and their counters.
+//! comparison task that repairs, the halt exchange, and their counters.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,15 +7,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
+use shield_block::halt::HaltBoard;
 use shield_block::{AutoBlock, Change, MergeOutcome, ReplicationSnapshot};
 use shield_core::datetime::UtcDateTime;
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, sleep_until, Instant};
 
 use crate::protocol::{
-    digest, read_signed, read_snapshot_at, unix_ms_now, write_signed, BlocksRequest,
-    BlocksResponse, ChangesRequest, ChangesResponse, Signer, WireChange, BLOCKS_PATH, CHANGES_PATH,
-    MAX_BATCH, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, VERSION,
+    digest, halts_request, read_halts_at, read_signed, read_snapshot_at, unix_ms_now, write_signed,
+    BlocksRequest, BlocksResponse, ChangesRequest, ChangesResponse, HaltsResponse, Signer,
+    WireChange, BLOCKS_PATH, CHANGES_PATH, HALTS_PATH, MAX_BATCH, MAX_REQUEST_BODY,
+    MAX_RESPONSE_BODY, VERSION,
 };
 use crate::queue::Queue;
 use crate::usage::{Backlog, Seen, UsageCounters};
@@ -68,6 +70,15 @@ pub(crate) struct Peer {
     released: AtomicU64,
     /// Asks the comparison task for a comparison now (after a reconnect).
     sync_now: Notify,
+    /// Asks the halt task for an exchange now (a halt changed here, or
+    /// after a reconnect).
+    pub(crate) halt_now: Notify,
+    /// Halt changes taken from this peer, failed halt exchanges and the
+    /// latest failure.
+    pub(crate) halts_received: AtomicU64,
+    halt_failed: AtomicU64,
+    halt_last_error: Mutex<Option<String>>,
+    halt_warn: Mutex<Warn>,
     warn: Mutex<Warn>,
     /// Debug builds only: the sender panics before its next request.
     #[cfg(debug_assertions)]
@@ -104,6 +115,11 @@ impl Peer {
             adopted: AtomicU64::new(0),
             released: AtomicU64::new(0),
             sync_now: Notify::new(),
+            halt_now: Notify::new(),
+            halts_received: AtomicU64::new(0),
+            halt_failed: AtomicU64::new(0),
+            halt_last_error: Mutex::new(None),
+            halt_warn: Mutex::new(Warn::default()),
             warn: Mutex::new(Warn::default()),
             #[cfg(debug_assertions)]
             panic_sender: AtomicBool::new(false),
@@ -177,6 +193,13 @@ impl Peer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            halts_received: self.halts_received.load(Ordering::Relaxed),
+            halt_failed: self.halt_failed.load(Ordering::Relaxed),
+            halt_last_error: self
+                .halt_last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -188,7 +211,34 @@ impl Peer {
                 tracing::info!(cluster_peer = %self.name, "cluster peer reachable again");
             }
             self.sync_now.notify_one();
+            self.halt_now.notify_one();
         }
+    }
+
+    /// A halt exchange failed: counted, kept as `halt_last_error`, warned
+    /// at most once per [`WARN_EVERY`]. Apart from the link state, which
+    /// the change sender and the comparison report: a peer of an older
+    /// version without the halt exchange must not look disconnected.
+    pub(crate) fn halt_down(&self, error: &str) {
+        let error = clip(error);
+        self.halt_failed.fetch_add(1, Ordering::Relaxed);
+        *self
+            .halt_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+        let mut w = self.halt_warn.lock().unwrap_or_else(|e| e.into_inner());
+        if w.last.is_some_and(|at| at.elapsed() < WARN_EVERY) {
+            w.unreported += 1;
+            return;
+        }
+        tracing::warn!(
+            cluster_peer = %self.name,
+            error = %error,
+            failures_since_last_warning = w.unreported,
+            "cluster halt exchange failed; retried"
+        );
+        w.last = Some(Instant::now());
+        w.unreported = 0;
     }
 
     /// Counts a failure and warns: the first one, then at most once per
@@ -571,6 +621,79 @@ async fn sync_once(link: &Link, peer: &Peer) -> Result<MergeOutcome, CallError> 
         tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent block list entries that cannot be read or are stamped too far ahead of this clock; skipped");
     }
     Ok(merge_chunked(&link.blocks, remote, &peer.name).await)
+}
+
+/// Exchanges halts with the peer: soon after start (so an instance that
+/// starts while a halt is in effect takes it), at once after a halt
+/// changed here or the link came back, else every `sync_interval`; a
+/// failed exchange is retried with back-off.
+pub(crate) async fn run_halts(
+    link: Arc<Link>,
+    peer: Arc<Peer>,
+    board: Arc<HaltBoard>,
+    mut stop: Stop,
+) {
+    let first = link.timing.initial_sync.unwrap_or(link.sync_interval);
+    tokio::select! {
+        _ = sleep(first) => {}
+        _ = peer.halt_now.notified() => {}
+        _ = stop.changed() => {}
+    }
+    let mut backoff = Backoff::new(&link.timing);
+    loop {
+        if stopping(&stop) {
+            return;
+        }
+        let wait = match halts_once(&link, &peer, &board).await {
+            Ok(n) => {
+                peer.halts_received.fetch_add(n as u64, Ordering::Relaxed);
+                backoff.reset();
+                link.sync_interval
+            }
+            Err(e) => {
+                peer.halt_down(&e.message());
+                if e.permanent() {
+                    link.sync_interval
+                } else {
+                    backoff.next()
+                }
+            }
+        };
+        tokio::select! {
+            _ = sleep(wait) => {}
+            _ = peer.halt_now.notified() => {}
+            _ = stop.changed() => {}
+        }
+    }
+}
+
+/// One exchange: sends this instance's halts, merges the peer's answer.
+/// The number of changes taken from the answer.
+async fn halts_once(link: &Link, peer: &Peer, board: &HaltBoard) -> Result<usize, CallError> {
+    let body = halts_request(&board.replication_snapshot());
+    let bytes = call(link, peer, HALTS_PATH, body).await?;
+    let resp: HaltsResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| CallError::Response(format!("unreadable halts: {e}")))?;
+    if resp.v != VERSION {
+        return Err(CallError::Response(format!(
+            "protocol version {} (expected {VERSION})",
+            resp.v
+        )));
+    }
+    if resp.node != peer.name {
+        return Err(CallError::Response(format!(
+            "the peer calls itself {:?}",
+            resp.node
+        )));
+    }
+    if resp.same {
+        return Ok(0);
+    }
+    let (remote, bad) = read_halts_at(&resp.halts, &resp.tombstones, unix_ms_now());
+    if bad > 0 {
+        tracing::warn!(cluster_peer = %peer.name, unreadable = bad, "cluster peer sent halts that cannot be read or are stamped too far ahead of this clock; skipped");
+    }
+    Ok(board.merge_remote(&remote, &peer.name))
 }
 
 /// Merges a peer's list a chunk at a time, so the block list lock is never

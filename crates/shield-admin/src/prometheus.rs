@@ -159,6 +159,77 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/active_blocks"),
     },
     Family {
+        name: "shield_halt_global",
+        kind: "gauge",
+        help: "1 while the whole service is halted (kill switch), by scope: all requests or agent traffic only.",
+        sample: Sample::Labelled {
+            label: "scope",
+            samples: &[("all", "/halt/global_all"), ("agents", "/halt/global_agents")],
+        },
+    },
+    Family {
+        name: "shield_halt_principals",
+        kind: "gauge",
+        help: "Principals (keys, users, addresses) halted by the kill switch, by scope.",
+        sample: Sample::Labelled {
+            label: "scope",
+            samples: &[
+                ("all", "/halt/principals_all"),
+                ("agents", "/halt/principals_agents"),
+            ],
+        },
+    },
+    Family {
+        name: "shield_halt_failsafe",
+        kind: "gauge",
+        help: "1 while the service is halted because the halt record could not be read or verified at startup.",
+        sample: Sample::Number("/halt/failsafe"),
+    },
+    Family {
+        name: "shield_halt_breaker_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the circuit breaker (halt.auto) engaged.",
+        sample: Sample::Number("/autonomy/circuit_breaker/halts"),
+    },
+    Family {
+        name: "shield_halt_breaker_clients",
+        kind: "gauge",
+        help: "Clients with critical agent findings counted by the circuit breaker within its window.",
+        sample: Sample::Number("/autonomy/circuit_breaker/tracked"),
+    },
+    Family {
+        name: "shield_tool_calls_total",
+        kind: "counter",
+        help: "Tool calls in model responses counted by the autonomy budget (halt.budget), refused ones included.",
+        sample: Sample::Number("/autonomy/tool_budget/calls"),
+    },
+    Family {
+        name: "shield_tool_budget_refused_total",
+        kind: "counter",
+        help: "Responses and agent requests refused because a client's tool-call budget was used up.",
+        sample: Sample::Number("/autonomy/tool_budget/refused"),
+    },
+    Family {
+        name: "shield_tool_budget_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the autonomy budget engaged (action halt).",
+        sample: Sample::Number("/autonomy/tool_budget/halts"),
+    },
+    Family {
+        name: "shield_halt_refused_total",
+        kind: "counter",
+        help: "Requests and egress connections refused or ended by the kill switch, by the halt that applied.",
+        sample: Sample::Labelled {
+            label: "halt",
+            samples: &[
+                ("global_all", "/halt/refused/global_all"),
+                ("global_agents", "/halt/refused/global_agents"),
+                ("principal_all", "/halt/refused/principal_all"),
+                ("principal_agents", "/halt/refused/principal_agents"),
+            ],
+        },
+    },
+    Family {
         name: "shield_notify_targets",
         kind: "gauge",
         help: "Configured webhook targets.",
@@ -808,6 +879,14 @@ mod tests {
                               "wait_seconds": 1.25},
             "config_reload": {"applied_total": 1, "rejected_total": 2, "last_successful": false,
                               "last_success_unix_s": 1700000000},
+            "halt": {"global_all": 0, "global_agents": 1, "failsafe": false,
+                     "principals_all": 2, "principals_agents": 0,
+                     "refused": {"global_all": 0, "global_agents": 7, "principal_all": 1,
+                                 "principal_agents": 0}},
+            "autonomy": {"circuit_breaker": {"enabled": true, "tracked": 4, "halts": 1,
+                                             "dropped": 0},
+                         "tool_budget": {"enabled": true, "calls": 12, "refused": 3,
+                                         "events": 1, "halts": 0, "clients": 2}},
         });
         let text = render(&doc);
         assert!(
@@ -824,6 +903,20 @@ mod tests {
         assert!(text.contains("shield_config_reloads_total{result=\"rejected\"} 2\n"));
         assert!(text.contains("shield_config_last_reload_successful 0\n"));
         assert!(text.contains("shield_degraded 0\n"));
+        for line in [
+            "shield_halt_global{scope=\"all\"} 0",
+            "shield_halt_global{scope=\"agents\"} 1",
+            "shield_halt_principals{scope=\"all\"} 2",
+            "shield_halt_failsafe 0",
+            "shield_halt_refused_total{halt=\"global_agents\"} 7",
+            "shield_halt_breaker_halts_total 1",
+            "shield_halt_breaker_clients 4",
+            "shield_tool_calls_total 12",
+            "shield_tool_budget_refused_total 3",
+            "shield_tool_budget_halts_total 0",
+        ] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
+        }
         for line in [
             "shield_inspect_slots 8",
             "shield_inspect_slots_in_use 3",

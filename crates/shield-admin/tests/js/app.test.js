@@ -82,6 +82,8 @@ const STATUS = {
   inspect_cache: { entries: 4, hits: 10 },
   access_records: { suppressed_refused_total: 3 },
   cluster: { node: 'shield-a', peers: 2 },
+  halt: { global: null, global_all: 0, global_agents: 0, failsafe: false, principals_all: 0, principals_agents: 1,
+    refused: { global_all: 0, global_agents: 0, principal_all: 0, principal_agents: 2 }, persistence: 'saved' },
   // A section this version does not know: shown generically, as text.
   future_section: { widgets: 2, label: XSS },
   future_list: [{ name: XSS, state: 'up' }]
@@ -89,6 +91,9 @@ const STATUS = {
 
 const BLOCK = { target: 'ip:10.0.0.7', scope: 'all', ip: null, level: 2, until: '2026-12-10T04:00:00Z',
   strike_count: 3, suppressed_hits: 0 };
+
+const HALT = { target: 'key:billing-app', scope: 'agents', origin: 'auto', since: '2026-12-10T02:30:00Z', until: null,
+  actor: 'circuit-breaker', note: XSS, node: 'shield-a' };
 
 /**
  * The admin API: `role`, `mfa` (the token needs a code), `config` (more
@@ -135,6 +140,11 @@ function api(opts) {
       ['GET', '/admin/blocks/history', '/admin/blocks/history', () => ({ items: [], next_cursor: null })],
       ['POST', '/admin/blocks', '/admin/blocks', () => ({ target: 'ip:10.0.0.9' })],
       ['POST', '/admin/blocks/ip%3A10.0.0.7/release', '/admin/blocks/{target}/release', () => ({ released: true })],
+      ['GET', '/admin/halts', '/admin/halts', () => ({ items: [HALT], stats: STATUS.halt })],
+      ['POST', '/admin/halts', '/admin/halts', () => Object.assign({}, HALT, JSON.parse(init.body),
+        { origin: 'manual', replaced: null, persistence: 'saved' })],
+      ['POST', '/admin/halts/key%3Abilling-app/release', '/admin/halts/{target}/release',
+        () => ({ released: 'key:billing-app', records: [HALT], persistence: 'saved' })],
       ['GET', '/admin/audit/access-log', '/admin/audit/access-log', () => ({ items: [
         { ts: '2026-12-10T02:59:00Z', admin_id: 'admin-1', client_ip: '127.0.0.1', endpoint: 'GET /admin/status',
           query: null, status: 200 },
@@ -600,6 +610,108 @@ test('an auditor sees no block, release, raw request or reload controls', async 
   assert.ok(!calls.some((c) => c.url.endsWith('/raw') || c.url === '/admin/reload'));
   assertRequestPolicy(calls);
   assertNoInjectedElements(doc);
+});
+
+test('kill switch: halts listed, engaged and released after a confirmation; an auditor only reads', async () => {
+  const p = page(api({ role: 'operator' }));
+  const { doc, calls } = p;
+  await p.app.ready;
+  await signIn(doc, TOKEN);
+  // The overview says what is halted.
+  let text = D.pageText(doc);
+  assert.ok(text.includes(EN['ov.halt']) && text.includes(EN['ov.halt_principals']));
+
+  buttonIn(nav(doc), EN['nav.blocks']).click();
+  await settle();
+  assert.ok(calls.some((c) => c.init.method === 'GET' && c.url === '/admin/halts'));
+  text = D.pageText(doc);
+  assert.ok(text.includes(EN['ha.title']) && text.includes('key:billing-app'));
+  assert.ok(text.includes(EN['ha.scope_agents']) && text.includes(EN['ha.origin_auto']));
+  assert.ok(text.includes(XSS), 'the note stays text');
+  assertNoInjectedElements(doc);
+
+  // Engage: a target and a note are mandatory; the whole service needs a
+  // confirmation that says what it does; nothing is sent before it.
+  let form = formLabelled(doc, EN['ha.engage']);
+  assert.equal(fieldIn(form, EN['col.target']).value, 'global', 'the whole service by default');
+  assert.equal(fieldIn(form, EN['ha.scope']).value, 'agents', 'agent traffic by default');
+  type(fieldIn(form, EN['col.target']), 'everything');
+  submit(form);
+  assert.ok(alerts(doc).includes(EN['form.target_invalid']));
+  type(fieldIn(form, EN['col.target']), ' global ');
+  submit(form);
+  assert.ok(alerts(doc).includes(EN['form.note_required']));
+  type(fieldIn(form, EN['bl.note']), ' incident 12 ');
+  const scope = fieldIn(form, EN['ha.scope']);
+  scope.value = 'all';
+  scope.dispatch('change');
+  submit(form);
+  let confirm = visibleElements(main(doc), 'section').find((s) => s.getAttribute('class') === 'confirm');
+  assert.ok(confirm, 'confirmation step');
+  assert.ok(confirm.textContent.includes(EN['ha.global_all_warning']));
+  assert.ok(confirm.textContent.includes(EN['ha.scope_all']));
+  assert.ok(!calls.some((c) => c.init.method === 'POST'), 'nothing sent before the confirmation');
+  // Back keeps the values.
+  buttonIn(confirm, EN['common.back']).click();
+  form = formLabelled(doc, EN['ha.engage']);
+  assert.equal(fieldIn(form, EN['ha.scope']).value, 'all');
+  submit(form);
+  confirm = visibleElements(main(doc), 'section').find((s) => s.getAttribute('class') === 'confirm');
+  buttonIn(confirm, EN['ha.engage_run']).click();
+  await settle();
+  let sent = calls.filter((c) => c.init.method === 'POST' && c.url === '/admin/halts');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(JSON.parse(sent[0].init.body), { target: 'global', scope: 'all', note: 'incident 12' });
+  assert.ok(D.pageText(doc).includes(EN['ha.engaged'].replace('{target}', 'global')));
+  assert.ok(calls.filter((c) => c.url === '/admin/halts').length >= 3, 'list reloaded');
+
+  // One address, agent traffic, for an hour: no whole-service warning.
+  form = formLabelled(doc, EN['ha.engage']);
+  type(fieldIn(form, EN['col.target']), '10.0.0.9');
+  const duration = fieldIn(form, EN['bl.duration']);
+  duration.value = '1h';
+  duration.dispatch('change');
+  type(fieldIn(form, EN['bl.note']), 'scanner');
+  submit(form);
+  confirm = visibleElements(main(doc), 'section').find((s) => s.getAttribute('class') === 'confirm');
+  assert.ok(confirm.textContent.includes('ip:10.0.0.9'));
+  assert.ok(!confirm.textContent.includes(EN['ha.global_agents_warning']));
+  buttonIn(confirm, EN['ha.engage_run']).click();
+  await settle();
+  sent = calls.filter((c) => c.init.method === 'POST' && c.url === '/admin/halts');
+  assert.deepEqual(JSON.parse(sent[1].init.body), { target: 'ip:10.0.0.9', scope: 'agents', note: 'scanner',
+    duration_secs: 3600 });
+
+  // Resume: a note, then a confirmation.
+  buttonIn(main(doc), EN['ha.resume']).click();
+  const resume = formLabelled(doc, EN['ha.resume_title']);
+  submit(resume);
+  assert.ok(alerts(doc).includes(EN['form.note_required']));
+  type(fieldIn(resume, EN['bl.note']), 'false positive, ticket 4712');
+  submit(resume);
+  confirm = visibleElements(main(doc), 'section').find((s) => s.getAttribute('class') === 'confirm');
+  assert.ok(confirm.textContent.includes('key:billing-app'));
+  assert.ok(!calls.some((c) => c.url.endsWith('/release')), 'nothing sent before the confirmation');
+  buttonIn(confirm, EN['ha.resume_run']).click();
+  await settle();
+  const rel = calls.find((c) => c.init.method === 'POST' && c.url === '/admin/halts/key%3Abilling-app/release');
+  assert.ok(rel, 'release sent');
+  assert.deepEqual(JSON.parse(rel.init.body), { note: 'false positive, ticket 4712' });
+  assert.ok(D.pageText(doc).includes(EN['ha.resumed'].replace('{target}', 'key:billing-app')));
+  assertRequestPolicy(calls);
+  assertNoInjectedElements(doc);
+
+  // An auditor sees the halts, and no control to change them.
+  const a = page(api({ role: 'auditor' }));
+  await a.app.ready;
+  await signIn(a.doc, TOKEN);
+  buttonIn(nav(a.doc), EN['nav.blocks']).click();
+  await settle();
+  text = D.pageText(a.doc);
+  assert.ok(text.includes('key:billing-app'));
+  assert.ok(!hasButtonIn(main(a.doc), EN['ha.resume']), 'no resume');
+  assert.throws(() => formLabelled(a.doc, EN['ha.engage']), /form/, 'no halt form');
+  assert.ok(!a.calls.some((c) => c.init.method === 'POST'));
 });
 
 test('sign-in errors: unusable second factor, wrong token, lockout, no reachable API', async () => {
