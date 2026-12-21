@@ -4747,6 +4747,12 @@ const PYPI_TARGETS: usize = 5000;
 const NPM_TARGETS: usize = 5000;
 const CRATES_TARGETS: usize = 3000;
 
+/// How many of the most downloaded names a name of four letters is
+/// compared with, and only for a letter dropped inside a name of five
+/// ([`Near::dropped_inside`]): shorter names are often words, and close
+/// to one another.
+const FOUR_LETTER_TARGETS: usize = 500;
+
 /// Prefixes and suffixes (normalized) that a name adds to or drops from a
 /// popular name, and prefixes it puts in place of one another.
 struct Affixes {
@@ -4912,9 +4918,11 @@ impl Near {
     /// make: a byte added next to the same or a neighbouring key, or a
     /// separator; two neighbours swapped; a byte replaced by a
     /// neighbouring key, a look-alike, another separator or another vowel;
-    /// a byte dropped. Where an edit counts is set against the names of
-    /// the lists themselves, which are packages of their own (see the
-    /// test `few_popular_names_look_like_more_popular_ones`).
+    /// a byte dropped. Four letters: only a letter dropped inside one of
+    /// the most downloaded names ([`Near::dropped_inside`]); fewer: none.
+    /// Where an edit counts is set against the names of the lists
+    /// themselves, which are packages of their own (see the test
+    /// `few_popular_names_look_like_more_popular_ones`).
     fn close(&self, c: &str, affixes: &Affixes) -> Option<usize> {
         let b = c.as_bytes();
         let l = b.len();
@@ -4927,6 +4935,9 @@ impl Near {
             if let Some(t) = self.affixed(c, affixes) {
                 return Some(t);
             }
+        }
+        if l == 4 {
+            return self.dropped_inside(b);
         }
         if l < 5 || l > self.longest + 1 {
             return None;
@@ -4991,6 +5002,26 @@ impl Near {
             }
         }
         None
+    }
+
+    /// The place of a name of five letters among the first
+    /// [`FOUR_LETTER_TARGETS`] that `b`, four letters, is with a letter
+    /// inside it dropped: not the first, nor the last (`nupy`, not `nump`).
+    fn dropped_inside(&self, b: &[u8]) -> Option<usize> {
+        if b.len() != 4 || b.iter().any(|&x| is_sep(x)) {
+            return None;
+        }
+        self.deleted(fnv(FNV_OFFSET, b))
+            .find(|&(t, j)| {
+                let n = self.names[t].0.as_bytes();
+                t < FOUR_LETTER_TARGETS
+                    && (1..4).contains(&j)
+                    && n.len() == 5
+                    && n[..j] == b[..j]
+                    && n[j + 1..] == b[j..]
+                    && !n.iter().any(|&x| is_sep(x))
+            })
+            .map(|(t, _)| t)
     }
 
     /// The place of a name that `c` is with a prefix or a suffix of
@@ -9812,8 +9843,25 @@ mod package_tests {
             (Ecosystem::Crates, "rust-serde", "serde"),
             (Ecosystem::Crates, "thiserror_rs", "thiserror"),
             (Ecosystem::Crates, "Hyperr", "hyper"),
+            // Four letters: a letter dropped inside one of the most
+            // downloaded names of five.
+            (Ecosystem::PyPI, "nupy", "numpy"),
+            (Ecosystem::PyPI, "flak", "flask"),
+            (Ecosystem::Npm, "chlk", "chalk"),
+            (Ecosystem::Crates, "toko", "tokio"),
         ] {
             assert_eq!(like(eco, name).as_deref(), Some(target), "{eco:?} {name}");
+        }
+        // Not the first letter or the last, nor a name of four letters
+        // that is not one dropped.
+        for (eco, name) in [
+            (Ecosystem::PyPI, "umpy"),
+            (Ecosystem::PyPI, "nump"),
+            (Ecosystem::PyPI, "nmup"),
+            (Ecosystem::Crates, "toki"),
+            (Ecosystem::PyPI, "nu-y"),
+        ] {
+            assert_eq!(like(eco, name), None, "{eco:?} {name}");
         }
     }
 
@@ -9849,6 +9897,9 @@ mod package_tests {
     /// that order).
     #[test]
     fn few_popular_names_look_like_more_popular_ones() {
+        // Names of four letters, and those a letter dropped inside one of
+        // the most downloaded names takes for lookalikes.
+        let (mut four, mut dropped) = (0, 0);
         for (eco, list, targets) in [
             (Ecosystem::PyPI, POPULAR_PYPI, PYPI_TARGETS),
             (Ecosystem::Npm, POPULAR_NPM, NPM_TARGETS),
@@ -9869,7 +9920,13 @@ mod package_tests {
                 .count();
             let rate = fired as f64 / names.len() as f64;
             assert!(rate < 0.015, "{eco:?}: {fired} of {}", names.len());
+            for n in names.iter().filter(|n| n.len() == 4) {
+                four += 1;
+                dropped += usize::from(p.near.dropped_inside(n.as_bytes()).is_some());
+            }
         }
+        // 2 of 544 when this was written.
+        assert!(dropped * 100 <= four, "{dropped} of {four}");
     }
 
     #[test]
