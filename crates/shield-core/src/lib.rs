@@ -32,7 +32,9 @@ pub use audit::{AdminAuditOutcome, AdminAuditRecord, AdminAuditSink};
 pub use blocklist::{BlockInfo, BlockList, NoopBlockList, Violation};
 pub use detector::{Cost, Detector, DetectorError};
 pub use event::{severity_for, EventKind, SecurityEvent};
-pub use halt::{HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, NoHalt};
+pub use halt::{
+    AutoHalt, HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, NoHalt,
+};
 pub use inspect::{InspectOutcome, InspectorChain, ResponseInspector, ResponseInspectorFactory};
 pub use inspect_cache::{CacheKey, CachedInspection, InspectCache, InspectCacheStats};
 pub use moderate::ResponseModerator;

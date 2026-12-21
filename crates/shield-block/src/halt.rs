@@ -66,7 +66,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{
-    HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal,
+    AutoHalt, HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal,
 };
 use shield_history::sealed::{self, SealKey};
 
@@ -1254,6 +1254,36 @@ impl HaltSwitch for HaltBoard {
             (false, HaltScope::Agents) => &self.refusals.principal_agents,
         };
         c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn engage_auto(&self, req: AutoHalt) -> bool {
+        let until = req.duration.filter(|d| !d.is_zero()).and_then(|d| {
+            let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+            datetime::from_unix_millis(self.now_ms().saturating_add(ms))
+        });
+        let target = HaltTarget::Principal(req.principal);
+        let shown = target.to_string();
+        let note: String = req.note.chars().take(MAX_NOTE_CHARS).collect();
+        match self.engage(Engage {
+            target,
+            scope: req.scope,
+            until,
+            origin: HaltOrigin::Auto,
+            actor: req.actor.clone(),
+            note: (!note.is_empty()).then_some(note),
+        }) {
+            Ok(e) => e.changed,
+            Err(err) => {
+                tracing::error!(
+                    target: "shield::halt",
+                    halted = %shown,
+                    actor = %req.actor,
+                    error = %err,
+                    "automatic halt could not be engaged"
+                );
+                false
+            }
+        }
     }
 }
 

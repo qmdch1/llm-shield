@@ -258,7 +258,10 @@ fn status_text(v: &Value, now: UtcDateTime) -> String {
         out.push_str(&format!("{} halt(s) in effect:\n", list.len()));
         for h in list {
             let by = match str_of(h, "origin") {
-                "auto" => "the circuit breaker".to_string(),
+                "auto" => match crate::halt::auto_name(str_of(h, "actor")) {
+                    Some(n) => format!("the {n}"),
+                    None => format!("Shield ({})", cell(str_of(h, "actor"), 60)),
+                },
                 "failsafe" => "Shield (halt record damaged)".to_string(),
                 _ => cell(str_of(h, "actor"), 60),
             };
@@ -341,8 +344,10 @@ mod tests {
         let v = json!({"items": [], "stats": {"failsafe": false, "refused": {}}});
         assert_eq!(status_text(&v, now), "Nothing is halted.\n");
         let v = json!({"items": [{"target": "key:team-a", "scope": "agents", "origin": "auto",
-                "since": "2026-12-21T09:00:00Z", "until": null, "actor": "auto",
-                "note": "3 critical findings\u{202e} in 10m"}],
+                "since": "2026-12-21T09:00:00Z", "until": null, "actor": "circuit_breaker",
+                "note": "3 critical findings\u{202e} in 10m"},
+                {"target": "user:u", "scope": "agents", "origin": "auto",
+                "since": "2026-12-21T09:30:00Z", "until": null, "actor": "autonomy_budget"}],
             "stats": {"failsafe": true, "persistence": "saved",
                 "refused": {"global_all": 2, "principal_agents": 5}}});
         let t = status_text(&v, now);
@@ -355,6 +360,7 @@ mod tests {
             t.contains("by the circuit breaker: 3 critical findings  in 10m"),
             "{t}"
         );
+        assert!(t.contains("by the autonomy budget"), "{t}");
         assert!(
             t.contains("refused by halts since Shield started: 7"),
             "{t}"

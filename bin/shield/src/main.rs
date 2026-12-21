@@ -1192,7 +1192,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         history: sink,
         notifier: Some(notify.notifier().clone()),
         blocks: Some(auto_block),
-        breaker: Some(breaker),
+        breaker: Some(breaker.clone()),
     }));
     let admin_task = match admin {
         Some((addr, admin_state, tls)) => {
@@ -1216,6 +1216,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                     let live = live.clone();
                     Arc::new(move || inspect_slots_status(&live.state()))
                 })
+                .with_status_source("autonomy", halt::status_source(&breaker, &live))
                 .with_status_source("access_records", {
                     let live = live.clone();
                     Arc::new(move || {

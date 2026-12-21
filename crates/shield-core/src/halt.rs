@@ -163,6 +163,21 @@ pub struct HaltHit {
     pub scope: HaltScope,
 }
 
+/// An automatic halt one of Shield's own limits asks for (the autonomy
+/// budget of the proxy): it never replaces a stricter or longer halt of
+/// the same principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoHalt {
+    pub principal: Principal,
+    pub scope: HaltScope,
+    /// `None`: until an operator releases it.
+    pub duration: Option<std::time::Duration>,
+    /// Who engaged it, as the halt list shows it (e.g. `autonomy_budget`).
+    pub actor: String,
+    /// Why, for the operator (shortened to what a halt note holds).
+    pub note: String,
+}
+
 /// Told after every change of the halt state (and after a block was
 /// applied, see [`HaltSwitch::generation`]). Runs on the thread that made
 /// the change: it must not block. Returns `false` once its owner is gone;
@@ -188,6 +203,13 @@ pub trait HaltSwitch: Send + Sync {
     /// A request or connection was refused (or ended) by `hit`: counted
     /// for the metrics.
     fn refused(&self, _hit: &HaltHit) {}
+
+    /// Engages `req`. Blocking (the halt state is written to disk): call
+    /// it off the async worker threads. Returns whether the halt state
+    /// changed; without a kill switch nothing is halted.
+    fn engage_auto(&self, _req: AutoHalt) -> bool {
+        false
+    }
 }
 
 /// No kill switch: nothing is ever halted.
@@ -256,5 +278,12 @@ mod tests {
         let s = NoHalt;
         assert_eq!(s.check(&HaltSubject::default(), true), None);
         assert_eq!(s.generation(), 0);
+        assert!(!s.engage_auto(AutoHalt {
+            principal: Principal::Key("k".into()),
+            scope: HaltScope::Agents,
+            duration: None,
+            actor: "test".into(),
+            note: String::new(),
+        }));
     }
 }

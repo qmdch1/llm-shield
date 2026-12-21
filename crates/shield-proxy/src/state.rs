@@ -106,6 +106,9 @@ pub(crate) struct Inner {
     /// Requests in flight, ended when a halt or a block covers them (the
     /// kill switch, see `crate::halt`). Shared by every snapshot.
     pub halt: Arc<crate::halt::HaltTable>,
+    /// The autonomy budget (`halt.budget`): this snapshot's caps over
+    /// buckets kept while a cap does not change.
+    pub budget: crate::autonomy::ToolBudget,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -231,6 +234,7 @@ impl AppState {
                     r.core().set_share(share.clone());
                     Arc::new(r)
                 },
+                budget: crate::autonomy::ToolBudget::new(&config, share.clone()),
                 share,
                 halt: crate::halt::HaltTable::watching(&registry.halts, &registry.blocklist),
                 response_budget,
@@ -354,6 +358,7 @@ impl AppState {
                 access: old.access.clone(),
                 share: old.share.clone(),
                 halt: old.halt.clone(),
+                budget: old.budget.reconfigured(&config),
                 registry,
                 config,
             }),
@@ -559,6 +564,7 @@ impl AppState {
     /// Periodic maintenance (rate limiter / quota state cleanup).
     pub fn housekeeping(&self) {
         self.inner.limits.housekeeping();
+        self.inner.budget.housekeeping();
         self.inner.quota.housekeeping();
         self.inner.event_gate.housekeeping();
         self.inner.risk.housekeeping();
@@ -612,7 +618,14 @@ impl AppState {
             let now = std::time::Instant::now();
             let instances = share.instances();
             for r in &usage.rates {
-                match self.inner.limits.charge(r, now, instances, max_keys) {
+                let charged = match r.limiter {
+                    crate::share::Limiter::ToolCallsMinute
+                    | crate::share::Limiter::ToolCallsDay => {
+                        self.inner.budget.charge_shared(r, now, instances, max_keys)
+                    }
+                    _ => self.inner.limits.charge(r, now, instances, max_keys),
+                };
+                match charged {
                     Some(Charged::Applied) => out.applied += 1,
                     Some(Charged::Full) | None => out.dropped += 1,
                 }
@@ -647,6 +660,11 @@ impl AppState {
     /// Counters of the usage sharing (`/admin/status`).
     pub fn share_stats(&self) -> crate::share::ShareStats {
         self.inner.share.stats()
+    }
+
+    /// The autonomy budget's caps and counters (`/admin/status`).
+    pub fn tool_budget_stats(&self) -> crate::autonomy::ToolBudgetStats {
+        self.inner.budget.stats()
     }
 
     /// Forgets the cumulative risk state (scores, trips, oracle

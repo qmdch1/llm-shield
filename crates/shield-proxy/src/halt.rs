@@ -68,6 +68,10 @@ pub(crate) enum Stop {
     Halted(HaltHit),
     /// Its principal was blocked after it started.
     Blocked,
+    /// Its tool calls do not fit the autonomy budget (`crate::autonomy`).
+    Budget {
+        retry_after_s: u64,
+    },
 }
 
 impl Stop {
@@ -76,6 +80,7 @@ impl Stop {
         match self {
             Self::Halted(hit) => refusal(hit, messages),
             Self::Blocked => ApiError::blocked(messages),
+            Self::Budget { retry_after_s } => crate::autonomy::exceeded(*retry_after_s),
         }
     }
 
@@ -343,6 +348,22 @@ impl HaltTable {
         r
     }
 
+    /// Stops request `id` for `why` (the autonomy budget ending a
+    /// Responses stream from where it is translated). False when the
+    /// request is not in flight.
+    pub(crate) fn stop(&self, id: &Uuid, why: Stop) -> bool {
+        // The map's guard is released before the entry can be dropped
+        // (its drop removes it from the map).
+        let r = self.map.get(id).and_then(|e| e.value().upgrade());
+        match r {
+            Some(r) => {
+                r.stop(why);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The stopper of the streamed answer of request `id`, when it is in
     /// flight.
     pub(crate) fn stopper(&self, id: &Uuid) -> Option<Stopper> {
@@ -496,6 +517,15 @@ mod tests {
         assert_eq!(agents.error(&m).code, AGENTS_HALTED);
         assert_eq!(agents.event(&m)["error"]["code"], AGENTS_HALTED);
         assert_eq!(Stop::Blocked.error(&m).code, "request_blocked");
+        let budget = Stop::Budget { retry_after_s: 7 }.error(&m);
+        assert_eq!(
+            (budget.status, budget.code, budget.retry_after_s),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                crate::autonomy::BUDGET_EXCEEDED,
+                Some(7)
+            )
+        );
     }
 
     #[tokio::test]

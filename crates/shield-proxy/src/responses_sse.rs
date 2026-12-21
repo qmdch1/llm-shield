@@ -194,6 +194,14 @@ struct Forward {
     /// [`Self::limit`].
     held: Vec<Held>,
     held_bytes: usize,
+    /// Counts built-in tool calls against the autonomy budget
+    /// (`crate::autonomy`; function calls are counted by the chat stream
+    /// inspector). None when it is off.
+    budget: Option<crate::autonomy::CallMeter>,
+    /// A built-in call did not fit the budget: nothing more is passed on,
+    /// and the stream waits until the inspector ends it (with the
+    /// budget's error, not as an upstream failure).
+    stopped: bool,
 }
 
 /// An event that waits for an earlier item.
@@ -218,6 +226,10 @@ impl Stream for Forward {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
+            if this.stopped && this.out.is_empty() {
+                // The request's stopper wakes the inspector.
+                return Poll::Pending;
+            }
             if this.eof {
                 return Poll::Ready(None);
             }
@@ -574,7 +586,24 @@ impl Forward {
         if self.items.contains_key(&idx) || self.ended {
             return;
         }
-        let kind = match item.get("type").and_then(Value::as_str).unwrap_or_default() {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if item_type != "function_call" && crate::autonomy::is_call_item(item_type) {
+            if let Some(Err(why)) = self.budget.as_ref().map(|m| m.count(1)) {
+                // Ended by the inspector, which owns the stream.
+                let stopped = self.budget.as_ref().is_some_and(|m| m.stop_request(why));
+                if stopped {
+                    self.stopped = true;
+                    self.ended = true;
+                } else {
+                    self.error_chunk(
+                        "Tool-call budget exceeded; the response is incomplete.",
+                        crate::autonomy::BUDGET_EXCEEDED,
+                    );
+                }
+                return;
+            }
+        }
+        let kind = match item_type {
             "message" => Kind::Message,
             "reasoning" => Kind::Reasoning,
             "function_call" => Kind::Calls,
@@ -1950,6 +1979,8 @@ pub(crate) fn stream_body<H: Send + 'static>(
         open_builtins: BTreeSet::new(),
         held: Vec::new(),
         held_bytes: 0,
+        budget: crate::autonomy::CallMeter::new(state, &ctx, Stage::ResponseChunk),
+        stopped: false,
     };
     let request_id = ctx.request_id;
     let inspector = StreamInspector::new(
@@ -2120,6 +2151,8 @@ mod tests {
             open_builtins: BTreeSet::new(),
             held: Vec::new(),
             held_bytes: 0,
+            budget: None,
+            stopped: false,
         }
     }
 

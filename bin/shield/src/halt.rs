@@ -1,9 +1,11 @@
 //! The kill switch in the running binary: the halt board (persisted next
 //! to the history database, restored before anything is served), the
 //! `system.halted` / `system.resumed` events of its changes, its expiry
-//! task, the wake-up of requests in flight when a block is applied, and
-//! the circuit breaker (`halt.auto`). The commands (`shield halt`,
-//! `shield resume`) are in `admin_ops::halt`.
+//! task, the wake-up of requests in flight when a block is applied, the
+//! circuit breaker (`halt.auto`), and what `/admin/status` and `shield
+//! doctor` show of it and of the autonomy budget (`halt.budget`, counted
+//! in the proxy). The commands (`shield halt`, `shield resume`) are in
+//! `admin_ops::halt`.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -207,7 +209,70 @@ pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
             ),
         });
     }
+    let b = &cfg.halt.budget;
+    if b.enabled() {
+        let cap = |n: u32, per: &str| (n > 0).then(|| format!("{n} per {per}"));
+        let caps: Vec<String> = [
+            cap(b.tool_calls_per_minute, "minute"),
+            cap(b.tool_calls_per_day, "day"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let then = match b.action {
+            shield_config::BudgetAction::Alert => "an event".to_string(),
+            shield_config::BudgetAction::Block => {
+                "its agent requests wait (429) until the budget has room".to_string()
+            }
+            shield_config::BudgetAction::Halt if b.duration.0.is_zero() => {
+                "its agent traffic is halted until released".to_string()
+            }
+            shield_config::BudgetAction::Halt => format!(
+                "its agent traffic is halted for {}s",
+                b.duration.0.as_secs()
+            ),
+        };
+        out.push(crate::doctor::Check {
+            name: "halt.budget".into(),
+            status: crate::doctor::Status::Info,
+            message: format!(
+                "autonomy budget on: tool calls per client capped at {}; past it, {then}",
+                caps.join(" and ")
+            ),
+        });
+    }
     out
+}
+
+/// What engaged an automatic halt, by its actor: the circuit breaker or
+/// the autonomy budget (`None`: neither).
+pub(crate) fn auto_name(actor: &str) -> Option<&'static str> {
+    match actor {
+        shield_block::breaker::ACTOR => Some("circuit breaker"),
+        shield_proxy::autonomy::ACTOR => Some("autonomy budget"),
+        _ => None,
+    }
+}
+
+/// `autonomy` of `/admin/status` and `/admin/metrics`: the circuit
+/// breaker's and the autonomy budget's counters.
+pub(crate) fn status_source(
+    breaker: &Arc<Breaker>,
+    live: &shield_proxy::LiveState,
+) -> shield_admin::StatusSource {
+    let (breaker, live) = (breaker.clone(), live.clone());
+    Arc::new(move || {
+        let b = breaker.stats();
+        serde_json::json!({
+            "circuit_breaker": {
+                "enabled": b.enabled,
+                "tracked": b.tracked,
+                "halts": b.halts,
+                "dropped": b.dropped,
+            },
+            "tool_budget": live.state().tool_budget_stats(),
+        })
+    })
 }
 
 fn doctor_check(cfg: &Config) -> crate::doctor::Check {
@@ -303,7 +368,10 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
         .unwrap_or_else(|| "until released".into());
     let by = match r.origin {
         HaltOrigin::Manual => format!("by {}", r.actor),
-        HaltOrigin::Auto => "automatically (circuit breaker)".into(),
+        HaltOrigin::Auto => match auto_name(&r.actor) {
+            Some(n) => format!("automatically ({n})"),
+            None => format!("automatically by {}", r.actor),
+        },
         HaltOrigin::Failsafe => "by Shield (halt record damaged)".into(),
     };
     let mut reason = match c.kind {
@@ -412,6 +480,28 @@ mod tests {
 
         let ev = event_of(&change(HaltChangeKind::Engaged, "ip:192.0.2.9", None), None).unwrap();
         assert_eq!(ev.source.client_ip.to_string(), "192.0.2.9");
+
+        // Automatic halts are named by what engaged them.
+        for (actor, by) in [
+            (
+                shield_block::breaker::ACTOR,
+                "automatically (circuit breaker)",
+            ),
+            (
+                shield_proxy::autonomy::ACTOR,
+                "automatically (autonomy budget)",
+            ),
+            ("other", "automatically by other"),
+        ] {
+            let mut c = change(HaltChangeKind::Engaged, "key:team-a", None);
+            c.record.origin = HaltOrigin::Auto;
+            c.record.actor = actor.into();
+            let text = event_of(&c, None).unwrap().reason_text.unwrap();
+            assert!(
+                text.contains(&format!("key:team-a halted (all requests) {by}")),
+                "{text}"
+            );
+        }
 
         // Taken from a peer: that peer reported it.
         assert!(event_of(

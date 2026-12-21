@@ -186,6 +186,36 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/halt/failsafe"),
     },
     Family {
+        name: "shield_halt_breaker_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the circuit breaker (halt.auto) engaged.",
+        sample: Sample::Number("/autonomy/circuit_breaker/halts"),
+    },
+    Family {
+        name: "shield_halt_breaker_clients",
+        kind: "gauge",
+        help: "Clients with critical agent findings counted by the circuit breaker within its window.",
+        sample: Sample::Number("/autonomy/circuit_breaker/tracked"),
+    },
+    Family {
+        name: "shield_tool_calls_total",
+        kind: "counter",
+        help: "Tool calls in model responses counted by the autonomy budget (halt.budget), refused ones included.",
+        sample: Sample::Number("/autonomy/tool_budget/calls"),
+    },
+    Family {
+        name: "shield_tool_budget_refused_total",
+        kind: "counter",
+        help: "Responses and agent requests refused because a client's tool-call budget was used up.",
+        sample: Sample::Number("/autonomy/tool_budget/refused"),
+    },
+    Family {
+        name: "shield_tool_budget_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the autonomy budget engaged (action halt).",
+        sample: Sample::Number("/autonomy/tool_budget/halts"),
+    },
+    Family {
         name: "shield_halt_refused_total",
         kind: "counter",
         help: "Requests and egress connections refused or ended by the kill switch, by the halt that applied.",
@@ -853,6 +883,10 @@ mod tests {
                      "principals_all": 2, "principals_agents": 0,
                      "refused": {"global_all": 0, "global_agents": 7, "principal_all": 1,
                                  "principal_agents": 0}},
+            "autonomy": {"circuit_breaker": {"enabled": true, "tracked": 4, "halts": 1,
+                                             "dropped": 0},
+                         "tool_budget": {"enabled": true, "calls": 12, "refused": 3,
+                                         "events": 1, "halts": 0, "clients": 2}},
         });
         let text = render(&doc);
         assert!(
@@ -875,6 +909,11 @@ mod tests {
             "shield_halt_principals{scope=\"all\"} 2",
             "shield_halt_failsafe 0",
             "shield_halt_refused_total{halt=\"global_agents\"} 7",
+            "shield_halt_breaker_halts_total 1",
+            "shield_halt_breaker_clients 4",
+            "shield_tool_calls_total 12",
+            "shield_tool_budget_refused_total 3",
+            "shield_tool_budget_halts_total 0",
         ] {
             assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
         }

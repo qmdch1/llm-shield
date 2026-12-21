@@ -13,6 +13,7 @@
 
 mod access;
 pub mod auth;
+pub mod autonomy;
 pub mod client_ip;
 pub(crate) mod clock;
 mod decode;

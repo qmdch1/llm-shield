@@ -10,7 +10,7 @@ use shield_block::halt::{
     HaltSnapshot, Persistence, RestoreOutcome, HALT_FILE,
 };
 use shield_core::datetime::{self, UtcDateTime};
-use shield_core::{HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
+use shield_core::{AutoHalt, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
 
 const T0: i64 = 1_900_000_000_000;
 
@@ -189,6 +189,32 @@ fn automatic_halt_never_weakens_an_operator_halt() {
     // An operator may lower a scope.
     b.engage(engage(HaltScope::Agents, "key:k")).unwrap();
     assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::Agents);
+}
+
+/// The proxy's limits ask for halts through the trait: an automatic
+/// halt with an end, a long note shortened, never over a stricter halt.
+#[test]
+fn automatic_halts_through_the_switch() {
+    let (b, _) = board();
+    let req = |p: &str, duration| AutoHalt {
+        principal: p.parse().unwrap(),
+        scope: HaltScope::Agents,
+        duration,
+        actor: "autonomy_budget".into(),
+        note: "n".repeat(900),
+    };
+    assert!(b.engage_auto(req("key:k", Some(std::time::Duration::from_secs(600)))));
+    let r = b.get(&target("key:k")).unwrap();
+    assert_eq!(r.origin, HaltOrigin::Auto);
+    assert_eq!(r.actor, "autonomy_budget");
+    assert_eq!(r.until_ms, Some(T0 + 600_000));
+    assert_eq!(r.note.as_deref().map(|n| n.chars().count()), Some(500));
+    assert!(b.check(&who("192.0.2.1", Some("k"), None), true).is_some());
+    assert!(b.check(&who("192.0.2.1", Some("k"), None), false).is_none());
+    // Not over an operator's stricter halt.
+    b.engage(engage(HaltScope::All, "user:u")).unwrap();
+    assert!(!b.engage_auto(req("user:u", None)));
+    assert_eq!(b.get(&target("user:u")).unwrap().scope, HaltScope::All);
 }
 
 #[test]

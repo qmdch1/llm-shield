@@ -503,3 +503,6 @@ async fn a_halt_stays_across_a_reload() {
     h.set(None);
     assert!(next.registry().halts.check(&who, false).is_none());
 }
+
+/// The autonomy budget (`halt.budget`).
+mod autonomy;

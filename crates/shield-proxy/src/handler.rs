@@ -1860,6 +1860,19 @@ async fn handle_inner(
         {
             return Err(e);
         }
+        // Autonomy budget (`halt.budget`): while it has no room, agent
+        // requests wait.
+        if let Some((rule, e)) = state.inner.budget.refusal(&source) {
+            cx.transport_event(
+                Category::RateLimit,
+                rule,
+                Severity::Low,
+                "tool-call budget used up",
+                false,
+            )
+            .await;
+            return Err(e);
+        }
     }
     if !prepared.stripped_server_fields.is_empty() {
         cx.gated_alert(
@@ -4081,6 +4094,11 @@ async fn forward_generation(
             .unwrap_or_else(|| held.input_tokens.saturating_add(estimate_output_tokens(&v)));
         r.settle(actual);
     }
+    // Autonomy budget (`halt.budget`): the tool calls of this answer.
+    if let Err(e) = crate::autonomy::charge_answer(state, &ctx, crate::autonomy::chat_calls(&v)) {
+        drop(held);
+        return Err(e);
+    }
     if endpoint.generates_text()
         && inspect_json_response(state, endpoint, &ctx, &mut v)
             .await
@@ -4284,6 +4302,12 @@ async fn forward_responses(
                 .saturating_add(crate::responses_out::estimate_output_tokens(&v))
         });
         r.settle(actual);
+    }
+    if let Err(e) =
+        crate::autonomy::charge_answer(state, &ctx, crate::autonomy::responses_calls(&v))
+    {
+        drop(held);
+        return Err(e);
     }
     let out = crate::responses_out::finish_created(state, &ctx, &fwd, v).await;
     drop(held);

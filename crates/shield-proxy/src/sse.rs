@@ -357,6 +357,9 @@ pub(crate) struct StreamInspector {
     /// Ends the stream when a halt or a block covers the request (kill
     /// switch, `crate::halt`); none outside a request.
     halt: Option<crate::halt::Stopper>,
+    /// Counts the tool calls against the autonomy budget
+    /// (`crate::autonomy`); none when it is off.
+    budget: Option<crate::autonomy::CallMeter>,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -385,6 +388,10 @@ impl StreamInspector {
             _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
         };
         let halt = state.inner.halt.stopper(&ctx.request_id);
+        let budget = match endpoint {
+            Endpoint::Completions => None,
+            _ => crate::autonomy::CallMeter::new(&state, &ctx, Stage::ResponseChunk),
+        };
         Self {
             state,
             endpoint,
@@ -419,6 +426,7 @@ impl StreamInspector {
             meter: None,
             client_usage: true,
             halt,
+            budget,
             _guard: guard,
             _permit: permit,
         }
@@ -985,6 +993,10 @@ impl StreamInspector {
                     self.stash.insert(index, choice);
                 }
             }
+            if self.done {
+                // Ended while the choice was inspected (autonomy budget).
+                return;
+            }
         }
         // Nothing left to say in this chunk (all text held back).
         if had_choices && kept.is_empty() && chunk.get("usage").is_none_or(Value::is_null) {
@@ -1055,6 +1067,12 @@ impl StreamInspector {
                     && !self.heads_released.contains(&(index, *k))
             })
             .collect();
+        // Autonomy budget: a call that does not fit ends the stream before
+        // any of it is passed on.
+        if let Some(Err(why)) = self.budget.as_ref().map(|m| m.count(new_calls.len())) {
+            self.halt_now(&why);
+            return Ok(Emit::Skip);
+        }
         // Raw text of every field, taken before per-field masking and fed
         // to the cross-field scan after it (RSP-7).
         let raw = self.combined.raw_texts(c, chat);
