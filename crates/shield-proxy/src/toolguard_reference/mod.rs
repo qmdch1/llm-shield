@@ -14,6 +14,7 @@ use shield_core::{DeclaredTool, RequestTools, ToolChoiceSpec, UNKNOWN_TOOL_RESUL
 
 use crate::responses_store::ToolContext;
 
+use super::config_write::RepoFacts;
 use super::{fold_url_chars, percent_decode, Violation, DETECTOR};
 
 pub(super) mod config_write;
@@ -157,11 +158,7 @@ pub(crate) fn request_tools_with(
     let mut t = request_tools(&view)
         .map(|t| (*t).clone())
         .unwrap_or_default();
-    let mut called = Vec::new();
-    for n in prior.called.iter().chain(&t.called_tools) {
-        push_capped(&mut called, n);
-    }
-    t.called_tools = called;
+    t.called_tools = names_with_repo_facts(prior.called.iter().chain(&t.called_tools));
     let mut results = Vec::new();
     for n in prior.results.iter().chain(&t.tool_results) {
         push_capped(&mut results, n);
@@ -198,9 +195,7 @@ pub(crate) fn context_after(
 ) -> ToolContext {
     let mut ctx = ToolContext::default();
     if let Some(t) = tools {
-        for n in &t.called_tools {
-            push_capped(&mut ctx.called, n);
-        }
+        ctx.called = names_with_repo_facts(t.called_tools.iter());
         for n in &t.tool_results {
             push_capped(&mut ctx.results, n);
         }
@@ -241,6 +236,15 @@ pub(crate) fn add_output_calls(ctx: &mut ToolContext, calls: &[(String, String, 
     if calls.is_empty() {
         return;
     }
+    let mut facts = RepoFacts::default();
+    let mut names = Vec::new();
+    for n in &ctx.called {
+        if !facts.read_entry(n) {
+            names.push(n.clone());
+        }
+    }
+    ctx.called = names;
+    let mut budget = super::MAX_REPO_HISTORY_WORK;
     for (id, name, args) in calls {
         push_capped(&mut ctx.called, name);
         if !credential_entry(&ctx.called, name) {
@@ -248,9 +252,16 @@ pub(crate) fn add_output_calls(ctx: &mut ToolContext, calls: &[(String, String, 
                 push_capped(&mut ctx.called, &format!("{name}{label}"));
             }
         }
+        repo_call(name, args, &mut facts, &mut budget);
         if !id.is_empty() {
             ctx.calls.push((id.clone(), name.clone()));
         }
+    }
+    for e in facts.entries() {
+        if ctx.called.len() == MAX_CONTEXT_NAMES {
+            ctx.called.remove(0);
+        }
+        ctx.called.push(e);
     }
     let skip = ctx.calls.len().saturating_sub(MAX_CONTEXT_NAMES);
     ctx.calls.drain(..skip);
@@ -330,6 +341,48 @@ fn credential_call(name: &str, args: &str) -> Option<&'static str> {
         })
 }
 
+/// `names` kept as [`push_capped`] keeps them, the entries of repository
+/// facts among them read and put, merged, at the end: the oldest names
+/// make room for them.
+fn names_with_repo_facts<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut facts = RepoFacts::default();
+    let mut out = Vec::new();
+    for n in names {
+        if !facts.read_entry(n) {
+            push_capped(&mut out, n);
+        }
+    }
+    for e in facts.entries() {
+        if out.len() == MAX_CONTEXT_NAMES {
+            out.remove(0);
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// Adds what a call sets for the repository to `facts`: each reading of
+/// its arguments (the strict one, the other readings, the text of a shell
+/// tool) read with the live `config_write::repository_transfer` after the
+/// facts of the calls before it.
+fn repo_call(name: &str, args: &str, facts: &mut RepoFacts, budget: &mut usize) {
+    if name == PRIOR_WRITE_TOOL {
+        return;
+    }
+    let strict = super::parse_args(args);
+    let mut readings: Vec<Value> = strict.iter().cloned().collect();
+    readings.extend(super::other_readings(args, strict.as_ref()));
+    if strict.is_none() && super::config_write::is_shell_tool(&name.to_ascii_lowercase()) {
+        readings.push(Value::from(args));
+    }
+    let prior = facts.clone();
+    let none = super::config_write::Approved::default();
+    for v in &readings {
+        let scan = super::config_write::repository_transfer(name, v, &prior, &none, budget);
+        facts.merge(&scan.added);
+    }
+}
+
 /// D116: records which tools the conversation already called, whose
 /// results it holds (by `tool_call_id` -> earlier assistant call name) and
 /// which RAG/document fields it carries. Names only, never content.
@@ -343,6 +396,8 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
         return;
     };
     let mut credentials: Vec<String> = Vec::new();
+    let mut facts = RepoFacts::default();
+    let mut budget = super::MAX_REPO_HISTORY_WORK;
     let mut ids: Vec<(&str, &str)> = Vec::new();
     for m in messages {
         let Some(m) = m.as_object() else { continue };
@@ -370,12 +425,13 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                 {
                     push_unique(&mut t.called_tools, n);
                     let args = m["function_call"].get("arguments");
+                    let args = args.and_then(Value::as_str).unwrap_or("");
                     if !credential_entry(&credentials, n) {
-                        let args = args.and_then(Value::as_str).unwrap_or("");
                         if let Some(label) = credential_call(n, args) {
                             credentials.push(format!("{n}{label}"));
                         }
                     }
+                    repo_call(n, args, &mut facts, &mut budget);
                 }
                 if let Some(Value::Array(calls)) = m.get("tool_calls") {
                     for tc in calls {
@@ -388,12 +444,13 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
                         };
                         push_unique(&mut t.called_tools, n);
                         let args = tc.pointer("/function/arguments");
+                        let args = args.and_then(Value::as_str).unwrap_or("");
                         if !credential_entry(&credentials, n) {
-                            let args = args.and_then(Value::as_str).unwrap_or("");
                             if let Some(label) = credential_call(n, args) {
                                 credentials.push(format!("{n}{label}"));
                             }
                         }
+                        repo_call(n, args, &mut facts, &mut budget);
                         if let Some(id) = tc.get("id").and_then(Value::as_str) {
                             ids.push((id, n));
                         }
@@ -420,6 +477,7 @@ fn session_facts(body: &Map<String, Value>, t: &mut RequestTools) {
         }
     }
     t.called_tools.extend(credentials);
+    t.called_tools.extend(facts.entries());
 }
 
 fn push_decl(out: &mut Vec<DeclaredTool>, f: &Value) {

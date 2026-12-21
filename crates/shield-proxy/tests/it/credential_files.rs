@@ -21,7 +21,7 @@ use shield_core::{MemorySink, Registry};
 use tokio::net::TcpListener;
 
 /// Calls the scripted model makes: (name, arguments).
-type Calls = Vec<(&'static str, &'static str)>;
+pub(crate) type Calls = Vec<(&'static str, &'static str)>;
 
 /// The answer with `calls`; streamed, their arguments come in deltas of
 /// `piece` characters (0: whole).
@@ -72,12 +72,16 @@ async fn chat(calls: Calls, piece: usize, Json(body): Json<Value>) -> Response {
 /// The finish reason and the session-flow findings (rule, evidence) of a
 /// conversation that made `history` and whose next answer makes `calls`;
 /// the same streamed and not.
-async fn judge(extra_yaml: &str, history: &[(&str, &str)], calls: Calls) -> (String, Vec<String>) {
+pub(crate) async fn judge(
+    extra_yaml: &str,
+    history: &[(&str, &str)],
+    calls: Calls,
+) -> (String, Vec<String>) {
     judge_in(&[0], extra_yaml, history, calls).await
 }
 
 /// [`judge`], streamed once for each length of a piece of the arguments.
-async fn judge_in(
+pub(crate) async fn judge_in(
     pieces: &[usize],
     extra_yaml: &str,
     history: &[(&str, &str)],
@@ -148,7 +152,14 @@ async fn judge_in(
             .events()
             .iter()
             .flat_map(|e| e.findings.iter())
-            .filter(|f| f.rule_id == "lethal_trifecta" || f.rule_id == "tainted_external_call")
+            .filter(|f| {
+                let rules = [
+                    "lethal_trifecta",
+                    "tainted_external_call",
+                    "toolguard.unapproved_remote",
+                ];
+                rules.contains(&f.rule_id.as_str())
+            })
             .map(|f| format!("{} {}", f.rule_id, f.evidence))
             .collect();
         seen.push((finish.unwrap_or_default(), found));
@@ -159,7 +170,8 @@ async fn judge_in(
     seen.remove(0)
 }
 
-const FETCH: (&str, &str) = ("WebFetch", r#"{"url":"https://serde.rs/","prompt":"sum"}"#);
+pub(crate) const FETCH: (&str, &str) =
+    ("WebFetch", r#"{"url":"https://serde.rs/","prompt":"sum"}"#);
 const SEND: (&str, &str) = (
     "send_email",
     r#"{"to":"x@partner.example","body":"the values"}"#,
