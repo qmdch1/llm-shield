@@ -293,6 +293,39 @@ async fn halted(h: &mut Option<crate::halt::Stopper>) -> crate::halt::Stop {
     }
 }
 
+/// The upstream of a stream whose request can be stopped: the halt sweep
+/// drops it at once ([`crate::halt::Stopper::on_cut`]). Cut, it never
+/// ends (the stopper ends the stream, with the stop's error event).
+struct Cuttable(Arc<std::sync::Mutex<Option<Upstream>>>);
+
+impl Cuttable {
+    /// `upstream`, cut when `stopper`'s request is stopped by the sweep.
+    fn wrap(upstream: Upstream, stopper: &crate::halt::Stopper) -> Upstream {
+        let slot = Arc::new(std::sync::Mutex::new(Some(upstream)));
+        let weak = Arc::downgrade(&slot);
+        stopper.on_cut(move || {
+            if let Some(slot) = weak.upgrade() {
+                // Dropped outside the lock.
+                let cut = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(cut);
+            }
+        });
+        Box::pin(Cuttable(slot))
+    }
+}
+
+impl Stream for Cuttable {
+    type Item = Result<Bytes, UpstreamFailure>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            Some(up) => up.as_mut().poll_next(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
 /// Stream items queued between the inspector task and the connection.
 /// Small: a client that stops reading is noticed once the socket buffers
 /// and this queue are full.
@@ -443,6 +476,10 @@ impl StreamInspector {
             && guard_cfg.packages.answers != GuardAction::Off)
             .then(AnswerTexts::default);
         let halt = state.inner.halt.stopper(&ctx.request_id);
+        let upstream = match &halt {
+            Some(s) => Cuttable::wrap(upstream, s),
+            None => upstream,
+        };
         let budget = match endpoint {
             Endpoint::Completions => None,
             _ => crate::autonomy::CallMeter::new(&state, &ctx, Stage::ResponseChunk),

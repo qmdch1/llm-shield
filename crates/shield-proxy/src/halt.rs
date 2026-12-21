@@ -17,7 +17,8 @@
 //! answer is read), which drops the upstream connection so the model
 //! server stops generating, and the client gets the refusal. A streamed
 //! answer ([`Stopper`], in the stream inspector) ends with an error event
-//! at once, without waiting for the next chunk.
+//! at once, without waiting for the next chunk; its upstream connection is
+//! dropped by the sweep itself ([`Stopper::on_cut`]).
 //!
 //! The table costs a map insert and remove per request; nothing is done
 //! per chunk but polling a one-shot receiver of the request's own.
@@ -161,6 +162,9 @@ pub(crate) fn prior_tool_use(p: &crate::responses_store::ToolContext) -> bool {
     !p.called.is_empty() || !p.calls.is_empty() || !p.results.is_empty()
 }
 
+/// Drops the upstream of a streamed answer ([`Stopper::on_cut`]).
+type Cut = Box<dyn FnOnce() + Send>;
+
 /// One request in flight (see the module docs). Shared by its handler and
 /// its streamed answer; the entry leaves the table with the last of them.
 pub(crate) struct Inflight {
@@ -173,6 +177,8 @@ pub(crate) struct Inflight {
     agentic: AtomicBool,
     stop: OnceLock<Stop>,
     waiters: Mutex<Vec<oneshot::Sender<()>>>,
+    /// What drops the upstream of its streamed answer; `None` once run.
+    cuts: Mutex<Option<Vec<Cut>>>,
 }
 
 impl Inflight {
@@ -183,6 +189,19 @@ impl Inflight {
         let waiters = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|e| e.into_inner()));
         for w in waiters {
             let _ = w.send(());
+        }
+    }
+
+    /// Drops the upstream of the request's streamed answer at once,
+    /// whatever its stream task is doing; the stream itself ends with the
+    /// stop's error event as before. Run by the sweep only, which never
+    /// holds the stream's lock; a stop asked for from inside the stream
+    /// (the autonomy budget of a Responses stream) is seen by the stream
+    /// itself at its next poll.
+    fn cut(&self) {
+        let cuts = self.cuts.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for c in cuts.into_iter().flatten() {
+            c();
         }
     }
 
@@ -330,6 +349,7 @@ impl HaltTable {
                 }
                 tracing::info!(target: "shield::halt", request_id = %r.id, reason = ?why, "request in flight stopped");
                 r.stop(why);
+                r.cut();
             }
         }
     }
@@ -343,6 +363,7 @@ impl HaltTable {
             agentic: AtomicBool::new(false),
             stop: OnceLock::new(),
             waiters: Mutex::new(Vec::new()),
+            cuts: Mutex::new(Some(Vec::new())),
         });
         self.map.insert(id, Arc::downgrade(&r));
         r
@@ -434,6 +455,21 @@ pub(crate) struct Stopper {
 }
 
 impl Stopper {
+    /// Registers what drops the stream's upstream when the sweep stops the
+    /// request (see `Inflight::cut`); run at once when it already did.
+    /// Must not block, and must not be called with the lock `cut` takes
+    /// held.
+    pub(crate) fn on_cut(&self, cut: impl FnOnce() + Send + 'static) {
+        let mut cuts = self.request.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        match cuts.as_mut() {
+            Some(list) => list.push(Box::new(cut)),
+            None => {
+                drop(cuts);
+                cut();
+            }
+        }
+    }
+
     /// Completes once the request must stop, with the reason. Cancel safe.
     pub(crate) async fn stopped(&mut self) -> Stop {
         if (&mut self.rx).await.is_err() {

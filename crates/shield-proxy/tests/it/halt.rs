@@ -330,6 +330,116 @@ async fn a_streamed_answer_is_ended_and_the_upstream_dropped() {
     .await;
 }
 
+/// An upstream that streams as fast as it is read, until the proxy drops
+/// the connection (`dropped`); `sent` counts the bytes it produced.
+#[derive(Default, Clone)]
+struct Fast {
+    dropped: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
+}
+
+async fn fast_chat(State(s): State<Fast>) -> Response {
+    let guard = DropFlag(s.dropped.clone());
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliett", "kilo", "lima", "mike", "november", "oscar", "papa",
+    ];
+    let body = futures::stream::unfold((0u64, guard), move |(i, g)| async move {
+        // Text that does not repeat (the loop breaker stays out of it).
+        let mut x = i.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let mut text = String::with_capacity(4200);
+        while text.len() < 4096 {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            text.push_str(words[(x >> 60) as usize]);
+            text.push(' ');
+        }
+        let c = json!({"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+            "model": "m", "choices": [{"index": 0, "delta": {"content": text},
+            "finish_reason": null}]});
+        let piece = format!("data: {c}\n\n");
+        tokio::task::yield_now().await;
+        Some((Ok::<_, Infallible>(Bytes::from(piece)), (i + 1, g)))
+    });
+    let sent = s.sent.clone();
+    let body = futures::StreamExt::inspect(body, move |b| {
+        if let Ok(b) = b {
+            sent.fetch_add(b.len() as u64, Ordering::SeqCst);
+        }
+    });
+    (
+        [("content-type", "text/event-stream")],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// A halt drops the upstream connection of a streamed answer at once,
+/// whatever the client does with the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halt_drops_the_upstream_without_waiting_for_the_client() {
+    let fast = Fast::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(fast_chat))
+        .with_state(fast.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let h = halts();
+    let reg = h.clone();
+    let s = start(
+        |y| format!("{}stream:\n  client_stall_s: 120\n", to(up)(y)),
+        move |r: Registry| r.with_halts(reg),
+    )
+    .await;
+
+    // The client reads the head and one chunk, then nothing.
+    let mut r = s.chat(chat_body("hello", true)).await;
+    assert_eq!(r.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), r.chunk())
+        .await
+        .expect("first chunk in time")
+        .unwrap();
+    assert!(first.is_some());
+    // Wait until every buffer between the upstream and the client is full:
+    // the upstream is no longer read.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = fast.sent.load(Ordering::SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = fast.sent.load(Ordering::SeqCst);
+        if now == last {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the upstream is still read: {now} bytes"
+        );
+        last = now;
+    }
+    assert!(!fast.dropped.load(Ordering::SeqCst));
+
+    let at = Instant::now();
+    h.set(Some((None, HaltScope::All)));
+    eventually(
+        "upstream connection dropped",
+        Duration::from_secs(2),
+        || fast.dropped.load(Ordering::SeqCst),
+    )
+    .await;
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    // The stream ends with the halt's error.
+    let tail = rest(&mut r, Duration::from_secs(10)).await;
+    assert!(
+        tail.contains("service_halted"),
+        "{}",
+        &tail[tail.len().saturating_sub(400)..]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_halt_ends_agent_answers_only() {
     let (up, slow) = start_slow().await;
