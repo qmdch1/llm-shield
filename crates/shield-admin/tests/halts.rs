@@ -3,7 +3,7 @@
 //! audit trail, and engaging while the audit log cannot be written.
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use shield_admin::{router, AdminState};
 use shield_block::halt::{HaltBoard, RestoreOutcome};
 use shield_config::HistoryConfig;
-use shield_core::{HaltScope, HaltSubject, HaltSwitch};
+use shield_core::{AdminAuditRecord, AdminAuditSink, HaltScope, HaltSubject, HaltSwitch};
 use shield_history::{HistoryHandle, HistoryOptions, HistorySink};
 use tower::ServiceExt;
 
@@ -289,11 +289,28 @@ async fn without_a_board_the_routes_are_unavailable() {
     e.handle.shutdown().await;
 }
 
+#[derive(Default)]
+struct Collect(Mutex<Vec<AdminAuditRecord>>);
+
+impl AdminAuditSink for Collect {
+    fn record(&self, r: &AdminAuditRecord) {
+        self.0.lock().unwrap().push(r.clone());
+    }
+}
+
 /// An emergency stop does not wait for the audit database; releasing
-/// a halt does.
+/// a halt does, and so does anything that would cover less than the halt
+/// in effect. Every attempt still reaches the audit sink.
 #[tokio::test]
 async fn engaging_works_without_the_audit_log_releasing_does_not() {
     let e = env().await;
+    let audit = Arc::new(Collect::default());
+    let app = router(
+        AdminState::new(e.sink.clone())
+            .with_halts(e.board.clone())
+            .with_token("ops", TOKEN)
+            .with_audit_sink(audit.clone()),
+    );
     sqlx::query(
         "CREATE TRIGGER no_audit BEFORE INSERT ON admin_access_log \
          BEGIN SELECT RAISE(ABORT, 'disk I/O error (test)'); END",
@@ -302,20 +319,93 @@ async fn engaging_works_without_the_audit_log_releasing_does_not() {
     .await
     .unwrap();
     let (s, v) = call(
-        &e.app,
+        &app,
         Method::POST,
         "/admin/halts",
         Some(json!({"target": "global", "scope": "all", "note": "disk full"})),
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["audit_logged"], false, "{v}");
     assert!(e.board.check(&subject("10.0.0.1", None), false).is_some());
-    let (s, _) = call(&e.app, Method::DELETE, "/admin/halts/global", None).await;
+    let (s, _) = call(&app, Method::DELETE, "/admin/halts/global", None).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert!(e.board.check(&subject("10.0.0.1", None), false).is_some());
+
+    // A narrower scope or an earlier end is refused.
+    for body in [
+        json!({"target": "global", "scope": "agents"}),
+        json!({"target": "global", "scope": "agents", "duration_secs": 1}),
+        json!({"target": "global", "scope": "all", "duration_secs": 60}),
+    ] {
+        let (s, v) = call(&app, Method::POST, "/admin/halts", Some(body.clone())).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}: {v}");
+    }
+    let g = e.board.get(&shield_core::HaltTarget::Global).unwrap();
+    assert_eq!(
+        (g.scope, g.until_ms, g.note.as_deref()),
+        (HaltScope::All, None, Some("disk full"))
+    );
+    // As strict (a new note) is taken.
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "global", "scope": "all", "note": "still disk full"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    // A principal: a new halt, then only wider or longer ones.
+    let until = |mins: i64| {
+        shield_core::datetime::format_rfc3339(shield_core::datetime::saturating_add(
+            shield_core::datetime::UtcDateTime::now(),
+            shield_core::datetime::SignedDuration::minutes(mins),
+        ))
+    };
+    let at_20 = until(20);
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "key:team-a", "scope": "agents", "until": at_20})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    for body in [
+        json!({"target": "key:team-a", "scope": "agents", "until": until(10)}),
+        json!({"target": "key:team-a", "scope": "all", "until": until(10)}),
+    ] {
+        let (s, v) = call(&app, Method::POST, "/admin/halts", Some(body.clone())).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}: {v}");
+    }
+    for body in [
+        json!({"target": "key:team-a", "scope": "all", "until": at_20}),
+        json!({"target": "key:team-a", "scope": "all"}),
+    ] {
+        let (s, v) = call(&app, Method::POST, "/admin/halts", Some(body.clone())).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}: {v}");
+    }
+    let k = e.board.get(&"key:team-a".parse().unwrap()).unwrap();
+    assert_eq!((k.scope, k.until_ms), (HaltScope::All, None));
+
     // Other changes are refused as before.
-    let (s, _) = call(&e.app, Method::POST, "/admin/reload", None).await;
+    let (s, _) = call(&app, Method::POST, "/admin/reload", None).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The audit sink saw every attempt, with its outcome.
+    let records = audit.0.lock().unwrap().clone();
+    let engages: Vec<u16> = records
+        .iter()
+        .filter(|r| r.method == "POST" && r.endpoint == "/admin/halts")
+        .map(|r| r.status)
+        .collect();
+    assert_eq!(
+        engages,
+        vec![201, 503, 503, 503, 201, 201, 503, 503, 201, 201],
+        "{records:?}"
+    );
+    assert!(records.iter().all(|r| r.admin_id.as_deref() == Some("ops")));
     e.handle.shutdown().await;
 }
 

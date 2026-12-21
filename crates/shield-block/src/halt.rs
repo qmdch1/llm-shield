@@ -213,6 +213,9 @@ pub enum HaltError {
     TooMany,
     NoteTooLong,
     Failsafe,
+    /// [`HaltBoard::engage_unless_weaker`]: the halt would cover less than
+    /// the one in effect (a narrower scope or an earlier end).
+    Weaker,
 }
 
 impl std::fmt::Display for HaltError {
@@ -222,8 +225,24 @@ impl std::fmt::Display for HaltError {
             Self::TooMany => write!(f, "too many halts (at most {MAX_HALTS} principals)"),
             Self::NoteTooLong => write!(f, "the note is longer than {MAX_NOTE_CHARS} characters"),
             Self::Failsafe => f.write_str("a fail-safe halt is engaged only by Shield itself"),
+            Self::Weaker => f.write_str(
+                "the halt would cover less than the one in effect (a narrower scope or an \
+                 earlier end)",
+            ),
         }
     }
+}
+
+/// Whether a halt of `scope` ending at `until_ms` (none: until released)
+/// covers at least what `cur` covers: a scope at least as wide and an end
+/// no earlier.
+fn at_least_as_strict(scope: HaltScope, until_ms: Option<i64>, cur: &HaltRecord) -> bool {
+    let ends_no_earlier = match (cur.until_ms, until_ms) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(a), Some(b)) => b >= a,
+    };
+    scope >= cur.scope && ends_no_earlier
 }
 
 impl std::error::Error for HaltError {}
@@ -692,6 +711,20 @@ impl HaltBoard {
     /// effect (also to lower its scope); an automatic one never replaces a
     /// stricter or longer one (`changed: false` then).
     pub fn engage(&self, req: Engage) -> Result<Engaged, HaltError> {
+        self.engage_with(req, false)
+    }
+
+    /// As [`Self::engage`], but refused ([`HaltError::Weaker`]) when the
+    /// halt would cover less than the target's halt in effect: a narrower
+    /// scope or an earlier end. Checked under the board's lock, so no
+    /// change in between can make it a release. For the admin API while
+    /// its audit log cannot be written: an emergency stop still works,
+    /// lifting or shortening a halt does not.
+    pub fn engage_unless_weaker(&self, req: Engage) -> Result<Engaged, HaltError> {
+        self.engage_with(req, true)
+    }
+
+    fn engage_with(&self, req: Engage, no_weaker: bool) -> Result<Engaged, HaltError> {
         if req.origin == HaltOrigin::Failsafe {
             return Err(HaltError::Failsafe);
         }
@@ -715,6 +748,13 @@ impl HaltBoard {
                 HaltTarget::Principal(p) => e.principals.get(p).cloned(),
             }
             .filter(|r| r.live(now));
+            if no_weaker
+                && current
+                    .as_ref()
+                    .is_some_and(|cur| !at_least_as_strict(req.scope, until_ms, cur))
+            {
+                return Err(HaltError::Weaker);
+            }
             if req.origin == HaltOrigin::Auto {
                 if let Some(cur) = &current {
                     let longer = match (cur.until_ms, until_ms) {

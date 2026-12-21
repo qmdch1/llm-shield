@@ -22,7 +22,7 @@ use shield_block::halt::{Engage, HaltBoard, HaltError, HaltOrigin, HaltRecord, H
 use shield_core::datetime::{self, Rfc3339, SignedDuration, UtcDateTime};
 use shield_core::{HaltScope, HaltTarget};
 
-use crate::{check_note, AdminId, AdminState, ApiError, ApiResult};
+use crate::{check_note, AdminId, AdminState, ApiError, ApiResult, AuditUnavailable};
 
 /// Longest halt with an explicit duration (10 years, like blocks).
 const MAX_HALT_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -94,9 +94,15 @@ pub(crate) struct CreateHalt {
 
 /// `POST /admin/halts`: engages a halt (replaces the target's halt in
 /// effect, also to lower its scope). 201 with the halt.
+///
+/// While the admin audit log cannot be written ([`AuditUnavailable`]) the
+/// halt must cover at least what the target's halt in effect covers (a
+/// scope at least as wide, an end no earlier); anything else is refused
+/// (503) like every other change without its audit row.
 pub(crate) async fn create(
     State(st): State<AdminState>,
     Extension(admin): Extension<AdminId>,
+    audit: Option<Extension<AuditUnavailable>>,
     Json(b): Json<CreateHalt>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let board = board(&st)?;
@@ -125,19 +131,33 @@ pub(crate) async fn create(
         (None, Some(u)) => Some(u),
         (None, None) => None,
     };
-    let r = board
-        .engage(Engage {
-            target,
-            scope: b.scope,
-            until,
-            origin: HaltOrigin::Manual,
-            actor: admin.0.clone(),
-            note,
-        })
-        .map_err(|e: HaltError| ApiError::BadRequest(e.to_string()))?;
+    let req = Engage {
+        target,
+        scope: b.scope,
+        until,
+        origin: HaltOrigin::Manual,
+        actor: admin.0.clone(),
+        note,
+    };
+    let audited = audit.is_none();
+    let r = if audited {
+        board.engage(req)
+    } else {
+        board.engage_unless_weaker(req)
+    }
+    .map_err(|e: HaltError| match e {
+        HaltError::Weaker => ApiError::Unavailable(
+            "admin audit log unavailable; only a halt at least as strict as the one in effect \
+             (scope as wide, ending no earlier) can be engaged",
+        ),
+        e => ApiError::BadRequest(e.to_string()),
+    })?;
     let mut doc = record_json(&r.record);
     doc["replaced"] = r.replaced.as_ref().map_or(Value::Null, record_json);
     doc["persistence"] = json!(r.persistence);
+    if !audited {
+        doc["audit_logged"] = json!(false);
+    }
     Ok((StatusCode::CREATED, Json(doc)))
 }
 

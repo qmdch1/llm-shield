@@ -191,6 +191,60 @@ fn automatic_halt_never_weakens_an_operator_halt() {
     assert_eq!(b.get(&target("key:k")).unwrap().scope, HaltScope::Agents);
 }
 
+/// `engage_unless_weaker` (the admin API without its audit log): a new
+/// halt, or one covering at least as much, is taken; a narrower scope or
+/// an earlier end is refused and changes nothing.
+#[test]
+fn engage_unless_weaker_takes_only_stricter_or_equal_halts() {
+    let (b, _) = board();
+    let with = |scope, t: &str, until: Option<i64>| Engage {
+        until: until.map(at),
+        ..engage(scope, t)
+    };
+    // Nothing in effect: anything goes.
+    b.engage_unless_weaker(with(HaltScope::Agents, "key:k", Some(T0 + 600_000)))
+        .unwrap();
+    for weaker in [
+        with(HaltScope::Agents, "key:k", Some(T0 + 60_000)),
+        with(HaltScope::All, "key:k", Some(T0 + 599_999)),
+    ] {
+        assert_eq!(
+            b.engage_unless_weaker(weaker).unwrap_err(),
+            HaltError::Weaker
+        );
+    }
+    let r = b.get(&target("key:k")).unwrap();
+    assert_eq!(
+        (r.scope, r.until_ms),
+        (HaltScope::Agents, Some(T0 + 600_000))
+    );
+    b.engage_unless_weaker(with(HaltScope::All, "key:k", Some(T0 + 600_000)))
+        .unwrap();
+    b.engage_unless_weaker(with(HaltScope::All, "key:k", None))
+        .unwrap();
+    assert_eq!(
+        b.engage_unless_weaker(with(HaltScope::All, "key:k", Some(T0 + 9_000_000)))
+            .unwrap_err(),
+        HaltError::Weaker,
+        "an end where there was none"
+    );
+    // Global: lowering the scope is a partial release.
+    b.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(
+        b.engage_unless_weaker(engage(HaltScope::Agents, "global"))
+            .unwrap_err(),
+        HaltError::Weaker
+    );
+    assert!(b.check(&HaltSubject::default(), false).is_some());
+    // An expired halt is no halt in effect.
+    let (b2, now) = board();
+    b2.engage(with(HaltScope::All, "user:u", Some(T0 + 1_000)))
+        .unwrap();
+    now.store(T0 + 2_000, Ordering::SeqCst);
+    b2.engage_unless_weaker(with(HaltScope::Agents, "user:u", Some(T0 + 3_000)))
+        .unwrap();
+}
+
 /// The proxy's limits ask for halts through the trait: an automatic
 /// halt with an end, a long note shortened, never over a stricter halt.
 #[test]
