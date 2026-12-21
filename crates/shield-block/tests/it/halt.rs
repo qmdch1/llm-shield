@@ -129,6 +129,41 @@ fn listed_agent_principals_are_agent_traffic() {
     );
 }
 
+/// Automatic halts other than the breaker's (the autonomy budget's) are
+/// named like automatic blocks, with their exemptions.
+#[test]
+fn automatic_halts_are_named_like_automatic_blocks() {
+    let (b, _) = board();
+    let mut src = shield_core::Source::from_peer("10.1.2.3".parse().unwrap());
+    assert_eq!(b.auto_target(&src), None, "no names without the block list");
+    let cfg: shield_config::AutoBlockConfig =
+        serde_yaml::from_str("{ never_block_ip: [10.0.0.0/8], never_block_keys: [svc] }").unwrap();
+    let blocks = Arc::new(shield_block::AutoBlock::new(&cfg, None));
+    b.name_automatic_halts(&blocks);
+    assert_eq!(b.auto_target(&src), None, "exempt address");
+    src.client_ip = "192.0.2.9".parse().unwrap();
+    assert_eq!(
+        b.auto_target(&src),
+        Some(Principal::Ip("192.0.2.9".parse().unwrap()))
+    );
+    src.client_ip = "2001:db8:0:ab12::5".parse().unwrap();
+    assert_eq!(
+        b.auto_target(&src),
+        Some(Principal::Ip("2001:db8:0:ab12::".parse().unwrap())),
+        "IPv6 per the block list's prefix"
+    );
+    src.key_id = Some("team-a".into());
+    assert_eq!(b.auto_target(&src), Some(Principal::Key("team-a".into())));
+    src.key_id = Some("svc".into());
+    assert_eq!(b.auto_target(&src), None, "never_block_keys");
+    src.user_id = Some("kim".into());
+    assert_eq!(
+        b.auto_target(&src),
+        Some(Principal::User("kim".into())),
+        "the signed user behind an exempt key"
+    );
+}
+
 #[test]
 fn principal_targets_match_their_requests_only() {
     let (b, _) = board();

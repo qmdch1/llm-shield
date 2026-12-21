@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -69,10 +69,11 @@ use shield_config::AgentPrincipal;
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{
     AutoHalt, HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal,
+    Source,
 };
 use shield_history::sealed::{self, SealKey};
 
-use crate::{aggregate_ip, DEFAULT_IPV6_PREFIX};
+use crate::{aggregate_ip, AutoBlock, DEFAULT_IPV6_PREFIX};
 
 /// File name of the halt record, next to the history database.
 pub const HALT_FILE: &str = "halt-state.json";
@@ -470,6 +471,8 @@ pub struct HaltBoard {
     egress_warning: Option<String>,
     /// `halt.agent_principals` ([`Self::with_agent_principals`]).
     agent_principals: Vec<AgentPrincipal>,
+    /// Names the targets of automatic halts ([`Self::name_automatic_halts`]).
+    automatic_names: OnceLock<Weak<AutoBlock>>,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -517,8 +520,16 @@ impl HaltBoard {
             refuse_tokenless_egress: false,
             egress_warning: None,
             agent_principals: Vec::new(),
+            automatic_names: OnceLock::new(),
             clock: Arc::new(system_now_ms),
         }
+    }
+
+    /// Automatic halts of clients ([`HaltSwitch::auto_target`]) are named
+    /// by `blocks` like automatic blocks, with their exemptions. Set once;
+    /// without it no client is halted automatically by name.
+    pub fn name_automatic_halts(&self, blocks: &Arc<AutoBlock>) {
+        let _ = self.automatic_names.set(Arc::downgrade(blocks));
     }
 
     /// `halt.agent_principals`: every request of these clients is agent
@@ -1370,6 +1381,12 @@ impl HaltSwitch for HaltBoard {
             (false, HaltScope::Agents) => &self.refusals.principal_agents,
         };
         c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn auto_target(&self, source: &Source) -> Option<Principal> {
+        let blocks = self.automatic_names.get()?.upgrade()?;
+        let target = blocks.resolve_target(source)?;
+        (!blocks.never_automatic(source, &target)).then_some(target)
     }
 
     fn engage_auto(&self, req: AutoHalt) -> bool {

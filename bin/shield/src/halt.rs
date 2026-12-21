@@ -78,7 +78,8 @@ fn egress_warning(cfg: &Config) -> Option<String> {
 }
 
 /// The circuit breaker (`halt.auto`) on `board`, naming clients like the
-/// block list. It is an event sink: register it after the history.
+/// block list (so are the autonomy budget's halts). It is an event sink:
+/// register it after the history.
 pub(crate) fn breaker(
     cfg: &Config,
     board: &Arc<HaltBoard>,
@@ -94,6 +95,8 @@ pub(crate) fn breaker(
             "circuit breaker on: repeated critical agent findings halt a client's agent traffic"
         );
     }
+    // The autonomy budget's halts name clients like the breaker's.
+    board.name_automatic_halts(blocks);
     Arc::new(Breaker::new(a, board.clone(), blocks.clone()))
 }
 

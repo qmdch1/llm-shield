@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use shield_config::Config;
 use shield_core::{
     Action, AutoHalt, Category, EventKind, HaltHit, HaltObserver, HaltScope, HaltSubject,
-    HaltSwitch, HaltTarget, MemorySink, Principal, Registry, SecurityEvent, Severity,
+    HaltSwitch, HaltTarget, MemorySink, Principal, Registry, SecurityEvent, Severity, Source,
 };
 use shield_proxy::share::{Limiter, SharedRate, SharedUsage};
 use tokio::net::TcpListener;
@@ -339,12 +339,14 @@ async fn alert_records_without_refusing() {
 }
 
 /// A kill switch that records the automatic halts asked for and halts
-/// the keys named in them.
+/// the keys named in them; keys in `exempt` are never halted
+/// automatically (like `never_block_keys`).
 #[derive(Default)]
 struct RecordingHalts {
     engaged: Mutex<Vec<AutoHalt>>,
     observers: Mutex<Vec<HaltObserver>>,
     generation: AtomicU64,
+    exempt: Mutex<Vec<String>>,
 }
 
 impl HaltSwitch for RecordingHalts {
@@ -363,6 +365,10 @@ impl HaltSwitch for RecordingHalts {
     }
     fn observe(&self, o: HaltObserver) {
         self.observers.lock().unwrap().push(o);
+    }
+    fn auto_target(&self, source: &Source) -> Option<Principal> {
+        let key = source.key_id.clone()?;
+        (!self.exempt.lock().unwrap().contains(&key)).then_some(Principal::Key(key))
     }
     fn engage_auto(&self, req: AutoHalt) -> bool {
         self.engaged.lock().unwrap().push(req);
@@ -419,6 +425,31 @@ async fn the_halt_action_halts_the_clients_agent_traffic() {
         h.state.tool_budget_stats().halts == 1
     })
     .await;
+}
+
+/// A client exempt from automatic action (`never_block_*`) is refused like
+/// with `block` and not halted.
+#[tokio::test]
+async fn the_halt_action_spares_exempt_clients() {
+    let halts = Arc::new(RecordingHalts::default());
+    halts.exempt.lock().unwrap().push("test-key".into());
+    let reg = halts.clone();
+    let h = start("{ tool_calls_per_minute: 1, action: halt }", move |r| {
+        r.with_halts(reg)
+    })
+    .await;
+    h.set_json(calls(2));
+    let r = h.call(&tools_request(false)).await;
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "tool_call_budget_exceeded", "{e}");
+    let evs = h.events("autonomy.tool_calls_per_minute").await;
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].severity, Severity::Medium, "a refusal, not a halt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(halts.engaged.lock().unwrap().is_empty(), "not halted");
+    assert_eq!(h.state.tool_budget_stats().halts, 0);
 }
 
 /// `halt.budget.scope: all`: the halt the budget engages covers every

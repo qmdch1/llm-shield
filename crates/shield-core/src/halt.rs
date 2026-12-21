@@ -214,6 +214,15 @@ pub trait HaltSwitch: Send + Sync {
         false
     }
 
+    /// The principal an automatic halt of the client of `source` lands
+    /// on: named like an automatic block (`auto_block.identity_priority`),
+    /// or `None` when automatic action against it is ruled out like for
+    /// automatic blocks (`never_block_*`, an address of a trusted proxy)
+    /// or it has no name. Without a kill switch, `None`.
+    fn auto_target(&self, _source: &Source) -> Option<Principal> {
+        None
+    }
+
     /// The halt that stops an egress connection that presents no egress
     /// token of a request in flight, beyond what [`Self::check`] finds for
     /// the request it is attributed to: only principal halts reach the

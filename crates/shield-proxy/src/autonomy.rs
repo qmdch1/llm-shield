@@ -38,7 +38,10 @@
 //!   (`HaltSwitch::engage_auto`, scope `halt.budget.scope`: its agent
 //!   traffic by default, or all its requests), until an operator releases
 //!   it or for `halt.budget.duration`; the response ends with the halt's
-//!   error.
+//!   error. The halt is named like the circuit breaker's
+//!   (`HaltSwitch::auto_target`), with the exemptions of automatic blocks
+//!   (`never_block_*`, trusted proxies): an exempt client is refused as
+//!   with `block` instead.
 //!
 //! Over-budget events (`response.alert` or `response.blocked`, category
 //! `rate_limit`, which never counts as a strike for automatic blocks) are
@@ -470,25 +473,33 @@ impl CallMeter {
         let Outcome::Over { period, by } = b.count(&self.key, n, now) else {
             return Ok(());
         };
-        let action = b.cfg.action;
+        // A client exempt from automatic action is refused, not halted.
+        let target = match b.cfg.action {
+            BudgetAction::Halt => self.state.registry().halts.auto_target(&self.source),
+            _ => None,
+        };
+        let action = match (b.cfg.action, &target) {
+            (BudgetAction::Halt, None) => BudgetAction::Block,
+            (a, _) => a,
+        };
         if b.note(&self.key, now) {
             self.publish(b, period, action);
         }
-        match action {
-            BudgetAction::Alert => Ok(()),
-            BudgetAction::Block => {
+        match (action, target) {
+            (BudgetAction::Alert, _) => Ok(()),
+            (BudgetAction::Halt, Some(target)) => {
+                b.shared.refused.fetch_add(1, Ordering::Relaxed);
+                self.halt(b, period, target.clone());
+                Err(Stop::Halted(HaltHit {
+                    target: HaltTarget::Principal(target),
+                    scope: b.cfg.scope,
+                }))
+            }
+            _ => {
                 b.shared.refused.fetch_add(1, Ordering::Relaxed);
                 Err(Stop::Budget {
                     retry_after_s: seconds(by),
                 })
-            }
-            BudgetAction::Halt => {
-                b.shared.refused.fetch_add(1, Ordering::Relaxed);
-                self.halt(b, period);
-                Err(Stop::Halted(HaltHit {
-                    target: HaltTarget::Principal(self.principal.clone()),
-                    scope: b.cfg.scope,
-                }))
             }
         }
     }
@@ -546,13 +557,13 @@ impl CallMeter {
         }
     }
 
-    /// Engages the halt of `action: halt` off the async workers (the halt
-    /// state is written to disk).
-    fn halt(&self, b: &ToolBudget, period: Period) {
+    /// Engages the halt of `action: halt` on `target` off the async
+    /// workers (the halt state is written to disk).
+    fn halt(&self, b: &ToolBudget, period: Period, target: Principal) {
         let halts = self.state.registry().halts.clone();
         let duration = (!b.cfg.duration.0.is_zero()).then_some(b.cfg.duration.0);
         let req = AutoHalt {
-            principal: self.principal.clone(),
+            principal: target,
             scope: b.cfg.scope,
             duration,
             actor: ACTOR.into(),
