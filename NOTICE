@@ -93,6 +93,34 @@ Popular package lists (D97, tool_guard.packages)
   (https://crates.io/api/v1/crates?sort=recent-downloads). crates.io
   states no licence for its API data; the file holds crate names only.
 
+npm option tables (D97, tool_guard.packages)
+
+  NPM_SETTINGS, NPM_SHORTHANDS and NPM_COMMANDS in
+  crates/shield-proxy/src/config_write.rs list the names, value types and
+  shorthands of npm's settings and the names, aliases and abbreviations of
+  its commands as npm 11.21.3 defines them: the settings from
+  @npmcli/config 10.14.1 (lib/definitions), the commands from
+  lib/utils/cmd-list.js of the npm CLI 11.21.3 (Artistic License 2.0,
+  Copyright (c) npm, Inc. and Contributors; names only). The way options
+  are read follows nopt 9.0.0, abbrev 4.0.0 and npm's bin/npx-cli.js; it is
+  written anew in Rust and no npm source file is copied.
+
+  @npmcli/config: The ISC License, Copyright (c) npm, Inc.
+  nopt and abbrev: The ISC License, Copyright (c) Isaac Z. Schlueter and
+  Contributors.
+
+  Permission to use, copy, modify, and/or distribute this software for
+  any purpose with or without fee is hereby granted, provided that the
+  above copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
 -------------------------------------------------------------------------------
 Third-party libraries compiled into the binary
 -------------------------------------------------------------------------------
