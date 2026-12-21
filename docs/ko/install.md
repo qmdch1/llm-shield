@@ -238,7 +238,7 @@ shield models fetch --dir /var/lib/shield/models --classifier --from /media/usb/
 shield models verify --dir /var/lib/shield/models --classifier
 ```
 
-분류기를 켠 상태에서 파일이 없거나 변경되었거나 읽을 수 없으면 Shield 가 기동하지 않습니다(종료 코드 78, `shield --check` 와 `shield doctor` 가 파일과 조치를 알려 줍니다). 메모리는 약 0.9 GB 더 필요하고, 판정하는 메시지마다 512 토큰 창 하나에 CPU 코어 1개로 약 110 ms 가 걸립니다. 공격처럼 보이는 정상 문장을 자주 탐지하므로 처음에는 `action: alert` 로 확인하십시오. 자세한 내용은 [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)을 참조하십시오.
+분류기를 켠 상태에서 파일이 없거나 변경되었거나 읽을 수 없으면 Shield 가 기동하지 않습니다(종료 코드 78, `shield --check` 와 `shield doctor` 가 파일과 조치를 알려 줍니다). 모델 디렉터리를 바꾸는 설정 리로드도 새 디렉터리의 분류기 파일을 검증하여, 없거나 손상되었으면 리로드를 거부합니다(새 파일은 다음 기동 때 읽습니다). 메모리는 약 1 GB 더 필요하고(긴 텍스트 여러 건을 동시에 판정하면 프로세스 전체 약 1.4 GB), 판정하는 메시지마다 512 토큰 창 하나에 CPU 코어 1개로 약 110 ms 가 걸립니다. 긴 텍스트도 모든 창을 판정하며, 한 텍스트가 `max_windows`(기본 128 창, 약 58,800 토큰)를 넘거나 한 요청에서 새로 계산할 창이 `max_request_windows`(기본 256)를 넘으면 판정하지 않고 분류기 실패로 처리합니다(기본 `failure_policy: closed` 에서는 503 `inspection_unavailable`). 분류기에 의존한다면 `failure_policy: closed`(기본값)를 유지하십시오. 임베딩 입력과 시스템·개발자 메시지는 기본적으로 판정하지 않습니다(`embeddings: true`, `system_messages: true` 로 켭니다). 공격처럼 보이는 정상 문장을 자주 탐지하므로 처음에는 `action: alert` 로 확인하십시오. 자세한 내용은 [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)을 참조하십시오.
 
 ### 5.6 TLS 인증서 배치 [root · 변경]
 

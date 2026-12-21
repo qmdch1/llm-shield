@@ -215,10 +215,13 @@ inbound:
     structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
     # In-process prompt-injection classifier (D40, docs/10-guard-model.md section 7): off by default. Needs its model in the
     # models directory (`shield models fetch --classifier`, about 290 MB); while enabled, Shield does not start without it.
-    # About 0.9 GB more memory and about 110 ms of one core per 512-token window of each user message, tool result or document.
-    # threshold: lowest INJECTION probability that makes a finding; action: block (score 0.7) | alert (0.45);
-    # max_windows: 512-token windows judged per text (a longer one: its first max_windows - 1 and its last); timeout: whole seconds.
-    classifier: { enabled: false, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 16, action: block, timeout: 10s }
+    # About 1 GB more memory and about 110 ms of one core per 512-token window of each user message, tool result or document.
+    # threshold: lowest INJECTION probability that makes a finding; action: block (score 0.7) | alert (0.45).
+    # Every window of a text is judged: a text over max_windows windows (128, about 58,800 tokens) or a request over
+    # max_request_windows windows to compute (256) is not judged and follows failure_policy. timeout: whole seconds, at
+    # most 60s, plus timeout_per_window_ms for each window (at most 300 s in all); concurrency: requests running it at once
+    # (0 = half the inspection slots); embeddings / system_messages: also judge embeddings inputs / system messages.
+    classifier: { enabled: false, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, max_request_windows: 256, action: block, timeout: 10s, timeout_per_window_ms: 250, concurrency: 0, embeddings: false, system_messages: false }
     # normalizer: size limits of the decoded / folded text variants (defaults apply). max_variant_bytes and
     # max_total_variant_bytes are floors, raised to 4x and 12x the input text; max_decode_total_bytes is raised to cover
     # the whole text; max_variants counts decoded variants only (0 turns all variants off). A limit that would still drop

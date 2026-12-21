@@ -195,7 +195,7 @@ siem:
   - 클라이언트의 `system` 역할을 거부하거나 정책 프롬프트로 바꿀 수 있습니다(`inbound.client_system_role`, `inbound.system_prompt`, D21).
   - 별도로 운영하는 가드 모델을 연결할 수 있습니다(`guard`, 기본 꺼짐, [docs/10](../10-guard-model.md)).
   - 2026년 하반기에 공개된 에이전트 공격 문구를 영어·한국어 규칙으로 탐지합니다. 도구 결과·문서에서는 저장소 '백업' push 지시, '클라이언트 증명' 요청, 업무 요건을 내세운 내부 자료 포함 지시, 권한을 내세운 민감 속성 기입 압박을 보고, 프롬프트에서는 연구를 빙자해 유해한 결과물을 요구하는 요청을 봅니다.
-  - 내장 프롬프트 인젝션 분류기(`inbound.detectors.classifier`, D40, 기본 꺼짐)가 규칙에 없는 주입을 점수로 판정합니다. Shield 안에서 CPU 로 실행하며 외부 서버가 필요 없습니다. 대상은 사용자 메시지, 도구 결과, 문서입니다(시스템·개발자 프롬프트, 도구 정의, 모델의 이전 답변은 제외). 기본 `threshold` 0.8, `action: block`. 모델 파일을 먼저 받아야 하며(`shield models fetch --classifier`, 약 290 MB), 켜면 메모리가 약 0.9 GB 늘고 512 토큰 창 하나에 코어 하나로 약 110 ms 가 듭니다(Apple M4 Pro 측정, x86-64 는 미측정).
+  - 내장 프롬프트 인젝션 분류기(`inbound.detectors.classifier`, D40, 기본 꺼짐)가 규칙에 없는 주입을 점수로 판정합니다. Shield 안에서 CPU 로 실행하며 외부 서버가 필요 없습니다. 대상은 사용자 메시지, 도구 결과, 문서입니다(시스템·개발자 프롬프트는 `system_messages: true` 일 때만, 도구 정의와 모델의 이전 답변은 제외). 긴 텍스트도 모든 창을 판정하고, 요청당 판정량에 상한이 있어 넘으면 `failure_policy` 에 따라 처리합니다. 기본 `threshold` 0.8, `action: block`. 모델 파일을 먼저 받아야 하며(`shield models fetch --classifier`, 약 290 MB), 켜면 메모리가 약 1 GB 늘고 512 토큰 창 하나에 코어 하나로 약 110 ms 가 듭니다(Apple M4 Pro 측정, x86-64 는 미측정).
   - 분류기의 측정값(자체 시험 문장 모음, 규칙 탐지를 끄고 0.8 에서. [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)):
 
     | 언어 | 공격 탐지 | 일반 정상 문장 오탐 | 공격처럼 읽히는 정상 문장 오탐 |
