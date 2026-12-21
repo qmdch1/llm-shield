@@ -789,6 +789,12 @@ pub fn load(models_dir: &Path, languages: &[OcrLanguage]) -> Result<LoadedModels
     })
 }
 
+/// A download fails when no data arrives for this long (a stalled
+/// connection). Also the limit for the response headers.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limit for one file as a whole. Generous, so a slow link finishes: the
+/// largest file (967 MB) takes about 54 minutes at 300 KB/s.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 /// Mode of an installed model file: the user Shield runs as must be able
 /// to read what root fetched, whatever the umask.
 #[cfg(unix)]
@@ -930,6 +936,15 @@ fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     opened.is_file()
 }
 
+/// The time limits of a download: connect, no data ([`IDLE_TIMEOUT`]) and
+/// the file as a whole.
+fn with_time_limits(builder: reqwest::ClientBuilder, idle: Duration) -> reqwest::ClientBuilder {
+    builder
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(idle)
+        .timeout(TOTAL_TIMEOUT)
+}
+
 /// Fetches every file of [`REGISTRY`] into `models_dir` (created if
 /// needed). Files already present with the right checksum are kept. Each
 /// file is written to a temporary name in `models_dir`, checked (size while
@@ -990,10 +1005,8 @@ pub async fn fetch_only(
             return Err(FetchError::InsecureUrl(base.clone()))
         }
         _ => Some(
-            reqwest::Client::builder()
+            with_time_limits(reqwest::Client::builder(), IDLE_TIMEOUT)
                 .https_only(true)
-                .connect_timeout(Duration::from_secs(30))
-                .timeout(Duration::from_secs(900))
                 .user_agent("shield-media-model-fetch")
                 .build()
                 .map_err(|e| FetchError::Http {
@@ -1045,9 +1058,23 @@ async fn download(
     if !url.starts_with("https://") {
         return Err(FetchError::InsecureUrl(url.to_string()));
     }
+    receive(client, url, tmp, m).await
+}
+
+/// [`download`] after the URL check.
+async fn receive(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    m: &ModelFile,
+) -> Result<(), FetchError> {
     let http = |e: reqwest::Error| FetchError::Http {
         file: m.file,
-        reason: e.without_url().to_string(),
+        reason: if e.is_timeout() {
+            "timed out (the server did not answer or stopped sending)".to_string()
+        } else {
+            e.without_url().to_string()
+        },
     };
     let mut resp = client.get(url).send().await.map_err(http)?;
     if !resp.status().is_success() {
@@ -1245,6 +1272,55 @@ mod tests {
         std::os::unix::fs::symlink(&other, &path).unwrap();
         assert!(open_checked(&path, &checked).is_err());
         assert!(open_source(&path).is_err());
+    }
+
+    /// A server that sends the headers and the first bytes of `body_len`
+    /// bytes, then nothing, and keeps the connection open.
+    fn stalling_server(body_len: u64) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]).unwrap();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-length: {body_len}\r\n\r\nabc"
+            )
+            .unwrap();
+            // Until the test drops the sender.
+            let _ = wait.recv();
+        });
+        (url, done)
+    }
+
+    #[test]
+    fn a_download_that_stops_receiving_times_out() {
+        shield_tls::install_crypto_provider();
+        // No `https_only` here: the local test server speaks plain HTTP.
+        let client = with_time_limits(
+            reqwest::Client::builder().no_proxy(),
+            Duration::from_secs(2),
+        )
+        .build()
+        .unwrap();
+        let (url, done) = stalling_server(1000);
+        let d = tempfile::tempdir().unwrap();
+        let mut m = REGISTRY[0];
+        m.size = 1000;
+        let partial = d.path().join(".m.partial");
+        let r = rt().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                receive(&client, &url, &partial, &m),
+            )
+            .await
+        });
+        let e = r.expect("the idle timeout ends the download").unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        // It stopped in the body: the headers and first bytes had arrived.
+        assert_eq!(fs::read(&partial).unwrap(), b"abc");
+        drop(done);
     }
 
     #[test]
