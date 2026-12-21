@@ -18491,7 +18491,6 @@ pub(super) enum Ecosystem {
     NuGet,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Ecosystem {
     /// Every ecosystem.
     pub(super) const ALL: [Ecosystem; 7] = [
@@ -18605,8 +18604,7 @@ const MAX_PACKAGES: usize = 1024;
 
 /// A package a call installs, or runs, from the registry of `eco` by its
 /// name.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Install {
     pub eco: Ecosystem,
     /// The program that installs it: `pip`, `uv`, `npm`, `npx`, `cargo`, ...
@@ -18641,7 +18639,7 @@ pub(super) enum SourceKind {
 
 /// A place a call takes packages from ([`SourceKind`]).
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Source {
     pub eco: Ecosystem,
     pub via: &'static str,
@@ -18668,6 +18666,9 @@ pub(super) struct PackageScan {
 #[derive(Debug, Default)]
 struct PkgState {
     scan: PackageScan,
+    /// What `scan` holds, to look up.
+    installed: std::collections::HashSet<Install>,
+    sourced: std::collections::HashSet<Source>,
     /// The assignments in front of the command judged next (`X=v cmd`,
     /// `env X=v cmd`): (name as [`var_key`] gives it, expanded value).
     assigns: Vec<(String, String)>,
@@ -18705,7 +18706,6 @@ struct PkgState {
 /// repositories.*`, `dotnet nuget add source`). Packages a manifest or a
 /// lockfile names (`npm install`, `pip install -r F`) are not read, nor
 /// operating-system package managers.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn package_installs(tool: &str, args: &Value) -> PackageScan {
     package_walk(taken(tool, args))
 }
@@ -18716,7 +18716,6 @@ pub(super) fn package_installs_in_script(script: &str) -> PackageScan {
     package_walk(vec![Taken::Line(script.to_string(), CredentialScan::env())])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn package_walk(taken: Vec<Taken>) -> PackageScan {
     let mut s = TransferScan::new(None);
     s.pkgs = Some(Box::default());
@@ -19610,13 +19609,15 @@ impl TransferScan {
             return;
         };
         let i = Install { eco, via, name };
-        if p.scan.installs.contains(&i) {
+        if p.installed.contains(&i) {
             return;
         }
         if p.scan.installs.len() >= MAX_PACKAGES {
-            p.scan.incomplete = true;
+            // Read in part: the rest of the call is not needed.
+            self.fail();
             return;
         }
+        p.installed.insert(i.clone());
         p.scan.installs.push(i);
     }
 
@@ -19644,13 +19645,14 @@ impl TransferScan {
             return;
         }
         let s = Source { eco, via, kind, at };
-        if p.scan.sources.contains(&s) {
+        if p.sourced.contains(&s) {
             return;
         }
         if p.scan.sources.len() >= MAX_PACKAGES {
-            p.scan.incomplete = true;
+            self.fail();
             return;
         }
+        p.sourced.insert(s.clone());
         p.scan.sources.push(s);
     }
 
@@ -20798,7 +20800,6 @@ const TEXT_VALUED: &[&str] = &[
 /// flattens nested shells, and the plainest forms of the programs of
 /// [`package_installs`] are recognised: a program, its subcommand within
 /// the next words, then the names up to the end of the command.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
     type Parse = fn(&str) -> Spec;
     let mut flat = String::with_capacity(text.len() + 16);
@@ -20811,8 +20812,9 @@ pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
     }
     let words: Vec<&str> = flat.split_whitespace().collect();
     let mut out: Vec<Install> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut i = 0;
-    while i < words.len() {
+    while i < words.len() && out.len() < MAX_PACKAGES {
         let prog = basename(words[i]);
         let (eco, via, subs, parse): (Ecosystem, &'static str, &[&str], Parse) = match &*prog {
             "pip" | "pip3" => (Ecosystem::PyPI, "pip", &["install"], pip_spec),
@@ -20873,7 +20875,7 @@ pub(super) fn package_names_in_text(text: &str) -> Vec<Install> {
                     via,
                     name: Some(n),
                 };
-                if !out.contains(&found) && out.len() < MAX_PACKAGES {
+                if out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
                     out.push(found);
                 }
             }

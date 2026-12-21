@@ -88,6 +88,115 @@ impl Default for ConfigWriteGuardConfig {
     }
 }
 
+/// `tool_guard.packages` (D97): packages a tool call installs, or runs,
+/// from a package registry by name: `pip install`, `uv add`, `poetry
+/// add`, `pipx`, `npm|pnpm|yarn|bun add|install`, `npx`, `pnpm dlx`,
+/// `bunx`, `uvx`, `cargo add|install`, `go get|install`, `gem install`,
+/// `composer require`, `dotnet add package`, ... in a command line, in
+/// code the call runs and behind wrappers (`sudo`, `env`, `sh -c`,
+/// `docker exec`, `xargs`). Packages a manifest or a lockfile names are
+/// not read, nor operating-system package managers.
+///
+/// Names are compared with bundled lists of the most downloaded packages
+/// of PyPI, npm and crates.io (`crates/shield-proxy/data/`); Go modules,
+/// RubyGems, Packagist and NuGet have no list here. Popular is not
+/// vetted: a popular package is only never taken for a lookalike.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageTrustConfig {
+    /// A package that is neither popular nor in `allowed` and whose name
+    /// is close to a popular package of the same registry
+    /// (`toolguard.package_typosquat`, any session): a letter added,
+    /// dropped, doubled, swapped with the next one or replaced by a
+    /// neighbouring or look-alike one; `-`, `_`, `.` and case; look-alike
+    /// letters (`rn` for `m`, `0` for `o`, `1` for `l`); an added or
+    /// dropped `python-`, `py-`, `-py`, `node-`, `-js`, `rust_` or `_rs`.
+    /// An npm name in a scope close to the scope of a popular package
+    /// counts too (`@typess/node`). Evidence names the registry, the
+    /// program, the package and the popular one, never the command.
+    #[serde(default = "d_alert")]
+    pub typosquat: GuardAction,
+    /// Packages never judged, per registry: names or globs (`*`, `?`),
+    /// npm scopes (`@acme/*`), Go module path prefixes
+    /// (`example.com/acme/*`). Compared as the registry compares names:
+    /// case-insensitively; for PyPI `-`, `_` and `.` are the same, for
+    /// crates.io `-` and `_`.
+    #[serde(default)]
+    pub allowed: PackageAllowlist,
+}
+
+impl Default for PackageTrustConfig {
+    fn default() -> Self {
+        Self {
+            typosquat: GuardAction::Alert,
+            allowed: PackageAllowlist::default(),
+        }
+    }
+}
+
+/// `tool_guard.packages.allowed`: the entries of each registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageAllowlist {
+    #[serde(default)]
+    pub pypi: Vec<String>,
+    #[serde(default)]
+    pub npm: Vec<String>,
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub go: Vec<String>,
+    #[serde(default)]
+    pub rubygems: Vec<String>,
+    #[serde(default)]
+    pub packagist: Vec<String>,
+    #[serde(default)]
+    pub nuget: Vec<String>,
+}
+
+impl PackageAllowlist {
+    /// Each registry's key (`pypi`, `npm`, `crates`, `go`, `rubygems`,
+    /// `packagist`, `nuget`) with its entries.
+    pub fn lists(&self) -> [(&'static str, &[String]); 7] {
+        [
+            ("pypi", &self.pypi),
+            ("npm", &self.npm),
+            ("crates", &self.crates),
+            ("go", &self.go),
+            ("rubygems", &self.rubygems),
+            ("packagist", &self.packagist),
+            ("nuget", &self.nuget),
+        ]
+    }
+
+    /// No registry has an entry.
+    pub fn is_empty(&self) -> bool {
+        self.lists().iter().all(|(_, l)| l.is_empty())
+    }
+}
+
+/// Why `p` is not a usable entry of `tool_guard.packages.allowed` (`None`
+/// = fine). An entry of wildcards and separators alone would take every
+/// package of a registry out of the checks.
+fn bad_package_pattern(p: &str) -> Option<&'static str> {
+    if p.is_empty() {
+        return Some("must not be empty");
+    }
+    if p.len() > 214 {
+        return Some("is longer than 214 bytes");
+    }
+    if !p
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._~+@/-*?".contains(&c))
+    {
+        return Some("must be a package name or glob ([A-Za-z0-9._~+@/-] plus * and ?)");
+    }
+    if !p.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        return Some("must contain a letter or a digit, not only wildcards");
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolGuardConfig {
@@ -290,6 +399,9 @@ pub struct ToolGuardConfig {
     /// one, in any session. Only while the list is set.
     #[serde(default = "d_alert")]
     pub unapproved_remote: GuardAction,
+    /// Packages tool calls install (D97, [`PackageTrustConfig`]).
+    #[serde(default)]
+    pub packages: PackageTrustConfig,
 }
 
 /// Capability classes of one tool (D116/D117).
@@ -1127,6 +1239,7 @@ impl Default for ToolGuardConfig {
             repository_private: true,
             approved_transfer_hosts: Vec::new(),
             unapproved_remote: GuardAction::Alert,
+            packages: PackageTrustConfig::default(),
         }
     }
 }
@@ -1224,6 +1337,13 @@ impl ToolGuardConfig {
                 e.push(format!("tool_guard.approved_transfer_hosts: {d:?} {why}"));
             }
         }
+        for (key, list) in self.packages.allowed.lists() {
+            for p in list {
+                if let Some(why) = bad_package_pattern(p) {
+                    e.push(format!("tool_guard.packages.allowed.{key}: {p:?} {why}"));
+                }
+            }
+        }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 e.push(format!(
@@ -1278,6 +1398,10 @@ impl ToolGuardConfig {
             w.push(
                 "tool_guard.config_write_guard: action is off, its patterns are unused".to_string(),
             );
+        }
+        let p = &self.packages;
+        if self.enabled && p.typosquat == GuardAction::Off && !p.allowed.is_empty() {
+            w.push("tool_guard.packages: typosquat is off, allowed is unused".to_string());
         }
         w
     }
@@ -1687,6 +1811,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn package_settings() {
+        let d = ToolGuardConfig::default();
+        assert_eq!(d.packages, PackageTrustConfig::default());
+        assert_eq!(d.packages.typosquat, GuardAction::Alert);
+        assert!(d.packages.allowed.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages:
+  typosquat: block
+  allowed:
+    pypi: [acme-*, Internal_Tool]
+    npm: ['@acme/*', left-pad]
+    go: [example.com/acme/*]
+",
+        )
+        .unwrap();
+        assert_eq!(c.packages.typosquat, GuardAction::Block);
+        assert_eq!(c.packages.allowed.npm, ["@acme/*", "left-pad"]);
+        assert!(!c.packages.allowed.is_empty());
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // A registry the section does not know is refused.
+        for yaml in [
+            "packages: { allowed: { pip: [x] } }",
+            "packages: { typo_squat: off }",
+        ] {
+            assert!(
+                serde_yaml::from_str::<ToolGuardConfig>(yaml).is_err(),
+                "{yaml}"
+            );
+        }
+        // Names or globs with a letter or a digit.
+        let c = ToolGuardConfig {
+            packages: PackageTrustConfig {
+                allowed: PackageAllowlist {
+                    npm: ["*", "@*/*", "a b", "", "@acme/*"]
+                        .map(String::from)
+                        .to_vec(),
+                    crates: vec!["x".repeat(215)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 5, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.packages.allowed.npm: \"*\""));
+        assert!(e[4].starts_with("tool_guard.packages.allowed.crates:"));
+        // The list has nothing to do while the check is off.
+        let c: ToolGuardConfig =
+            serde_yaml::from_str("packages: { typosquat: off, allowed: { crates: [acme_*] } }")
+                .unwrap();
+        assert_eq!(c.warnings().len(), 1);
+        assert!(c.validate().is_empty());
     }
 
     #[test]

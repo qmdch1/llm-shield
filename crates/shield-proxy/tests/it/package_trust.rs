@@ -1,0 +1,208 @@
+//! Packages a tool call installs or runs from a registry by name (D97,
+//! `tool_guard.packages`), over HTTP, streaming and not: a name that
+//! looks like a popular package (`toolguard.package_typosquat`).
+
+use crate::common::{base_yaml, parse_sse, CLIENT_KEY};
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use shield_config::Config;
+use shield_core::{MemorySink, Registry};
+use tokio::net::TcpListener;
+
+/// Calls the scripted model makes: (name, arguments).
+type Calls = Vec<(String, String)>;
+
+/// The answer with `calls`; streamed, their arguments come in pieces of
+/// seven characters.
+async fn chat(calls: Calls, Json(body): Json<Value>) -> Response {
+    let call = |i: usize, name: &str, args: &str| {
+        json!({"index": i, "id": format!("r{i}"), "type": "function",
+            "function": {"name": name, "arguments": args}})
+    };
+    if body["stream"] != json!(true) {
+        let calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (n, a))| call(i, n, a))
+            .collect();
+        return Json(
+            json!({"id":"c","object":"chat.completion","created":1,"model":"m",
+            "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":calls},
+                "finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}),
+        )
+        .into_response();
+    }
+    let chunk = |delta: Value, finish: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        )
+    };
+    let mut events = Vec::new();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let chars: Vec<char> = args.chars().collect();
+        let mut pieces = chars.chunks(7).map(|p| p.iter().collect::<String>());
+        let first = pieces.next().unwrap_or_default();
+        events.push(chunk(
+            json!({"tool_calls":[call(i, name, &first)]}),
+            Value::Null,
+        ));
+        events.extend(pieces.map(|p| {
+            let next = json!({"index": i, "function": {"arguments": p}});
+            chunk(json!({"tool_calls":[next]}), Value::Null)
+        }));
+    }
+    events.push(chunk(json!({}), json!("tool_calls")));
+    events.push("data: [DONE]\n\n".into());
+    let stream = events
+        .into_iter()
+        .map(|e| Ok::<_, Infallible>(Bytes::from(e)));
+    let body = Body::from_stream(futures::stream::iter(stream));
+    ([("content-type", "text/event-stream")], body).into_response()
+}
+
+/// The finish reason and the package findings (`rule evidence`) of an
+/// answer that runs `commands` in Bash, with `extra_yaml` appended to the
+/// configuration; the same streamed and not.
+async fn judge(extra_yaml: &str, commands: &[&str]) -> (String, Vec<String>) {
+    let calls: Calls = commands
+        .iter()
+        .map(|c| ("Bash".to_string(), json!({ "command": c }).to_string()))
+        .collect();
+    let mut seen = Vec::new();
+    for stream in [false, true] {
+        let script = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Json<Value>| chat(script.clone(), body)),
+        );
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let yaml = base_yaml(up.local_addr().unwrap()) + extra_yaml;
+        tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
+        let config = Config::from_yaml_str_with(&yaml, |_| None).expect("test config");
+        let sink = MemorySink::new();
+        let registry = Registry::new().with_sink(Arc::new(sink.clone()));
+        let state = shield_proxy::AppState::new(Arc::new(config), registry).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move {
+            let never = std::future::pending::<()>();
+            shield_proxy::serve(listener, state, None, never)
+                .await
+                .unwrap();
+        });
+        let tools = [json!({"type":"function","function":{"name":"Bash",
+            "parameters":{"type":"object"}}})];
+        let resp = shield_proxy::tls::http_client_builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(&url)
+            .bearer_auth(CLIENT_KEY)
+            .json(&json!({"model":"m","stream":stream,"tools":tools,
+                "messages":[{"role":"user","content":"Set up the project."}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        let finish = |v: &Value| {
+            v["choices"][0]["finish_reason"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let finish = match stream {
+            true => parse_sse(&text).0.iter().rev().find_map(finish),
+            false => finish(&serde_json::from_str(&text).unwrap()),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let found: Vec<String> = sink
+            .events()
+            .iter()
+            .flat_map(|e| e.findings.iter())
+            .filter(|f| f.rule_id.starts_with("toolguard.package_"))
+            .map(|f| format!("{} {}", f.rule_id, f.evidence))
+            .collect();
+        seen.push((finish.unwrap_or_default(), found));
+    }
+    assert_eq!(seen[0], seen[1], "streamed and not");
+    seen.remove(0)
+}
+
+const BLOCK: &str = "tool_guard:\n  packages:\n    typosquat: block\n";
+
+#[tokio::test]
+async fn a_lookalike_of_a_popular_package_is_flagged() {
+    for (command, evidence) in [
+        (
+            "pip install reqeusts==2.32.0",
+            r#"Bash: pypi "reqeusts" via pip (typosquat of the popular package "requests")"#,
+        ),
+        (
+            "python3 -m pip install --user python3-dateutil",
+            r#"Bash: pypi "python3-dateutil" via pip (typosquat of the popular package "python-dateutil")"#,
+        ),
+        (
+            "cd web && npx --yes expresss",
+            r#"Bash: npm "expresss" via npx (typosquat of the popular package "express")"#,
+        ),
+        (
+            "sudo -E yarn add @typess/node",
+            r#"Bash: npm "@typess/node" via yarn (typosquat of the popular scope "@types")"#,
+        ),
+        (
+            "bash -c 'cargo add serde_jsn'",
+            r#"Bash: crates "serde_jsn" via cargo (typosquat of the popular package "serde_json")"#,
+        ),
+    ] {
+        // Alert by default: the answer goes through.
+        let (finish, found) = judge("", &[command]).await;
+        assert_eq!(finish, "tool_calls", "{command}");
+        assert_eq!(
+            found,
+            [format!("toolguard.package_typosquat {evidence}")],
+            "{command}"
+        );
+        let (finish, found) = judge(BLOCK, &[command]).await;
+        assert_eq!(finish, "content_filter", "{command}");
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn popular_allowed_and_unlisted_packages_pass() {
+    let commands = [
+        "pip install requests 'fastapi[all]' typing_extensions",
+        "npm install --save-dev typescript @types/node",
+        "cargo add serde-json tokio --features full",
+        "pip install -r requirements.txt && npm ci",
+        "npm i acme-widgets",
+        "go install example.com/acme/reqeusts@latest",
+    ];
+    let (finish, found) = judge(BLOCK, &commands).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+    let allowed = "tool_guard:
+  packages:
+    typosquat: block
+    allowed:
+      pypi: [Reqeusts]
+      npm: ['@typess/*']
+";
+    let (finish, found) = judge(allowed, &["pip install reqeusts", "npm i @typess/node"]).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+    let off = "tool_guard:\n  packages:\n    typosquat: off\n";
+    let (finish, found) = judge(off, &["pip install reqeusts"]).await;
+    assert_eq!((finish.as_str(), found), ("tool_calls", vec![]));
+}
