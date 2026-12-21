@@ -194,7 +194,7 @@ Latency and memory, release build on an Apple M4 Pro (arm64; the machine was sha
 - Four windows at once (four requests in parallel, one thread each): p50 125 ms, p95 269 ms, about 23 windows per second.
 - A 12-word prompt through the proxy: p50 15 ms with the classifier, 1 ms without.
 - Start: the model loads (SHA-256 check, compilation of both lengths) in under a second.
-- Memory: loading the model peaks at about 1.6 GB resident; once it is loaded the Shield process holds about 1.19 GB, against 0.2 to 0.28 GB without the classifier. Plan for about 1 GB more, and for the peak at start and when a reload turns the classifier on (it loads the model then). The caches add at most a few tens of MB when full.
+- Memory, with a models directory that holds only the classifier's files: once the model is loaded the Shield process holds about 1.25 GB resident (1.23 to 1.26 GB, also after 300 short prompts), against 0.26 to 0.33 GB without the classifier. Loading it at start adds no peak of its own (the highest resident size over the start and 300 prompts was 1.26 GB). Eight clients sending texts of about 3,400 tokens at once raised it to about 1.4 GB. Plan for about 1 GB more, and 0.15 GB more under load. The caches add at most a few tens of MB when full.
 
 ### 7.7 Limitations
 
