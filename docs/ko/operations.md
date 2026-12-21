@@ -256,7 +256,7 @@ shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --no
   - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
   - 검사를 기다리던 요청은 거부됩니다.
   - 진행 중인 응답은 1초 안에 끝납니다. 스트림은 오류 이벤트를 보낸 뒤 종료되고, 일반 응답은 정지 오류로 바뀝니다. 모델 서버와의 연결도 끊어 생성을 멈춥니다.
-  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다.
+  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다. 대상별 정지(`key:`, `user:`, `ip:`)는 요청의 egress 토큰을 낸 연결(`egress.binding: token`)에서 확실히 적용됩니다. `binding: any_active` 나 `require_request_context: false` 에서 토큰 없이 들어온 연결은 어느 클라이언트의 것인지 알 수 없으므로, 대상별 정지 중에 그런 연결을 모두 막으려면 `halt.egress_without_token: refuse`(재시작 후 적용)를 설정합니다. 해당 구성에서는 `shield doctor` 의 `halt.egress` 항목과 관리 API 정지 응답의 `warnings` 가 이를 알려 줍니다.
 - 사용자에게 보이는 문구는 `messages.halted`, `messages.agents_halted` 로 바꿀 수 있습니다. `messages.language: ko` 이면 한국어 기본 문구를 씁니다.
 - 웹 콘솔을 쓰는 경우 차단 화면의 "긴급 정지"에서 같은 작업을 할 수 있으며, 실행 전에 확인 단계를 거칩니다.
 - 클라이언트는 403 응답을 자동으로 재시도하지 않습니다. 사용자에게 정지 사실과 예상 해제 시각을 따로 공지하십시오.
