@@ -14,6 +14,17 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+/// A download fails when no data arrives for this long (a stalled
+/// connection). Also the limit for the response headers.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limit for one file as a whole. Generous, so a slow link finishes: the
+/// ONNX file (268 MB) takes about 15 minutes at 300 KB/s.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+/// Mode of an installed model file: the user Shield runs as must be able
+/// to read what root fetched, whatever the umask.
+#[cfg(unix)]
+const INSTALLED_MODE: u32 = 0o644;
+
 /// One pinned file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
@@ -231,7 +242,8 @@ pub struct FetchReport {
 /// intact are kept; the others are written under a temporary name,
 /// checked (size and SHA-256) while they are written and renamed into
 /// place, so a failed fetch never leaves a file under its final name.
-/// HTTPS only (redirects included). For the CLI, not the request path
+/// HTTPS only (redirects included). A local source gives regular files
+/// only (symbolic links are refused). For the CLI, not the request path
 /// (blocking file I/O). `Err` is one line.
 pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<FetchReport, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -246,7 +258,7 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
                 continue;
             }
             let names = source_names(spec, m);
-            match names.iter().map(|n| src.join(n)).find(|p| p.is_file()) {
+            match find_source(src, &names)? {
                 Some(p) => local[i] = Some(p),
                 None => missing.push(names.join(" or ")),
             }
@@ -269,10 +281,8 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
             // Cargo.toml).
             shield_tls::install_crypto_provider();
             Some(
-                reqwest::Client::builder()
+                with_time_limits(reqwest::Client::builder(), IDLE_TIMEOUT)
                     .https_only(true)
-                    .connect_timeout(Duration::from_secs(30))
-                    .timeout(Duration::from_secs(900))
                     .user_agent("shield-model-fetch")
                     .build()
                     .map_err(|e| format!("http client: {e}"))?,
@@ -318,18 +328,86 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
 /// Creates the partial file of a fetch. Whatever is at `tmp` (a leftover,
 /// or a file or symbolic link someone else put there: the name is
 /// predictable) is removed, never written through, and the file is created
-/// anew (`create_new`, which does not follow a symbolic link).
+/// anew (`create_new`, which does not follow a symbolic link). Only its
+/// owner can read or write it until it has been verified.
 fn create_partial(tmp: &Path) -> Result<fs::File, String> {
     match fs::remove_file(tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", tmp.display())),
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
         .open(tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))
+}
+
+/// The first of `names` that exists below `src`. It must be a regular
+/// file: anything else under that name (a symbolic link included) is an
+/// error rather than skipped.
+fn find_source(src: &Path, names: &[String]) -> Result<Option<PathBuf>, String> {
+    for name in names {
+        let path = src.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(not_regular(&path)),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+fn not_regular(path: &Path) -> String {
+    format!(
+        "{}: refused: not a regular file (symbolic links are not followed), or replaced while \
+         it was opened; put the file itself in the directory",
+        path.display()
+    )
+}
+
+/// Opens a file of a local source, without following a symbolic link.
+fn open_source(path: &Path) -> Result<fs::File, String> {
+    let checked = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    open_checked(path, &checked)
+}
+
+/// Opens `path` and makes sure that what was opened is the regular file
+/// `checked` describes, so a path replaced in between is refused.
+fn open_checked(path: &Path, checked: &fs::Metadata) -> Result<fs::File, String> {
+    if !checked.is_file() {
+        return Err(not_regular(path));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !same_file(checked, &opened) {
+        return Err(not_regular(path));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (checked.dev(), checked.ino()) == (opened.dev(), opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    opened.is_file()
+}
+
+/// The time limits of a download: connect, no data ([`IDLE_TIMEOUT`]) and
+/// the file as a whole.
+fn with_time_limits(builder: reqwest::ClientBuilder, idle: Duration) -> reqwest::ClientBuilder {
+    builder
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(idle)
+        .timeout(TOTAL_TIMEOUT)
 }
 
 /// Streams `url` into `tmp`, checking size and hash.
@@ -342,7 +420,24 @@ async fn download(
     if !url.starts_with("https://") {
         return Err(format!("refusing non-HTTPS model URL {url:?}"));
     }
-    let http = |e: reqwest::Error| format!("downloading {}: {}", m.file, e.without_url());
+    receive(client, url, tmp, m).await
+}
+
+/// [`download`] after the URL check.
+async fn receive(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    m: &ModelFile,
+) -> Result<(), String> {
+    let http = |e: reqwest::Error| {
+        let reason = if e.is_timeout() {
+            "timed out (the server did not answer or stopped sending)".to_string()
+        } else {
+            e.without_url().to_string()
+        };
+        format!("downloading {}: {reason}", m.file)
+    };
     let mut resp = client.get(url).send().await.map_err(http)?;
     if !resp.status().is_success() {
         return Err(format!("downloading {}: HTTP {}", m.file, resp.status()));
@@ -366,7 +461,7 @@ async fn download(
 }
 
 fn copy_file(src: &Path, tmp: &Path, m: &ModelFile) -> Result<(), String> {
-    let mut input = fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut input = open_source(src)?;
     let mut out = create_partial(tmp)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
@@ -404,6 +499,10 @@ fn finish(out: fs::File, hasher: Sha256, n: u64, tmp: &Path, m: &ModelFile) -> R
             m.file, m.sha256
         ));
     }
+    // Verified: now the service account may read it.
+    #[cfg(unix)]
+    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(INSTALLED_MODE))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     out.sync_all()
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     Ok(())
@@ -516,5 +615,125 @@ mod tests {
         f.write_all(b"new").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(&tmp).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_files_are_private_and_installed_files_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(".x.partial");
+        drop(create_partial(&tmp).unwrap());
+        assert_eq!(mode(&tmp), 0o600);
+
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let spec = test_spec(b"onnx-bytes", b"tok");
+        fs::write(src.join(spec.onnx.file), b"onnx-bytes").unwrap();
+        fs::write(src.join(spec.tokenizer.file), b"tok").unwrap();
+        fetch(&dst, &spec, &Source::Dir(src)).await.unwrap();
+        for m in spec.files() {
+            assert_eq!(mode(&dst.join(m.file)), INSTALLED_MODE, "{}", m.file);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_that_is_not_a_regular_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (src, dst) = (d.path().join("src"), d.path().join("dst"));
+        fs::create_dir(&src).unwrap();
+        let spec = test_spec(b"onnx-bytes", b"tok");
+        // A link to a file with the right content is still refused.
+        let real = d.path().join("real.onnx");
+        fs::write(&real, b"onnx-bytes").unwrap();
+        std::os::unix::fs::symlink(&real, src.join(spec.onnx.file)).unwrap();
+        fs::write(src.join(spec.tokenizer.file), b"tok").unwrap();
+        let source = Source::Dir(src.clone());
+        let e = fetch(&dst, &spec, &source).await.unwrap_err();
+        assert!(
+            e.contains(spec.onnx.file) && e.contains("not a regular file"),
+            "{e}"
+        );
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        // So is a directory under the name of a file.
+        fs::remove_file(src.join(spec.onnx.file)).unwrap();
+        fs::create_dir(src.join(spec.onnx.file)).unwrap();
+        let e = fetch(&dst, &spec, &source).await.unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_replaced_after_the_check_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (path, moved) = (d.path().join("f"), d.path().join("moved"));
+        fs::write(&path, b"one").unwrap();
+        let checked = fs::symlink_metadata(&path).unwrap();
+        assert!(open_checked(&path, &checked).is_ok());
+        // Another file under the same name, then a link to one.
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"two").unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        fs::remove_file(&path).unwrap();
+        let other = d.path().join("other");
+        fs::write(&other, b"three").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(open_checked(&path, &checked).is_err());
+        assert!(open_source(&path).is_err());
+    }
+
+    /// A server that sends the headers and the first bytes of `body_len`
+    /// bytes, then nothing, and keeps the connection open.
+    fn stalling_server(body_len: u64) -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]).unwrap();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-length: {body_len}\r\n\r\nabc"
+            )
+            .unwrap();
+            // Until the test drops the sender.
+            let _ = wait.recv();
+        });
+        (url, done)
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stops_receiving_times_out() {
+        shield_tls::install_crypto_provider();
+        // No `https_only` here: the local test server speaks plain HTTP.
+        let client = with_time_limits(
+            reqwest::Client::builder().no_proxy(),
+            Duration::from_secs(2),
+        )
+        .build()
+        .unwrap();
+        let (url, done) = stalling_server(1000);
+        let d = tempfile::tempdir().unwrap();
+        let mut m = MODELS[0].onnx;
+        m.size = 1000;
+        let partial = d.path().join(".m.partial");
+        let e = tokio::time::timeout(
+            Duration::from_secs(20),
+            receive(&client, &url, &partial, &m),
+        )
+        .await
+        .expect("the idle timeout ends the download")
+        .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        // It stopped in the body: the headers and first bytes had arrived.
+        assert_eq!(fs::read(&partial).unwrap(), b"abc");
+        drop(done);
     }
 }
