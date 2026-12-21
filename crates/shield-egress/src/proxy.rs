@@ -60,6 +60,10 @@ pub(crate) struct Inner {
 /// The request a connection is attributed to (D78, EGR-1).
 struct Context {
     bound: Option<ActiveRequest>,
+    /// The connection presented the egress token of `bound`: it is that
+    /// request's for sure (else it was attributed by `any_active`, or to
+    /// nothing).
+    named: bool,
     /// Every in-flight request that could have authorized the connection.
     candidates: Vec<Uuid>,
     lease: Option<Lease>,
@@ -69,6 +73,7 @@ struct Authorized {
     host: Host,
     ips: Vec<IpAddr>,
     bound: Option<ActiveRequest>,
+    named: bool,
     candidates: Vec<Uuid>,
     lease: Option<Lease>,
 }
@@ -215,6 +220,7 @@ impl Inner {
             if named.is_none() {
                 return Ok(Context {
                     bound: None,
+                    named: false,
                     candidates: all,
                     lease: None,
                 });
@@ -237,6 +243,7 @@ impl Inner {
         match self.budgets.acquire(table, &pool) {
             Ok((bound, lease)) => Ok(Context {
                 bound: Some(bound),
+                named: named.is_some(),
                 candidates,
                 lease: Some(lease),
             }),
@@ -258,6 +265,7 @@ impl Inner {
         let raw_target = format!("{}:{port}", sanitize(raw_host));
         let Context {
             bound,
+            named,
             candidates,
             lease,
         } = self.context(head).map_err(|(reason, candidates)| {
@@ -282,7 +290,7 @@ impl Inner {
         // Kill switch: agent traffic of a halted service or principal
         // gets no new connection (the lease taken above is given back when
         // the denial is dropped).
-        if let Some(hit) = self.halt_hit(bound.as_ref()) {
+        if let Some(hit) = self.halt_hit(bound.as_ref(), named) {
             self.registry.halts.refused(&hit);
             return Err(AuthError::Deny(Box::new(Denial {
                 target: raw_target,
@@ -389,6 +397,7 @@ impl Inner {
             host,
             ips,
             bound,
+            named,
             candidates,
             lease,
         })
@@ -419,13 +428,22 @@ impl Inner {
 
     /// The halt that covers a connection attributed to `bound` (every
     /// connection is agent traffic); without a request, only a global one.
-    fn halt_hit(&self, bound: Option<&ActiveRequest>) -> Option<HaltHit> {
+    /// A connection that did not present its request's egress token
+    /// (`named` false) is also stopped by
+    /// [`shield_core::HaltSwitch::egress_without_token`]
+    /// (`halt.egress_without_token: refuse`).
+    fn halt_hit(&self, bound: Option<&ActiveRequest>, named: bool) -> Option<HaltHit> {
         let who = bound.map_or_else(HaltSubject::default, |r| HaltSubject {
             ip: Some(r.client_ip),
             key_id: r.key_id.as_deref().filter(|k| !k.is_empty()),
             user_id: r.user_id.as_deref().filter(|u| !u.is_empty()),
         });
-        self.registry.halts.check(&who, true)
+        let halts = &self.registry.halts;
+        let hit = halts.check(&who, true);
+        if hit.is_some() || named {
+            return hit;
+        }
+        halts.egress_without_token()
     }
 
     /// Resolves once a halt covers the connection: at once when one does
@@ -433,7 +451,7 @@ impl Inner {
     async fn halted(&self, auth: &Authorized) -> HaltHit {
         let mut wake = self.halt_wake.subscribe();
         loop {
-            if let Some(hit) = self.halt_hit(auth.bound.as_ref()) {
+            if let Some(hit) = self.halt_hit(auth.bound.as_ref(), auth.named) {
                 self.registry.halts.refused(&hit);
                 return hit;
             }

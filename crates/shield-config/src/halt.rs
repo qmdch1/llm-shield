@@ -57,6 +57,35 @@ pub struct HaltConfig {
     /// The autonomy budget.
     #[serde(default)]
     pub budget: ToolBudgetConfig,
+    /// Egress connections (`listen.egress`) that present no egress token:
+    /// a principal halt (`key:`, `user:`, `ip:`, by hand, by the circuit
+    /// breaker or by the autonomy budget) reaches the egress connections of
+    /// its principal only through their token (`egress.binding: token`).
+    /// `allow` (default): such a connection is checked against the halt of
+    /// the request it is attributed to (`binding: any_active`, which cannot
+    /// say whose connection it is) and global halts; `refuse`: while any
+    /// principal halt is in effect, every such connection is refused and
+    /// open ones are closed. Takes effect at a restart.
+    #[serde(default)]
+    pub egress_without_token: EgressWithoutToken,
+}
+
+/// `halt.egress_without_token`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressWithoutToken {
+    #[default]
+    Allow,
+    Refuse,
+}
+
+impl EgressWithoutToken {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Refuse => "refuse",
+        }
+    }
 }
 
 /// What happens once a client's tool calls used up `halt.budget`.
@@ -324,6 +353,16 @@ mod tests {
         let ok = parse("auto: { enabled: true, threshold: 1, window: 1s, duration: 1m }");
         assert!(errors(&ok).is_empty());
         assert!(serde_yaml::from_str::<HaltConfig>("auto: { unknown: 1 }").is_err());
+    }
+
+    #[test]
+    fn egress_without_token_is_allowed_by_default() {
+        let c = HaltConfig::default();
+        assert_eq!(c.egress_without_token, EgressWithoutToken::Allow);
+        let c = parse("egress_without_token: refuse");
+        assert_eq!(c.egress_without_token, EgressWithoutToken::Refuse);
+        assert_eq!(c.egress_without_token.as_str(), "refuse");
+        assert!(serde_yaml::from_str::<HaltConfig>("egress_without_token: maybe").is_err());
     }
 
     #[test]

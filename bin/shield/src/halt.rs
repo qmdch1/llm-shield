@@ -34,7 +34,12 @@ const EXPIRY_TICK: Duration = Duration::from_secs(1);
 /// only with an in-memory history.
 pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
     // IPv6 halts aggregate like blocks (the block list's default prefix).
-    let mut b = HaltBoard::new().with_node(node);
+    let mut b = HaltBoard::new()
+        .with_node(node)
+        .refuse_tokenless_egress(
+            cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Refuse,
+        )
+        .with_egress_warning(egress_warning(cfg));
     if let Some(dir) = shield_proxy::halt_state_dir(cfg) {
         let (key, create) = match &cfg.history.raw_encryption_key_file {
             Some(raw) => (raw.clone(), false),
@@ -43,6 +48,32 @@ pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
         b = b.with_store(dir.join(HALT_FILE), key, create);
     }
     Arc::new(b)
+}
+
+/// Egress connections that may carry no egress token: the egress listener
+/// runs and does not require the token of a request in flight
+/// (`egress.binding: any_active`, or `require_request_context: false`).
+fn tokenless_egress(cfg: &Config) -> bool {
+    cfg.listen.egress.is_some()
+        && (cfg.egress.binding == shield_config::EgressBinding::AnyActive
+            || !cfg.egress.require_request_context)
+}
+
+/// What a principal halt does not reach, said when one is engaged by hand
+/// (the admin API's `warnings`) and by `shield doctor`: `None` when every
+/// egress connection carries its request's token, or when
+/// `halt.egress_without_token: refuse` stops the others.
+fn egress_warning(cfg: &Config) -> Option<String> {
+    (tokenless_egress(cfg)
+        && cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Allow)
+        .then(|| {
+            "a principal halt reaches egress connections by their request's egress token \
+             (egress.binding: token); with egress.binding: any_active or \
+             egress.require_request_context: false only a global halt is sure to stop this \
+             principal's egress connections; set halt.egress_without_token: refuse to refuse \
+             every connection without a token while a principal halt is in effect"
+                .to_string()
+        })
 }
 
 /// The circuit breaker (`halt.auto`) on `board`, naming clients like the
@@ -190,6 +221,31 @@ pub(crate) fn wake_on_block(board: &Arc<HaltBoard>) -> shield_block::ApplyHook {
 /// (the running Shield may hold newer changes; `shield halt` asks it).
 pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
     let mut out = vec![doctor_check(cfg)];
+    if let Some(warning) = egress_warning(cfg) {
+        let automatic = cfg.halt.auto.enabled
+            || (cfg.halt.budget.enabled()
+                && cfg.halt.budget.action == shield_config::BudgetAction::Halt);
+        out.push(crate::doctor::Check {
+            name: "halt.egress".into(),
+            status: crate::doctor::Status::Warn,
+            message: if automatic {
+                format!(
+                    "{warning} (the halts of the circuit breaker and of the autonomy budget are \
+                     principal halts too)"
+                )
+            } else {
+                warning
+            },
+        });
+    } else if tokenless_egress(cfg) {
+        out.push(crate::doctor::Check {
+            name: "halt.egress".into(),
+            status: crate::doctor::Status::Info,
+            message: "while a principal halt is in effect, egress connections without their \
+                      request's egress token are refused (halt.egress_without_token: refuse)"
+                .into(),
+        });
+    }
     let a = &cfg.halt.auto;
     if a.enabled {
         let lasts = if a.duration.0.is_zero() {
@@ -520,6 +576,70 @@ mod tests {
             Some("shield-a")
         )
         .is_some());
+    }
+
+    fn config(yaml: &str) -> Config {
+        Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: \
+                 secret }} ] }}\nhistory: {{ url: 'sqlite::memory:' }}\n{yaml}"
+            ),
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    /// Principal halts and egress connections without a token: a warning
+    /// (doctor, and the admin API through the board) unless every
+    /// connection carries one or `halt.egress_without_token: refuse`.
+    #[test]
+    fn egress_connections_without_a_token_are_reported() {
+        let check = |yaml: &str| {
+            doctor_checks(&config(yaml))
+                .into_iter()
+                .find(|c| c.name == "halt.egress")
+        };
+        assert!(check("").is_none(), "no egress listener");
+        let listen = "listen: { egress: '127.0.0.1:3128' }\n";
+        let c = check(listen).expect("any_active is the default");
+        assert_eq!(c.status, crate::doctor::Status::Warn, "{}", c.message);
+        assert!(c.message.contains("egress.binding: token"), "{}", c.message);
+        assert!(!c.message.contains("circuit breaker"), "{}", c.message);
+        let c = check(&format!("{listen}halt: {{ auto: {{ enabled: true }} }}\n")).unwrap();
+        assert!(c.message.contains("circuit breaker"), "{}", c.message);
+        assert!(check(&format!("{listen}egress: {{ binding: token }}\n")).is_none());
+        let c = check(&format!(
+            "{listen}egress: {{ binding: token, require_request_context: false }}\n"
+        ))
+        .unwrap();
+        assert_eq!(c.status, crate::doctor::Status::Warn);
+        let c = check(&format!(
+            "{listen}halt: {{ egress_without_token: refuse }}\n"
+        ))
+        .unwrap();
+        assert_eq!(c.status, crate::doctor::Status::Info, "{}", c.message);
+
+        // The board says it when a principal halt is engaged.
+        let b = board(&config(listen), None);
+        assert!(b.egress_warning().is_some());
+        let b = board(
+            &config(&format!(
+                "{listen}halt: {{ egress_without_token: refuse }}\n"
+            )),
+            None,
+        );
+        assert!(b.egress_warning().is_none());
+        b.engage(Engage {
+            target: "key:team-a".parse().unwrap(),
+            scope: HaltScope::Agents,
+            until: None,
+            origin: HaltOrigin::Manual,
+            actor: "alice".into(),
+            note: None,
+        })
+        .unwrap();
+        use shield_core::HaltSwitch;
+        assert!(b.egress_without_token().is_some());
     }
 
     #[tokio::test]

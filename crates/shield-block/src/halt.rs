@@ -461,6 +461,11 @@ pub struct HaltBoard {
     refusals: Refusals,
     ipv6_prefix: u8,
     node: Option<String>,
+    /// `halt.egress_without_token: refuse` ([`HaltSwitch::egress_without_token`]).
+    refuse_tokenless_egress: bool,
+    /// Said with every principal halt the admin API engages, when principal
+    /// halts do not reach every egress connection ([`Self::with_egress_warning`]).
+    egress_warning: Option<String>,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -505,8 +510,31 @@ impl HaltBoard {
             refusals: Refusals::default(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             node: None,
+            refuse_tokenless_egress: false,
+            egress_warning: None,
             clock: Arc::new(system_now_ms),
         }
+    }
+
+    /// `halt.egress_without_token: refuse`: while any principal halt is in
+    /// effect, egress connections that present no egress token are stopped
+    /// ([`HaltSwitch::egress_without_token`]).
+    pub fn refuse_tokenless_egress(mut self, refuse: bool) -> Self {
+        self.refuse_tokenless_egress = refuse;
+        self
+    }
+
+    /// A note for the operator who engages a principal halt (the admin API
+    /// returns it as a warning): the binary sets one when such a halt does
+    /// not reach every egress connection of its principal.
+    pub fn with_egress_warning(mut self, warning: Option<String>) -> Self {
+        self.egress_warning = warning;
+        self
+    }
+
+    /// See [`Self::with_egress_warning`].
+    pub fn egress_warning(&self) -> Option<&str> {
+        self.egress_warning.as_deref()
     }
 
     /// Persists the record at `path`, sealed with a key derived from
@@ -1280,6 +1308,34 @@ impl HaltSwitch for HaltBoard {
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    fn egress_without_token(&self) -> Option<HaltHit> {
+        if !self.refuse_tokenless_egress || !self.engaged.load(Ordering::Acquire) {
+            return None;
+        }
+        // The strictest principal halt in effect (every egress connection
+        // is agent traffic). Only for connections without a token, with
+        // this option on: a walk over the halts is fine.
+        let v = self.view.load();
+        let now = if v.expiring { self.now_ms() } else { 0 };
+        let mut hit: Option<HaltHit> = None;
+        for (k, s) in &v.keys {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::Key(k.clone()))
+            });
+        }
+        for (u, s) in &v.users {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::User(u.clone()))
+            });
+        }
+        for (ip, s) in &v.ips {
+            consider(&mut hit, Some(s), now, true, || {
+                HaltTarget::Principal(Principal::Ip(*ip))
+            });
+        }
+        hit
     }
 
     fn observe(&self, observer: HaltObserver) {

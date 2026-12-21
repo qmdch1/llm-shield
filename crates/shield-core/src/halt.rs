@@ -210,6 +210,16 @@ pub trait HaltSwitch: Send + Sync {
     fn engage_auto(&self, _req: AutoHalt) -> bool {
         false
     }
+
+    /// The halt that stops an egress connection that presents no egress
+    /// token of a request in flight, beyond what [`Self::check`] finds for
+    /// the request it is attributed to: only principal halts reach the
+    /// connections of their principal by name (`egress.binding: token`),
+    /// so with `halt.egress_without_token: refuse` every such connection
+    /// is stopped while any principal halt is in effect. `None` otherwise.
+    fn egress_without_token(&self) -> Option<HaltHit> {
+        None
+    }
 }
 
 /// No kill switch: nothing is ever halted.

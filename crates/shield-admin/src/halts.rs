@@ -158,6 +158,13 @@ pub(crate) async fn create(
     if !audited {
         doc["audit_logged"] = json!(false);
     }
+    // What this halt does not reach (set by the binary from the egress
+    // settings).
+    if !r.record.target.is_global() {
+        if let Some(w) = board.egress_warning() {
+            doc["warnings"] = json!([w]);
+        }
+    }
     Ok((StatusCode::CREATED, Json(doc)))
 }
 

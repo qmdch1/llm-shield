@@ -635,3 +635,38 @@ fn check_timing() {
         false,
     );
 }
+
+/// `halt.egress_without_token: refuse`: the strictest principal halt in
+/// effect stops egress connections without a token; global halts are
+/// left to `check`, and nothing is stopped with the option off.
+#[test]
+fn egress_without_a_token_follows_principal_halts_when_asked() {
+    let (off, _) = board();
+    off.engage(engage(HaltScope::All, "key:k")).unwrap();
+    assert_eq!(off.egress_without_token(), None, "off by default");
+
+    let (now, c) = clock();
+    let b = HaltBoard::new()
+        .with_clock(c)
+        .refuse_tokenless_egress(true)
+        .with_egress_warning(Some("note".into()));
+    assert_eq!(b.egress_warning(), Some("note"));
+    assert_eq!(b.egress_without_token(), None, "nothing halted");
+    b.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(b.egress_without_token(), None, "global: see check");
+    b.engage(Engage {
+        until: Some(at(T0 + 1_000)),
+        ..engage(HaltScope::Agents, "user:u")
+    })
+    .unwrap();
+    let hit = b.egress_without_token().unwrap();
+    assert_eq!(
+        (hit.target, hit.scope),
+        (target("user:u"), HaltScope::Agents)
+    );
+    b.engage(engage(HaltScope::All, "ip:192.0.2.7")).unwrap();
+    assert_eq!(b.egress_without_token().unwrap().scope, HaltScope::All);
+    b.release(&target("ip:192.0.2.7"), "ops", None).unwrap();
+    now.store(T0 + 2_000, Ordering::SeqCst);
+    assert_eq!(b.egress_without_token(), None, "expired");
+}

@@ -457,3 +457,49 @@ async fn a_damaged_record_halts_until_released() {
     assert_eq!(st["halt"]["failsafe"], false);
     e.handle.shutdown().await;
 }
+
+/// The binary sets a warning when principal halts do not reach every
+/// egress connection: the answer to a principal halt carries it.
+#[tokio::test]
+async fn a_principal_halt_carries_the_egress_warning() {
+    let e = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    let board = Arc::new(board_in(dir.path()).with_egress_warning(Some("egress note".into())));
+    assert!(matches!(board.restore(), RestoreOutcome::Empty));
+    let app = router(
+        AdminState::new(e.sink.clone())
+            .with_halts(board)
+            .with_token("ops", TOKEN),
+    );
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "key:team-a", "scope": "agents"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["warnings"], json!(["egress note"]));
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "global", "scope": "agents"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        v["warnings"],
+        Value::Null,
+        "a global halt reaches everything"
+    );
+    let (_, v) = call(
+        &e.app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "key:team-a", "scope": "agents"})),
+    )
+    .await;
+    assert_eq!(v["warnings"], Value::Null, "none set");
+    e.handle.shutdown().await;
+}

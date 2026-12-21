@@ -33,11 +33,13 @@ impl Resolver for AllLocal {
 }
 
 /// A halt switch for tests: at most one halt, of the service or a key.
+/// `tokenless`: `halt.egress_without_token: refuse`.
 #[derive(Default)]
 struct TestHalts {
     halt: Mutex<Option<(Option<String>, HaltScope)>>,
     observers: Mutex<Vec<HaltObserver>>,
     refused: AtomicUsize,
+    tokenless: std::sync::atomic::AtomicBool,
 }
 
 impl TestHalts {
@@ -80,6 +82,18 @@ impl HaltSwitch for TestHalts {
     fn refused(&self, _hit: &HaltHit) {
         self.refused.fetch_add(1, Ordering::SeqCst);
     }
+    fn egress_without_token(&self) -> Option<HaltHit> {
+        if !self.tokenless.load(Ordering::SeqCst) {
+            return None;
+        }
+        match self.halt.lock().unwrap().clone()? {
+            (Some(k), scope) => Some(HaltHit {
+                target: HaltTarget::Principal(Principal::Key(k)),
+                scope,
+            }),
+            (None, _) => None,
+        }
+    }
 }
 
 struct Harness {
@@ -92,9 +106,14 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(shield_config::EgressBinding::AnyActive).await
+    }
+
+    async fn start_with(binding: shield_config::EgressBinding) -> Self {
         let cfg = EgressConfig {
             allow: vec!["api.test:*".into()],
             allow_private: vec!["127.0.0.1/32".parse().unwrap()],
+            binding,
             ..EgressConfig::default()
         };
         let sink = MemorySink::new();
@@ -208,8 +227,13 @@ async fn trickle_server() -> (u16, Arc<AtomicUsize>) {
 }
 
 async fn connect(addr: SocketAddr, target: &str) -> (TcpStream, u16) {
+    connect_with(addr, target, "").await
+}
+
+/// `CONNECT` with extra header lines (each ending in CRLF).
+async fn connect_with(addr: SocketAddr, target: &str, headers: &str) -> (TcpStream, u16) {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{headers}\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     let mut head = Vec::new();
     let mut b = [0u8; 1];
@@ -389,4 +413,68 @@ async fn a_forwarded_request_is_cut_and_its_upstream_closed() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// `halt.egress_without_token: refuse`: while a principal halt is in
+/// effect, a connection that presents no egress token is refused whoever
+/// has requests in flight, and open ones are closed; released, they work
+/// again.
+#[tokio::test]
+async fn without_a_token_connections_stop_while_a_principal_is_halted() {
+    let (port, accepted) = echo_server().await;
+    let h = Harness::start().await;
+    h.halts.tokenless.store(true, Ordering::SeqCst);
+    let other = h.activate("team-b");
+    let mut open = open_tunnel(h.addr, port).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    h.halts.set(Some("team-a"), HaltScope::Agents);
+    let took = closed_within(&mut open, Duration::from_secs(2)).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    let (_s, status) = connect(h.addr, &format!("api.test:{port}")).await;
+    assert_eq!(status, 403);
+    let _a = h.activate("team-a");
+    let (_s, status) = connect(h.addr, &format!("api.test:{port}")).await;
+    assert_eq!(status, 403);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "no new connection");
+    // Reported (aggregated per destination and reason).
+    assert!(!h.halted_events(1).await.is_empty());
+
+    h.halts.clear();
+    let mut s = open_tunnel(h.addr, port).await;
+    assert!(alive(&mut s).await);
+    drop(other);
+}
+
+/// `egress.binding: token`: the connection presenting a request's token is
+/// that request's, so a principal halt stops its principal's connections
+/// and no one else's, whatever else is in flight.
+#[tokio::test]
+async fn with_token_binding_a_principal_halt_follows_the_token() {
+    let (port, accepted) = echo_server().await;
+    let h = Harness::start_with(shield_config::EgressBinding::Token).await;
+    let a = h.activate("team-a");
+    let b = h.activate("team-b");
+    let token = |g: &ActiveRequestGuard| {
+        let t = h.table.egress_token(&g.id()).expect("a token");
+        format!("X-Shield-Egress-Token: {t}\r\n")
+    };
+    h.halts.set(Some("team-a"), HaltScope::Agents);
+    let target = format!("api.test:{port}");
+    let (_s, status) = connect_with(h.addr, &target, &token(&a)).await;
+    assert_eq!(status, 403, "team-a's connection");
+    let (mut s, status) = connect_with(h.addr, &target, &token(&b)).await;
+    assert_eq!(status, 200, "team-b's connection");
+    let hello = client_hello("api.test");
+    s.write_all(&hello).await.unwrap();
+    let mut back = vec![0u8; hello.len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut back))
+        .await
+        .expect("echo in time")
+        .unwrap();
+    assert!(alive(&mut s).await);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    // Without a token there is no connection at all with this binding.
+    let (_s, status) = connect(h.addr, &target).await;
+    assert_eq!(status, 407);
 }
