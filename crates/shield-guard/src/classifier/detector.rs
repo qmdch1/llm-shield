@@ -41,17 +41,22 @@ impl ClassifierDetector {
 }
 
 /// Whether the job `ctx` describes is judged: one message's own text from
-/// the user, a tool or a document. Not the application's instructions
-/// (system / developer prompts, tool definitions, response formats,
-/// request parameters) or assistant turns, which an injection classifier
-/// flags for what they are; not the joined copies of several messages
-/// (`message_index` unset), which the rule detectors scan.
-fn judged(ctx: &InspectCtx) -> bool {
+/// the user, a tool or a document, and with `system_messages` the
+/// application's system / developer messages. Not the application's other
+/// instructions (tool definitions, response formats, request parameters)
+/// or assistant turns, which an injection classifier flags for what they
+/// are; not the joined copies of several messages (`message_index`
+/// unset), which the rule detectors scan.
+fn judged(ctx: &InspectCtx, system_messages: bool) -> bool {
     if ctx.message_index.is_none() || ctx.role.as_deref() == Some(CONVERSATION_ROLE) {
         return false;
     }
     match ctx.stage {
-        Stage::RequestPrompt => matches!(ctx.role.as_deref(), None | Some("user")),
+        Stage::RequestPrompt => match ctx.role.as_deref() {
+            None | Some("user") => true,
+            Some("system" | "developer") => system_messages,
+            Some(_) => false,
+        },
         Stage::ToolResult | Stage::RagContext => true,
         _ => false,
     }
@@ -73,9 +78,13 @@ impl Detector for ClassifierDetector {
 
     /// Runs on the calling thread to the end (no await point): the
     /// pipeline gives it a blocking worker and an inspection slot, and the
-    /// detection budget stops it between windows.
+    /// detection budget stops it between windows. A text longer than
+    /// `max_windows` windows fails ([`ScoreError::TooLong`]): the pipeline
+    /// applies `failure_policy` to the request. The windows to compute are
+    /// charged to the detection budget first (see the module docs of
+    /// [`super`]).
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
-        if !judged(ctx) {
+        if !judged(ctx, self.settings.system_messages) {
             return Ok(Vec::new());
         }
         let (kind, body) = split_variant(text);
@@ -85,7 +94,7 @@ impl Detector for ClassifierDetector {
             return Ok(Vec::new());
         }
         let (probability, windows) = match self.engine.score(body, self.settings.max_windows) {
-            Ok(s) => (s.probability, Some((s.windows, s.needed))),
+            Ok(s) => (s.probability, Some(s.windows)),
             // The windows judged before the budget ran out still count; the
             // pipeline reports the exhausted budget (a failure).
             Err(ScoreError::Exhausted { partial }) => match partial {
@@ -102,13 +111,14 @@ impl Detector for ClassifierDetector {
 }
 
 impl ClassifierDetector {
-    /// `windows`: judged and needed (`None`: the budget ran out first);
-    /// `variant`: the normalizer variant judged (`None`: the text as sent).
+    /// `windows`: the windows of the text, all judged (`None`: the budget
+    /// ran out first); `variant`: the normalizer variant judged (`None`:
+    /// the text as sent).
     fn finding(
         &self,
         stage: Stage,
         probability: f32,
-        windows: Option<(usize, usize)>,
+        windows: Option<usize>,
         variant: Option<&str>,
     ) -> Finding {
         let spec = self.engine.spec();
@@ -123,9 +133,8 @@ impl ClassifierDetector {
             ClassifierAction::Alert => ALERT_SCORE,
         };
         let windows = match windows {
-            Some((1, 1)) => "1 window".to_string(),
-            Some((n, needed)) if n == needed => format!("{n} windows"),
-            Some((n, needed)) => format!("{n} of {needed} windows"),
+            Some(1) => "1 window".to_string(),
+            Some(n) => format!("{n} windows"),
             None => "partly judged".into(),
         };
         let variant = variant
@@ -171,7 +180,10 @@ mod tests {
             (Stage::ToolResult, Some("function")),
             (Stage::RagContext, None),
         ] {
-            assert!(judged(&ctx(stage, role, Some(0))), "{stage:?} {role:?}");
+            assert!(
+                judged(&ctx(stage, role, Some(0)), false),
+                "{stage:?} {role:?}"
+            );
         }
         for (stage, role, index) in [
             (Stage::RequestPrompt, Some("system"), Some(0)),
@@ -187,9 +199,28 @@ mod tests {
             (Stage::ResponseFinal, None, Some(0)),
         ] {
             assert!(
-                !judged(&ctx(stage, role, index)),
+                !judged(&ctx(stage, role, index), false),
                 "{stage:?} {role:?} {index:?}"
             );
+        }
+    }
+
+    /// `system_messages: true` adds the system and developer messages of
+    /// one message each, nothing else.
+    #[test]
+    fn system_messages_are_judged_when_asked() {
+        for role in ["system", "developer"] {
+            let c = ctx(Stage::RequestPrompt, Some(role), Some(0));
+            assert!(!judged(&c, false) && judged(&c, true), "{role}");
+        }
+        for (role, index) in [
+            ("assistant", Some(1)),
+            ("tool_definition", Some(0)),
+            ("request_param", Some(0)),
+            ("system", None),
+        ] {
+            let c = ctx(Stage::RequestPrompt, Some(role), index);
+            assert!(!judged(&c, true), "{role} {index:?}");
         }
     }
 }

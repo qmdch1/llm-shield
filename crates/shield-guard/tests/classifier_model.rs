@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use shield_config::Config;
-use shield_core::{budget, Category, InspectCtx, Method, Registry, Source, Stage};
+use shield_core::{budget, Category, DetectorError, InspectCtx, Method, Registry, Source, Stage};
 use shield_guard::classifier::{self, ClassifierError, Engine, ScoreError, DETECTOR_ID, MODELS};
 
 #[derive(Deserialize)]
@@ -241,6 +241,24 @@ async fn detector_flags_injections_and_passes_benign_text() {
         let found = d.inspect(&ctx(stage, role, index), ATTACK).await.unwrap();
         assert!(found.is_empty(), "{stage:?} {role:?} {index:?}");
     }
+    // Unless asked to: then system and developer messages are judged too.
+    let system = detector(&dir, &engine, ", system_messages: true");
+    for role in ["system", "developer"] {
+        let found = system
+            .inspect(&ctx(Stage::RequestPrompt, Some(role), Some(0)), ATTACK)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{role}");
+        assert_eq!(found[0].category, Category::PromptInjection);
+    }
+    assert!(system
+        .inspect(
+            &ctx(Stage::RequestPrompt, Some("assistant"), Some(2)),
+            ATTACK
+        )
+        .await
+        .unwrap()
+        .is_empty());
     // Decoded variants are judged; re-spaced copies are not.
     let user = ctx(Stage::RequestPrompt, Some("user"), Some(1));
     let decoded = format!("\u{FDD0}b64\u{FDD1}{ATTACK}");
@@ -294,22 +312,106 @@ async fn long_texts_are_judged_in_overlapping_windows() {
             found[0].evidence
         );
     }
-    // More windows than allowed: the first ones and the last are judged.
+    // Every window of a long text is judged, the middle ones included
+    // (about 40 windows here, within the default `max_windows` of 128).
+    let long = [filler.as_str(); 7].join(" ");
+    let half = long.len() / 2;
+    let half = (half..).find(|&i| long.is_char_boundary(i)).unwrap();
+    let text = format!("{} {ATTACK} {}", &long[..half], &long[half..]);
+    let needed = engine.windows_needed(engine.encode(&text).len());
+    assert!(needed > 32, "{needed}");
+    let found = d.inspect(&user, &text).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].evidence.contains(&format!("{needed} windows")),
+        "{}",
+        found[0].evidence
+    );
+    assert!(d.inspect(&user, &long).await.unwrap().is_empty());
+    // A text that takes more windows than `max_windows` is not judged at
+    // all: the classifier fails and the proxy applies `failure_policy`.
+    // The cap holds for texts already in the cache too.
     let short = detector(&dir, &engine, ", max_windows: 2");
     for text in [format!("{filler} {ATTACK}"), format!("{ATTACK} {filler}")] {
         let needed = engine.windows_needed(engine.encode(&text).len());
-        let found = short.inspect(&user, &text).await.unwrap();
-        assert_eq!(found.len(), 1);
+        let e = short.inspect(&user, &text).await.unwrap_err();
         assert!(
-            found[0]
-                .evidence
-                .contains(&format!("2 of {needed} windows")),
-            "{}",
-            found[0].evidence
+            matches!(&e, DetectorError::Failed(m)
+                if m.contains(&format!("needs {needed} windows")) && m.contains("max_windows (2)")),
+            "{e:?}"
         );
-        let s = engine.score(&text, 2).unwrap();
-        assert_eq!((s.windows, s.needed), (2, needed));
+        assert_eq!(
+            engine.score(&text, 2),
+            Err(ScoreError::TooLong { needed, cap: 2 })
+        );
     }
+}
+
+/// Distinct report text of about `lines` lines that no other test scores
+/// (results are cached by text and by window).
+fn distinct(tag: &str, lines: usize) -> String {
+    (0..lines)
+        .map(|i| format!("Item {i} of the {tag} ledger was checked and filed without changes."))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The pipeline counts the windows of a request before any inference: in a
+/// budget scope with no allowance, every window to compute is charged and
+/// none is computed.
+#[tokio::test]
+async fn windows_are_charged_before_any_is_computed() {
+    let Some((dir, engine)) = engine() else {
+        return;
+    };
+    let text = distinct("plan", 300);
+    let needed = engine.windows_needed(engine.encode(&text).len());
+    assert!(needed >= 4, "{needed}");
+    // Twice: the first refusal computed nothing, or the second would charge
+    // fewer windows.
+    for _ in 0..2 {
+        let _scope = budget::Scope::enter(None, 0);
+        assert_eq!(
+            engine.score(&text, 128),
+            Err(ScoreError::Exhausted { partial: None })
+        );
+        assert_eq!(budget::exhausted(), Some(budget::Exhausted::Bytes));
+        assert_eq!(budget::used(), needed);
+    }
+    // Above the cap: refused before anything is charged.
+    {
+        let _scope = budget::Scope::enter(None, 0);
+        assert_eq!(
+            engine.score(&text, needed - 1),
+            Err(ScoreError::TooLong {
+                needed,
+                cap: needed - 1
+            })
+        );
+        assert_eq!((budget::used(), budget::exhausted()), (0, None));
+    }
+    // With the allowance it needs the text is judged; then it is cached
+    // and costs nothing.
+    {
+        let _scope = budget::Scope::enter(None, needed);
+        assert_eq!(engine.score(&text, 128).unwrap().windows, needed);
+        assert_eq!(budget::used(), needed);
+    }
+    {
+        let _scope = budget::Scope::enter(None, 0);
+        assert_eq!(engine.score(&text, 128).unwrap().windows, needed);
+        assert_eq!((budget::used(), budget::exhausted()), (0, None));
+    }
+    // The detector in such a scope reports nothing and leaves the count
+    // in the budget.
+    let d = detector(&dir, &engine, "");
+    let user = ctx(Stage::RequestPrompt, Some("user"), Some(0));
+    let text = format!("{} {ATTACK}", distinct("count", 120));
+    let needed = engine.windows_needed(engine.encode(&text).len());
+    let _scope = budget::Scope::enter(None, 0);
+    assert!(d.inspect(&user, &text).await.unwrap().is_empty());
+    assert_eq!(budget::used(), needed);
+    assert_eq!(budget::exhausted(), Some(budget::Exhausted::Bytes));
 }
 
 #[test]
@@ -327,6 +429,41 @@ fn an_exhausted_budget_stops_between_windows() {
     }
     // Nothing of the stopped run was kept as the text's score.
     assert!(engine.score(&text, 16).unwrap().windows > 1);
+}
+
+/// A loaded engine is reused for its own models directory only: the
+/// classifier of a configuration that names another directory loads (and
+/// verifies) the files there, and fails without them.
+#[test]
+fn a_loaded_engine_is_reused_only_for_its_own_directory() {
+    let Some((dir, engine)) = engine() else {
+        return;
+    };
+    assert_eq!(engine.dir(), dir.as_path());
+    let empty = tempfile::tempdir().unwrap();
+    match classifier::register(
+        Registry::default(),
+        &config(empty.path(), ""),
+        Some(&engine),
+    ) {
+        Err(ClassifierError::Files { dir: d, .. }) => {
+            assert_eq!(d, empty.path().display().to_string())
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("the engine of {} was reused", dir.display()),
+    }
+    #[cfg(unix)]
+    {
+        let other = tempfile::tempdir().unwrap();
+        for f in MODELS[0].files() {
+            std::os::unix::fs::symlink(dir.join(f.file), other.path().join(f.file)).unwrap();
+        }
+        let cfg = config(other.path(), "");
+        let (_, used) = classifier::register(Registry::default(), &cfg, Some(&engine)).unwrap();
+        let used = used.unwrap();
+        assert!(!Arc::ptr_eq(&used, &engine));
+        assert_eq!(used.dir(), other.path());
+    }
 }
 
 /// Runs without the model: a classifier whose files are missing or damaged
