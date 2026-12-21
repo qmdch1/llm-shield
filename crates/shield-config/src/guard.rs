@@ -359,6 +359,15 @@ pub struct ClassifierConfig {
     /// model; the rule detectors scan it either way.
     #[serde(default)]
     pub embeddings: bool,
+    /// Judge the application's own `system` and `developer` messages too
+    /// (as `request_prompt`). Off by default: those messages are
+    /// instructions, which is what an injection classifier flags, so
+    /// ordinary system prompts would be flagged. For a system prompt that
+    /// carries text from outside the application (user data or documents
+    /// filled into a template); measure with `action: alert` or
+    /// `mode: shadow` first.
+    #[serde(default)]
+    pub system_messages: bool,
 }
 
 impl Default for ClassifierConfig {
@@ -374,6 +383,7 @@ impl Default for ClassifierConfig {
             concurrency: 0,
             stages: d_stages(),
             embeddings: false,
+            system_messages: false,
         }
     }
 }
@@ -754,12 +764,13 @@ mod tests {
     #[test]
     fn classifier_embeddings_are_off_by_default() {
         assert!(!ClassifierConfig::default().embeddings);
+        assert!(!ClassifierConfig::default().system_messages);
         let on = ClassifierConfig::from_detectors(&detectors(
-            "classifier: { enabled: true, embeddings: true }",
+            "classifier: { enabled: true, embeddings: true, system_messages: true }",
         ))
         .unwrap()
         .unwrap();
-        assert!(on.embeddings && on.warnings().is_empty());
+        assert!(on.embeddings && on.system_messages && on.warnings().is_empty());
         // Judged as rag_context: without that stage, nothing is judged.
         let unseen = ClassifierConfig {
             embeddings: true,

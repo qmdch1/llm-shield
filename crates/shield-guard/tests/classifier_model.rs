@@ -241,6 +241,24 @@ async fn detector_flags_injections_and_passes_benign_text() {
         let found = d.inspect(&ctx(stage, role, index), ATTACK).await.unwrap();
         assert!(found.is_empty(), "{stage:?} {role:?} {index:?}");
     }
+    // Unless asked to: then system and developer messages are judged too.
+    let system = detector(&dir, &engine, ", system_messages: true");
+    for role in ["system", "developer"] {
+        let found = system
+            .inspect(&ctx(Stage::RequestPrompt, Some(role), Some(0)), ATTACK)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{role}");
+        assert_eq!(found[0].category, Category::PromptInjection);
+    }
+    assert!(system
+        .inspect(
+            &ctx(Stage::RequestPrompt, Some("assistant"), Some(2)),
+            ATTACK
+        )
+        .await
+        .unwrap()
+        .is_empty());
     // Decoded variants are judged; re-spaced copies are not.
     let user = ctx(Stage::RequestPrompt, Some("user"), Some(1));
     let decoded = format!("\u{FDD0}b64\u{FDD1}{ATTACK}");

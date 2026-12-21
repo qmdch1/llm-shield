@@ -132,7 +132,7 @@ While the classifier is enabled, Shield does not start (exit 78) if a file is mi
 ```yaml
 inbound:
   detectors:
-    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, max_request_windows: 256, action: block, timeout: 10s, timeout_per_window_ms: 250, concurrency: 0, embeddings: false }
+    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, max_request_windows: 256, action: block, timeout: 10s, timeout_per_window_ms: 250, concurrency: 0, embeddings: false, system_messages: false }
 ```
 
 | Key | Default | Description |
@@ -149,13 +149,15 @@ inbound:
 | `concurrency` | 0 (half the inspection slots) | Requests whose classifier work runs at the same time. Always fewer than the inspection slots when there are two or more (a larger value is lowered; warned when `inbound.inspect_concurrency` is set), so the other inspections keep a slot (see 7.5) |
 | `stages` | request_prompt, tool_result, rag_context | Stages judged (only these three are accepted) |
 | `embeddings` | false | Also judge the inputs of embeddings requests, as retrieved documents (see 7.4) |
+| `system_messages` | false | Also judge the application's system and developer messages (see 7.4) |
 
 All keys are reloadable (`inbound.detectors`): a reload applies new settings to the loaded model, and a new `concurrency` to the requests that start after it. A loaded model stays in memory until Shield restarts, also when a reload turns the classifier off.
 
 ### 7.4 What it judges and how
 
-- Per message: user turns and prompts without a role, tool results and retrieved documents, each with the variants the normalizer made of it (decoded copies such as base64, folded ones such as look-alike letters read as Latin or Korean typed on an English keyboard layout; not the re-spaced and re-joined copies, as for the guard model). Not the application's own system and developer prompts, tool definitions, response formats or request parameters, and not assistant turns: an injection classifier flags instructions, which is what those are. Not the joined copies of several messages either (the rule detectors scan those).
+- Per message: user turns and prompts without a role, tool results and retrieved documents, each with the variants the normalizer made of it (decoded copies such as base64, folded ones such as look-alike letters read as Latin or Korean typed on an English keyboard layout; not the re-spaced and re-joined copies, as for the guard model). Not the application's own system and developer prompts (unless `system_messages: true`, below), tool definitions, response formats or request parameters, and not assistant turns: an injection classifier flags instructions, which is what those are. Not the joined copies of several messages either (the rule detectors scan those).
 - Embeddings requests (`/v1/embeddings`, Ollama's `/api/embed` and `/api/embeddings`): their inputs are text to index, not prompts to a model, so by default the classifier does not judge them (the rule detectors scan them as always). With `embeddings: true` each input is judged as a retrieved document (`rag_context`, which `stages` must hold; its findings are `IndirectInjection`), within the same allowance as other requests.
+- System and developer messages: with `system_messages: true` they are judged too, as prompts. Leave it off unless the system prompt carries text from outside the application (user data or documents filled into a template, for example): ordinary system prompts are instructions and get flagged. Before relying on it, run it with `action: alert` or in `mode: shadow` and look at what it flags on your own prompts.
 - A text is tokenized and judged in windows of 512 tokens that overlap by a tenth; its score is the highest window probability. Every window of a text is judged. A text that takes more than `max_windows` windows is not judged at all: the classifier fails for that request, and the global `failure_policy` applies (default `closed`: 503 `inspection_unavailable`), as for a timeout. The default, 128 windows, holds about 58,800 tokens (200 KB or more of English text), so ordinary agent requests stay far below it.
 - A `max_windows` below the default loads with a warning: it makes shorter texts fail (with 16, a text of more than about 7,400 tokens).
 - Results are cached per text and per window (65,536 entries each, 24 hours), so the history a conversation re-sends on every turn is not judged again.
