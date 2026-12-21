@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use shield_config::{Config, FailurePolicy, IntegrityProbeConfig, Mode};
+use shield_config::{ClassifierConfig, Config, FailurePolicy, IntegrityProbeConfig, Mode};
 use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
@@ -92,6 +92,10 @@ pub(crate) struct Inner {
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
     pub media: Arc<crate::media_inspect::MediaService>,
+    /// Deadline of the in-process classifier pass
+    /// (`inbound.detectors.classifier.timeout`; `None`: disabled), read once
+    /// per snapshot instead of per request.
+    pub classifier_timeout: Option<Duration>,
     /// Slots of the requests inspected at the same time
     /// (`inbound.inspect_concurrency`), shared by every snapshot; see
     /// [`AppState::apply_inspect_concurrency`].
@@ -238,6 +242,7 @@ impl AppState {
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: Arc::new(crate::media_inspect::MediaService::new(&config)),
+                classifier_timeout: ClassifierConfig::pass_timeout(&config),
                 inspect_gate: Arc::new(InspectGate::new(inspect_slots(&config))),
                 client,
                 registry,
@@ -346,6 +351,7 @@ impl AppState {
                 responses: old.responses.clone(),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: old.media.clone(),
+                classifier_timeout: ClassifierConfig::pass_timeout(&config),
                 inspect_gate: old.inspect_gate.clone(),
                 access: old.access.clone(),
                 share: old.share.clone(),
@@ -523,6 +529,12 @@ impl AppState {
 
     pub fn fail_closed(&self) -> bool {
         self.inner.config.failure_policy == FailurePolicy::Closed
+    }
+
+    /// Deadline of the in-process classifier pass (`None`: the classifier
+    /// is disabled).
+    pub fn classifier_timeout(&self) -> Option<Duration> {
+        self.inner.classifier_timeout
     }
 
     /// Overrides the integrity probe schedule. Configuration enforces

@@ -79,11 +79,19 @@ fn reload_outcome(r: &ReloadReport) -> String {
 const NOTIFY_VET_BUDGET: Duration = Duration::from_secs(3);
 
 /// The guard model's detectors and moderators (`guard` is restart-required:
-/// a reload keeps them, with their circuit breaker and verdict cache).
+/// a reload keeps them, with their circuit breaker and verdict cache), and
+/// the loaded in-process classifier model. `inbound.detectors.classifier`
+/// is reloadable: a reload registers the classifier with its new settings
+/// on the loaded model, or loads the model when the classifier is turned on
+/// (a model that does not load rejects the reload). A loaded model stays
+/// loaded until Shield restarts, also when a reload turns the classifier
+/// off: the startup snapshot still holds it, and turning the classifier
+/// back on then reuses it instead of loading a second copy.
 #[derive(Clone, Default)]
 pub struct GuardParts {
     pub detectors: Vec<Arc<dyn Detector>>,
     pub moderators: Vec<Arc<dyn ResponseModerator>>,
+    pub classifier: Option<Arc<shield_guard::classifier::Engine>>,
 }
 
 /// What the running proxy was built from.
@@ -140,6 +148,8 @@ struct Prepared {
     restart_required: Vec<String>,
     warnings: Vec<String>,
     dlp_degraded: Vec<&'static str>,
+    /// The classifier model the new registry uses.
+    classifier: Option<Arc<shield_guard::classifier::Engine>>,
     api_cert: Option<(CertSwap, PreparedCert)>,
     admin_cert: Option<(CertSwap, PreparedCert)>,
     /// New admin tokens / `Host` names (checked).
@@ -292,6 +302,7 @@ impl Controller {
                 let targets_changed = changed("notify.targets");
                 running.config = p.config.clone();
                 running.dlp_degraded = p.dlp_degraded;
+                running.guard.classifier = p.classifier;
                 report.outcome = ReloadOutcome::Applied;
                 report.applied = p.applied;
                 report.restart_required = p.restart_required;
@@ -489,6 +500,14 @@ fn prepare(
     for m in &guard.moderators {
         fresh = fresh.with_response_moderator(m.clone());
     }
+    // The classifier with the planned settings, on the running model when
+    // it is the same one (loading a new one is blocking work: this runs on
+    // a blocking thread). Turned off, the loaded model is kept (see
+    // `GuardParts`).
+    let (fresh, classifier) =
+        shield_guard::classifier::register(fresh, &config, guard.classifier.as_ref())
+            .map_err(|e| format!("inbound.detectors.classifier: {e}"))?;
+    let classifier = classifier.or_else(|| guard.classifier.clone());
     let registry = shield_proxy::reload::carry_registry(current.registry(), fresh);
     let state = current
         .reconfigured(config.clone(), registry)
@@ -575,6 +594,7 @@ fn prepare(
         restart_required: plan.restart_required,
         warnings,
         dlp_degraded: new_dlp_degraded,
+        classifier,
         api_cert,
         admin_cert,
         admin_access,

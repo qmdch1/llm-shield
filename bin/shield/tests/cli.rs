@@ -785,6 +785,51 @@ fn startup_warns_on_loose_config_and_canary_modes_but_fails_on_world_writable() 
     assert!(log.contains("world-writable"), "{log}");
 }
 
+/// While the in-process classifier is enabled, Shield does not start
+/// without its model (exit 78, with the fix in the reason); `--check`,
+/// `doctor` and `shield models verify` say so too.
+#[test]
+fn an_enabled_classifier_without_its_model_refuses_the_start() {
+    let t = Tmp::new();
+    let (cfg, _) = init_with_upstream(&t, "http://127.0.0.1:1");
+    let models = t.s("models");
+    edit_config(&cfg, |v| {
+        v["inbound"]["media"]["inspect"]["models_dir"] = models.as_str().into();
+        v["inbound"]["detectors"]["classifier"] =
+            serde_yaml::from_str("{ enabled: true, weight: 1.2 }").unwrap();
+        let m = v.as_mapping_mut().unwrap();
+        m["listen"]["api"] = "127.0.0.1:0".into();
+        m["listen"]["admin"] = serde_yaml::Value::Null;
+    });
+    let o = shield(&["--check", "--config", &cfg]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains(
+            "error: inbound.detectors.classifier: classifier model \
+                      prompt-injection-guard-small is not installed"
+        ) && err.contains("shield models fetch"),
+        "{err}"
+    );
+    let (failed, log) = run_briefly(&cfg, std::time::Duration::from_secs(20));
+    assert!(failed, "{log}");
+    assert!(
+        log.contains("prompt-injection-guard-small") && log.contains("shield models fetch"),
+        "{log}"
+    );
+    let (ok, v) = doctor_json(&["doctor", "--config", &cfg, "--json"]);
+    assert!(!ok, "{v}");
+    assert_eq!(status_of(&v, "classifier"), ["fail"]);
+    let o = shield(&["models", "verify", "--config", &cfg]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("prompt-injection-guard-small.onnx")
+            && err.contains("shield models fetch --dir"),
+        "{err}"
+    );
+}
+
 /// `shield --check --service` needs `--check`; where it cannot check the
 /// way the service starts (here: not root, or not Linux) it says so in
 /// one line, with what to do, and exits with status 2, changing nothing.

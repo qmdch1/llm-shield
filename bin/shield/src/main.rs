@@ -332,14 +332,24 @@ async fn build_registry(
     let registry = shield_guard::register(registry, cfg)
         .context("guard model")
         .map_err(service::refused)?;
-    let guard = reload::GuardParts {
+    let mut guard = reload::GuardParts {
         detectors: registry.detectors.get(nd..).unwrap_or_default().to_vec(),
         moderators: registry
             .response_moderators
             .get(nm..)
             .unwrap_or_default()
             .to_vec(),
+        classifier: None,
     };
+    // The in-process classifier (`inbound.detectors.classifier`): its model
+    // is read, verified and compiled now (about a second of CPU, off the
+    // async workers). While the classifier is enabled, a model that is
+    // missing, does not verify or does not load refuses the start.
+    let (registry, classifier) =
+        tokio::task::block_in_place(|| shield_guard::classifier::register(registry, cfg, None))
+            .context("inbound.detectors.classifier")
+            .map_err(service::refused)?;
+    guard.classifier = classifier;
 
     // Admin tokens come from `admin.tokens` (SHA-256 hashes, with role,
     // expiry and source networks); the SHIELD_ADMIN_TOKEN environment
