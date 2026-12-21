@@ -1,7 +1,7 @@
 //! Circuit breaker (`halt.auto`, see `shield_config::AutoHaltConfig`):
-//! halts the agent traffic of one client (scope `agents`) once its
-//! requests or responses raised `threshold` critical agent findings
-//! within `window`.
+//! halts one client (scope `halt.auto.scope`: its agent traffic by
+//! default, or all its requests) once its requests or responses raised
+//! `threshold` critical agent findings within `window`.
 //!
 //! It reads the security events the rest of Shield publishes (it is an
 //! event sink, after the history), so it judges exactly what the history
@@ -34,9 +34,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use shield_config::AutoHaltConfig;
 use shield_core::datetime;
-use shield_core::{
-    Action, EventKind, EventSink, HaltScope, HaltTarget, Principal, SecurityEvent, Severity,
-};
+use shield_core::{Action, EventKind, EventSink, HaltTarget, Principal, SecurityEvent, Severity};
 
 use crate::halt::{Engage, Engaged, HaltBoard, HaltError, HaltOrigin, MAX_NOTE_CHARS};
 use crate::AutoBlock;
@@ -221,7 +219,7 @@ impl Breaker {
         }
         Some(Engage {
             target: HaltTarget::Principal(target),
-            scope: HaltScope::Agents,
+            scope: cfg.scope,
             until,
             origin: HaltOrigin::Auto,
             actor: ACTOR.into(),

@@ -292,6 +292,29 @@ fn a_duration_sets_the_end() {
     assert!(r.board.check(&agentic("team-a"), true).is_none(), "expired");
 }
 
+/// `halt.auto.scope: all`: the halt covers every request of the client,
+/// and a reload changes the scope of the next halt.
+#[test]
+fn the_configured_scope_is_the_halts_scope() {
+    let r = rig_with("{ enabled: true, threshold: 1, scope: all }", "{}");
+    let req = r.feed(&critical("lethal_trifecta")).unwrap();
+    assert_eq!(req.scope, HaltScope::All);
+    r.breaker.engage(req).unwrap();
+    let hit = r
+        .board
+        .check(&agentic("team-a"), false)
+        .expect("plain chat too");
+    assert_eq!(hit.scope, HaltScope::All);
+    assert!(r.board.check(&agentic("team-b"), false).is_none());
+
+    let agents: AutoHaltConfig = serde_yaml::from_str("{ enabled: true, threshold: 1 }").unwrap();
+    r.breaker.reconfigure(&agents);
+    let mut ev = critical("lethal_trifecta");
+    ev.source.key_id = Some("team-b".into());
+    let req = r.feed(&ev).unwrap();
+    assert_eq!(req.scope, HaltScope::Agents);
+}
+
 #[test]
 fn an_automatic_halt_leaves_a_stricter_one_alone() {
     let r = rig_with("{ enabled: true, threshold: 1 }", "{}");

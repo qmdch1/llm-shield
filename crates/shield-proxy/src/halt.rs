@@ -122,8 +122,11 @@ pub(crate) fn check(
 /// Whether a parsed request is agent traffic: it declares tools (function
 /// tools, or built-in tool types, which `tool_names` lists for the
 /// Responses API), or its conversation carries tool calls or tool
-/// results, or it continues a stored Responses conversation that did.
-/// Stops at the first sign, without allocating.
+/// results, or it continues a stored Responses conversation that did, or
+/// its text uses a known text tool-call format
+/// ([`shield_core::halt::text_tool_protocol`]: in any message, or the
+/// prompt of `/v1/completions`). Stops at the first sign, without
+/// allocating.
 pub(crate) fn agentic(
     body: &Map<String, Value>,
     tool_names: &[String],
@@ -141,10 +144,11 @@ pub(crate) fn agentic(
     if non_empty(body.get("tools")) || non_empty(body.get("functions")) {
         return true;
     }
-    let Some(Value::Array(messages)) = body.get("messages") else {
-        return false;
+    let messages = match body.get("messages") {
+        Some(Value::Array(m)) => m.as_slice(),
+        _ => &[],
     };
-    messages.iter().any(|m| {
+    let structured = messages.iter().any(|m| {
         let Some(m) = m.as_object() else {
             return false;
         };
@@ -153,7 +157,29 @@ pub(crate) fn agentic(
             Some("tool" | "function")
         ) || non_empty(m.get("tool_calls"))
             || non_empty(m.get("function_call"))
-    })
+    });
+    structured
+        || messages
+            .iter()
+            .any(|m| m.get("content").is_some_and(text_protocol))
+        || body.get("prompt").is_some_and(text_protocol)
+}
+
+/// Whether a message content or a prompt (a string, text parts, or a list
+/// of strings) uses a text tool-call format.
+fn text_protocol(v: &Value) -> bool {
+    match v {
+        Value::String(s) => shield_core::halt::text_tool_protocol(s),
+        Value::Array(parts) => parts.iter().any(|p| match p {
+            Value::String(s) => shield_core::halt::text_tool_protocol(s),
+            Value::Object(o) => o
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(shield_core::halt::text_tool_protocol),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a stored Responses conversation that a request continues
@@ -526,6 +552,49 @@ mod tests {
         ));
         assert!(!agentic(
             &body(json!({"messages": [{"role": "assistant", "content": "x", "tool_calls": []}]})),
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn text_tool_formats_are_agent_traffic() {
+        let cline = "You are Cline.\n\nTOOL USE\n<execute_command>\n<command>ls</command>\n\
+                     </execute_command>";
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "system", "content": cline},
+                {"role": "user", "content": "fix the build"}]})),
+            &[],
+            false
+        ));
+        // Text parts, any role.
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "text", "text": "<tool_response>\n42\n</tool_response>"}]}]})),
+            &[],
+            false
+        ));
+        assert!(agentic(
+            &body(json!({"messages": [{"role": "assistant",
+                "content": "<tool_call>\n{\"name\": \"f\"}\n</tool_call>"}]})),
+            &[],
+            false
+        ));
+        // The prompt of /v1/completions, a string or a list of strings.
+        let react = "Answer the question.\nThought: look it up\nAction: search\nAction Input: x";
+        assert!(agentic(&body(json!({"prompt": react})), &[], false));
+        assert!(agentic(&body(json!({"prompt": ["a", react]})), &[], false));
+        assert!(!agentic(&body(json!({"prompt": [1, 2, 3]})), &[], false));
+        assert!(!agentic(
+            &body(json!({"prompt": "Once upon a time"})),
+            &[],
+            false
+        ));
+        // A question about a format is plain chat.
+        assert!(!agentic(
+            &body(json!({"messages": [{"role": "user",
+                "content": "How do I parse the `<tool_call>` tag in Qwen output?"}]})),
             &[],
             false
         ));

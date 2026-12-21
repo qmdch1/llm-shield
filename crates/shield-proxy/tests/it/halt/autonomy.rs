@@ -421,6 +421,39 @@ async fn the_halt_action_halts_the_clients_agent_traffic() {
     .await;
 }
 
+/// `halt.budget.scope: all`: the halt the budget engages covers every
+/// request of the client.
+#[tokio::test]
+async fn the_halt_action_takes_the_configured_scope() {
+    let halts = Arc::new(RecordingHalts::default());
+    let reg = halts.clone();
+    let h = start(
+        "{ tool_calls_per_minute: 1, action: halt, scope: all }",
+        move |r| r.with_halts(reg),
+    )
+    .await;
+    h.set_json(calls(2));
+    let r = h.call(&tools_request(false)).await;
+    assert_eq!(r.status(), 403);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "service_halted", "{e}");
+    eventually("the halt is engaged", || {
+        !halts.engaged.lock().unwrap().is_empty()
+    })
+    .await;
+    let a = halts.engaged.lock().unwrap()[0].clone();
+    assert_eq!(a.scope, HaltScope::All);
+    assert_eq!(a.duration, None, "until released");
+    h.set_json(text());
+    let r = h.call(&plain_request()).await;
+    assert_eq!(r.status(), 403, "plain chat is halted too");
+    assert_eq!(
+        h.call_as(OTHER_KEY, &plain_request()).await.status(),
+        200,
+        "other clients are served"
+    );
+}
+
 #[tokio::test]
 async fn counts_are_shared_with_cluster_peers() {
     let h = start("{ tool_calls_per_minute: 5 }", |r| r).await;

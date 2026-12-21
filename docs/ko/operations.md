@@ -236,9 +236,11 @@ AI 에이전트가 오동작하거나 사고가 의심되면 Shield 프로세스
 | 범위(`--scope`) | 거부되는 요청 |
 |---|---|
 | `all`(기본) | 모든 API 요청 |
-| `agents` | 에이전트 요청만 거부합니다. 도구를 선언했거나, 도구 호출·도구 결과가 들어 있거나, Responses 기본 제공 도구를 쓰는 요청과 egress 연결이 해당합니다. 도구를 쓰지 않는 일반 대화는 계속됩니다 |
+| `agents` | 에이전트 요청만 거부합니다. 도구를 선언했거나, 도구 호출·도구 결과가 들어 있거나, Responses 기본 제공 도구를 쓰는 요청, 알려진 텍스트 도구 호출 형식으로 쓴 요청, `halt.agent_principals` 에 지정한 클라이언트의 모든 요청과 egress 연결이 해당합니다. 도구를 쓰지 않는 일반 대화는 계속됩니다 |
 
 원인이 에이전트(도구 사용)로 좁혀지면 `agents` 를 쓰고, 데이터 유출이 의심되거나 원인을 모르면 `all` 을 씁니다.
+
+**에이전트 요청 판별.** 도구를 API 의 도구 필드가 아니라 대화 텍스트에 적는 에이전트(Cline, Roo Code, Aider, Hermes·Qwen·Llama·Mistral 형식의 `<tool_call>`, `<function=...>`, `[TOOL_CALLS]`, ReAct 의 `Action:`/`Action Input:` 줄 등)도 에이전트 요청으로 봅니다. 형식을 설명하는 일반 질문(예: "`<tool_call>` 태그는 어떻게 파싱하나요?")은 해당하지 않습니다. 이 밖의 방식(목록에 없는 텍스트 형식, JSON 출력이나 `response_format` 으로 다음 동작을 고르는 방식 등)은 일반 대화로 봅니다. 그런 에이전트를 쓰는 클라이언트는 `halt.agent_principals` 에 등록하면(`key:<KEY_ID>`, `user:<USER_ID>`, `ip:<주소 또는 CIDR>`, 재시작 후 적용) `agents` 정지에서 모든 요청이 멈춥니다. 긴급 상황에서는 범위를 지정하지 않는 것(기본값 `all`)을 권장합니다.
 
 #### 4.6.2 정지 [operator 이상 · 변경]
 
@@ -292,13 +294,13 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 #### 4.6.6 자동 정지
 
 - **서킷 브레이커**(`halt.auto`, 기본 꺼짐)
-  - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다.
+  - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다. `scope: all` 이면 그 클라이언트의 모든 요청을 정지합니다(기본 `agents`).
   - 기본으로 세는 탐지는 `lethal_trifecta`, 미끼 도구 호출, 에이전트 설정 파일 쓰기, 유출 링크입니다.
   - `shield halt` 목록에 "by the circuit breaker" 로 표시되며, 해제 방법은 수동 정지와 같습니다.
 - **자율 실행 예산**(`halt.budget`, 기본 꺼짐)
-  - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다.
+  - 한 클라이언트가 받는 모델 응답 속 도구 호출 수를 분당·일당 상한으로 제한합니다. API 의 도구 호출(`tool_calls`, Responses 의 `*_call` 항목)만 셉니다. 텍스트 형식으로 도구를 부르는 에이전트의 호출은 세지 않으므로, 그런 클라이언트에는 요청 속도 제한(`inbound.rate_limit`)으로 호출 횟수를 함께 제한합니다(도구 결과를 돌려줄 때마다 요청이 한 번 갑니다).
   - `action: block`(기본)이면 상한을 넘는 응답과 그 뒤의 에이전트 요청이 429 `tool_call_budget_exceeded` 로 거부됩니다. 응답의 `Retry-After` 시간이 지나 예산이 다시 차면 자동으로 풀립니다.
-  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시). `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
+  - `action: halt` 이면 그 클라이언트의 에이전트 요청을 정지합니다(`shield halt` 목록에 "by the autonomy budget" 로 표시, `scope: all` 이면 모든 요청). `shield resume` 으로 해제해도 예산이 다시 찰 때까지는 429 가 이어질 수 있습니다.
 - 두 기능 모두 `shield reload` 로 켜고 끌 수 있습니다. 켜져 있으면 `shield doctor` 가 설정을 보여 줍니다.
 
 ## 5. 이벤트와 접속기록 조회

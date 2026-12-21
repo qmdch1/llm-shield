@@ -39,7 +39,8 @@ pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
         .refuse_tokenless_egress(
             cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Refuse,
         )
-        .with_egress_warning(egress_warning(cfg));
+        .with_egress_warning(egress_warning(cfg))
+        .with_agent_principals(&cfg.halt.agent_principals);
     if let Some(dir) = shield_proxy::halt_state_dir(cfg) {
         let (key, create) = match &cfg.history.raw_encryption_key_file {
             Some(raw) => (raw.clone(), false),

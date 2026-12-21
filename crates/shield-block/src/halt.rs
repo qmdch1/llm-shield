@@ -30,7 +30,8 @@
 //!
 //! [`HaltBoard::check`] is lock-free: one atomic load when nothing is
 //! halted, else one `ArcSwap` load and at most three hash lookups in a
-//! view rebuilt on every change. Expired halts stop applying at their
+//! view rebuilt on every change (plus the `halt.agent_principals` list,
+//! [`HaltBoard::with_agent_principals`], when it is set). Expired halts stop applying at their
 //! expiry; [`HaltBoard::expire`] (called every second by the binary)
 //! removes them and reports the release.
 //!
@@ -64,6 +65,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use shield_config::AgentPrincipal;
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{
     AutoHalt, HaltHit, HaltObserver, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal,
@@ -466,6 +468,8 @@ pub struct HaltBoard {
     /// Said with every principal halt the admin API engages, when principal
     /// halts do not reach every egress connection ([`Self::with_egress_warning`]).
     egress_warning: Option<String>,
+    /// `halt.agent_principals` ([`Self::with_agent_principals`]).
+    agent_principals: Vec<AgentPrincipal>,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -512,8 +516,23 @@ impl HaltBoard {
             node: None,
             refuse_tokenless_egress: false,
             egress_warning: None,
+            agent_principals: Vec::new(),
             clock: Arc::new(system_now_ms),
         }
+    }
+
+    /// `halt.agent_principals`: every request of these clients is agent
+    /// traffic for halts of scope `agents`, whatever its body looks like.
+    pub fn with_agent_principals(mut self, list: &[AgentPrincipal]) -> Self {
+        self.agent_principals = list.to_vec();
+        self
+    }
+
+    /// Whether `who` is listed in `halt.agent_principals`.
+    fn listed_agent(&self, who: &HaltSubject<'_>) -> bool {
+        self.agent_principals
+            .iter()
+            .any(|p| p.matches(who.ip, who.key_id, who.user_id))
     }
 
     /// `halt.egress_without_token: refuse`: while any principal halt is in
@@ -1278,6 +1297,7 @@ impl HaltSwitch for HaltBoard {
         if !self.engaged.load(Ordering::Acquire) {
             return None;
         }
+        let agentic = agentic || (!self.agent_principals.is_empty() && self.listed_agent(who));
         let v = self.view.load();
         let now = if v.expiring { self.now_ms() } else { 0 };
         let mut hit: Option<HaltHit> = None;

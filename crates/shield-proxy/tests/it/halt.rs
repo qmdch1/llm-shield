@@ -136,6 +136,20 @@ async fn new_requests_are_refused_by_scope_and_target() {
             "function": {"name": "weather", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "sunny"}]});
     assert_eq!(error_of(s.chat(tool_result).await).await.0, 403);
+    // Tools and calls written into the text (a Hermes-style agent).
+    let text_tools = json!({"model": "m", "messages": [
+        {"role": "system", "content": "You may call functions. Signatures are within \
+            <tools></tools> XML tags."},
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": "<tool_call>\n{\"name\": \"weather\", \
+            \"arguments\": {}}\n</tool_call>"},
+        {"role": "user", "content": "<tool_response>\nsunny\n</tool_response>"}]});
+    let (status, e) = error_of(s.chat(text_tools).await).await;
+    assert_eq!(
+        (status, &e["error"]["code"]),
+        (403, &json!("agents_halted")),
+        "{e}"
+    );
     let hits = s.mock.hits();
 
     // One key: its requests only.

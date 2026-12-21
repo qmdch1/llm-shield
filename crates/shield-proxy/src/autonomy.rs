@@ -34,10 +34,11 @@
 //!   refused with the same 429 until one call fits again. Plain chat goes
 //!   on. 429 because the budget refills: agent frameworks wait for
 //!   `Retry-After` and go on by themselves.
-//! * `halt`: as `block`, and the client's agent traffic is halted (scope
-//!   `agents`) through the kill switch (`HaltSwitch::engage_auto`), until
-//!   an operator releases it or for `halt.budget.duration`; the response
-//!   ends with the halt's error.
+//! * `halt`: as `block`, and the client is halted through the kill switch
+//!   (`HaltSwitch::engage_auto`, scope `halt.budget.scope`: its agent
+//!   traffic by default, or all its requests), until an operator releases
+//!   it or for `halt.budget.duration`; the response ends with the halt's
+//!   error.
 //!
 //! Over-budget events (`response.alert` or `response.blocked`, category
 //! `rate_limit`, which never counts as a strike for automatic blocks) are
@@ -61,8 +62,8 @@ use axum::http::StatusCode;
 use serde_json::Value;
 use shield_config::{BudgetAction, Config, Identity, ToolBudgetConfig};
 use shield_core::{
-    Action, AutoHalt, Category, EventKind, Finding, HaltHit, HaltScope, HaltTarget, InspectCtx,
-    Principal, SecurityEvent, Severity, Source, Stage,
+    Action, AutoHalt, Category, EventKind, Finding, HaltHit, HaltTarget, InspectCtx, Principal,
+    SecurityEvent, Severity, Source, Stage,
 };
 use uuid::Uuid;
 
@@ -486,7 +487,7 @@ impl CallMeter {
                 self.halt(b, period);
                 Err(Stop::Halted(HaltHit {
                     target: HaltTarget::Principal(self.principal.clone()),
-                    scope: HaltScope::Agents,
+                    scope: b.cfg.scope,
                 }))
             }
         }
@@ -552,7 +553,7 @@ impl CallMeter {
         let duration = (!b.cfg.duration.0.is_zero()).then_some(b.cfg.duration.0);
         let req = AutoHalt {
             principal: self.principal.clone(),
-            scope: HaltScope::Agents,
+            scope: b.cfg.scope,
             duration,
             actor: ACTOR.into(),
             note: format!(

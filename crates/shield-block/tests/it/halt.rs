@@ -86,6 +86,49 @@ fn global_scopes() {
     );
 }
 
+/// `halt.agent_principals`: every request of a listed client is agent
+/// traffic for `agents` halts (global or its own); others are judged by
+/// their body as before.
+#[test]
+fn listed_agent_principals_are_agent_traffic() {
+    let (_now, c) = clock();
+    let list: Vec<shield_config::AgentPrincipal> = ["key:ci", "user:bot", "ip:10.20.0.0/16"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let b = HaltBoard::new().with_clock(c).with_agent_principals(&list);
+    let plain = who("192.0.2.1", Some("team-a"), None);
+    assert_eq!(
+        b.check(&who("10.20.0.1", None, None), false),
+        None,
+        "nothing halted"
+    );
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    assert_eq!(b.check(&plain, false), None, "plain chat goes on");
+    for w in [
+        who("192.0.2.1", Some("ci"), None),
+        who("192.0.2.1", Some("team-a"), Some("bot")),
+        who("10.20.3.4", None, None),
+    ] {
+        let hit = b.check(&w, false).expect("listed: agent traffic");
+        assert_eq!(hit.scope, HaltScope::Agents);
+        assert_eq!(hit.target, HaltTarget::Global);
+    }
+    b.release(&HaltTarget::Global, "ops", None).unwrap();
+    b.engage(engage(HaltScope::Agents, "key:ci")).unwrap();
+    assert_eq!(
+        b.check(&who("192.0.2.1", Some("ci"), None), false)
+            .unwrap()
+            .target,
+        target("key:ci")
+    );
+    assert_eq!(
+        b.check(&who("10.20.3.4", None, None), false),
+        None,
+        "not halted"
+    );
+}
+
 #[test]
 fn principal_targets_match_their_requests_only() {
     let (b, _) = board();
@@ -669,4 +712,64 @@ fn egress_without_a_token_follows_principal_halts_when_asked() {
     b.release(&target("ip:192.0.2.7"), "ops", None).unwrap();
     now.store(T0 + 2_000, Ordering::SeqCst);
     assert_eq!(b.egress_without_token(), None, "expired");
+}
+
+/// Text tool-call formats (`shield_core::halt::text_tool_protocol`, what
+/// makes a request agent traffic for `agents` halts without API tool
+/// fields) over the detector test corpora: ordinary chat is not taken
+/// for agent traffic. The only benign case recognised is the agent system
+/// prompt in them (a Cline prompt with a tool tag).
+#[test]
+fn text_tool_formats_spare_the_detector_corpora() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../shield-detect/tests/it");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "yaml"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no corpus in {}", dir.display());
+    let (mut benign, mut other) = (0usize, 0usize);
+    let (mut benign_hits, mut other_hits) = (Vec::new(), Vec::new());
+    for f in &files {
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let Some(cases) = doc.get("cases").and_then(|c| c.as_sequence()) else {
+            continue;
+        };
+        for c in cases {
+            let Some(text) = c.get("text").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            let expect = c.get("expect").and_then(|e| e.as_str()).unwrap_or("");
+            let name = ["name", "id", "note"]
+                .iter()
+                .find_map(|k| c.get(*k).and_then(|v| v.as_str()))
+                .map_or_else(|| text.chars().take(60).collect(), str::to_string);
+            let label = format!("{}: {name}", f.file_name().unwrap().to_string_lossy());
+            let hit = shield_core::halt::text_tool_protocol(text);
+            if matches!(expect, "allow" | "pass") {
+                benign += 1;
+                if hit {
+                    benign_hits.push(label);
+                }
+            } else {
+                other += 1;
+                if hit {
+                    other_hits.push(label);
+                }
+            }
+        }
+    }
+    println!(
+        "text tool formats: {} of {benign} benign cases, {} of {other} other cases\n  benign: \
+         {benign_hits:?}\n  other: {other_hits:?}",
+        benign_hits.len(),
+        other_hits.len()
+    );
+    assert!(benign >= 100, "{benign} benign cases");
+    assert!(
+        benign_hits.len() * 100 <= benign,
+        "more than 1% of the benign cases: {benign_hits:?}"
+    );
 }
