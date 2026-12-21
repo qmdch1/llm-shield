@@ -184,11 +184,14 @@ fn failsafe_event(r: &HaltRecord, why: Option<(String, Option<String>)>) -> Secu
 }
 
 /// Reports every change of the board: an event through `sinks` (history,
-/// notifications, SIEM, log), in order, from one task. Halts taken from a
-/// cluster peer are logged only: the instance that made the change
-/// published its event (as for blocks). An expiry is published by the
-/// instance that engaged the halt (`node`). Publishes `startup` first (the
-/// fail-safe event of [`restore`]), and starts the expiry task.
+/// notifications, SIEM, log), in order, from one task. Of the changes
+/// taken from a cluster peer, releases and changes of the global halt are
+/// published here too, marked as taken from that peer (they lift or change
+/// what this instance enforces, and their record must not depend on the
+/// peer); the others are logged only, as the instance that made them
+/// published their event. An expiry is published by the instance that
+/// engaged the halt (`node`). Publishes `startup` first (the fail-safe
+/// event of [`restore`]), and starts the expiry task.
 pub(crate) fn start(
     board: &Arc<HaltBoard>,
     sinks: Vec<Arc<dyn EventSink>>,
@@ -419,7 +422,9 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
             change = kind_name(c.kind),
             "halt change taken from a cluster peer"
         );
-        return None;
+        if c.kind != HaltChangeKind::Released && !r.target.is_global() {
+            return None;
+        }
     }
     if c.kind == HaltChangeKind::Expired && r.node.as_deref().is_some_and(|n| Some(n) != node) {
         return None;
@@ -447,12 +452,25 @@ fn event_of(c: &HaltChange, node: Option<&str>) -> Option<SecurityEvent> {
         },
         HaltOrigin::Failsafe => "by Shield (halt record damaged)".into(),
     };
-    let mut reason = match c.kind {
-        HaltChangeKind::Engaged => format!("{} halted ({scope}) {by}, {until}", r.target),
-        HaltChangeKind::Released => {
+    let on = r
+        .node
+        .as_deref()
+        .map(|n| format!(" on {n}"))
+        .unwrap_or_default();
+    let mut reason = match (c.kind, &c.remote) {
+        (HaltChangeKind::Engaged, None) => format!("{} halted ({scope}) {by}, {until}", r.target),
+        (HaltChangeKind::Engaged, Some(peer)) => format!(
+            "{} halted ({scope}) {by}{on}, {until}; taken from cluster peer {peer}",
+            r.target
+        ),
+        (HaltChangeKind::Released, None) => {
             format!("halt of {} ({scope}) released by {}", r.target, c.actor)
         }
-        HaltChangeKind::Expired => format!("halt of {} ({scope}) expired", r.target),
+        (HaltChangeKind::Released, Some(peer)) => format!(
+            "halt of {} ({scope}, engaged {by}{on}) released on cluster peer {peer}",
+            r.target
+        ),
+        (HaltChangeKind::Expired, _) => format!("halt of {} ({scope}) expired", r.target),
     };
     if let Some(n) = &c.note {
         reason.push_str(": ");
@@ -576,12 +594,42 @@ mod tests {
             );
         }
 
-        // Taken from a peer: that peer reported it.
+        // Taken from a peer: a principal halt is that peer's to report; a
+        // release, or a change of the global halt, is reported here too.
         assert!(event_of(
-            &change(HaltChangeKind::Engaged, "global", Some("shield-b")),
+            &change(HaltChangeKind::Engaged, "key:team-a", Some("shield-b")),
             None
         )
         .is_none());
+        let ev = event_of(
+            &change(HaltChangeKind::Engaged, "global", Some("shield-b")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (ev.kind, ev.severity),
+            (EventKind::Halted, Severity::Critical)
+        );
+        let text = ev.reason_text.unwrap();
+        assert!(
+            text.contains("global halted (all requests) by alice on shield-a")
+                && text.contains("taken from cluster peer shield-b"),
+            "{text}"
+        );
+        let mut c = change(HaltChangeKind::Released, "key:team-a", Some("shield-b"));
+        c.actor = "peer:shield-b".into();
+        c.note = None;
+        let ev = event_of(&c, None).unwrap();
+        assert_eq!(ev.kind, EventKind::Resumed);
+        assert_eq!(ev.source.key_id.as_deref(), Some("team-a"));
+        let text = ev.reason_text.unwrap();
+        assert!(
+            text.contains(
+                "halt of key:team-a (all requests, engaged by alice on shield-a) released on \
+                 cluster peer shield-b"
+            ),
+            "{text}"
+        );
         // An expiry is reported where the halt was engaged.
         assert!(event_of(
             &change(HaltChangeKind::Expired, "global", None),

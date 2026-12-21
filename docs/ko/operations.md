@@ -275,6 +275,7 @@ shield events --since 1h --type system.halted
 - 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다.
 - Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지) 입니다.
 - 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
+- 클러스터에서는 정지·해제를 실행한 인스턴스가 이벤트를 남깁니다. 다른 인스턴스에서 전달받은 해제와 전체 정지의 변경은 전달받은 인스턴스도 이벤트로 남기며, 사유에 `taken from cluster peer <인스턴스>` 와 정지를 건 사람·인스턴스가 표시됩니다.
 
 #### 4.6.4 재개 [operator 이상 · 변경]
 
