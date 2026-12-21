@@ -443,6 +443,16 @@ async fn a_damaged_record_halts_until_released() {
     let (_, v) = call(&app, Method::GET, "/admin/halts", None).await;
     assert_eq!(v["items"][0]["origin"], "failsafe", "{v}");
 
+    // A global halt an operator engaged meanwhile outlives the fail-safe
+    // halt's release, and the answer says so.
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts",
+        Some(json!({"target": "global", "scope": "agents", "note": "incident 7"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     let (s, v) = call(
         &app,
         Method::POST,
@@ -451,7 +461,26 @@ async fn a_damaged_record_halts_until_released() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["records"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["records"][0]["origin"], "failsafe", "{v}");
+    assert_eq!(v["still_halted"]["origin"], "manual", "{v}");
+    assert_eq!(v["still_halted"]["scope"], "agents", "{v}");
+    let w = v["warnings"][0].as_str().unwrap();
+    assert!(w.contains("release global again"), "{w}");
     assert!(board.check(&subject("10.0.0.1", None), false).is_none());
+    assert!(board.check(&subject("10.0.0.1", None), true).is_some());
+
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/admin/halts/global/release",
+        Some(json!({"note": "incident 7 closed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["records"][0]["origin"], "manual", "{v}");
+    assert!(v.get("warnings").is_none(), "{v}");
+    assert!(board.check(&subject("10.0.0.1", None), true).is_none());
     let (_, st) = call(&app, Method::GET, "/admin/status", None).await;
     assert_eq!(st["ok"], true, "{st}");
     assert_eq!(st["halt"]["failsafe"], false);

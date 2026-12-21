@@ -1122,8 +1122,13 @@ impl HaltBoard {
         })
     }
 
-    /// Releases the halt of `target` (`global` also lifts the fail-safe
-    /// halt). `None` when nothing was halted.
+    /// Releases the halt of `target`. `None` when nothing was halted.
+    ///
+    /// On an instance halted fail-safe, `global` releases the fail-safe
+    /// halt only: it is this instance's own (no peer hears of its
+    /// release), while a global halt an operator engaged, here or on a
+    /// peer, is the cluster's and stays in effect until released by name
+    /// again.
     pub fn release(
         &self,
         target: &HaltTarget,
@@ -1136,10 +1141,10 @@ impl HaltBoard {
             let mut e = lock(&self.entries);
             let mut records = Vec::new();
             match &target {
-                HaltTarget::Global => {
-                    records.extend(e.failsafe.take());
-                    records.extend(e.global.take());
-                }
+                HaltTarget::Global => match e.failsafe.take() {
+                    Some(f) => records.push(f),
+                    None => records.extend(e.global.take()),
+                },
                 HaltTarget::Principal(p) => records.extend(e.principals.remove(p)),
             }
             // An expired halt is released by its expiry, not by this call.

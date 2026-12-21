@@ -180,8 +180,10 @@ pub(crate) struct ReleaseHalt {
 }
 
 /// `POST /admin/halts/{target}/release` and `DELETE /admin/halts/{target}`:
-/// releases the halt of `target` (`global` also lifts a fail-safe halt).
-/// 404 when nothing is halted there.
+/// releases the halt of `target`. 404 when nothing is halted there. On an
+/// instance halted fail-safe, `global` releases the fail-safe halt only;
+/// a global halt an operator engaged stays (`still_halted`, `warnings`)
+/// until released again.
 pub(crate) async fn release(
     State(st): State<AdminState>,
     Extension(admin): Extension<AdminId>,
@@ -195,9 +197,22 @@ pub(crate) async fn release(
         .release(&target, &admin.0, note)
         .ok_or(ApiError::NotFound)?;
     let released: Vec<Value> = r.records.iter().map(record_json).collect();
-    Ok(Json(json!({
+    let mut doc = json!({
         "released": board.canonical(&target).to_string(),
         "records": released,
         "persistence": r.persistence,
-    })))
+    });
+    let failsafe = r.records.iter().any(|x| x.origin == HaltOrigin::Failsafe);
+    if failsafe {
+        if let Some(g) = board.get(&HaltTarget::Global) {
+            doc["still_halted"] = record_json(&g);
+            doc["warnings"] = json!([format!(
+                "the fail-safe halt is released; the global halt engaged by {} (scope {}) is \
+                 still in effect: release global again to lift it",
+                g.actor,
+                g.scope.as_str()
+            )]);
+        }
+    }
+    Ok(Json(doc))
 }

@@ -483,6 +483,52 @@ fn damaged_record_fails_closed_until_released() {
     assert_eq!(b.check(&HaltSubject::default(), true), None);
 }
 
+/// On an instance halted fail-safe, releasing `global` lifts the
+/// fail-safe halt only: a global halt an operator engaged (here on a
+/// peer) stays in effect, here and on the peer, until released again.
+#[test]
+fn releasing_the_failsafe_halt_keeps_an_operators_global_halt() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = stored(dir.path());
+    assert_eq!(a.restore(), RestoreOutcome::Empty);
+    a.engage(engage(HaltScope::Agents, "key:x")).unwrap();
+    drop(a);
+    std::fs::write(dir.path().join(HALT_FILE), b"garbage").unwrap();
+    let a = stored(dir.path());
+    assert!(matches!(a.restore(), RestoreOutcome::Failsafe { .. }));
+
+    let (_, c) = clock();
+    let b = HaltBoard::new().with_clock(c).with_node(Some("b".into()));
+    b.engage(engage(HaltScope::All, "global")).unwrap();
+    assert_eq!(a.merge_remote(&b.replication_snapshot(), "b"), 1);
+
+    let r = a
+        .release(&HaltTarget::Global, "ops", Some("record checked".into()))
+        .unwrap();
+    let origins: Vec<HaltOrigin> = r.records.iter().map(|r| r.origin).collect();
+    assert_eq!(origins, [HaltOrigin::Failsafe]);
+    assert!(!a.stats().failsafe);
+    assert_eq!(
+        a.get(&HaltTarget::Global).unwrap().origin,
+        HaltOrigin::Manual
+    );
+    assert!(a.check(&HaltSubject::default(), false).is_some());
+    b.merge_remote(&a.replication_snapshot(), "a");
+    assert!(
+        b.check(&HaltSubject::default(), false).is_some(),
+        "the peer stays halted"
+    );
+
+    let r = a.release(&HaltTarget::Global, "ops", None).unwrap();
+    assert_eq!(r.records[0].origin, HaltOrigin::Manual);
+    assert!(a.check(&HaltSubject::default(), false).is_none());
+    b.merge_remote(&a.replication_snapshot(), "a");
+    assert!(
+        b.check(&HaltSubject::default(), false).is_none(),
+        "released by name: the peer takes it"
+    );
+}
+
 #[test]
 fn missing_key_or_foreign_file_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
