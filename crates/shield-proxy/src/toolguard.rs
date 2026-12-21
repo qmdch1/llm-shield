@@ -5259,7 +5259,7 @@ impl PackagePolicy {
             if known && from.is_none() {
                 continue;
             }
-            let shown = format!("{:?}", shown_package(n));
+            let shown = shown_package(n);
             let why = from.unwrap_or("neither popular nor allowed");
             let full = format!("{} {shown} via {} ({why})", i.eco.key(), i.via);
             unknown.push((full, shown.clone()));
@@ -5716,12 +5716,89 @@ fn answer_text(m: &Map<String, Value>) -> Option<Cow<'_, str>> {
     }
 }
 
-/// A package name (normalized: ASCII, no blanks) as evidence shows it.
+/// A package name (normalized: ASCII, no blanks) as evidence shows it:
+/// quoted, cut at 64 characters. A name shaped like a credential
+/// ([`credential_shaped`]) is not shown, only its length.
 fn shown_package(n: &str) -> String {
-    match n.get(..64) {
-        Some(head) if n.len() > 64 => format!("{head}..."),
-        _ => n.to_string(),
+    if credential_shaped(n) {
+        return format!("(a name shaped like a credential, {} characters)", n.len());
     }
+    match n.get(..64) {
+        Some(head) if n.len() > 64 => format!("{:?}", format!("{head}...")),
+        _ => format!("{n:?}"),
+    }
+}
+
+/// The prefixes credentials carry (`ghp_`, `glpat-`, `xoxb-`, `sk-`,
+/// `AKIA`, the `eyJ` of a JSON web token, ...), lower-case, with `_` and
+/// `.` as `-` (as package names are normalized).
+const CREDENTIAL_PREFIXES: &[&str] = &[
+    "ghp-",
+    "gho-",
+    "ghu-",
+    "ghs-",
+    "ghr-",
+    "github-pat-",
+    "glpat-",
+    "gldt-",
+    "glrt-",
+    "glsa-",
+    "xoxa-",
+    "xoxb-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "xapp-",
+    "sk-",
+    "rk-live-",
+    "rk-test-",
+    "pk-live-",
+    "akia",
+    "asia",
+    "aroa",
+    "aida",
+    "aiza",
+    "ya29-",
+    "eyj",
+    "npm-",
+    "pypi-",
+    "hf-",
+    "shpat-",
+    "shpss-",
+    "dop-v1-",
+    "sg-",
+];
+
+/// A name shaped like a credential: a prefix that credentials carry
+/// ([`CREDENTIAL_PREFIXES`]) before 16 letters and digits or more with a
+/// digit among them, or a run of 20 letters and digits or more that reads
+/// as random (3 digits, 3 letters and 12 different characters at least).
+fn credential_shaped(n: &str) -> bool {
+    let l = n.to_ascii_lowercase().replace(['_', '.'], "-");
+    let random = |run: &str, len: usize, digits: usize, letters: usize, distinct: usize| {
+        let mut seen = [false; 128];
+        let mut kinds = 0;
+        for b in run.bytes() {
+            if b < 128 && !seen[usize::from(b)] {
+                seen[usize::from(b)] = true;
+                kinds += 1;
+            }
+        }
+        run.len() >= len
+            && run.bytes().filter(u8::is_ascii_digit).count() >= digits
+            && run.bytes().filter(u8::is_ascii_alphabetic).count() >= letters
+            && kinds >= distinct
+    };
+    let runs = |t: &str| {
+        t.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let prefixed = CREDENTIAL_PREFIXES.iter().any(|p| {
+        l.strip_prefix(p)
+            .is_some_and(|rest| runs(rest).iter().any(|r| random(r, 16, 1, 1, 1)))
+    });
+    prefixed || runs(&l).iter().any(|r| random(r, 20, 3, 3, 12))
 }
 
 /// `tool: FIRST; also "b", "c"; +N more`: of what a call of `tool`
@@ -10336,6 +10413,44 @@ mod package_tests {
             ),
         ] {
             assert_eq!(unknown(cmd), [evidence], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn names_shaped_like_credentials_are_not_shown() {
+        let mut strict = ToolGuardConfig::default();
+        strict.packages.require_known = GuardAction::Block;
+        // Built from pieces: shapes of credentials, not credentials.
+        let token = format!("{}{}{}", "gh", "p_", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        let key = format!("{}{}{}", "AK", "IA", "Z7Q4X2M9K5W8R3T6");
+        let random = "x9f3k2m8q7w4z1v6b5n0p2r7".to_string();
+        for name in [&token, &key, &random] {
+            let cmd = format!("pip install {name} && npm i {name}");
+            let f = found(&strict, &cmd);
+            assert!(!f.is_empty(), "{cmd}");
+            let shown = name.to_ascii_lowercase().replace('_', "-");
+            for (_, _, evidence) in &f {
+                let e = evidence.to_ascii_lowercase();
+                assert!(!e.contains(&shown), "{evidence}");
+                assert!(!e.contains(&shown[6..14]), "{evidence}");
+                assert!(e.contains("shaped like a credential"), "{evidence}");
+            }
+        }
+        // Names of packages are shown.
+        for name in [
+            "widgetry-internal",
+            "acme-tool1024x",
+            "pdfminer3k",
+            "skeleton-ui",
+            "eyjafjalla",
+            "sk-toolkit-2024",
+            "aws-sdk-client-s3-v3",
+        ] {
+            let f = found(&strict, &format!("pip install {name}"));
+            assert!(
+                f.iter().any(|(_, _, e)| e.contains(&format!("{name:?}"))),
+                "{name}: {f:?}"
+            );
         }
     }
 
