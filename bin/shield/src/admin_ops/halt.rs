@@ -64,8 +64,8 @@ pub struct HaltArgs {
     /// Halt until this time (RFC 3339, e.g. 2026-12-31T00:00:00Z).
     #[arg(long, value_name = "RFC3339", value_parser = parse_time)]
     pub until: Option<UtcDateTime>,
-    /// Why (required to halt; recorded in the audit log, the halt record
-    /// and the `system.halted` event).
+    /// Why (required to halt; kept in the halt record and in the reason of
+    /// the `system.halted` event).
     #[arg(long, value_name = "TEXT")]
     pub note: Option<String>,
     /// Print the admin API's JSON instead of text.
@@ -80,7 +80,8 @@ pub struct HaltArgs {
 pub struct ResumeArgs {
     /// `global`, `key:<id>`, `user:<id>`, `ip:<addr>` or a bare IP address.
     pub target: String,
-    /// Why it is released (required; recorded in the audit log).
+    /// Why it is released (required; kept in the reason of the
+    /// `system.resumed` event).
     #[arg(long, value_name = "TEXT")]
     pub note: String,
     /// Print the admin API's JSON instead of text.
@@ -125,7 +126,7 @@ pub fn halt(args: HaltArgs, global_config: Option<&Path>) -> i32 {
             Some(t) => halt_target(t)?,
         };
         let Some(note) = &args.note else {
-            bail!("--note is required: it is recorded in the audit log");
+            bail!("--note is required: it is kept as the reason for the change");
         };
         let note = check_text("--note", note)?;
         let admin = Admin::connect(&args.conn, global_config)?;

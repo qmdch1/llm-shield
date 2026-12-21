@@ -169,7 +169,7 @@ pub struct WhyArgs {
 pub struct UnblockArgs {
     /// `ip:<addr>`, `key:<id>`, `user:<id>` or a bare IP address.
     pub target: String,
-    /// Why it is released (required; recorded in the audit log).
+    /// Why it is released (required; kept in the block history).
     #[arg(long, value_name = "TEXT")]
     pub note: String,
     /// Print the admin API's JSON instead of a table.
@@ -871,7 +871,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 fn check_text(flag: &str, s: &str) -> anyhow::Result<String> {
     let s = s.trim();
     if s.is_empty() {
-        bail!("{flag} must not be empty: it is recorded in the audit log");
+        bail!("{flag} must not be empty: it is kept as the reason for the change");
     }
     if s.chars().count() > MAX_NOTE {
         bail!("{flag} is longer than {MAX_NOTE} characters");
