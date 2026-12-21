@@ -10470,6 +10470,57 @@ mod package_tests {
         }
     }
 
+    /// pipx's own options, as pipx defines them: the package after a flag
+    /// of pipx's is read, and the place or the tool after one with a value.
+    #[test]
+    fn pipx_options_as_pipx_defines_them() {
+        let alert = ToolGuardConfig::default();
+        let net = "https://files.example.net/simple";
+        for cmd in [
+            "pipx install -f reqeusts".to_string(),
+            "pipx inject tools -f reqeusts".to_string(),
+            "pipx run --backend uv reqeusts".to_string(),
+            "pipx run --cooldown 7 reqeusts".to_string(),
+            "pipx run --python-args '-X dev' reqeusts".to_string(),
+            format!("pipx run -i {net} reqeusts"),
+        ] {
+            let v = found(&alert, &cmd);
+            let typo: Vec<&str> = v
+                .iter()
+                .filter(|f| f.0 == "toolguard.package_typosquat")
+                .map(|f| f.2.as_str())
+                .collect();
+            assert_eq!(
+                typo,
+                [r#"Bash: pypi "reqeusts" via pipx (typosquat of the popular package "requests")"#],
+                "{cmd}: {v:?}"
+            );
+        }
+        for (cmd, want) in [
+            (
+                format!("pipx run -i {net} cowsay"),
+                "Bash: pypi index via pipx",
+            ),
+            (
+                format!("pipx install -i {net} black"),
+                "Bash: pypi index via pipx",
+            ),
+            (
+                format!("pipx install --pip-args='-f {net}' black"),
+                "Bash: pypi package from a URL via pipx",
+            ),
+            ("pipx install -f black".into(), ""),
+        ] {
+            let v: Vec<String> = found(&alert, &cmd)
+                .into_iter()
+                .filter(|f| f.0 == "toolguard.package_source")
+                .map(|f| f.2)
+                .collect();
+            let want: Vec<&str> = [want].into_iter().filter(|w| !w.is_empty()).collect();
+            assert_eq!(v, want, "{cmd}");
+        }
+    }
+
     /// A call is judged past the limits of the package walk: popular and
     /// allowed names do not count toward the names kept, what is nested or
     /// long past the walk is read word by word for every installer, and

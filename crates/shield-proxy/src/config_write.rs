@@ -20143,9 +20143,42 @@ const PIPX_SOURCES: &[SourceOption] = &[
 /// reads no prefix).
 const NODE_SOURCES: &[SourceOption] = &[("registry", 3)];
 
+/// One-letter options with a value of pipx install, inject and run (pipx
+/// 1.22): `-i` (`--index-url`) and `-r` (`--requirement`); `-e`
+/// (`--editable`) and `-f` (`--force`) take none.
+const PIPX_SHORT: &str = "ir";
+/// Their long options with a value.
+const PIPX_LONG: &[&str] = &[
+    "app",
+    "backend",
+    "cooldown",
+    "fetch-python",
+    "include-resources-from",
+    "index-url",
+    "lock",
+    "output",
+    "pip-args",
+    "preinstall",
+    "python",
+    "python-args",
+    "requirement",
+    "spec",
+    "suffix",
+    "upgrade-strategy",
+    "with",
+];
+
+/// pipx's options as pipx reads them ([`PIPX_SHORT`], [`PIPX_LONG`],
+/// `sources`): its `-f` is `--force`, not pip's `--find-links`.
+fn pipx_options<'a>(args: &'a [String], sources: &'static [SourceOption]) -> Options<'a> {
+    let mut o = Options::read(args, PIPX_SHORT, &Long::Abbrev(PIPX_LONG, sources));
+    o.given.retain(|&(n, _)| n != "f");
+    o
+}
+
 /// One-letter options with a value of the commands that run a tool from a
-/// registry (`uvx`, `uv run`, `pipx run`, `npx`, `npm exec`, `pnpm dlx`,
-/// `yarn dlx`, `bunx`), before the tool's name.
+/// registry (`uvx`, `uv run`, `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`,
+/// `bunx`; `pipx run`: [`PIPX_SHORT`]), before the tool's name.
 const RUN_SHORT: &str = "pciwf";
 /// Their long options with a value.
 const RUN_LONG: &[&str] = &[
@@ -20961,8 +20994,15 @@ impl TransferScan {
             "pipx" => PIPX_SOURCES,
             _ => &[],
         };
-        let first = first_operand_abbrev(rest, RUN_SHORT, RUN_LONG, sources).unwrap_or(rest.len());
-        let o = Options::read(&rest[..first], RUN_SHORT, &Long::Abbrev(RUN_LONG, sources));
+        let (short, long) = match via {
+            "pipx" => (PIPX_SHORT, PIPX_LONG),
+            _ => (RUN_SHORT, RUN_LONG),
+        };
+        let first = first_operand_abbrev(rest, short, long, sources).unwrap_or(rest.len());
+        let o = match via {
+            "pipx" => pipx_options(&rest[..first], sources),
+            _ => Options::read(&rest[..first], short, &Long::Abbrev(long, sources)),
+        };
         // Options that name the packages; for PyPI tools `-p` is a Python.
         let named: &[&str] = match eco {
             Ecosystem::PyPI => &["from", "spec"],
@@ -21009,7 +21049,7 @@ impl TransferScan {
         match sub {
             "run" => self.tool_run(Ecosystem::PyPI, "pipx", args, depth, env),
             "install" | "inject" => {
-                let o = Options::read(args, PIP_SHORT, &Long::Abbrev(PIP_LONG, PIPX_SOURCES));
+                let o = pipx_options(args, PIPX_SOURCES);
                 self.pip_sources("pipx", &o, env);
                 // `inject VENV SPEC...`
                 let skip = usize::from(sub == "inject");
