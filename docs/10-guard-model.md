@@ -39,7 +39,7 @@ ollama pull llama-guard3      # endpoint: http://127.0.0.1:11434, model: llama-g
 `POST {endpoint}/predict` `{"inputs": "..."}` (HuggingFace text-embeddings-inference, sequence classification).
 It handles both the response `[{"label","score"},...]` and, for batches, nested arrays. Input only (no output check).
 It fires when the score for any of `guard.labels` (case-insensitive) is at or above `guard.threshold`.
-Long input is split into windows of `max_window_chars` size with 10% overlap and sent as **a single batch request**. If the windows exceed `max_windows`, only the leading windows and the last window are sent.
+Long input is split into windows of `max_window_chars` characters that overlap by 10% and cover all of it, sent `max_windows` windows per `/predict` request (the requests run at the same time). Nothing is sampled: an input that needs more than 128 windows (or `max_windows`, if larger; 128 windows of the default 2,000 characters hold about 230,000 characters) is not judged at all, and the request is blocked (`guard_input_too_long`, whatever `guard.failure_policy` says).
 
 ```bash
 docker run -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-latest \
@@ -64,7 +64,7 @@ See `config/snippets/guard.yaml`. Defaults:
 | `categories` | [] (all) | Hazard codes to block. When specified, other codes are ignored |
 | `labels` | injection, jailbreak, malicious, unsafe, label_1 | Classifier positive labels |
 | `threshold` | 0.8 | Classifier threshold |
-| `max_window_chars` / `max_windows` | 2000 / 8 | Window size / maximum number of windows |
+| `max_window_chars` / `max_windows` | 2000 / 8 | `tei_classifier`: window size in characters / windows per `/predict` request (an input that needs more than 128 windows, or `max_windows` if larger, is not judged: see 2.2) |
 | `cache_size` / `cache_ttl` | 1024 / 10m | Verdict cache (0 turns it off) |
 | `max_concurrency` | 8 | Concurrent calls to the guard model |
 | `output.enabled` | true | Response check (llama_guard only) |
@@ -89,7 +89,7 @@ After `circuit_breaker.failures` consecutive failures, calls fail immediately wi
 
 - A guard model also has false positives and false negatives and can be bypassed by adaptive attacks. It is one layer of defense in depth, to be used together with rules, DLP, and the integrity probe.
 - Llama Guard has an input length limit, and this implementation does not truncate or split llama_guard input. Very long input may cause the server to return an error (the failure policy applies).
-- The classifier does not check the middle part of long input that exceeds the window-count limit.
+- A `tei_classifier` input longer than its window cap (see 2.2) is not judged: the request is blocked instead of judged in part.
 - If no codes remain after filtering by `guard.categories`, the input passes. If only `unsafe` arrives without a code, it is blocked as `guard.unknown` (it passes if a category filter is set).
 - Verdicts are cached for the TTL, so if you change the model or policy on the server side, the previous verdicts are used until the TTL expires.
 - A streaming response is blocked late by the latency of one guard model call (when `hold_back` is not used).
@@ -132,7 +132,7 @@ While the classifier is enabled, Shield does not start (exit 78) if a file is mi
 ```yaml
 inbound:
   detectors:
-    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, action: block, timeout: 10s }
+    classifier: { enabled: true, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, max_request_windows: 256, action: block, timeout: 10s, timeout_per_window_ms: 250, concurrency: 0, embeddings: false }
 ```
 
 | Key | Default | Description |
@@ -142,15 +142,20 @@ inbound:
 | `model` | prompt-injection-guard-small | A pinned model (an unknown name is a configuration error) |
 | `threshold` | 0.8 | Lowest probability of the INJECTION label that makes a finding, in (0, 1] |
 | `max_windows` | 128 | Most 512-token windows one text may take, 1 to 128. Every window of a text is judged; a longer text is not judged and fails the classifier (see 7.4) |
+| `max_request_windows` | 256 | Most windows computed for one request, all its texts together (windows already in the cache are free), 1 to 2048. They are counted before any is computed: a request that needs more is not judged and fails the classifier (see 7.5) |
 | `action` | block | `block`: a finding scores 0.7, which blocks on its own under the default thresholds (0.7 x the example weight 1.2 is 0.84, below quarantine at 0.9); `alert`: it scores 0.45 and blocks only together with other findings |
-| `timeout` | 10s | Deadline of the classifier for one request (whole seconds) |
+| `timeout` | 10s | Base deadline of the classifier for one request, whole seconds, at most 60s (see 7.5) |
+| `timeout_per_window_ms` | 250 | Added to the deadline for each window to compute, 0 to 10,000; the deadline stops at 300 s |
+| `concurrency` | 0 (half the inspection slots) | Requests whose classifier work runs at the same time. Always fewer than the inspection slots when there are two or more (a larger value is lowered; warned when `inbound.inspect_concurrency` is set), so the other inspections keep a slot (see 7.5) |
 | `stages` | request_prompt, tool_result, rag_context | Stages judged (only these three are accepted) |
+| `embeddings` | false | Also judge the inputs of embeddings requests, as retrieved documents (see 7.4) |
 
-All keys are reloadable (`inbound.detectors`): a reload applies new settings to the loaded model. A loaded model stays in memory until Shield restarts, also when a reload turns the classifier off.
+All keys are reloadable (`inbound.detectors`): a reload applies new settings to the loaded model, and a new `concurrency` to the requests that start after it. A loaded model stays in memory until Shield restarts, also when a reload turns the classifier off.
 
 ### 7.4 What it judges and how
 
 - Per message: user turns and prompts without a role, tool results and retrieved documents, each with the variants the normalizer made of it (decoded copies such as base64, folded ones such as look-alike letters read as Latin or Korean typed on an English keyboard layout; not the re-spaced and re-joined copies, as for the guard model). Not the application's own system and developer prompts, tool definitions, response formats or request parameters, and not assistant turns: an injection classifier flags instructions, which is what those are. Not the joined copies of several messages either (the rule detectors scan those).
+- Embeddings requests (`/v1/embeddings`, Ollama's `/api/embed` and `/api/embeddings`): their inputs are text to index, not prompts to a model, so by default the classifier does not judge them (the rule detectors scan them as always). With `embeddings: true` each input is judged as a retrieved document (`rag_context`, which `stages` must hold; its findings are `IndirectInjection`), within the same allowance as other requests.
 - A text is tokenized and judged in windows of 512 tokens that overlap by a tenth; its score is the highest window probability. Every window of a text is judged. A text that takes more than `max_windows` windows is not judged at all: the classifier fails for that request, and the global `failure_policy` applies (default `closed`: 503 `inspection_unavailable`), as for a timeout. The default, 128 windows, holds about 58,800 tokens (200 KB or more of English text), so ordinary agent requests stay far below it.
 - A `max_windows` below the default loads with a warning: it makes shorter texts fail (with 16, a text of more than about 7,400 tokens).
 - Results are cached per text and per window (65,536 entries each, 24 hours), so the history a conversation re-sends on every turn is not judged again.
@@ -158,7 +163,14 @@ All keys are reloadable (`inbound.detectors`): a reload applies new settings to 
 
 ### 7.5 Place in the pipeline, deadline and failures
 
-The classifier runs after the cheap pass (normalization and rule detectors), only when the findings so far do not already block, and before the guard model (which then runs only if the classifier did not block either). Like the cheap pass it is CPU work, so it holds an inspection slot (`inbound.inspect_concurrency`; no slot in time: 503 `inspection_busy`). Its deadline is `timeout` for all the texts of a request, enforced by the detection budget, which is checked between windows. A classifier that misses its deadline or fails follows the global `failure_policy` (default `closed`: the request is refused with 503 `inspection_unavailable`), not `guard.failure_policy`.
+The classifier runs after the cheap pass (normalization and rule detectors) and before the guard model (which then runs only if the classifier did not block either). It does not run when the request is refused anyway: the findings so far block, or a detector already failed under `failure_policy: closed`. It is CPU work on this host, in two steps:
+
+1. **Count.** Holding an inspection slot (`inbound.inspect_concurrency`; none in time: 503 `inspection_busy`), within `timeout`, each text is tokenized and the windows it needs computed are counted, without computing any. Windows already in the cache are free; a text judged entirely from the cache is done here; a text over `max_windows` fails the classifier. A request that needs more than `max_request_windows` windows (counted once per distinct text) fails the classifier here: nothing is computed for it.
+2. **Judge.** The deadline is `timeout` plus `timeout_per_window_ms` for each window to compute, at most 300 s, counted from the start of the count: with the defaults 10 s for a short prompt, 20 s for 40 windows (about 18,000 tokens) and 74 s at the full allowance of 256 windows. The request waits, until that deadline, for one of the classifier's own slots (`concurrency`), without holding an inspection slot, then takes an inspection slot again. The classifier slots are fewer than the inspection slots (half of them by default, and never all of them when there are two or more), so requests whose texts need many windows cannot hold every slot while others wait to be inspected. The detection budget stops the work between windows at the deadline.
+
+Each of these failures — a text over `max_windows`, a request over `max_request_windows`, no classifier slot before the deadline, a missed deadline, a model error — follows the global `failure_policy` (default `closed`: the request is refused with 503 `inspection_unavailable` and nothing is forwarded without being judged in full), not `guard.failure_policy`, and is reported as a `system.degraded` event whose `detector_failure` finding says which it was. None of them counts as a strike or as risk for the client: a large request is not an attack in itself, and a client whose requests are too large for the allowance keeps getting the 503, with the reason in the event, until the request or the settings change. With `failure_policy: open` the request goes on with that event, judged by the other detectors (as for any detector failure, see 5).
+
+`timeout_per_window_ms` is about twice the time of one window measured with four running at once (see 7.6): on a slower CPU measure a window (`cargo test --release -p shield-guard --test classifier_model -- --ignored --nocapture`) and raise it.
 
 ### 7.6 Accuracy, latency and memory (measured)
 
@@ -180,7 +192,7 @@ Latency and memory, release build on an Apple M4 Pro (arm64; the machine was sha
 - Four windows at once (four requests in parallel, one thread each): p50 125 ms, p95 269 ms, about 23 windows per second.
 - A 12-word prompt through the proxy: p50 15 ms with the classifier, 1 ms without.
 - Start: the model loads (SHA-256 check, compilation of both lengths) in under a second.
-- Memory: the Shield process held about 1.14 GB resident with the classifier and 0.2 to 0.28 GB without it, so plan for about 0.9 GB more.
+- Memory: loading the model peaks at about 1.6 GB resident; once it is loaded the Shield process holds about 1.19 GB, against 0.2 to 0.28 GB without the classifier. Plan for about 1 GB more, and for the peak at start and when a reload turns the classifier on (it loads the model then). The caches add at most a few tens of MB when full.
 
 ### 7.7 Limitations
 
