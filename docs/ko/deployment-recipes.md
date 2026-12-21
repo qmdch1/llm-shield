@@ -402,9 +402,12 @@ CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.trustStore=$CATALINA_BASE/conf/shi
 CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.trustStorePassword=changeit"
 CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.trustStoreType=PKCS12"
 
-# Only when the server you call requires a client certificate (tls.client_ca):
+# Only when the server you call requires a client certificate (tls.client_ca).
+# The key store holds the private key: give it a password of its own and make
+# it readable by the Tomcat account only (other accounts on the host can see
+# this password in the process list).
 # CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.keyStore=$CATALINA_BASE/conf/shield-client.p12"
-# CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.keyStorePassword=changeit"
+# CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.keyStorePassword=<key store password>"
 # CATALINA_OPTS="$CATALINA_OPTS -Djavax.net.ssl.keyStoreType=PKCS12"
 
 # JDK HttpClient: drop idle connections before Shield does (10 s).
