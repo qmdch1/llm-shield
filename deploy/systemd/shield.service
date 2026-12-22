@@ -92,6 +92,10 @@ SystemCallFilter=@system-service
 # the kernel drop then stalls without an error.
 SystemCallFilter=pidfd_open
 SystemCallFilter=~@privileged @resources
+# A call outside the list fails with EPERM instead of ending the calling
+# thread, so a missing entry shows up as an error in the log rather than as a
+# silent stall.
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
 # auto_block.kernel_drop: Shield runs `nft` to add/remove blocked IPs in the
