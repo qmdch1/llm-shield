@@ -57,6 +57,9 @@ pub(crate) struct Inner {
     pub limits: Limits,
     pub client: reqwest::Client,
     pub upstream_base: String,
+    /// `upstream.headers`, parsed once per snapshot (secret values marked
+    /// sensitive, so `Debug` never shows them).
+    pub upstream_headers: Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
     pub concurrency: Arc<Semaphore>,
     /// Open connections per peer address.
     pub connections: Arc<Counter>,
@@ -117,6 +120,25 @@ pub(crate) struct Inner {
     /// The autonomy budget (`halt.budget`): this snapshot's caps over
     /// buckets kept while a cap does not change.
     pub budget: crate::autonomy::ToolBudget,
+}
+
+/// `upstream.headers` as request headers. Validated at load, so an entry
+/// that does not convert cannot occur; it would be skipped (never sent
+/// half-formed).
+pub(crate) fn upstream_headers(
+    config: &Config,
+) -> Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]> {
+    config
+        .upstream
+        .headers
+        .iter()
+        .filter_map(|(name, h)| {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+            let mut value = reqwest::header::HeaderValue::from_str(h.sent_value()?).ok()?;
+            value.set_sensitive(h.is_secret());
+            Some((name, value))
+        })
+        .collect()
 }
 
 /// Component name of the refusal-integrity probe in
@@ -211,6 +233,7 @@ impl AppState {
                 auth: Authenticator::from_config(&config.auth),
                 limits: Limits::with_share(&config.inbound.rate_limit, Some(share.clone())),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
+                upstream_headers: upstream_headers(&config),
                 concurrency: Arc::new(Semaphore::new(crate::clock::permits(
                     config.inbound.http.max_concurrent_requests,
                 ))),
@@ -349,6 +372,7 @@ impl AppState {
                     .reconfigured(&was.inbound.rate_limit, &config.inbound.rate_limit),
                 client,
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
+                upstream_headers: upstream_headers(&config),
                 concurrency: old.concurrency.clone(),
                 connections: old.connections.clone(),
                 inflight: old.inflight.clone(),
@@ -588,6 +612,7 @@ impl AppState {
             client: self.inner.client.clone(),
             upstream_base: self.inner.upstream_base.clone(),
             api_key: cfg.upstream.api_key.clone(),
+            headers: self.inner.upstream_headers.clone(),
             registry: self.inner.registry.clone(),
             shared: self.inner.integrity.clone(),
             require_request_id_echo: cfg.upstream.require_request_id_echo,

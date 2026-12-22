@@ -3315,6 +3315,10 @@ pub(crate) fn upstream_request(
     if let Some(k) = &state.config().upstream.api_key {
         rb = rb.bearer_auth(k);
     }
+    // `upstream.headers` (names Shield sets itself are refused at load).
+    for (name, value) in state.inner.upstream_headers.iter() {
+        rb = rb.header(name.clone(), value.clone());
+    }
     rb
 }
 

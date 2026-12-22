@@ -1049,6 +1049,8 @@ pub(crate) struct ProbeDeps {
     pub client: reqwest::Client,
     pub upstream_base: String,
     pub api_key: Option<String>,
+    /// `upstream.headers`, like the proxy's own upstream requests.
+    pub headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
     pub registry: Registry,
     pub shared: std::sync::Arc<IntegrityShared>,
     /// `upstream.require_request_id_echo`: a probe reply with a foreign
@@ -1213,7 +1215,8 @@ impl ProbeDeps {
     }
 
     /// Same construction as the proxy's own upstream requests (handler.rs
-    /// `upstream_request`): UUIDv7 `x-request-id`, bearer key, shared client.
+    /// `upstream_request`): UUIDv7 `x-request-id`, bearer key,
+    /// `upstream.headers`, shared client.
     /// Returns the request and the id it carries.
     fn request(&self, method: reqwest::Method, path: &str) -> (reqwest::RequestBuilder, Uuid) {
         let id = Uuid::now_v7();
@@ -1224,6 +1227,9 @@ impl ProbeDeps {
             .header("x-request-id", id.to_string());
         if let Some(k) = &self.api_key {
             rb = rb.bearer_auth(k);
+        }
+        for (name, value) in self.headers.iter() {
+            rb = rb.header(name.clone(), value.clone());
         }
         (rb, id)
     }
@@ -2444,6 +2450,7 @@ mod tests {
             client: crate::tls::http_client_builder().build().unwrap(),
             upstream_base,
             api_key: None,
+            headers: std::sync::Arc::new([]),
             registry: Registry::new(),
             require_request_id_echo: false,
         }

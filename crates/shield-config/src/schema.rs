@@ -500,6 +500,14 @@ pub struct UpstreamConfig {
     /// served.
     #[serde(default)]
     pub flavor: UpstreamFlavor,
+    /// Extra request headers sent to the upstream on every request (e.g.
+    /// a gateway's own credential such as Cloudflare AI Gateway's
+    /// `cf-aig-authorization`), keyed by header name, each with exactly
+    /// one of `value` or `secret` (see [`crate::UpstreamHeader`]).
+    /// Hop-by-hop headers, `Host`, `Content-Length`, `Transfer-Encoding`
+    /// and the headers Shield sets itself are refused at load.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, crate::UpstreamHeader>,
 }
 
 /// API dialect of the upstream (`upstream.flavor`).
@@ -560,6 +568,7 @@ impl UpstreamConfig {
         if self.max_buffered_response_mb > 1 << 20 {
             e.push("upstream.max_buffered_response_mb must be <= 1048576".into());
         }
+        crate::upstream_headers::validate(&self.headers, &mut e);
         e
     }
 
@@ -580,6 +589,15 @@ impl UpstreamConfig {
             w.push(
                 "upstream.connect_timeout_s is 0: every connection to the model server times out \
                  at once (it does not turn the limit off)"
+                    .into(),
+            );
+        }
+        if self.url.starts_with("http://")
+            && self.headers.values().any(crate::UpstreamHeader::is_secret)
+            && !crate::upstream_headers::local_url(&self.url)
+        {
+            w.push(
+                "upstream.headers has secret values and upstream.url is plain http:// to a                  non-local host: they cross the network unencrypted"
                     .into(),
             );
         }

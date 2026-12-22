@@ -19,6 +19,7 @@ mod secret;
 mod siem;
 mod stream;
 mod tools;
+mod upstream_headers;
 mod validate;
 
 use std::path::{Path, PathBuf};
@@ -36,6 +37,7 @@ pub use schema::*;
 pub use siem::*;
 pub use stream::*;
 pub use tools::*;
+pub use upstream_headers::{UpstreamHeader, RESERVED as UPSTREAM_HEADERS_RESERVED};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

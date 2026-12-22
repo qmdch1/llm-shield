@@ -414,6 +414,13 @@ pub fn changed_keys(a: &Config, b: &Config) -> Vec<String> {
     if a.upstream.cache_salt_secret != b.upstream.cache_salt_secret {
         out.push("upstream.cache_salt_secret".into());
     }
+    // `upstream.headers.*.secret` is not serialised either.
+    for name in a.upstream.headers.keys().chain(b.upstream.headers.keys()) {
+        let secret = |c: &Config| c.upstream.headers.get(name).and_then(|h| h.secret.clone());
+        if secret(a) != secret(b) {
+            out.push(format!("upstream.headers.{name}"));
+        }
+    }
     out.retain(|p| !p.is_empty());
     out.sort();
     out.dedup();
