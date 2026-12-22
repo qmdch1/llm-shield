@@ -8,11 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use shield_block::halt::{HaltOrigin, HaltRecord, HaltSnapshot, HaltTombstone};
 use shield_block::{
     BlockKey, BlockRecord, Change, ChangeKind, ReplicationSnapshot, StrikeRule, Tombstone,
 };
 use shield_core::datetime::{self, UtcDateTime};
-use shield_core::{Principal, Stage};
+use shield_core::{HaltScope, HaltTarget, Principal, Stage};
 use uuid::Uuid;
 
 /// Protocol version carried in every body (`v`).
@@ -24,6 +25,9 @@ pub const BLOCKS_PATH: &str = "/cluster/v1/blocks";
 /// Usage shared between instances (`POST`, [`UsageRequest`] →
 /// [`UsageResponse`]).
 pub const USAGE_PATH: &str = "/cluster/v1/usage";
+/// The kill switch: halts and their releases (`POST`, [`HaltsRequest`] →
+/// [`HaltsResponse`]).
+pub const HALTS_PATH: &str = "/cluster/v1/halts";
 
 /// The sender's `cluster.node` name.
 pub const HEADER_NODE: &str = "x-shield-cluster-node";
@@ -750,6 +754,217 @@ pub fn digest(s: &ReplicationSnapshot) -> String {
     tombs.sort();
     let bytes = serde_json::to_vec(&(blocks, tombs)).unwrap_or_default();
     hex::encode(Sha256::digest(&bytes))
+}
+
+// ------------------------------------------------------------- halts
+
+/// `POST /cluster/v1/halts`: the digest of the caller's halts and
+/// tombstones, and the most recent of them (all of them when they fit in
+/// one request, see [`halts_request`]). The receiver merges them and
+/// answers with its own lists, unless its digest is the caller's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaltsRequest {
+    pub v: u32,
+    pub digest: String,
+    #[serde(default)]
+    pub halts: Vec<WireHalt>,
+    #[serde(default)]
+    pub tombstones: Vec<WireHaltTombstone>,
+}
+
+/// The responder's halts and tombstones after it merged the request;
+/// empty lists with `same: true` when its digest equals the caller's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaltsResponse {
+    pub v: u32,
+    pub node: String,
+    pub digest: String,
+    pub same: bool,
+    #[serde(default)]
+    pub halts: Vec<WireHalt>,
+    #[serde(default)]
+    pub tombstones: Vec<WireHaltTombstone>,
+}
+
+/// One halt ([`HaltRecord`]); times in unix milliseconds. Strings, so
+/// one entry a version does not know (a new target kind or scope) is
+/// skipped rather than refusing the whole list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHalt {
+    /// `global`, `key:<id>`, `user:<id>` or `ip:<address>`.
+    pub target: String,
+    /// `all` or `agents`.
+    pub scope: String,
+    pub since_ms: i64,
+    /// `None` = until released.
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    /// `manual` or `auto` (a fail-safe halt is never sent).
+    pub origin: String,
+    pub actor: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The instance it was engaged on.
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+/// A released halt: older versions of the target are not adopted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHaltTombstone {
+    pub target: String,
+    pub at_ms: i64,
+}
+
+impl From<&HaltRecord> for WireHalt {
+    fn from(r: &HaltRecord) -> Self {
+        Self {
+            target: r.target.to_string(),
+            scope: r.scope.as_str().to_string(),
+            since_ms: r.since_ms,
+            until_ms: r.until_ms,
+            origin: r.origin.as_str().to_string(),
+            actor: r.actor.clone(),
+            note: r.note.clone(),
+            node: r.node.clone(),
+        }
+    }
+}
+
+impl WireHalt {
+    /// The halt, refused when it cannot be read, when its version
+    /// (`since`) is more than [`MAX_VERSION_AHEAD`] ahead of `now_ms`, or
+    /// when it claims to be a fail-safe halt (those stay on the instance
+    /// whose record was damaged).
+    pub fn to_record_at(&self, now_ms: i64) -> Result<HaltRecord, String> {
+        not_ahead(self.since_ms, now_ms, "the halt")?;
+        from_ms(self.since_ms)?;
+        if let Some(u) = self.until_ms {
+            from_ms(u)?;
+        }
+        let origin = match self.origin.as_str() {
+            "manual" => HaltOrigin::Manual,
+            "auto" => HaltOrigin::Auto,
+            other => return Err(format!("halt origin {other:?} is not replicated")),
+        };
+        if self.actor.is_empty() {
+            return Err("halt without an actor".into());
+        }
+        if let Some(n) = &self.node {
+            if !valid_node_name(n) {
+                return Err("invalid node name in a halt".into());
+            }
+        }
+        Ok(HaltRecord {
+            target: field(&self.target, "halt target")?.parse::<HaltTarget>()?,
+            scope: self.scope.parse::<HaltScope>()?,
+            since_ms: self.since_ms,
+            until_ms: self.until_ms,
+            origin,
+            actor: field(&self.actor, "halt actor")?,
+            note: opt_field(&self.note, "halt note")?,
+            node: self.node.clone(),
+        })
+    }
+}
+
+impl From<&HaltTombstone> for WireHaltTombstone {
+    fn from(t: &HaltTombstone) -> Self {
+        Self {
+            target: t.target.to_string(),
+            at_ms: t.at_ms,
+        }
+    }
+}
+
+impl WireHaltTombstone {
+    /// The tombstone, refused when it cannot be read or is more than
+    /// [`MAX_VERSION_AHEAD`] ahead of `now_ms`.
+    pub fn to_tombstone_at(&self, now_ms: i64) -> Result<HaltTombstone, String> {
+        not_ahead(self.at_ms, now_ms, "the halt release")?;
+        from_ms(self.at_ms)?;
+        Ok(HaltTombstone {
+            target: field(&self.target, "halt target")?.parse::<HaltTarget>()?,
+            at_ms: self.at_ms,
+        })
+    }
+}
+
+/// Wire form of a halt list.
+pub fn wire_halts(s: &HaltSnapshot) -> (Vec<WireHalt>, Vec<WireHaltTombstone>) {
+    (
+        s.halts.iter().map(WireHalt::from).collect(),
+        s.tombstones.iter().map(WireHaltTombstone::from).collect(),
+    )
+}
+
+/// Reads a peer's halt lists received at `now_ms`; entries that cannot be
+/// read or are refused (see [`WireHalt::to_record_at`]) are skipped and
+/// counted.
+pub fn read_halts_at(
+    halts: &[WireHalt],
+    tombstones: &[WireHaltTombstone],
+    now_ms: i64,
+) -> (HaltSnapshot, usize) {
+    let mut bad = 0usize;
+    let halts = halts
+        .iter()
+        .filter_map(|h| h.to_record_at(now_ms).map_err(|_| bad += 1).ok())
+        .collect();
+    let tombstones = tombstones
+        .iter()
+        .filter_map(|t| t.to_tombstone_at(now_ms).map_err(|_| bad += 1).ok())
+        .collect();
+    (HaltSnapshot { halts, tombstones }, bad)
+}
+
+/// Digest of a halt list: equal on two instances that hold the same
+/// halts (every field) and tombstones.
+pub fn halt_digest(s: &HaltSnapshot) -> String {
+    let (halts, tombs) = wire_halts(s);
+    let mut halts: Vec<String> = halts
+        .iter()
+        .map(|h| serde_json::to_string(h).unwrap_or_default())
+        .collect();
+    halts.sort();
+    let mut tombs: Vec<(String, i64)> = tombs.into_iter().map(|t| (t.target, t.at_ms)).collect();
+    tombs.sort();
+    let bytes = serde_json::to_vec(&(halts, tombs)).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+/// The body of a [`HaltsRequest`] for the list `s`: every halt and
+/// tombstone when they fit in [`MAX_REQUEST_BODY`], else the most recent
+/// ones that do (a change made here is always the most recent of its
+/// target, so it is pushed at once; the rest reaches the peer through the
+/// answer to its own requests, which carry no such limit).
+pub fn halts_request(s: &HaltSnapshot) -> Vec<u8> {
+    let digest = halt_digest(s);
+    let (mut halts, mut tombstones) = wire_halts(s);
+    let encode = |h: &[WireHalt], t: &[WireHaltTombstone]| {
+        serde_json::to_vec(&HaltsRequest {
+            v: VERSION,
+            digest: digest.clone(),
+            halts: h.to_vec(),
+            tombstones: t.to_vec(),
+        })
+        .unwrap_or_default()
+    };
+    let body = encode(&halts, &tombstones);
+    if body.len() <= MAX_REQUEST_BODY {
+        return body;
+    }
+    halts.sort_by_key(|h| std::cmp::Reverse(h.since_ms));
+    tombstones.sort_by_key(|t| std::cmp::Reverse(t.at_ms));
+    let (mut nh, mut nt) = (halts.len(), tombstones.len());
+    loop {
+        nh /= 2;
+        nt /= 2;
+        let body = encode(&halts[..nh], &tombstones[..nt]);
+        if body.len() <= MAX_REQUEST_BODY || (nh == 0 && nt == 0) {
+            return body;
+        }
+    }
 }
 
 // ------------------------------------------------------------- usage

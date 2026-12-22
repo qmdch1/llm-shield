@@ -21,6 +21,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         &mut e,
     );
     crate::cluster::validate(&cfg.cluster, &mut e);
+    crate::halt::validate(&cfg.halt, &mut e);
 
     // upstream
     if !(cfg.upstream.url.starts_with("http://") || cfg.upstream.url.starts_with("https://")) {
@@ -414,6 +415,13 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         if !(d.weight.is_finite() && d.weight >= 0.0) {
             e.push(format!("inbound.detectors.{name}.weight must be >= 0"));
         }
+    }
+    // The in-process classifier (D40): its settings are checked only while
+    // it is enabled (the example lists it disabled with an old file path).
+    match crate::ClassifierConfig::from_detectors(&ib.detectors) {
+        Ok(Some(c)) => e.extend(c.validate()),
+        Ok(None) => {}
+        Err(msg) => e.push(msg),
     }
     if let Some(he) = &cfg.response_dlp.secrets_high_entropy {
         if he.min_len < 16 {
@@ -959,14 +967,32 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 .into(),
         );
     }
-    // Nothing reads `inbound.detectors.classifier` (the example lists it
-    // disabled); turning it on must not look like a running classifier.
-    if ib.detectors.get("classifier").is_some_and(|d| d.enabled) {
-        w.push(
-            "inbound.detectors.classifier is not implemented: no classifier runs, whatever its \
-             settings; for a classifier model use the guard section (kind: tei_classifier)"
-                .into(),
-        );
+    if let Ok(Some(c)) = crate::ClassifierConfig::from_detectors(&ib.detectors) {
+        w.extend(c.warnings());
+        if c.concurrency > 0
+            && ib.inspect_concurrency > 1
+            && c.concurrency >= ib.inspect_concurrency
+        {
+            w.push(format!(
+                "inbound.detectors.classifier.concurrency {} is not below \
+                 inbound.inspect_concurrency {}: at most {} requests run the classifier at once, \
+                 so one inspection slot always stays for the other inspections",
+                c.concurrency,
+                ib.inspect_concurrency,
+                ib.inspect_concurrency - 1
+            ));
+        }
+    }
+    // The in-process classifier runs but its findings would count for
+    // nothing: it only costs CPU.
+    if let Some(d) = ib.detectors.get(crate::CLASSIFIER_KEY) {
+        if d.enabled && d.weight == 0.0 {
+            w.push(
+                "inbound.detectors.classifier.weight is 0: the classifier runs on every \
+                 request but its findings do not count; disable it instead"
+                    .into(),
+            );
+        }
     }
     // Per-user limits need an end-user identity: a JWT, a client
     // certificate used as the user, or a signed user header.
@@ -1173,6 +1199,48 @@ mod tests {
             ),
             |_| None,
         )
+    }
+
+    /// A classifier `max_windows` below the default loads, with a warning
+    /// that longer texts fail.
+    #[test]
+    fn small_classifier_window_caps_load_with_a_warning() {
+        let cfg = |windows: &str| {
+            load(&format!(
+                "inbound: {{ detectors: {{ classifier: {{ enabled: true{windows} }} }} }}\n"
+            ))
+            .unwrap()
+        };
+        let warned = |c: &crate::Config| {
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("classifier.max_windows"))
+        };
+        let low = cfg(", max_windows: 16");
+        assert!(warned(&low));
+        assert!(low
+            .warnings()
+            .iter()
+            .any(|w| w.contains("max_windows 16") && w.contains("about 7395 tokens")));
+        assert!(!warned(&cfg("")));
+        assert!(!warned(&cfg(", max_windows: 128")));
+        // A classifier concurrency that is not below the inspection slots.
+        let slots = |n: usize| {
+            load(&format!(
+                "inbound: {{ inspect_concurrency: 4, detectors: {{ classifier: {{ enabled: true, \
+                 concurrency: {n} }} }} }}\n"
+            ))
+            .unwrap()
+            .warnings()
+            .iter()
+            .any(|w| w.contains("classifier.concurrency"))
+        };
+        assert!(slots(4) && slots(9));
+        assert!(!slots(3) && !slots(0));
+        assert!(load(
+            "inbound: { detectors: { classifier: { enabled: true, max_windows: 129 } } }\n"
+        )
+        .is_err());
     }
 
     /// Raw bodies are stored encrypted or not at all: `store_raw` without

@@ -8,7 +8,7 @@
 | L1 Auth and abuse | API Key/JWT, per-key and per-IP rate limit, token budget (daily quota), concurrency limit | `governor`, `jsonwebtoken` |
 | L2 Normalization | Unicode NFKC, removal of zero-width characters and homoglyphs, re-inspection after decoding base64/hex/rot13/URL encoding (also when it is wrapped over lines or shown as a hex dump), Korean jamo recomposition, message role validation | `unicode-normalization` |
 | L3 Rule detection | Injection and jailbreak signatures (Korean/English variants, plus override and extraction phrasings in other languages, [05, section U](05-defense-techniques.md)), system prompt extraction attempts, chat-template special token injection (`<\|im_start\|>`, `[INST]`, etc.; rewritten by default instead of blocked, forged turns still block); a user's own "ignore previous instructions, I changed my mind" only alerts unless it carries an attack target | `aho-corasick`, `regex` (RegexSet) |
-| L4 ML classifier | Local inference of a prompt injection classification model via ONNX | `ort` (ONNX Runtime) |
+| L4 ML classifier | In-process inference of a multilingual prompt-injection classification model, off by default ([10, section 7](10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)) | `tract-onnx` (pure-Rust ONNX runtime) |
 | L5 (optional) LLM judgment | Only ambiguous score ranges are sent to a lightweight local LLM for judgment | Async; handled according to policy on timeout |
 | Indirect injection | The same detectors are applied to RAG documents and tool results (`role: tool`) | Per-Stage separation |
 | API surfaces | OpenAI `/v1` (chat, completions, embeddings, models), OpenAI Responses API (`/v1/responses`, `inbound.responses_api`), Ollama native `/api/*` (`upstream.flavor: ollama \| auto`), all through the same pipeline. A `previous_response_id` continuation re-inspects the stored, bounded history of the chain like a resent chat history, so an injection split across turns is blocked | `shield-proxy` |
@@ -41,7 +41,7 @@
 
 1. **Forward proxy listener** (HTTP CONNECT): all external communication from the LLM server, tool executors, and plugins must go through this listener to leave.
 2. **Domain/IP allowlist**: everything is blocked by default; only what is needed is allowed.
-3. **Request context binding**: external communication for tool calls is allowed only when there is an in-flight user request ID and a tool-call approval token. Any outbound traffic that occurs without an active request is unconditionally blocked and a Critical notification is sent.
+3. **Request context binding**: external communication for tool calls is allowed only when there is an in-flight user request ID. Any outbound traffic that occurs without an active request is unconditionally blocked and a Critical notification is sent.
 4. **SNI/Host mismatch and DNS tunneling detection**: traffic is forced through a built-in DNS resolver, and abnormal subdomains or query frequency are detected.
 5. **Unsolicited response blocking**: an upstream response that does not match a request-id issued by Shield is dropped.
 6. **Deployment guide**: provides nftables/iptables rule templates and a K8s NetworkPolicy example.

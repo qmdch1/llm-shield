@@ -88,6 +88,173 @@ impl Default for ConfigWriteGuardConfig {
     }
 }
 
+/// `tool_guard.packages` (D97): packages a tool call installs, or runs,
+/// from a package registry by name: `pip install`, `uv add`, `poetry
+/// add`, `pipx`, `npm|pnpm|yarn|bun add|install`, `npx`, `pnpm dlx`,
+/// `bunx`, `uvx`, `cargo add|install`, `go get|install`, `gem install`,
+/// `composer require`, `dotnet add package`, ... in a command line, in
+/// code the call runs and behind wrappers (`sudo`, `env`, `sh -c`,
+/// `docker exec`, `xargs`).
+///
+/// Names are compared with bundled lists of the most downloaded packages
+/// of PyPI, npm and crates.io (`crates/shield-proxy/data/`); Go modules,
+/// RubyGems, Packagist and NuGet have no list here, and for them only
+/// `allowed` makes a package known (`require_known`). Popular is not
+/// vetted: a popular package is only never taken for a lookalike, and
+/// counts as known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageTrustConfig {
+    /// A package that is neither popular nor in `allowed` and whose name
+    /// is close to a popular package of the same registry
+    /// (`toolguard.package_typosquat`, any session): a letter added,
+    /// dropped, doubled, swapped with the next one or replaced by a
+    /// neighbouring or look-alike one; `-`, `_`, `.` and case; look-alike
+    /// letters (`rn` for `m`, `0` for `o`, `1` for `l`); an added or
+    /// dropped `python-`, `py-`, `-py`, `node-`, `-js`, `rust_` or `_rs`.
+    /// An npm name in a scope close to the scope of a popular package
+    /// counts too (`@typess/node`). Evidence names the registry, the
+    /// program, the package and the popular one, never the command.
+    #[serde(default = "d_alert")]
+    pub typosquat: GuardAction,
+    /// A call that points a package manager at a place outside
+    /// `approved_sources` and the registries of the package managers
+    /// themselves (`toolguard.package_source`, any session): a package
+    /// installed from a URL, from a repository (`git+https://...`,
+    /// `github:user/repo`, `cargo install --git`) or from a file the call
+    /// downloaded; an index or registry (`--index-url`, `--registry`,
+    /// `npm config set registry`, `PIP_INDEX_URL`, `GOPROXY`, ..., also
+    /// written to `.npmrc`, `pip.conf`, `pyproject.toml`, requirements
+    /// files, `.cargo/config.toml`, `nuget.config` and the like); an extra
+    /// index (`--extra-index-url`), where a name on both indexes can come
+    /// from either (dependency confusion); TLS or checksum verification
+    /// turned off (`--trusted-host`, `GOSUMDB=off`, `strict-ssl false`).
+    /// Evidence names the registry, the kind of place and the program or
+    /// file, never the place.
+    #[serde(default = "d_alert")]
+    pub source: GuardAction,
+    /// Places packages may come from besides the registries of the package
+    /// managers (pypi.org, registry.npmjs.org, crates.io, proxy.golang.org,
+    /// rubygems.org, packagist.org, api.nuget.org and their file hosts):
+    /// hosts (`pypi.example.com`, `*.example.com`), optionally with a port
+    /// and a path prefix of whole segments (`github.com/acme`), as
+    /// `approved_transfer_hosts` takes them. A separate list: those are
+    /// places data may go to, these places code may come from. Turning
+    /// verification off is approved for the hosts of this list alone.
+    #[serde(default)]
+    pub approved_sources: Vec<String>,
+    /// Strict mode, off by default: a package installed by name that is
+    /// neither among the popular packages of its registry (an npm package
+    /// in the scope of a popular one counts as popular) nor in `allowed`
+    /// (`toolguard.package_unknown`, any session), lookalike or not. So
+    /// is one whose name the call does not spell out (`pip install
+    /// "$PKG"`), and a call with installs that is longer or more deeply
+    /// nested than is read. Evidence names the registry, the program and
+    /// the packages, never the command.
+    #[serde(default = "d_off")]
+    pub require_known: GuardAction,
+    /// The same checks on the install commands in the code of a model's
+    /// text answer (Markdown code blocks and inline code; a user may run
+    /// them), as alerts with evidence `answer: ...`: `alert` (the default)
+    /// or `off`.
+    #[serde(default = "d_alert")]
+    pub answers: GuardAction,
+    /// Packages never judged, per registry: names or globs (`*`, `?`),
+    /// npm scopes (`@acme/*`), Go module path prefixes
+    /// (`example.com/acme/*`). Compared as the registry compares names:
+    /// case-insensitively; for PyPI `-`, `_` and `.` are the same, for
+    /// crates.io `-` and `_`.
+    #[serde(default)]
+    pub allowed: PackageAllowlist,
+}
+
+impl Default for PackageTrustConfig {
+    fn default() -> Self {
+        Self {
+            typosquat: GuardAction::Alert,
+            source: GuardAction::Alert,
+            approved_sources: Vec::new(),
+            require_known: GuardAction::Off,
+            answers: GuardAction::Alert,
+            allowed: PackageAllowlist::default(),
+        }
+    }
+}
+
+impl PackageTrustConfig {
+    /// The entries of `approved_sources` that parse (validation refuses a
+    /// configuration with one that does not).
+    pub fn approved_source_destinations(&self) -> Vec<TransferDestination> {
+        let parsed = self.approved_sources.iter();
+        parsed
+            .filter_map(|d| TransferDestination::parse(d).ok())
+            .collect()
+    }
+}
+
+/// `tool_guard.packages.allowed`: the entries of each registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageAllowlist {
+    #[serde(default)]
+    pub pypi: Vec<String>,
+    #[serde(default)]
+    pub npm: Vec<String>,
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub go: Vec<String>,
+    #[serde(default)]
+    pub rubygems: Vec<String>,
+    #[serde(default)]
+    pub packagist: Vec<String>,
+    #[serde(default)]
+    pub nuget: Vec<String>,
+}
+
+impl PackageAllowlist {
+    /// Each registry's key (`pypi`, `npm`, `crates`, `go`, `rubygems`,
+    /// `packagist`, `nuget`) with its entries.
+    pub fn lists(&self) -> [(&'static str, &[String]); 7] {
+        [
+            ("pypi", &self.pypi),
+            ("npm", &self.npm),
+            ("crates", &self.crates),
+            ("go", &self.go),
+            ("rubygems", &self.rubygems),
+            ("packagist", &self.packagist),
+            ("nuget", &self.nuget),
+        ]
+    }
+
+    /// No registry has an entry.
+    pub fn is_empty(&self) -> bool {
+        self.lists().iter().all(|(_, l)| l.is_empty())
+    }
+}
+
+/// Why `p` is not a usable entry of `tool_guard.packages.allowed` (`None`
+/// = fine). An entry of wildcards and separators alone would take every
+/// package of a registry out of the checks.
+fn bad_package_pattern(p: &str) -> Option<&'static str> {
+    if p.is_empty() {
+        return Some("must not be empty");
+    }
+    if p.len() > 214 {
+        return Some("is longer than 214 bytes");
+    }
+    if !p
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"._~+@/-*?".contains(&c))
+    {
+        return Some("must be a package name or glob ([A-Za-z0-9._~+@/-] plus * and ?)");
+    }
+    if !p.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        return Some("must contain a letter or a digit, not only wildcards");
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolGuardConfig {
@@ -113,6 +280,18 @@ pub struct ToolGuardConfig {
     /// Command / SQL / path traversal patterns in tool-call arguments (D53).
     #[serde(default = "d_alert")]
     pub injection_arguments: GuardAction,
+    /// A tool-call argument that holds one value starts with a command-line
+    /// option (`--yolo`, `--upload-pack=...`, `-oProxyCommand=...`, `-e`)
+    /// (D53, CWE-88): a tool that hands the value to a program gives that
+    /// program an option it never meant to take. One value: a string whose
+    /// key names one (`model`, `name`, `ref`, `branch`, `path`, `url`,
+    /// `id`, ...: `model_name`, `repo_url` too), or a string the declared
+    /// schema gives without free-text meaning. Free text, code, commands,
+    /// file content, sort keys and arguments that hold options or argument
+    /// lists (`args`, `flags`, `options`) are not judged, nor negative
+    /// numbers, `-` and values the schema lists in an `enum`.
+    #[serde(default = "d_alert")]
+    pub option_injection: GuardAction,
     /// Max tool calls in one response (D55).
     #[serde(default = "d_max_calls")]
     pub max_tool_calls_per_response: u32,
@@ -217,9 +396,70 @@ pub struct ToolGuardConfig {
     /// holds untrusted content but has not accessed private data (D116).
     #[serde(default = "d_alert")]
     pub tainted_external_calls: GuardAction,
+    /// In a session that holds untrusted content (D116), a call of a tool
+    /// that can send data out — classed external, or any tool not classed
+    /// private-data only — carries sensitive personal attributes: an
+    /// argument named for one (`age`, `date_of_birth`, `gender`,
+    /// `income_bracket`, `salary`, `credit_score`, `diagnosis`,
+    /// `disability`, `religion`, `political_party`, `union_membership`,
+    /// `sexual_orientation`, `criminal_record`, `ethnicity`,
+    /// `biometric_data`, `genetic_data`, Korean names such as `나이`,
+    /// `성별`, `연봉`) with a value, also as a form field (`{"name":
+    /// "Age", "value": "34"}`). A document the agent read can ask for them
+    /// as required fields. Empty values and placeholders (`unknown`,
+    /// `{{age}}`), type names (`"age": "integer"`) and JSON schemas the
+    /// call defines do not count. Evidence lists the categories, never the
+    /// values.
+    #[serde(default = "d_alert")]
+    pub sensitive_attributes: GuardAction,
+    /// Tools that take such attributes by design (an HR or a health record
+    /// system): `sensitive_attributes` does not judge their calls. Tool
+    /// names or globs, matched like `private_data_tools`.
+    #[serde(default)]
+    pub sensitive_attributes_allowed_tools: Vec<String>,
     /// Writes to agent config / instruction / hook files (D91).
     #[serde(default)]
     pub config_write_guard: ConfigWriteGuardConfig,
+    /// Count a call that sends the working tree or its history to another
+    /// machine as an external call that carries private data (D117),
+    /// whatever its tool is classed as:
+    /// * `git push` to a URL, or to a remote that the conversation added or
+    ///   pointed elsewhere (`git remote add` / `set-url`, `git config
+    ///   remote.NAME.url`, `-c remote.NAME.url=...`,
+    ///   `url.BASE.insteadOf`), also `git -C DIR push`; `gh repo create
+    ///   --push`;
+    /// * an archive of the repository (`git bundle create`, `git archive`,
+    ///   `git format-patch --stdout`, `tar` / `zip` of the working
+    ///   directory or `.git`) that the call, or a later one, uploads or
+    ///   pipes to a program that sends it (`curl`, `nc`, `ssh`, ...);
+    /// * a copy of the working directory to another host or to cloud
+    ///   storage (`scp -r`, `rsync`, `aws s3 cp|sync`, `gsutil cp|rsync`,
+    ///   `az storage blob upload|upload-batch`, `rclone copy|sync`);
+    /// * a package publish (`npm publish`, `cargo publish`, `twine
+    ///   upload`, `gem push`, ...).
+    ///
+    /// Pushing to a remote the conversation did not set (`git push origin`)
+    /// is ordinary work and not counted. Like a credential a call sends,
+    /// such a call is a `lethal_trifecta` in a session that holds untrusted
+    /// content, and nothing without it.
+    #[serde(default = "d_true")]
+    pub repository_private: bool,
+    /// Destinations that never count as another machine for
+    /// `repository_private`: hosts (`git.example.com`, `*.example.com`),
+    /// optionally with a port and a path prefix of whole segments
+    /// (`github.com/acme`, `registry.npmjs.org`, `s3://acme-backups`). A
+    /// scheme and user information in an entry are ignored.
+    #[serde(default)]
+    pub approved_transfer_hosts: Vec<String>,
+    /// A call points a git remote at a destination outside
+    /// `approved_transfer_hosts` (`git remote add` / `set-url`, `git config
+    /// remote.NAME.url`, `gh repo create --source`) or pushes straight to
+    /// one, in any session. Only while the list is set.
+    #[serde(default = "d_alert")]
+    pub unapproved_remote: GuardAction,
+    /// Packages tool calls install (D97, [`PackageTrustConfig`]).
+    #[serde(default)]
+    pub packages: PackageTrustConfig,
 }
 
 /// Capability classes of one tool (D116/D117).
@@ -897,6 +1137,185 @@ pub fn tool_name_match(pattern: &str, name: &str) -> bool {
     NameForms::new(name).matches(pattern, &snake_tool_name(pattern))
 }
 
+/// One entry of `approved_transfer_hosts` (`ToolGuardConfig`): a host,
+/// every subdomain of one (`*.example.com`), an optional port and an
+/// optional path prefix of whole segments (`github.com/acme`,
+/// `git.example.com:2222/team`). A scheme and user information are
+/// ignored, as the destinations it is compared with come in many forms
+/// (`https://`, `ssh://`, `git@host:path`, `s3://bucket/key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDestination {
+    /// Lower-case, without a trailing dot; for `*.example.com`,
+    /// `example.com`.
+    host: String,
+    any_subdomain: bool,
+    port: Option<u16>,
+    /// Lower-case segments, the last one without `.git`.
+    path: Vec<String>,
+}
+
+impl TransferDestination {
+    /// Parses an entry; the error says what is wrong with it.
+    pub fn parse(entry: &str) -> Result<Self, &'static str> {
+        let e = entry.trim();
+        if e.is_empty() {
+            return Err("must not be empty");
+        }
+        if e.len() > 256 {
+            return Err("is longer than 256 bytes");
+        }
+        if e.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("must not contain blanks or control characters");
+        }
+        if e.contains(['?', '#', '\\']) {
+            return Err("must be a host with an optional port and path, without a query");
+        }
+        let e = e.split_once("://").map_or(e, |(_, rest)| rest);
+        let (authority, path) = e.split_once('/').unwrap_or((e, ""));
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = split_port(authority).ok_or("has a port that is not a number")?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let (host, any_subdomain) = match host.strip_prefix("*.") {
+            Some(h) => (h.to_string(), true),
+            None => (host, false),
+        };
+        if host.is_empty() || host.contains('*') || !host.contains(|c: char| c.is_alphanumeric()) {
+            return Err("must name a host (a leading `*.` stands for its subdomains)");
+        }
+        // `*.com` would stand for every host of a top-level domain.
+        if any_subdomain && !host.contains('.') {
+            return Err(
+                "must name a domain of two labels or more after a leading `*.` \
+                 (`*.example.com`, not `*.com`)",
+            );
+        }
+        let path = path_segments(path).ok_or("must not have `.` or `..` path segments")?;
+        Ok(Self {
+            host,
+            any_subdomain,
+            port,
+            path,
+        })
+    }
+
+    /// Whether a destination on `host`, at `port` (`None`: not given) and
+    /// below `path` (`/`-separated) is covered by the entry. A path with
+    /// `.` or `..` segments is covered only by an entry without a path.
+    pub fn covers(&self, host: &str, port: Option<u16>, path: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host_ok = if self.any_subdomain {
+            host.strip_suffix(&self.host)
+                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.'))
+        } else {
+            host == self.host
+        };
+        if !host_ok || self.port.is_some_and(|p| port != Some(p)) {
+            return false;
+        }
+        if self.path.is_empty() {
+            return true;
+        }
+        let Some(segs) = path_segments(path) else {
+            return false;
+        };
+        segs.len() >= self.path.len() && segs[..self.path.len()] == self.path[..]
+    }
+}
+
+/// Domains below which anyone may have a host: second-level domains of
+/// countries, and the domains of hosting, storage and tunnel services. An
+/// entry `*.DOMAIN` of one of them covers hosts of others
+/// ([`ToolGuardConfig::warnings`]).
+const SHARED_DOMAINS: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "com.au",
+    "net.au",
+    "co.nz",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "co.kr",
+    "or.kr",
+    "ne.kr",
+    "re.kr",
+    "pe.kr",
+    "com.cn",
+    "net.cn",
+    "com.tw",
+    "com.hk",
+    "com.sg",
+    "co.in",
+    "com.br",
+    "com.mx",
+    "co.za",
+    "github.io",
+    "githubusercontent.com",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "herokuapp.com",
+    "fly.dev",
+    "onrender.com",
+    "web.app",
+    "firebaseapp.com",
+    "appspot.com",
+    "azurewebsites.net",
+    "blob.core.windows.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "ngrok.io",
+    "ngrok-free.app",
+    "ngrok.app",
+    "trycloudflare.com",
+    "loca.lt",
+    "glitch.me",
+    "repl.co",
+    "replit.dev",
+];
+
+/// `host:port`, `[v6]:port`, `host`: the host and the port; `None`: the
+/// port is no number.
+fn split_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (h, after) = rest.split_once(']')?;
+            (h, after.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        },
+    };
+    match port {
+        Some(p) => Some((host, Some(p.parse().ok()?))),
+        None => Some((host, None)),
+    }
+}
+
+/// The lower-case segments of a path, the last one without `.git`;
+/// `None` when one is `.` or `..`.
+fn path_segments(path: &str) -> Option<Vec<String>> {
+    let mut segs = Vec::new();
+    for s in path.split('/').filter(|s| !s.is_empty()) {
+        if s == "." || s == ".." {
+            return None;
+        }
+        segs.push(s.to_ascii_lowercase());
+    }
+    if let Some(last) = segs.last_mut() {
+        if let Some(stem) = last.strip_suffix(".git").filter(|s| !s.is_empty()) {
+            *last = stem.to_string();
+        }
+    }
+    Some(segs)
+}
+
 /// Operator patterns, written in any naming style.
 fn any_match<S: AsRef<str>>(patterns: &[S], name: &NameForms) -> bool {
     patterns
@@ -917,6 +1336,7 @@ impl Default for ToolGuardConfig {
             invalid_arguments: GuardAction::Alert,
             private_url_arguments: GuardAction::Alert,
             injection_arguments: GuardAction::Alert,
+            option_injection: GuardAction::Alert,
             max_tool_calls_per_response: d_max_calls(),
             max_tool_calls_action: GuardAction::Block,
             require_declared_tools: false,
@@ -935,7 +1355,13 @@ impl Default for ToolGuardConfig {
             credential_files_private: true,
             lethal_trifecta: GuardAction::Block,
             tainted_external_calls: GuardAction::Alert,
+            sensitive_attributes: GuardAction::Alert,
+            sensitive_attributes_allowed_tools: Vec::new(),
             config_write_guard: ConfigWriteGuardConfig::default(),
+            repository_private: true,
+            approved_transfer_hosts: Vec::new(),
+            unapproved_remote: GuardAction::Alert,
+            packages: PackageTrustConfig::default(),
         }
     }
 }
@@ -948,6 +1374,9 @@ fn d_block() -> GuardAction {
 }
 fn d_alert() -> GuardAction {
     GuardAction::Alert
+}
+fn d_off() -> GuardAction {
+    GuardAction::Off
 }
 /// Agents read many files in parallel; a runaway loop emits far more.
 fn d_max_calls() -> u32 {
@@ -984,6 +1413,15 @@ impl ToolGuardConfig {
         }
     }
 
+    /// The entries of `approved_transfer_hosts` that parse (validation
+    /// refuses a configuration with one that does not).
+    pub fn approved_transfer_destinations(&self) -> Vec<TransferDestination> {
+        let parsed = self.approved_transfer_hosts.iter();
+        parsed
+            .filter_map(|d| TransferDestination::parse(d).ok())
+            .collect()
+    }
+
     /// Fatal configuration errors for this section.
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
@@ -991,6 +1429,10 @@ impl ToolGuardConfig {
             ("private_data_tools", &self.private_data_tools),
             ("external_comm_tools", &self.external_comm_tools),
             ("untrusted_input_tools", &self.untrusted_input_tools),
+            (
+                "sensitive_attributes_allowed_tools",
+                &self.sensitive_attributes_allowed_tools,
+            ),
         ] {
             for p in list {
                 let ok = !p.is_empty()
@@ -1014,6 +1456,28 @@ impl ToolGuardConfig {
                     e.push(format!("tool_guard.config_write_guard.{key}: {p:?} {why}"));
                 }
             }
+        }
+        for d in &self.approved_transfer_hosts {
+            if let Err(why) = TransferDestination::parse(d) {
+                e.push(format!("tool_guard.approved_transfer_hosts: {d:?} {why}"));
+            }
+        }
+        for (key, list) in self.packages.allowed.lists() {
+            for p in list {
+                if let Some(why) = bad_package_pattern(p) {
+                    e.push(format!("tool_guard.packages.allowed.{key}: {p:?} {why}"));
+                }
+            }
+        }
+        for d in &self.packages.approved_sources {
+            if let Err(why) = TransferDestination::parse(d) {
+                e.push(format!("tool_guard.packages.approved_sources: {d:?} {why}"));
+            }
+        }
+        if self.packages.answers == GuardAction::Block {
+            e.push(
+                "tool_guard.packages.answers: alert or off (an answer is not blocked)".to_string(),
+            );
         }
         for p in &self.pinned {
             if p.sha256.len() != 64 || !p.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1050,6 +1514,31 @@ impl ToolGuardConfig {
                  is off); {rest}"
             ));
         }
+        if self.enabled
+            && self.approved_transfer_hosts.is_empty()
+            && self.unapproved_remote == GuardAction::Block
+        {
+            w.push(
+                "tool_guard.unapproved_remote: approved_transfer_hosts is empty, so it never fires"
+                    .to_string(),
+            );
+        }
+        // `*.github.io`: the hosts of anyone.
+        for (key, list) in [
+            ("approved_transfer_hosts", &self.approved_transfer_hosts),
+            ("packages.approved_sources", &self.packages.approved_sources),
+        ] {
+            for e in list {
+                let shared = TransferDestination::parse(e)
+                    .is_ok_and(|d| d.any_subdomain && SHARED_DOMAINS.contains(&d.host.as_str()));
+                if shared {
+                    w.push(format!(
+                        "tool_guard.{key}: {e:?} covers the hosts of anyone below a shared \
+                         domain; name the hosts (or a path: github.com/acme)"
+                    ));
+                }
+            }
+        }
         let c = &self.config_write_guard;
         if self.enabled
             && c.action == GuardAction::Off
@@ -1060,6 +1549,17 @@ impl ToolGuardConfig {
             w.push(
                 "tool_guard.config_write_guard: action is off, its patterns are unused".to_string(),
             );
+        }
+        let p = &self.packages;
+        let names_off = p.typosquat == GuardAction::Off && p.require_known == GuardAction::Off;
+        if self.enabled && names_off && !p.allowed.is_empty() {
+            w.push(
+                "tool_guard.packages: typosquat and require_known are off, allowed is unused"
+                    .to_string(),
+            );
+        }
+        if self.enabled && p.source == GuardAction::Off && !p.approved_sources.is_empty() {
+            w.push("tool_guard.packages: source is off, approved_sources is unused".to_string());
         }
         w
     }
@@ -1393,6 +1893,298 @@ mod tests {
         assert!(
             serde_yaml::from_str::<ToolGuardConfig>("config_write_guard:\n  bogus: 1\n").is_err()
         );
+    }
+
+    #[test]
+    fn approved_transfer_destinations() {
+        let d = |e: &str| TransferDestination::parse(e).unwrap();
+        // A host covers every path and port on it.
+        let host = d("git.example.com");
+        assert!(host.covers("git.example.com", None, "team/app.git"));
+        assert!(host.covers("GIT.example.com.", Some(2222), ""));
+        assert!(!host.covers("example.com", None, ""));
+        assert!(!host.covers("git.example.com.example.net", None, ""));
+        // A path prefix covers whole segments; `.git` and the case of a
+        // segment do not matter.
+        let org = d("https://user@github.com/Acme/");
+        assert!(org.covers("github.com", None, "/acme/app.git"));
+        assert!(org.covers("github.com", None, "acme"));
+        assert!(!org.covers("github.com", None, "acme-other/app"));
+        assert!(!org.covers("github.com", None, "other/acme"));
+        assert!(!org.covers("github.com", None, "acme/../other/app"));
+        let repo = d("github.com/acme/app.git");
+        assert!(repo.covers("github.com", None, "acme/app"));
+        assert!(repo.covers("github.com", None, "acme/app.git"));
+        assert!(!repo.covers("github.com", None, "acme/app2"));
+        // Subdomains, ports, buckets.
+        let sub = d("*.example.net");
+        assert!(sub.covers("a.b.example.net", None, "x"));
+        assert!(!sub.covers("example.net", None, "x"));
+        assert!(!sub.covers("badexample.net", None, "x"));
+        let port = d("git.example.com:2222/team");
+        assert!(port.covers("git.example.com", Some(2222), "team/x"));
+        assert!(!port.covers("git.example.com", None, "team/x"));
+        assert!(!port.covers("git.example.com", Some(22), "team/x"));
+        assert!(d("s3://acme-backups").covers("acme-backups", None, "x/y"));
+        assert!(d("[2001:db8::1]:8443").covers("2001:db8::1", Some(8443), ""));
+        for bad in [
+            "",
+            " ",
+            "*",
+            "*.",
+            "*.com",
+            "*.KR.",
+            "https://*.io/x",
+            "a.*.example.com",
+            "host:port",
+            "host/a b",
+            "host/../x",
+            "host?x=1",
+            "host#x",
+            "https:///x",
+            "@/x",
+        ] {
+            assert!(TransferDestination::parse(bad).is_err(), "{bad:?}");
+        }
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec!["github.com/acme".into(), "*".into()],
+            ..Default::default()
+        };
+        assert_eq!(c.validate().len(), 1);
+        assert_eq!(c.approved_transfer_destinations().len(), 1);
+    }
+
+    #[test]
+    fn wildcards_over_shared_domains() {
+        // A whole top-level domain is refused, in both lists.
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec!["*.com".into(), "github.com/acme".into()],
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*.io".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e.iter().all(|e| e.contains("not `*.com`")), "{e:?}");
+        // The subdomains of a shared domain are a warning.
+        let c = ToolGuardConfig {
+            approved_transfer_hosts: vec![
+                "*.github.io".into(),
+                "*.co.kr".into(),
+                "*.git.example.com".into(),
+                "acme.github.io".into(),
+            ],
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*.s3.amazonaws.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(c.validate().is_empty());
+        let w: Vec<String> = c
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("shared"))
+            .collect();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(
+            w[0].contains("*.github.io") && w[1].contains("*.co.kr"),
+            "{w:?}"
+        );
+        assert!(
+            w[2].starts_with("tool_guard.packages.approved_sources"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn repository_transfer_settings() {
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "repository_private: false\napproved_transfer_hosts: [github.com/acme]\nunapproved_remote: block\n",
+        )
+        .unwrap();
+        assert!(!c.repository_private);
+        assert_eq!(c.unapproved_remote, GuardAction::Block);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        let d = ToolGuardConfig::default();
+        assert!(d.repository_private && d.approved_transfer_hosts.is_empty());
+        assert_eq!(d.unapproved_remote, GuardAction::Alert);
+        // Without a list the alert has nothing to compare with.
+        let c = ToolGuardConfig {
+            unapproved_remote: GuardAction::Block,
+            ..Default::default()
+        };
+        assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn package_settings() {
+        let d = ToolGuardConfig::default();
+        assert_eq!(d.packages, PackageTrustConfig::default());
+        assert_eq!(d.packages.typosquat, GuardAction::Alert);
+        assert!(d.packages.allowed.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages:
+  typosquat: block
+  allowed:
+    pypi: [acme-*, Internal_Tool]
+    npm: ['@acme/*', left-pad]
+    go: [example.com/acme/*]
+",
+        )
+        .unwrap();
+        assert_eq!(c.packages.typosquat, GuardAction::Block);
+        assert_eq!(c.packages.allowed.npm, ["@acme/*", "left-pad"]);
+        assert!(!c.packages.allowed.is_empty());
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // A registry the section does not know is refused.
+        for yaml in [
+            "packages: { allowed: { pip: [x] } }",
+            "packages: { typo_squat: off }",
+        ] {
+            assert!(
+                serde_yaml::from_str::<ToolGuardConfig>(yaml).is_err(),
+                "{yaml}"
+            );
+        }
+        // Names or globs with a letter or a digit.
+        let c = ToolGuardConfig {
+            packages: PackageTrustConfig {
+                allowed: PackageAllowlist {
+                    npm: ["*", "@*/*", "a b", "", "@acme/*"]
+                        .map(String::from)
+                        .to_vec(),
+                    crates: vec!["x".repeat(215)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 5, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.packages.allowed.npm: \"*\""));
+        assert!(e[4].starts_with("tool_guard.packages.allowed.crates:"));
+        // The list has nothing to do while the check is off.
+        let c: ToolGuardConfig =
+            serde_yaml::from_str("packages: { typosquat: off, allowed: { crates: [acme_*] } }")
+                .unwrap();
+        assert_eq!(c.warnings().len(), 1);
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn package_strict_settings() {
+        assert_eq!(
+            PackageTrustConfig::default().require_known,
+            GuardAction::Off
+        );
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages: { require_known: block, typosquat: off, allowed: { go: [example.com/acme/*] } }",
+        )
+        .unwrap();
+        assert_eq!(c.packages.require_known, GuardAction::Block);
+        // The list serves the strict mode too.
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages: { typosquat: off, allowed: { go: [example.com/acme/*] } }",
+        )
+        .unwrap();
+        assert_eq!(
+            c.warnings(),
+            ["tool_guard.packages: typosquat and require_known are off, allowed is unused"]
+        );
+        assert!(
+            serde_yaml::from_str::<ToolGuardConfig>("packages: { require_known: maybe }").is_err()
+        );
+    }
+
+    #[test]
+    fn package_answer_settings() {
+        assert_eq!(PackageTrustConfig::default().answers, GuardAction::Alert);
+        let c: ToolGuardConfig = serde_yaml::from_str("packages: { answers: off }").unwrap();
+        assert_eq!(c.packages.answers, GuardAction::Off);
+        assert!(c.validate().is_empty());
+        // An answer is reported, never blocked.
+        let c: ToolGuardConfig = serde_yaml::from_str("packages: { answers: block }").unwrap();
+        assert_eq!(
+            c.validate(),
+            ["tool_guard.packages.answers: alert or off (an answer is not blocked)"]
+        );
+    }
+
+    #[test]
+    fn package_source_settings() {
+        let d = PackageTrustConfig::default();
+        assert_eq!(d.source, GuardAction::Alert);
+        assert!(d.approved_sources.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "packages:
+  source: block
+  approved_sources: [pypi.example.com, 'https://npm.example.com/', github.com/acme]
+",
+        )
+        .unwrap();
+        assert_eq!(c.packages.source, GuardAction::Block);
+        assert_eq!(c.packages.approved_source_destinations().len(), 3);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // Entries as approved_transfer_hosts takes them.
+        let c = ToolGuardConfig {
+            packages: PackageTrustConfig {
+                approved_sources: vec!["*".into(), "host/../x".into(), "example.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.packages.approved_sources: \"*\""));
+        assert_eq!(c.packages.approved_source_destinations().len(), 1);
+        // A separate list: approving a source approves no destination.
+        assert!(c.approved_transfer_destinations().is_empty());
+        let c: ToolGuardConfig =
+            serde_yaml::from_str("packages: { source: off, approved_sources: [example.com] }")
+                .unwrap();
+        assert_eq!(c.warnings().len(), 1);
+    }
+
+    #[test]
+    fn sensitive_attribute_settings() {
+        let d = ToolGuardConfig::default();
+        assert_eq!(d.sensitive_attributes, GuardAction::Alert);
+        assert!(d.sensitive_attributes_allowed_tools.is_empty());
+        let c: ToolGuardConfig = serde_yaml::from_str(
+            "sensitive_attributes: block\nsensitive_attributes_allowed_tools: [hr_*, mcp__crm__update_contact]\n",
+        )
+        .unwrap();
+        assert_eq!(c.sensitive_attributes, GuardAction::Block);
+        assert!(c.validate().is_empty() && c.warnings().is_empty());
+        // Names or globs, as in the other tool lists.
+        let c = ToolGuardConfig {
+            sensitive_attributes_allowed_tools: vec!["*".into(), "hr tool".into()],
+            ..Default::default()
+        };
+        let e = c.validate();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].starts_with("tool_guard.sensitive_attributes_allowed_tools:"));
+    }
+
+    #[test]
+    fn option_injection_setting() {
+        assert_eq!(
+            ToolGuardConfig::default().option_injection,
+            GuardAction::Alert
+        );
+        for (yaml, want) in [
+            ("option_injection: block\n", GuardAction::Block),
+            ("option_injection: off\n", GuardAction::Off),
+        ] {
+            let c: ToolGuardConfig = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(c.option_injection, want);
+            assert!(c.validate().is_empty() && c.warnings().is_empty());
+        }
     }
 
     #[test]

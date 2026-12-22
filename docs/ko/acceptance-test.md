@@ -2,7 +2,7 @@
 
 이 문서는 설치된 LLM Shield 를 검수하는 담당자를 위한 시험 절차서입니다. 항목마다 목적, 실행 명령, 기대 결과, 판정란이 있습니다. [install.md](install.md) 의 절차로 설치를 마친 서버에서 순서대로 수행합니다. 시험 중에는 시험용 요청이 차단 기록으로 남고 일부 항목은 시험 PC 를 일시 차단하므로, 운영 개시 전이나 점검 시간에 수행하십시오.
 
-> **작성 시 확인 방법.** 항목의 HTTP 상태, 오류 코드, 명령 출력은 개발 장비에서 시험용 모델 서버로 확인했거나 소스 코드에 근거합니다. 실제 RHEL / Ubuntu 서버와 실제 모델에서는 확인하지 않았습니다. systemd 와 관련된 항목(T-01, T-14, T-26)은 개발 장비에서 실행할 수 없어 유닛 파일과 소스 코드에 근거합니다.
+> **작성 시 확인 방법.** 항목의 HTTP 상태, 오류 코드, 명령 출력은 개발 장비에서 시험용 모델 서버로 확인했거나 소스 코드에 근거합니다. 실제 RHEL / Ubuntu 서버와 실제 모델에서는 확인하지 않았습니다. systemd 와 관련된 항목(T-01, T-14, T-26, T-37 의 `systemctl restart`)은 개발 장비에서 실행할 수 없어 유닛 파일과 소스 코드에 근거합니다(T-37 의 정지 유지는 프로세스를 직접 재시작해 확인했습니다).
 
 ## 1. 시험 전제
 
@@ -560,6 +560,105 @@ shield requests --key <KEY_ID> --status 401 --since 10m
 
 기대 결과: 두 요청 모두 `HTTP 401` 이고 본문이 같습니다(`"code":"invalid_api_key"`). `shield events` 에 `inbound.blocked`, `RULE` `key_ip_not_allowed`, `CLIENT` 에 요청을 보낸 주소와 `key:<KEY_ID>` 가 있는 행이 있고, `shield requests` 에 상태 401 인 행이 있습니다. 허용 대역 안의 장비에서 같은 키로 보낸 요청은 정상(T-01)입니다. 같은 주소에서 인증 실패가 누적되면 자동 차단되므로, 시험 후 `shield blocks` 를 확인하고 필요하면 해제합니다.
 
+### T-36 긴급 정지와 재개
+
+목적: 관리자가 Shield 를 내리지 않고 한 클라이언트의 요청을 즉시 멈추고 다시 허용할 수 있으며, 그 조작이 기록됩니다([operations.md 4.6](operations.md#46-긴급-정지킬-스위치와-재개)). 운영 중인 키를 정지하지 않도록 시험용 키 `halt-test` 를 만들어 사용합니다. 시험 전 `shield halt` 는 `Nothing is halted.` 여야 합니다.
+
+시험용 키를 만듭니다. 마지막 명령이 출력하는 해시를 복사합니다.
+
+```sh
+cd /etc/shield
+(umask 077; openssl rand -hex 32 > secrets/halt-test.key)
+cp -p shield.yaml shield.yaml.test-bak
+shield --hash-key < secrets/halt-test.key
+```
+
+`shield.yaml` 의 `auth.keys` 목록에 다음 항목을 추가합니다.
+
+```yaml
+    - id: halt-test
+      sha256: "<위에서 출력한 해시>"
+```
+
+설정을 반영하고 시험용 키로 요청하는 함수를 만듭니다.
+
+```sh
+shield reload; echo "exit $?"
+HKEY()  { printf 'Authorization: Bearer %s\n' "$(cat /etc/shield/secrets/halt-test.key)"; }
+hchat() {   # 시험용 키(halt-test)로 요청
+  curl -sS --cacert "$CA" -w '\nHTTP %{http_code}\n' -H @<(HKEY) -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"안녕하세요\"}]}" \
+    "$SHIELD_URL/v1/chat/completions"
+}
+hchat
+```
+
+기대 결과: `exit 0`, `HTTP 200`.
+
+정지하고 확인합니다.
+
+```sh
+shield halt key:halt-test --note "검수 T-36"
+hchat
+chat '안녕하세요'
+shield halt
+sleep 2
+shield events --type system.halted --since 10m
+```
+
+기대 결과:
+
+- `shield halt key:halt-test` 는 `Halted key:halt-test: every API request of key:halt-test is refused, until released.` 를 출력합니다.
+- `hchat` 은 `HTTP 403`, `"code":"service_halted"`, 메시지 `운영자가 서비스를 긴급 정지했습니다.`(`messages.contact` 를 설정했으면 문의처가 뒤에 붙습니다).
+- 다른 키를 쓰는 `chat` 은 `HTTP 200`.
+- `shield halt` 에 `1 halt(s) in effect:` 와 `key:halt-test  all requests, until released, since <시각> by admin: 검수 T-36`.
+- `shield events` 에 `TYPE` `system.halted`, `SEVERITY` `high`, `CLIENT` 에 `key:halt-test`, `REASON` 이 `key:halt-test halted (all requests) by admin` 으로 시작하는 행.
+
+재개하고 기록을 확인합니다.
+
+```sh
+shield resume key:halt-test --note "검수 T-36 해제"
+hchat
+sleep 2
+shield events --type system.resumed --since 10m
+curl -sS -H @<(AUDITOR) "$ADMIN_URL/admin/audit/access-log?limit=20"; echo
+```
+
+기대 결과: `Released the halt of key:halt-test (all requests).`, `hchat` 은 `HTTP 200`. `shield events` 에 `system.resumed` 행(`REASON` 이 `halt of key:halt-test (all requests) released by admin` 으로 시작). 감사 추적에 `admin_id` `admin` 으로 `POST /admin/halts`(`status` 201)와 `POST /admin/halts/key:halt-test/release`(`status` 200)가 있습니다. 같은 요청에는 실행 전에 남긴 `status` 가 `null` 인 행도 함께 있습니다. `--note` 사유는 감사 추적 목록이 아니라 위 이벤트의 `REASON` 에 있습니다(잘린 전체 내용은 `shield events --json`).
+
+T-37 을 이어서 수행하므로 시험용 키는 아직 삭제하지 않습니다.
+
+### T-37 재시작 후 정지 유지
+
+목적: 서비스를 재시작해도 긴급 정지가 풀리지 않습니다. 이력 DB 가 파일인 구성(enterprise 프로필의 기본값)에서 시험합니다. 이력을 메모리에 두는 구성은 정지가 재시작 때 끝납니다.
+
+```sh
+cd /etc/shield
+shield halt key:halt-test --note "검수 T-37"
+systemctl restart shield
+sleep 5
+hchat
+chat '안녕하세요'
+shield halt
+shield doctor | grep -F '] halt'
+```
+
+기대 결과: 재시작 후에도 `hchat` 은 `HTTP 403` `service_halted` 이고 `chat` 은 `HTTP 200`. `shield halt` 목록에 `key:halt-test` 가 있고 `FAIL-SAFE` 로 시작하는 줄은 없습니다. `shield doctor` 는 `[WARN] halt: 1 halt(s) in effect: key:halt-test (all); ...` 를 표시합니다.
+
+정지를 해제하고 시험용 키를 삭제합니다.
+
+```sh
+shield resume key:halt-test --note "검수 T-37 해제"
+hchat
+cp -p shield.yaml.test-bak shield.yaml
+shield reload; echo "exit $?"
+hchat
+rm shield.yaml.test-bak secrets/halt-test.key
+unset -f HKEY hchat
+```
+
+기대 결과: 해제 후 `hchat` 은 `HTTP 200`, 설정 복구는 `exit 0`, 마지막 `hchat` 은 `HTTP 401` `invalid_api_key`(시험용 키 삭제 확인).
+
 ## 4. 시험 후 정리
 
 ```sh
@@ -594,7 +693,7 @@ unset -f KEY ADMIN AUDITOR chat
 | T-18 | 브라우저 거부 | 403 `browser_request` |  |  |
 | T-19 | 접속기록 | 정상·차단 요청의 행 |  |  |
 | T-20 | 감사 추적 | 행위자·거부 기록 |  |  |
-| T-21 | 무결성 검증 | `"ok":true`, 네 체인 모두 정상 |  |  |
+| T-21 | 무결성 검증 | `"ok":true`(이벤트 체인)와 `tables` 세 항목 모두 정상 |  |  |
 | T-22 | 설정 리로드 | 적용 0, 거부 1 |  |  |
 | T-23 | 자체 시험 | 모두 `OK` |  |  |
 | T-24 | 우회 차단 | 직접 접속 실패 |  |  |
@@ -609,5 +708,7 @@ unset -f KEY ADMIN AUDITOR chat
 | T-33 | 차단 공유(조건부) | 다른 인스턴스에 차단·해제 적용 |  |  |
 | T-34 | 웹 콘솔(조건부) | 켠 경우에만 제공, 다른 출처·헤더 없는 브라우저 요청 403, 감사 추적 기록, 자동 로그아웃, 이전 접속 표시 |  |  |
 | T-35 | API 키 접속 허용 대역(조건부) | 허용 대역 밖 401(틀린 키와 동일), `key_ip_not_allowed` 이벤트 |  |  |
+| T-36 | 긴급 정지와 재개 | 정지한 키 403 `service_halted`, 다른 키 200, `system.halted` 이벤트와 감사 추적, 재개 후 200 |  |  |
+| T-37 | 재시작 후 정지 유지 | 재시작 후에도 403, 재개 후 200 |  |  |
 
 시험 일시: ______  시험자: ______  확인자: ______  `shield --version`: ______

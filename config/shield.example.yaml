@@ -213,7 +213,15 @@ inbound:
     # initial consonants or romanised: an alert-level finding).
     special_token: { action: neutralize }   # neutralize (default: a zero-width space is inserted inside each chat-template token on every route; forged turns and encoded tokens still block) | block | alert (forward as sent: needed for pre-templated prompts and Ollama raw)
     structure:  { enabled: true, weight: 1.0, many_shot_max_score: 0.45 }   # cap for many-shot patterns (alert only, below the block threshold)
-    classifier: { enabled: false, weight: 1.2, model: "models/prompt_guard.onnx", threshold: 0.8 }
+    # In-process prompt-injection classifier (D40, docs/10-guard-model.md section 7): off by default. Needs its model in the
+    # models directory (`shield models fetch --classifier`, about 290 MB); while enabled, Shield does not start without it.
+    # About 1 GB more memory and about 110 ms of one core per 512-token window of each user message, tool result or document.
+    # threshold: lowest INJECTION probability that makes a finding; action: block (score 0.7) | alert (0.45).
+    # Every window of a text is judged: a text over max_windows windows (128, about 58,800 tokens) or a request over
+    # max_request_windows windows to compute (256) is not judged and follows failure_policy. timeout: whole seconds, at
+    # most 60s, plus timeout_per_window_ms for each window (at most 300 s in all); concurrency: requests running it at once
+    # (0 = half the inspection slots); embeddings / system_messages: also judge embeddings inputs / system messages.
+    classifier: { enabled: false, weight: 1.2, model: prompt-injection-guard-small, threshold: 0.8, max_windows: 128, max_request_windows: 256, action: block, timeout: 10s, timeout_per_window_ms: 250, concurrency: 0, embeddings: false, system_messages: false }
     # normalizer: size limits of the decoded / folded text variants (defaults apply). max_variant_bytes and
     # max_total_variant_bytes are floors, raised to 4x and 12x the input text; max_decode_total_bytes is raised to cover
     # the whole text; max_variants counts decoded variants only (0 turns all variants off). A limit that would still drop
@@ -345,6 +353,8 @@ admin:
 #   blocked: null                         # replaces the text of a blocked request (must not say why it was blocked)
 #   response_blocked: null                # replaces the text shown instead of a blocked response
 #   sensitive_data_blocked: null          # replaces the first sentence of a request refused by inbound.dlp (the kinds found are appended)
+#   halted: null                          # replaces the text of 403 service_halted (the service or the client is halted)
+#   agents_halted: null                   # replaces the text of 403 agents_halted (agent traffic is halted; plain chat still works)
 #   contact: "문의: 정보보호팀 (내선 1234)"   # appended to every block notice
 #   stream_notice: false                  # true: a streamed /v1/chat/completions or /v1/completions response that is blocked mid-stream carries the response_blocked text as its last content (default: it only ends with finish_reason content_filter)
 
@@ -406,6 +416,23 @@ auto_block:
   # from the admin API or attack evidence where the client IP is the TCP peer.
   # kernel_drop runs `nft -f -` (needs CAP_NET_ADMIN, AF_NETLINK and deploy/kernel-drop/shield-block.nft: deploy/kernel-drop/README.md); qualifying automatic IP blocks keep it after a restart.
   kernel_drop: { enabled: false, ipset: "shield_block", after_level: 3, resync_interval: 5m }   # resync_interval: periodic nft flush + re-add (0s = off)
+
+halt:                              # kill switch, automatic part (manual halts: shield halt / shield resume)
+  auto:                            # circuit breaker: halts a client's agent traffic
+    enabled: false
+    threshold: 3                   # critical agent findings of one client ...
+    window: 10m                    # ... within this time
+    scope: agents                  # agents | all (every request of the client)
+    duration: 24h                  # 0s = until an operator releases it; else 1m to 30d
+    rules: [lethal_trifecta, decoy_tool_called, "toolguard.config_write.*", "dlp.exfil.*"]   # exact ids or prefixes ending in *
+  budget:                          # autonomy budget: tool calls in model responses, per client (named like auto_block)
+    tool_calls_per_minute: 0       # 0 = no cap
+    tool_calls_per_day: 0          # 0 = no cap
+    action: block                  # alert | block (429 tool_call_budget_exceeded with Retry-After) | halt
+    scope: agents                  # action halt: agents | all
+    duration: 24h                  # action halt: 0s = until released; else 1m to 30d
+  agent_principals: []             # every request of these clients is agent traffic: "key:<id>", "user:<id>", "ip:<address or CIDR>" (restart, at most 1000)
+  egress_without_token: allow      # refuse: while a principal is halted, refuse egress connections without a request token (restart)
 
 notify:
   dedup_window_s: 300
@@ -508,6 +535,11 @@ tool_guard:
   # D53: shell chaining, $( ), backticks, SQL tautologies / UNION SELECT,
   # path traversal, file:// in arguments.
   injection_arguments: alert
+  # D53 (CWE-88): an argument that holds one value (model, name, ref, branch, path, url, id, ... or a
+  # string of the declared schema without free-text meaning) starts with a command-line option
+  # (--yolo, --upload-pack=..., -oProxyCommand=...). Free text, code, commands, file content and
+  # args / flags / options arguments are not judged. Rule toolguard.option_injection.
+  option_injection: alert
   # D55: maximum tool calls in one response (0 = unlimited) and the action. Function calls and the
   # built-in tool calls of the Responses API count together.
   max_tool_calls_per_response: 64
@@ -534,6 +566,19 @@ tool_guard:
   credential_files_private: true
   lethal_trifecta: block         # untrusted input + private data + external call in one session (fetch tools are judged on their arguments)
   tainted_external_calls: alert
+  # Sensitive personal attributes (age or birth date, sex or gender, income / salary / credit score,
+  # health, religion, political opinion, union membership, sexual orientation, criminal record, race or
+  # ethnicity, biometric or genetic data; Korean key names too) in the arguments of a tool that can send
+  # data out, in a session that holds untrusted input. Evidence lists the categories only.
+  sensitive_attributes: alert
+  sensitive_attributes_allowed_tools: []   # e.g. ["hr_*"]: tools that take such attributes by design
+  # The working tree or its history sent to another machine (git push to a URL or to a remote the
+  # conversation added or re-pointed, gh repo create --push, package publishes, archives or copies of the
+  # tree that leave) counts like credentials a call sends: a lethal_trifecta in a session that holds
+  # untrusted input. A push to a remote the conversation did not set is ordinary work.
+  repository_private: true
+  approved_transfer_hosts: []    # e.g. ["github.com/acme", "npm.example.com", "*.git.example.com"]; a public registry here approves publishing any package to it; *.com is refused
+  unapproved_remote: alert       # while approved_transfer_hosts has entries: a remote or push outside it
   # Request-side hygiene (D55, D89, D90)
   max_tool_rounds: 500           # assistant tool-call rounds already in the conversation
   max_tool_rounds_action: alert  # off | alert | block (a block would end a long agent session for good)
@@ -560,6 +605,27 @@ tool_guard:
     routine_action: alert        # routine project files (AGENTS.md, CLAUDE.md, CI workflows, .husky, .npmrc, launch.json, ...): alert | block | off
     extra_patterns: []           # e.g. ["deploy/", "*.secrets.yml"]
     allow_patterns: []           # e.g. ["AGENTS.md"] where the agent may edit it, ["etc/systemd/system/nginx*"] where it may enable that unit
+  # D97: packages a tool call installs or runs from a registry by name (pip, uv, poetry, pipx,
+  # npm / pnpm / yarn / bun, npx, cargo, go, gem, composer, dotnet), in command lines, behind
+  # wrappers and in code the call runs. Evidence names the registry, the program and the package,
+  # never the command or the place packages come from.
+  packages:
+    typosquat: alert             # a name close to a popular PyPI / npm / crates.io package (reqeusts, @typess/node): off | alert | block
+    # From a URL, a repository, a downloaded file or another index or registry (options, variables,
+    # config commands, a written .npmrc / pip.conf / pyproject.toml / requirements file / ...), or
+    # with TLS or checksum verification off. An extra index gets a dependency-confusion note.
+    source: alert                # off | alert | block
+    approved_sources: []         # mirrors and repositories besides the official registries, e.g. ["pypi.example.com", "*.npm.example.com", "github.com/acme"]; *.com is refused, *.github.io warns
+    require_known: off           # strict mode: every package neither popular nor in `allowed`: off | alert | block
+    answers: alert               # the same checks on install commands in the code of a text answer, reported only: alert | off
+    allowed:                     # never judged: names, globs, npm scopes, Go module path prefixes
+      pypi: []                   # e.g. ["acme-*"]
+      npm: []                    # e.g. ["@acme/*"]
+      crates: []
+      go: []                     # e.g. ["example.com/acme/*"]
+      rubygems: []
+      packagist: []
+      nuget: []
 
 stream:
   # D113: add a random-length `obfuscation` field to every SSE data event so

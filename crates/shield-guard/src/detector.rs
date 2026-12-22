@@ -108,7 +108,7 @@ const SKIP_VARIANTS: &[&str] = &["nl", "words", "join", "skel", "zw", "rejoin"];
 /// `kind` is a re-spaced or re-joined copy the guard does not judge: one
 /// of [`SKIP_VARIANTS`], or such a copy of a decoded text (`b64>skel`).
 /// The decoded text itself (`b64`) is judged.
-fn skipped_variant(kind: &str) -> bool {
+pub(crate) fn skipped_variant(kind: &str) -> bool {
     SKIP_VARIANTS.contains(&kind)
         || kind
             .rsplit_once('>')
@@ -117,7 +117,7 @@ fn skipped_variant(kind: &str) -> bool {
 
 /// Splits a `U+FDD0 kind U+FDD1 body` tagged variant (see
 /// `shield_detect::variant`); untagged text is returned as is.
-fn split_variant(text: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_variant(text: &str) -> (Option<&str>, &str) {
     if let Some(rest) = text.strip_prefix('\u{FDD0}') {
         if let Some(end) = rest.find('\u{FDD1}') {
             return (Some(&rest[..end]), &rest[end + '\u{FDD1}'.len_utf8()..]);

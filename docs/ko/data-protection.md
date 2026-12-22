@@ -360,6 +360,11 @@ curl -sS -H @<(AUTH_ADMIN) http://127.0.0.1:9000/admin/events/<EVENT_ID>/raw
 
 어느 경우인지는 `ls /var/lib/shield/history.db.chain.key` 로 확인합니다(파일이 있으면 첫 번째 경우). `raw_encryption_key_file` 을 추가하거나 바꾸면 Responses API 대화 상태 파일의 암호화 키도 함께 바뀌므로, 그 시점에 저장되어 있던 대화는 이어가지 못할 수 있습니다.
 
+긴급 정지 기록(`halt-state.json`, [operations.md 4.6](operations.md#46-긴급-정지킬-스위치와-재개))도 같은 키에서 파생한 키로 위변조를 검증합니다.
+
+- `raw_encryption_key_file` 을 처음 추가하는 경우: 다음 시작 때 이전 키(`responses-state.key`)로 기록을 읽고 새 키로 다시 저장합니다. 정지 상태는 그대로 유지됩니다.
+- 이미 설정된 `raw_encryption_key_file` 을 다른 키로 바꾸거나 설정을 지우는 경우: 기록을 검증할 수 없으므로 Shield 는 **서비스 전체가 정지된 상태(fail-safe)로 시작**하고, 이벤트와 `shield doctor` 에 "다른 키로 봉인됨(sealed with another key)"이 표시됩니다. 키를 바꾸기 전에 `shield halt --json` 으로 정지 목록을 저장해 두고, 시작 후 `shield resume global --note "<키 교체>"` 로 해제한 다음 필요한 정지를 다시 거십시오.
+
 ### 6.3 보존 기간과 파기
 
 - 보존 기간이 지난 기록은 자동으로 삭제합니다. 감사 체인은 삭제 지점을 서명하여 이후 기록의 검증이 유지됩니다.

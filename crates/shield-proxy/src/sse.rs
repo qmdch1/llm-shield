@@ -14,6 +14,11 @@
 //! disconnected or stopped reading (`stream.client_stall_s`) even while
 //! the connection is not polling the body, and sends `: keepalive` SSE
 //! comments after `stream.keepalive_s` without output.
+//!
+//! Install commands in answers (D97, `tool_guard.packages.answers`): the
+//! text of each choice (`delta.content`; `text` on legacy completions) is
+//! copied as it is released and judged once the choice is complete, as a
+//! buffered answer is; no text waits for it.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -280,6 +285,48 @@ impl Stream for Watchdog {
     }
 }
 
+/// Resolves once the request of the stream must stop (never without a
+/// stopper).
+async fn halted(h: &mut Option<crate::halt::Stopper>) -> crate::halt::Stop {
+    match h {
+        Some(s) => s.stopped().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The upstream of a stream whose request can be stopped: the halt sweep
+/// drops it at once ([`crate::halt::Stopper::on_cut`]). Cut, it never
+/// ends (the stopper ends the stream, with the stop's error event).
+struct Cuttable(Arc<std::sync::Mutex<Option<Upstream>>>);
+
+impl Cuttable {
+    /// `upstream`, cut when `stopper`'s request is stopped by the sweep.
+    fn wrap(upstream: Upstream, stopper: &crate::halt::Stopper) -> Upstream {
+        let slot = Arc::new(std::sync::Mutex::new(Some(upstream)));
+        let weak = Arc::downgrade(&slot);
+        stopper.on_cut(move || {
+            if let Some(slot) = weak.upgrade() {
+                // Dropped outside the lock.
+                let cut = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(cut);
+            }
+        });
+        Box::pin(Cuttable(slot))
+    }
+}
+
+impl Stream for Cuttable {
+    type Item = Result<Bytes, UpstreamFailure>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            Some(up) => up.as_mut().poll_next(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
 /// Stream items queued between the inspector task and the connection.
 /// Small: a client that stops reading is noticed once the socket buffers
 /// and this queue are full.
@@ -292,6 +339,49 @@ pub(crate) const KEEPALIVE: &[u8] = b": keepalive\n\n";
 #[derive(Debug, thiserror::Error)]
 #[error("client stopped reading the stream")]
 struct ClientStalled;
+
+/// Bytes of one choice's answer text kept for the check of its install
+/// commands ([`StreamInspector::judge_answer`]).
+const MAX_ANSWER_TEXT: usize = 256 * 1024;
+/// The same over all unfinished choices of a stream, so that what is kept
+/// does not grow with the number of choices the model server sends.
+const MAX_ANSWER_TEXTS: usize = 4 * 1024 * 1024;
+
+/// The answer text of the unfinished choices, as it is released to the
+/// client (after masking, as a buffered answer is judged). A copy for
+/// reading once the choice is complete: no text waits for it.
+#[derive(Debug, Default)]
+struct AnswerTexts {
+    /// (text, cut: nothing more is added, so the text never has a gap)
+    choices: BTreeMap<u64, (String, bool)>,
+    bytes: usize,
+}
+
+impl AnswerTexts {
+    fn push(&mut self, index: u64, more: &str) {
+        if more.is_empty() {
+            return;
+        }
+        let (text, cut) = self.choices.entry(index).or_default();
+        if *cut {
+            return;
+        }
+        let room = (MAX_ANSWER_TEXT - text.len()).min(MAX_ANSWER_TEXTS - self.bytes);
+        let mut n = more.len().min(room);
+        while !more.is_char_boundary(n) {
+            n -= 1;
+        }
+        *cut = n < more.len();
+        text.push_str(&more[..n]);
+        self.bytes += n;
+    }
+
+    fn take(&mut self, index: u64) -> Option<String> {
+        let (text, _) = self.choices.remove(&index)?;
+        self.bytes -= text.len();
+        Some(text)
+    }
+}
 
 pub(crate) struct StreamInspector {
     state: AppState,
@@ -328,6 +418,9 @@ pub(crate) struct StreamInspector {
     /// Finishing choice objects waiting for their final moderation.
     stash: BTreeMap<u64, Value>,
     tool_policy: Option<ToolPolicy>,
+    /// Answer texts for the install commands in their code (D97,
+    /// `tool_guard.packages.answers`); none when those are not judged.
+    answers: Option<AnswerTexts>,
     /// Tool calls per choice (argument text held until complete).
     calls: BTreeMap<u64, StreamCalls>,
     /// Heads (id, type, name) of streamed tool calls held until the name
@@ -345,6 +438,12 @@ pub(crate) struct StreamInspector {
     /// The client asked for the usage chunk; otherwise Shield's forced
     /// `include_usage` chunk is consumed by the meter and not forwarded.
     client_usage: bool,
+    /// Ends the stream when a halt or a block covers the request (kill
+    /// switch, `crate::halt`); none outside a request.
+    halt: Option<crate::halt::Stopper>,
+    /// Counts the tool calls against the autonomy budget
+    /// (`crate::autonomy`); none when it is off.
+    budget: Option<crate::autonomy::CallMeter>,
     _guard: Option<ActiveRequestGuard>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -368,9 +467,22 @@ impl StreamInspector {
         let combined = CombinedScan::new(&state.registry().response_inspectors, &ctx);
         let writer = EventWriter::new(state.config().stream.padding);
         let coalescer = Coalescer::new(&state.config().stream, endpoint != Endpoint::Completions);
-        let tool_policy = match endpoint {
+        // Legacy completions carry no calls; theirs judges the answer text.
+        let tool_policy =
+            ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy);
+        let guard_cfg = &state.config().tool_guard;
+        let answers = (tool_policy.is_some()
+            && guard_cfg.enabled
+            && guard_cfg.packages.answers != GuardAction::Off)
+            .then(AnswerTexts::default);
+        let halt = state.inner.halt.stopper(&ctx.request_id);
+        let upstream = match &halt {
+            Some(s) => Cuttable::wrap(upstream, s),
+            None => upstream,
+        };
+        let budget = match endpoint {
             Endpoint::Completions => None,
-            _ => ToolPolicy::with_cache(&state.config().tool_guard, &ctx, &state.inner.tool_policy),
+            _ => crate::autonomy::CallMeter::new(&state, &ctx, Stage::ResponseChunk),
         };
         Self {
             state,
@@ -398,6 +510,7 @@ impl StreamInspector {
             stash: BTreeMap::new(),
             loops_on,
             tool_policy,
+            answers,
             calls: BTreeMap::new(),
             heads: BTreeMap::new(),
             heads_released: std::collections::BTreeSet::new(),
@@ -405,6 +518,8 @@ impl StreamInspector {
             combined,
             meter: None,
             client_usage: true,
+            halt,
+            budget,
             _guard: guard,
             _permit: permit,
         }
@@ -412,6 +527,15 @@ impl StreamInspector {
 
     /// Feeds every upstream chunk to `meter`; strips `usage` from the
     /// client stream unless `client_usage`.
+    /// Adds up the tool calls this stream counts for the autonomy budget
+    /// with those `other` counts for the same response.
+    pub(crate) fn counting_calls_with(mut self, total: Option<crate::autonomy::CallTotal>) -> Self {
+        if let (Some(m), Some(t)) = (self.budget.as_mut(), total) {
+            m.count_with(t);
+        }
+        self
+    }
+
     pub(crate) fn with_meter(mut self, meter: StreamMeter, client_usage: bool) -> Self {
         self.meter = Some(meter);
         self.client_usage = client_usage;
@@ -533,8 +657,10 @@ impl StreamInspector {
                 let reading = !st.closing;
                 let checking = st.moderation.as_ref().is_some_and(|m| m.has_inflight());
                 let deadline = st.coalescer.as_ref().and_then(Coalescer::deadline);
+                let halting = st.halt.is_some();
                 tokio::select! {
                     biased;
+                    why = halted(&mut st.halt), if halting => st.halt_now(&why),
                     r = next_check(&mut st.moderation), if checking => st.on_check(r).await,
                     _ = sleep_until(deadline), if deadline.is_some() => st.flush_coalesced(),
                     item = st.upstream.next(), if reading => {
@@ -674,6 +800,27 @@ impl StreamInspector {
         }
     }
 
+    /// A halt or a block covers the request (`crate::halt`): the upstream
+    /// body is dropped at once, which closes its connection so the model
+    /// server stops generating; held text and pending checks are given up
+    /// and the stream ends with an error event (no `[DONE]`).
+    fn halt_now(&mut self, why: &crate::halt::Stop) {
+        self.halt = None;
+        if self.done {
+            return;
+        }
+        let id = self.ctx.request_id;
+        tracing::info!(request_id = %id, reason = ?why, "stream ended: request stopped");
+        self.upstream = Box::pin(futures::stream::empty());
+        self.moderation = None;
+        self.stash.clear();
+        self.closing = false;
+        self.error_event = None;
+        let event = why.event(&self.state.config().messages);
+        self.push_data(&event);
+        self.done = true;
+    }
+
     /// Upstream failed: release what passed inspection, then end with
     /// `event` instead of `[DONE]`.
     fn fail(&mut self, event: Value) {
@@ -737,6 +884,7 @@ impl StreamInspector {
     }
 
     async fn publish(&mut self) {
+        self.judge_unfinished_answers();
         let redacted = self.choices.values().any(ChoiceState::redacted);
         if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             self.state.registry().publish(&ev).await;
@@ -948,6 +1096,10 @@ impl StreamInspector {
                     self.stash.insert(index, choice);
                 }
             }
+            if self.done {
+                // Ended while the choice was inspected (autonomy budget).
+                return;
+            }
         }
         // Nothing left to say in this chunk (all text held back).
         if had_choices && kept.is_empty() && chunk.get("usage").is_none_or(Value::is_null) {
@@ -1018,6 +1170,12 @@ impl StreamInspector {
                     && !self.heads_released.contains(&(index, *k))
             })
             .collect();
+        // Autonomy budget: a call that does not fit ends the stream before
+        // any of it is passed on.
+        if let Some(Err(why)) = self.budget.as_ref().map(|m| m.count(new_calls.len())) {
+            self.halt_now(&why);
+            return Ok(Emit::Skip);
+        }
         // Raw text of every field, taken before per-field masking and fed
         // to the cross-field scan after it (RSP-7).
         let raw = self.combined.raw_texts(c, chat);
@@ -1046,6 +1204,16 @@ impl StreamInspector {
         }
         for t in &raw {
             self.combined.feed(t, shadow, &mut self.tracker)?;
+        }
+        if let Some(a) = self.answers.as_mut() {
+            let content = if chat {
+                c.get("delta").and_then(|d| d.get("content"))
+            } else {
+                c.get("text")
+            };
+            if let Some(t) = content.and_then(Value::as_str) {
+                a.push(index, t);
+            }
         }
         let mut stripped = false;
         if self.tool_policy.is_some() {
@@ -1266,8 +1434,33 @@ impl StreamInspector {
         Ok(out)
     }
 
+    /// D97 in the text of an answer: the check a buffered answer gets, on
+    /// what was kept of it. It only reports (`check_answer` makes every
+    /// finding an alert); the text has been released or is about to be.
+    fn judge_answer(&mut self, text: &str) -> Result<(), Blocked> {
+        let Some(policy) = self.tool_policy.as_ref() else {
+            return Ok(());
+        };
+        let mut v = Vec::new();
+        policy.check_answer(text, &mut v);
+        toolguard::apply(v, self.shadow, &mut self.tracker)
+    }
+
+    /// The answers of choices that never finished (the stream was blocked
+    /// or halted, or the client left): the client may have their commands.
+    fn judge_unfinished_answers(&mut self) {
+        let Some(answers) = self.answers.take() else {
+            return;
+        };
+        for (text, _) in answers.choices.into_values() {
+            // Alerts only, and the stream is over: nothing left to block.
+            let _ = self.judge_answer(&text);
+        }
+    }
+
     /// Finishes a choice: flushes every inspector field, completes its tool
-    /// calls and passes the released text through the moderation gate.
+    /// calls, judges the code of its answer and passes the released text
+    /// through the moderation gate.
     fn finish_fields(&mut self, index: u64) -> Result<Vec<(FieldKey, String)>, Blocked> {
         let shadow = self.shadow;
         self.combined.checkpoint(shadow, &mut self.tracker)?;
@@ -1293,6 +1486,15 @@ impl StreamInspector {
                 let released = self.complete_calls(index, &keys)?;
                 flushed.extend(released);
             }
+        }
+        if let Some(a) = self.answers.as_mut() {
+            // The text the inspectors held back until now.
+            for (_, t) in flushed.iter().filter(|(k, _)| *k == FieldKey::Content) {
+                a.push(index, t);
+            }
+        }
+        if let Some(text) = self.answers.as_mut().and_then(|a| a.take(index)) {
+            self.judge_answer(&text)?;
         }
         if let Some(m) = self.moderation.as_mut() {
             flushed = gate_pieces(m, index, flushed);
@@ -1656,6 +1858,7 @@ fn merge_emit(delta: &mut Map<String, Value>, key: FieldKey, text: &str) {
 impl Drop for StreamInspector {
     fn drop(&mut self) {
         // Client disconnected before the end: still record what was found.
+        self.judge_unfinished_answers();
         let redacted = self.choices.values().any(ChoiceState::redacted);
         if let Some(ev) = self.tracker.take_event(&self.ctx, redacted) {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1669,6 +1872,27 @@ impl Drop for StreamInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_texts_are_bounded_and_cut_without_gaps() {
+        let mut a = AnswerTexts::default();
+        a.push(0, &"a".repeat(MAX_ANSWER_TEXT - 1));
+        // A character that does not fit whole is left out, and so is
+        // everything after it, even what would fit.
+        a.push(0, "é");
+        a.push(0, "b");
+        assert_eq!(a.take(0).unwrap(), "a".repeat(MAX_ANSWER_TEXT - 1));
+        assert_eq!(a.bytes, 0);
+
+        let chunk = "x".repeat(MAX_ANSWER_TEXT);
+        for i in 0..100 {
+            a.push(i, &chunk);
+        }
+        assert_eq!(a.bytes, MAX_ANSWER_TEXTS);
+        assert_eq!(a.take(0).unwrap().len(), MAX_ANSWER_TEXT);
+        assert_eq!(a.take(99).unwrap(), "");
+        assert_eq!(a.bytes, MAX_ANSWER_TEXTS - MAX_ANSWER_TEXT);
+    }
 
     #[test]
     fn parser_handles_split_and_crlf() {

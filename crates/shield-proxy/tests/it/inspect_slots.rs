@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 /// Waits for the test ([`Hold::release`]) on every text that contains
 /// `HOLD`, and counts the inspections running at the same moment.
 struct Hold {
+    id: &'static str,
     cost: Cost,
     go: Semaphore,
     running: AtomicUsize,
@@ -35,7 +36,12 @@ struct Hold {
 
 impl Hold {
     fn new(cost: Cost) -> Arc<Self> {
+        Self::with_id("test.hold", cost)
+    }
+
+    fn with_id(id: &'static str, cost: Cost) -> Arc<Self> {
         Arc::new(Self {
+            id,
             cost,
             go: Semaphore::new(0),
             running: AtomicUsize::new(0),
@@ -69,7 +75,7 @@ impl Hold {
 #[async_trait]
 impl Detector for Hold {
     fn id(&self) -> &'static str {
-        "test.hold"
+        self.id
     }
     fn stages(&self) -> &[Stage] {
         &[Stage::RequestPrompt]
@@ -327,6 +333,59 @@ async fn the_expensive_pass_holds_no_slot() {
     hold.release(1);
     assert_eq!(first.await.unwrap(), 200);
     assert_eq!(s.state.inspect_slots().busy, 0);
+}
+
+/// The in-process classifier computes on this host: its pass holds a slot
+/// (a second request finds none, with no wait allowed), after the cheap
+/// pass gave its own back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classifier_pass_holds_a_slot() {
+    let hold = Hold::with_id("classifier", Cost::Expensive);
+    let det = hold.clone();
+    let s = start(|y| slots(y, 1, 0), move |r| r.with_detector(det)).await;
+    let first = send(&s, CLIENT_KEY, "HOLD");
+    until("the first runs the classifier", || hold.running() == 1).await;
+    assert_eq!(s.state.inspect_slots().in_use, 1);
+    assert_busy(s.chat(chat_body("hello", false)).await).await;
+    hold.release(1);
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(s.state.inspect_slots().in_use, 0);
+}
+
+/// Its deadline is `inbound.detectors.classifier.timeout` (here 1 s, the
+/// guard's is 120 s): a classifier that misses it fails the request like any
+/// detector (`failure_policy: closed` here).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_classifier_pass_has_its_own_deadline() {
+    let hold = Hold::with_id("classifier", Cost::Expensive);
+    let det = hold.clone();
+    let s = start(
+        |y| {
+            patient(y).replace(
+                "inbound:\n",
+                "inbound:\n  detectors:\n    classifier: { enabled: true, timeout: 1s }\n",
+            )
+        },
+        move |r| r.with_detector(det),
+    )
+    .await;
+    assert_eq!(s.state.classifier_timeout(), Some(Duration::from_secs(1)));
+    let started = std::time::Instant::now();
+    let resp = s.chat(chat_body("HOLD", false)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_ne!(resp.status(), 200);
+    assert_eq!(s.mock.hits(), 0);
+    let evs = s.sink.events();
+    assert!(
+        evs.iter().any(|e| e.kind == EventKind::SystemDegraded
+            && e.findings.iter().any(|f| f.detector == "classifier")),
+        "{evs:?}"
+    );
+    hold.release(1);
 }
 
 /// A client that goes away while it waits leaves no waiter behind, and the

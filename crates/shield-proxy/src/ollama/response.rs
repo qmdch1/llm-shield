@@ -35,6 +35,7 @@ use serde_json::{json, Map, Value};
 use shield_core::InspectCtx;
 
 use super::{Hold, Route};
+use crate::error::ApiError;
 use crate::quota::StreamMeter;
 use crate::request::Endpoint;
 use crate::sse::{SseParser, StreamInspector, Upstream, UpstreamFailure};
@@ -876,21 +877,24 @@ fn from_completion(
 }
 
 /// Inspects a non-streamed `/api/chat` / `/api/generate` answer; settles
-/// the quota. `None` when it is not an answer or inspection refused it.
+/// the quota and counts its tool calls against the autonomy budget
+/// (`halt.budget`). The error is the answer instead: the budget's refusal,
+/// or 502 when it is not an answer or inspection refused it.
 pub(super) async fn inspect_json(
     state: &AppState,
     route: Route,
     bytes: Bytes,
     ctx: &InspectCtx,
     hold: &mut Hold,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, ApiError> {
     let generate = route == Route::Generate;
+    let refused = || ApiError::upstream(StatusCode::BAD_GATEWAY);
     let parsed = serde_json::from_slice::<Value>(&bytes);
     drop(bytes);
     let Ok(Value::Object(o)) = parsed else {
-        return None;
+        return Err(refused());
     };
-    let (mut v, stats, ids) = to_completion(&o, generate, hold.input_tokens)?;
+    let (mut v, stats, ids) = to_completion(&o, generate, hold.input_tokens).ok_or_else(refused)?;
     drop(o);
     if let (Some(t), Some(usage)) = (state.inner.access.get(&ctx.request_id), v.get("usage")) {
         t.set_usage_from(usage);
@@ -907,11 +911,12 @@ pub(super) async fn inspect_json(
             });
         r.settle(actual);
     }
+    crate::autonomy::charge_answer(state, ctx, crate::autonomy::chat_calls(&v))?;
     crate::response::inspect_json_response(state, Endpoint::ChatCompletions, ctx, &mut v)
         .await
-        .ok()?;
+        .map_err(|_| refused())?;
     let out = from_completion(&v, generate, ctx.model.as_deref(), stats, &ids);
-    serde_json::to_vec(&out).ok()
+    serde_json::to_vec(&out).map_err(|_| refused())
 }
 
 // ------------------------------------------------------------- embeddings

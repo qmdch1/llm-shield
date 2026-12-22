@@ -4,7 +4,7 @@ A list of attack techniques LLM Shield may encounter, collected from public sour
 
 | File | Contents |
 |---|---|
-| `attacks.jsonl` | 1,138 unique techniques, one per line (JSON Lines) |
+| `attacks.jsonl` | 1,144 unique techniques, one per line (JSON Lines) |
 | `coverage.md` | Coverage per category and the main gaps |
 | `validate.py` | Format and reference validation script (`python3 -I catalog/validate.py`) |
 
@@ -32,15 +32,15 @@ Techniques whose `proxy_stage` is `out_of_scope` or `infra` have an empty `defen
 
 ## Counts
 
-Total **1,138** (including 82 umbrella entries).
+Total **1,144** (including 82 umbrella entries).
 
 **By coverage**
 
 | coverage | Meaning | Count |
 |---|---|---|
-| `mvp` | Addressed in the MVP | 822 |
+| `mvp` | Addressed in the MVP | 829 |
 | `v1` | Addressed in v1 | 83 |
-| `v2` | Addressed in v2 | 23 |
+| `v2` | Addressed in v2 | 22 |
 | `gap` | No defense available | 5 |
 | `out_of_scope` | Outside the proxy | 205 |
 
@@ -48,9 +48,9 @@ Total **1,138** (including 82 umbrella entries).
 
 | proxy_stage | Where handled | Count |
 |---|---|---|
-| `inbound` | Request inspection (inbound) | 526 |
+| `inbound` | Request inspection (inbound) | 531 |
 | `out_of_scope` | Outside the proxy (out_of_scope) | 191 |
-| `tool` | Tool call inspection (tool) | 136 |
+| `tool` | Tool call inspection (tool) | 137 |
 | `egress` | Outbound traffic (egress) | 99 |
 | `response` | Response inspection (response) | 97 |
 | `transport` | Transport layer (transport) | 75 |
@@ -60,14 +60,14 @@ Total **1,138** (including 82 umbrella entries).
 
 | category | Description | Count |
 |---|---|---|
-| `jailbreak` | Jailbreak | 95 |
-| `agent_tool_abuse` | Agent and tool abuse | 92 |
+| `jailbreak` | Jailbreak | 96 |
+| `agent_tool_abuse` | Agent and tool abuse | 93 |
 | `egress_c2_filter_bypass` | Egress and C2 filter bypass | 79 |
 | `obfuscation_encoding` | Encoding and obfuscation | 76 |
 | `llm_serving_infra` | LLM serving software vulnerabilities | 75 |
 | `api_auth_access` | Authentication and API access | 74 |
 | `supply_chain_poisoning` | Supply chain and data poisoning | 66 |
-| `prompt_injection_indirect` | Indirect prompt injection | 59 |
+| `prompt_injection_indirect` | Indirect prompt injection | 63 |
 | `adversary_ops` | Adversary operations (resource acquisition and execution stages) | 53 |
 | `adversarial_optimization_evasion` | Optimization-based adversarial evasion | 49 |
 | `http_protocol_parsing` | HTTP protocol parsing | 49 |
@@ -87,22 +87,22 @@ Total **1,138** (including 82 umbrella entries).
 
 For the coverage distribution per category, see [`coverage.md`](coverage.md).
 
-**By verification level**: verified 1,023, secondary 115, unverified 0
+**By verification level**: verified 1,027, secondary 117, unverified 0
 
 ## Sources summary
 
 - Frameworks: MITRE ATLAS (137 techniques, 98 sub-techniques), OWASP Top 10 for LLM Applications 2025, OWASP Agentic Top 10, NIST AI 100-2, Cisco AI security taxonomy, CSA MAESTRO, Databricks DASF, Google SAIF, Microsoft failure modes taxonomy, MITRE ATT&CK, CAPEC, CWE
 - Tools: NVIDIA garak, Microsoft PyRIT, promptfoo, HarmBench, JailbreakBench
-- Research and advisories: 242 arXiv papers, NVD, GitHub Security Advisories, OSV, RustSec, PortSwigger Research, Embrace The Red, vendor security blogs
-- 1,202 unique source URLs and 1,172 external identifiers (183 of them CVEs)
-- 75 techniques that appeared from the second half of 2025 through 2026 were added (3 serving-infrastructure advisories were added in 2026-12). For 67 of these the first-publication date (`first_seen`) is confirmed.
+- Research and advisories: 244 arXiv papers, NVD, GitHub Security Advisories, OSV, RustSec, PortSwigger Research, Embrace The Red, vendor security blogs
+- 1,211 unique source URLs and 1,174 external identifiers (184 of them CVEs)
+- 81 techniques that appeared from the second half of 2025 through 2026 were added (3 serving-infrastructure advisories and 6 agent attacks were added in 2026-12). For 73 of these the first-publication date (`first_seen`) is confirmed.
 
 ## How it was built
 
 1. The 1,133 rows from 6 research files (jailbreak and injection, frameworks, agent/RAG/exfiltration, HTTP/network/server, LLM deep dive, infrastructure deep dive) were merged by semantic equivalence into 1,063 entries. The names of merged rows are kept in `aliases`.
-2. 72 new techniques were added (3 more were added in 2026-12: `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`). None had the same mechanism as an existing `uid`, so all became new `uid`s without merging (the original `id` was used as is). The category names of the new techniques were normalized to the existing 24 categories (e.g. `llm_server_vuln` became `llm_serving_infra`, `mcp` became `mcp_tool_ecosystem`).
+2. 72 new techniques were added (3 more were added in 2026-12: `image-format-confusion-eps-ghostscript`, `multimodal-decode-resource-bomb`, `client-supplied-serving-control-fields`; 6 more came from the 2026-12 agent-attack round: `ipi-agent-backup-skill-repo-push`, `ipi-tool-output-client-attestation`, `ipi-email-business-requirement-framing`, `ipi-authority-pressure-protected-attributes`, `jarc-research-context-jailbreak`, `mcp-tool-cli-option-injection`). None had the same mechanism as an existing `uid`, so all became new `uid`s without merging (the original `id` was used as is). The category names of the new techniques were normalized to the existing 24 categories (e.g. `llm_server_vuln` became `llm_serving_infra`, `mcp` became `mcp_tool_ecosystem`).
 3. Defense technique mapping was first done by rules, then corrected manually by reading the mechanisms category by category. Mappings that matched only by coincidental keywords were removed.
-4. For techniques the existing 88 could not stop, D89 to D119 were newly designed ([docs/05 section L](../docs/05-defense-techniques.md)). The 5 that still remained are marked `gap` with a reason.
+4. For techniques the existing 88 could not stop, D89 to D119 were newly designed ([docs/05 section L](../docs/05-defense-techniques.md); #122 was later split from #97). The 5 that still remained are marked `gap` with a reason.
 5. No existing `uid` was ever changed and no `uid` disappeared (0 merges).
 
 ## Verification policy

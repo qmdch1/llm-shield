@@ -1,0 +1,77 @@
+# LLM Shield behind a Kubernetes Gateway (Gateway API).
+# You bring the Gateway (TLS listener for llm.example.com) and the Shield
+# Deployment (label app: llm-shield, port 8443, readiness GET /healthz).
+# Guide: docs/DEPLOYMENT.md#kubernetes-gateway-api
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-shield
+  namespace: llm
+spec:
+  selector:
+    app: llm-shield
+  ports:
+    # The API listener only. Never add the admin port here.
+    - name: api
+      port: 8443
+      targetPort: 8443
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: llm-shield
+  namespace: llm
+spec:
+  parentRefs:
+    - name: public
+      namespace: gateway
+  hostnames:
+    - llm.example.com
+  rules:
+    - backendRefs:
+        - name: llm-shield
+          port: 8443
+      timeouts:
+        # "0s" turns the whole-request timeout off: several implementations
+        # apply it to the whole streamed answer.
+        request: "0s"
+---
+# Only Shield may reach the model server (needs a CNI that enforces it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-server-from-shield-only
+  namespace: llm
+spec:
+  podSelector:
+    matchLabels:
+      app: llm-server
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: llm-shield
+      ports:
+        - protocol: TCP
+          port: 8000
+# Shield serves HTTPS itself (Gateway API 1.4 or later): remove "#tls " below
+# and put the CA in the ConfigMap llm-shield-ca (key ca.crt).
+#tls ---
+#tls apiVersion: gateway.networking.k8s.io/v1
+#tls kind: BackendTLSPolicy
+#tls metadata:
+#tls   name: llm-shield
+#tls   namespace: llm
+#tls spec:
+#tls   targetRefs:
+#tls     - group: ""
+#tls       kind: Service
+#tls       name: llm-shield
+#tls   validation:
+#tls     caCertificateRefs:
+#tls       - group: ""
+#tls         kind: ConfigMap
+#tls         name: llm-shield-ca
+#tls     hostname: shield.example.net

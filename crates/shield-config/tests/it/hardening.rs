@@ -205,8 +205,8 @@ fn warned(c: &Config, needle: &str) -> bool {
     c.warnings().iter().any(|w| w.contains(needle))
 }
 
-/// Protections that are configured but never run: a section filled in
-/// without its `enabled: true`, a detector section nothing implements,
+/// Protections that are configured but never count: a section filled in
+/// without its `enabled: true`, a classifier whose findings weigh nothing,
 /// per-user limits without any source of user identity. Each loads (the
 /// configuration may be staged on purpose) and says so in a warning.
 #[test]
@@ -229,7 +229,7 @@ fn configured_protections_that_never_run_warn() {
             "integrity_probe",
         ),
         (
-            "inbound: { detectors: { classifier: { enabled: true, model: m.onnx, threshold: 0.8 } } }\n",
+            "inbound: { detectors: { classifier: { enabled: true, weight: 0 } } }\n",
             "inbound.detectors.classifier",
         ),
         (
@@ -272,6 +272,26 @@ fn configured_protections_that_never_run_warn() {
     )
     .unwrap();
     assert!(!warned(&users, "per_user"), "{:?}", users.warnings());
+}
+
+/// The in-process classifier (D40) is implemented: an enabled one with a
+/// model Shield does not know is refused (it would refuse to start), not
+/// warned about; a disabled one is not read.
+#[test]
+fn enabled_classifier_settings_are_checked() {
+    let e = errors(
+        "inbound: { detectors: { classifier: { enabled: true, model: m.onnx, threshold: 0.8 } } }\n",
+    );
+    assert!(
+        e.contains("inbound.detectors.classifier.model")
+            && e.contains("prompt-injection-guard-small"),
+        "{e}"
+    );
+    let e = errors("inbound: { detectors: { classifier: { enabled: true, max_window: 4 } } }\n");
+    assert!(e.contains("max_window"), "{e}");
+    let c = load("inbound: { detectors: { classifier: { enabled: true, threshold: 0.9 } } }\n")
+        .unwrap();
+    assert!(!warned(&c, "classifier"), "{:?}", c.warnings());
 }
 
 /// Phrases of the warnings and disabled-component reasons added by these

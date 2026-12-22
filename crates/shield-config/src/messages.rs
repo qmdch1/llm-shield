@@ -29,6 +29,16 @@ pub struct MessagesConfig {
     /// found are appended.
     #[serde(default)]
     pub sensitive_data_blocked: Option<String>,
+    /// Replaces the built-in text of a request refused, or a response
+    /// ended, because an operator halted the service or the caller (403
+    /// `service_halted`, kill switch).
+    #[serde(default)]
+    pub halted: Option<String>,
+    /// Replaces the built-in text of an agent request (tools) refused, or
+    /// its response ended, because agent traffic is halted (403
+    /// `agents_halted`).
+    #[serde(default)]
+    pub agents_halted: Option<String>,
     /// Appended to every block notice, e.g. where users can ask for help.
     #[serde(default)]
     pub contact: Option<String>,
@@ -63,6 +73,16 @@ pub const RESPONSE_BLOCKED_KO: &str = "보안 정책에 따라 응답이 차단�
 pub const SENSITIVE_DATA_BLOCKED_EN: &str =
     "The request was blocked because it contains sensitive data.";
 pub const SENSITIVE_DATA_BLOCKED_KO: &str = "요청에 민감정보가 포함되어 차단되었습니다.";
+/// Built-in text of a request refused because the service or the caller
+/// is halted (kill switch).
+pub const HALTED_EN: &str = "The service has been halted by the operator.";
+pub const HALTED_KO: &str = "운영자가 서비스를 긴급 정지했습니다.";
+/// Built-in text of an agent request refused because agent traffic is
+/// halted.
+pub const AGENTS_HALTED_EN: &str =
+    "Agent requests (tool use) have been halted by the operator; requests without tools still work.";
+pub const AGENTS_HALTED_KO: &str =
+    "운영자가 에이전트 요청(도구 사용)을 긴급 정지했습니다. 도구를 쓰지 않는 요청은 계속 사용할 수 있습니다.";
 
 impl MessagesConfig {
     /// Text of a blocked request (configured or built-in, with `contact`).
@@ -83,6 +103,30 @@ impl MessagesConfig {
             match self.language {
                 MessageLanguage::En => RESPONSE_BLOCKED_EN,
                 MessageLanguage::Ko => RESPONSE_BLOCKED_KO,
+            },
+        )
+    }
+
+    /// Text of a request refused (or a response ended) because the
+    /// service or the caller is halted (with `contact`).
+    pub fn halted(&self) -> String {
+        self.compose(
+            self.halted.as_deref(),
+            match self.language {
+                MessageLanguage::En => HALTED_EN,
+                MessageLanguage::Ko => HALTED_KO,
+            },
+        )
+    }
+
+    /// Text of an agent request refused (or its response ended) because
+    /// agent traffic is halted (with `contact`).
+    pub fn agents_halted(&self) -> String {
+        self.compose(
+            self.agents_halted.as_deref(),
+            match self.language {
+                MessageLanguage::En => AGENTS_HALTED_EN,
+                MessageLanguage::Ko => AGENTS_HALTED_KO,
             },
         )
     }
@@ -178,6 +222,8 @@ pub(crate) fn validate(cfg: &MessagesConfig, errors: &mut Vec<String>) {
         ("blocked", &cfg.blocked),
         ("response_blocked", &cfg.response_blocked),
         ("sensitive_data_blocked", &cfg.sensitive_data_blocked),
+        ("halted", &cfg.halted),
+        ("agents_halted", &cfg.agents_halted),
         ("contact", &cfg.contact),
     ] {
         let Some(v) = value else { continue };
@@ -240,6 +286,25 @@ mod tests {
         // An empty override falls back to the built-in text.
         let m = parse("blocked: ''");
         assert_eq!(m.blocked(), BLOCKED_EN);
+    }
+
+    #[test]
+    fn halt_texts() {
+        let m = MessagesConfig::default();
+        assert_eq!(m.halted(), HALTED_EN);
+        assert_eq!(m.agents_halted(), AGENTS_HALTED_EN);
+        let m = parse("language: ko\ncontact: '문의: 내선 1234'\nhalted: '점검 중입니다.'");
+        assert_eq!(m.halted(), "점검 중입니다. 문의: 내선 1234");
+        assert_eq!(
+            m.agents_halted(),
+            format!("{AGENTS_HALTED_KO} 문의: 내선 1234")
+        );
+        let mut e = Vec::new();
+        validate(&parse("agents_halted: \"a\\nb\""), &mut e);
+        assert!(
+            e.iter().any(|m| m.contains("messages.agents_halted")),
+            "{e:?}"
+        );
     }
 
     #[test]

@@ -77,6 +77,8 @@
     all: 'range.all', custom: 'range.custom'
   };
   const SCOPE_LABELS = { all: 'scope.all', unauthenticated: 'scope.unauthenticated', key_from_ip: 'scope.key_from_ip' };
+  const HALT_SCOPES = { agents: 'ha.scope_agents', all: 'ha.scope_all' };
+  const HALT_ORIGINS = { manual: 'ha.origin_manual', auto: 'ha.origin_auto', failsafe: 'ha.origin_failsafe' };
   const DURATIONS = {
     '10m': 'dur.10m', '1h': 'dur.1h', '24h': 'dur.24h', '7d': 'dur.7d', '30d': 'dur.30d',
     custom: 'dur.custom', until: 'dur.until', indefinite: 'dur.indefinite'
@@ -98,7 +100,8 @@
     revoke: { confirm: 'tk.confirm_revoke', run: 'tk.run_revoke', done: 'tk.done_revoke' }
   };
   /** Top-level keys of `/admin/status` drawn by name; any other key is drawn generically. */
-  const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify'];
+  const STATUS_KNOWN = ['ok', 'components', 'history', 'siem', 'cluster', 'inspect_cache', 'access_records', 'notify',
+    'halt'];
   const REFRESH_MS = 30000;
   const CLOCK_MS = 15000;
   /** How often the idle clock is compared with the time (it is not a counter). */
@@ -1015,6 +1018,20 @@
         el.appendChild(h('p', { class: 'overall' }, s.ok === true
           ? [badge('ok', t('ov.ok')), ' ', t('ov.ok_text')]
           : [badge('bad', t('ov.not_ok')), ' ', t('ov.not_ok_text')]));
+        if (s.halt && typeof s.halt === 'object') {
+          // Kill switch: what is halted, first, so nobody misses it.
+          const x = s.halt;
+          el.appendChild(h('h3', null, t('ov.halt')));
+          const global = Object.prototype.hasOwnProperty.call(HALT_SCOPES, x.global)
+            ? badge(x.global === 'all' ? 'bad' : 'warn', t(HALT_SCOPES[x.global])) : badge('ok', t('common.no'));
+          el.appendChild(kvTable([
+            [t('ov.halt_global'), global],
+            [t('ov.halt_failsafe'), x.failsafe === true ? badge('bad', t('common.yes')) : t('common.no')],
+            [t('ov.halt_principals'), text((Number(x.principals_all) || 0) + (Number(x.principals_agents) || 0))],
+            [t('ov.halt_persistence'), x.persistence === 'failed' ? badge('bad', Core.display(x.persistence))
+              : text(x.persistence)]
+          ]));
+        }
         const comps = Array.isArray(s.components) ? s.components : [];
         el.appendChild(h('h3', null, t('ov.components')));
         if (comps.length === 0) {
@@ -1429,16 +1446,33 @@
 
     VIEWS.blocks = (function () {
       let st;
+      function newHalt() {
+        return { target: 'global', scope: 'agents', duration: 'indefinite', custom: '', until: '', note: '', step: 'form' };
+      }
+
       function reset() {
         st = {
           active: null, activeErr: null,
           histTarget: '', list: newList(), error: null,
           block: { target: '', duration: '1h', custom: '', until: '', reason: '', step: 'form' },
           release: null,
+          halts: null, haltsErr: null, halt: newHalt(), resume: null,
           el: null
         };
       }
       reset();
+
+      function loadHalts() {
+        if (!S.caps.can.halts) return Promise.resolve();
+        return api.get('/admin/halts').then(function (r) {
+          st.halts = r.data && Array.isArray(r.data.items) ? r.data.items : [];
+          st.haltsErr = null;
+          drawHalts();
+        }, function (err) {
+          st.haltsErr = err;
+          drawHalts();
+        });
+      }
 
       function loadActive() {
         if (!S.caps.can.blocksActive) return Promise.resolve();
@@ -1461,19 +1495,243 @@
 
       function render(main) {
         st.el = {
+          halts: h('section', { class: 'panel' }),
+          resume: h('section', { class: 'panel', hidden: true }),
+          haltForm: h('section', { class: 'panel' }),
           release: h('section', { class: 'panel', hidden: true }),
           active: h('section', { class: 'panel' }),
           create: h('section', { class: 'panel' }),
           history: h('section', { class: 'panel' })
         };
+        main.appendChild(st.el.halts);
+        main.appendChild(st.el.resume);
+        main.appendChild(st.el.haltForm);
         main.appendChild(st.el.release);
         main.appendChild(st.el.active);
         main.appendChild(st.el.create);
         main.appendChild(st.el.history);
+        drawHalts();
+        drawResume();
+        drawHaltForm();
         drawRelease();
         drawActive();
         drawCreate();
         drawHistory();
+      }
+
+      // Kill switch: the halts in effect, resume (release) and engage,
+      // each after a confirmation.
+      function drawHalts() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.halts;
+        clear(el);
+        if (!S.caps.can.halts) {
+          el.hidden = true;
+          return;
+        }
+        el.appendChild(h('div', { class: 'toolbar' }, h('h2', null, t('ha.title')),
+          button(t('common.refresh'), 'secondary', function () { loadHalts(); })));
+        if (st.haltsErr) {
+          const box = errorBox();
+          el.appendChild(box);
+          fail(st.haltsErr, box);
+          return;
+        }
+        if (st.halts === null) {
+          el.appendChild(h('p', { class: 'muted' }, t('common.loading')));
+          return;
+        }
+        if (st.halts.length === 0) {
+          el.appendChild(h('p', { class: 'muted' }, t('ha.none')));
+          return;
+        }
+        const canResume = S.caps.can.haltRelease;
+        el.appendChild(table([t('col.target'), t('ha.scope'), t('ha.since'), t('col.until'), t('ha.origin'),
+          t('col.actor'), t('col.note'), canResume ? t('col.actions') : null].filter(Boolean), st.halts.map(function (x) {
+          const scope = Object.prototype.hasOwnProperty.call(HALT_SCOPES, x.scope)
+            ? t(HALT_SCOPES[x.scope]) : Core.display(x.scope);
+          const origin = Object.prototype.hasOwnProperty.call(HALT_ORIGINS, x.origin)
+            ? t(HALT_ORIGINS[x.origin]) : Core.display(x.origin);
+          const row = [h('code', null, text(x.target)), badge(x.scope === 'all' ? 'bad' : 'warn', scope), time(x.since),
+            x.until ? h('span', null, time(x.until), ' (', relative(x.until), ')') : badge('warn', t('bl.indefinite')),
+            text(origin), text(x.actor), text(x.note, 200)];
+          if (canResume) {
+            row.push(button(t('ha.resume'), 'secondary', function () {
+              st.resume = { target: String(x.target || ''), note: '', step: 'form' };
+              drawResume();
+            }));
+          }
+          return row;
+        })));
+      }
+
+      function drawResume() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.resume;
+        clear(el);
+        const r = st.resume;
+        if (!r) {
+          el.hidden = true;
+          return;
+        }
+        el.hidden = false;
+        if (r.step === 'confirm') {
+          const c = confirmPanel({
+            title: t('ha.resume_confirm_title'),
+            rows: [[t('col.target'), h('code', null, text(r.target))], [t('bl.note'), text(r.note)]],
+            confirm: t('ha.resume_run'),
+            back: function () { r.step = 'form'; drawResume(); },
+            run: function (box) {
+              let path;
+              try {
+                path = '/admin/halts/' + Core.pathSegment(r.target) + '/release';
+              } catch (e) {
+                setMessage(box, t('form.target_invalid'));
+                return null;
+              }
+              return api.post(path, { note: r.note }).then(function () {
+                announce(t('ha.resumed', { target: Core.display(r.target) }));
+                st.resume = null;
+                drawResume();
+                loadHalts();
+              }, function (err) { fail(err, box); });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const box = errorBox();
+        const note = h('textarea', { rows: '2', maxlength: String(Core.MAX_NOTE), required: true });
+        note.value = r.note;
+        on(note, 'input', function () { r.note = note.value; });
+        const form = h('form', { class: 'stack', 'aria-label': t('ha.resume_title') },
+          h('h2', null, t('ha.resume_title'), ' ', h('code', null, text(r.target))),
+          field(t('bl.note'), note, t('bl.note_hint')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.continue')),
+            button(t('common.cancel'), 'secondary', function () { st.resume = null; drawResume(); })),
+          box);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          const n = Core.checkNote(note.value);
+          if (!n.ok) {
+            setMessage(box, t(n.key, { max: Core.MAX_NOTE }));
+            note.focus();
+            return;
+          }
+          r.note = n.value;
+          r.step = 'confirm';
+          drawResume();
+        });
+        el.appendChild(form);
+        note.focus();
+      }
+
+      function drawHaltForm() {
+        if (!st.el || S.view !== 'blocks') return;
+        const el = st.el.haltForm;
+        clear(el);
+        if (!S.caps.can.haltEngage) {
+          el.hidden = true;
+          return;
+        }
+        const x = st.halt;
+        el.appendChild(h('h2', null, t('ha.engage')));
+        if (x.step === 'confirm') {
+          const c = confirmPanel({
+            title: t('ha.engage_confirm_title'),
+            warn: x.normalized === 'global'
+              ? t(x.scope === 'all' ? 'ha.global_all_warning' : 'ha.global_agents_warning') : null,
+            rows: [[t('col.target'), h('code', null, text(x.normalized))], [t('ha.scope'), t(HALT_SCOPES[x.scope])],
+              [t('bl.duration'), blockSummary(x)], [t('bl.note'), text(x.note)]],
+            confirm: t('ha.engage_run'),
+            danger: true,
+            back: function () { x.step = 'form'; drawHaltForm(); },
+            run: function (box) {
+              const body = { target: x.normalized, scope: x.scope, note: x.note };
+              if (x.duration === 'until') body.until = x.untilIso;
+              else if (x.duration !== 'indefinite') body.duration_secs = x.secs;
+              return api.post('/admin/halts', body).then(function (res) {
+                const data = res.data || {};
+                announce(t('ha.engaged', { target: Core.display(data.target || x.normalized) }));
+                st.halt = newHalt();
+                drawHaltForm();
+                loadHalts();
+              }, function (err) { fail(err, box); });
+            }
+          });
+          el.appendChild(c.panel);
+          c.focus();
+          return;
+        }
+        const box = errorBox();
+        const target = input('text', x.target, { placeholder: 'global', required: true },
+          function (v) { x.target = v; });
+        const scope = select(Object.keys(HALT_SCOPES).map(function (k) { return [k, t(HALT_SCOPES[k])]; }),
+          x.scope, t('ha.scope'), function (v) { x.scope = v; });
+        const custom = input('text', x.custom, { placeholder: '90m, 12h, 3d', size: '8' }, function (v) { x.custom = v; });
+        const customField = field(t('dur.custom'), custom, t('bl.duration_hint'));
+        customField.hidden = x.duration !== 'custom';
+        const until = input('datetime-local', x.until, { step: '1' }, function (v) { x.until = v; });
+        const untilField = field(t('dur.until'), until);
+        untilField.hidden = x.duration !== 'until';
+        const duration = select(Object.keys(DURATIONS).map(function (d) { return [d, t(DURATIONS[d])]; }),
+          x.duration, t('bl.duration'), function (v) {
+            x.duration = v;
+            customField.hidden = v !== 'custom';
+            untilField.hidden = v !== 'until';
+          });
+        const note = h('textarea', { rows: '2', maxlength: String(Core.MAX_NOTE), required: true });
+        note.value = x.note;
+        on(note, 'input', function () { x.note = note.value; });
+        const form = h('form', { class: 'filters', 'aria-label': t('ha.engage') },
+          field(t('col.target'), target, t('ha.target_hint')),
+          field(t('ha.scope'), scope, t('ha.scope_hint')),
+          field(t('bl.duration'), duration), customField, untilField,
+          field(t('bl.note'), note, t('bl.note_hint')),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, t('common.continue'))),
+          box);
+        on(form, 'submit', function (ev) {
+          ev.preventDefault();
+          const normalized = Core.normalizeHaltTarget(x.target);
+          if (!normalized) {
+            setMessage(box, t('form.target_invalid'));
+            target.focus();
+            return;
+          }
+          const n = Core.checkNote(x.note);
+          if (!n.ok) {
+            setMessage(box, t(n.key, { max: Core.MAX_NOTE }));
+            note.focus();
+            return;
+          }
+          let secs = null;
+          let untilIso = null;
+          if (x.duration === 'custom') {
+            secs = Core.parseDuration(x.custom);
+            if (secs === null) {
+              setMessage(box, t('form.duration_invalid'));
+              custom.focus();
+              return;
+            }
+          } else if (x.duration === 'until') {
+            untilIso = Core.localInputToIso(x.until);
+            if (!untilIso || Date.parse(untilIso) <= now()) {
+              setMessage(box, t('form.until_invalid'));
+              until.focus();
+              return;
+            }
+          } else if (x.duration !== 'indefinite') {
+            secs = Core.parseDuration(x.duration);
+          }
+          x.normalized = normalized;
+          x.note = n.value;
+          x.secs = secs;
+          x.untilIso = untilIso;
+          x.step = 'confirm';
+          drawHaltForm();
+        });
+        el.appendChild(form);
       }
 
       function drawActive() {
@@ -1724,6 +1982,7 @@
         reset: reset,
         render: render,
         enter: function () {
+          if (st.halts === null) loadHalts();
           if (st.active === null) loadActive();
           if (st.list.query === null) loadHistory();
         },

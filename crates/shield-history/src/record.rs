@@ -305,6 +305,8 @@ fn kind_label(kind: &str) -> &'static str {
         "system.degraded" => "Shield 장애",
         "system.model_integrity" => "모델 무결성 이상",
         "system.config_reload" => "설정 다시 읽기",
+        "system.halted" => "긴급 정지",
+        "system.resumed" => "긴급 정지 해제",
         "digest" => "중복 알림 요약",
         _ => "이벤트",
     }

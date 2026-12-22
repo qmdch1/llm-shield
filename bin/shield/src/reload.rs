@@ -19,7 +19,8 @@
 //! 4. only when all of that worked, swaps everything in (nothing can fail
 //!    any more at that point): the snapshot, the certificates, the block
 //!    list settings (`AutoBlock::reconfigure`), the notifier settings
-//!    (`Notifier::reconfigure`) and the admin tokens, `Host` names and
+//!    (`Notifier::reconfigure`), the circuit breaker
+//!    (`Breaker::reconfigure`) and the admin tokens, `Host` names and
 //!    networks (`AdminAccessHandle::install`), then stores the webhook
 //!    targets (best effort, as at startup).
 //!
@@ -79,11 +80,19 @@ fn reload_outcome(r: &ReloadReport) -> String {
 const NOTIFY_VET_BUDGET: Duration = Duration::from_secs(3);
 
 /// The guard model's detectors and moderators (`guard` is restart-required:
-/// a reload keeps them, with their circuit breaker and verdict cache).
+/// a reload keeps them, with their circuit breaker and verdict cache), and
+/// the loaded in-process classifier model. `inbound.detectors.classifier`
+/// is reloadable: a reload registers the classifier with its new settings
+/// on the loaded model, or loads the model when the classifier is turned on
+/// (a model that does not load rejects the reload). A loaded model stays
+/// loaded until Shield restarts, also when a reload turns the classifier
+/// off: the startup snapshot still holds it, and turning the classifier
+/// back on then reuses it instead of loading a second copy.
 #[derive(Clone, Default)]
 pub struct GuardParts {
     pub detectors: Vec<Arc<dyn Detector>>,
     pub moderators: Vec<Arc<dyn ResponseModerator>>,
+    pub classifier: Option<Arc<shield_guard::classifier::Engine>>,
 }
 
 /// What the running proxy was built from.
@@ -108,6 +117,8 @@ pub struct Controller {
     notifier: Option<shield_notify::Notifier>,
     /// The block list (its reloadable settings, `auto_block.*`).
     blocks: Option<Arc<shield_block::AutoBlock>>,
+    /// The circuit breaker (`halt.auto`).
+    breaker: Option<Arc<shield_block::breaker::Breaker>>,
     /// Set once the admin listener runs (its tokens and `Host` names are
     /// swapped by reloads from then on).
     admin_access: OnceLock<shield_admin::AdminAccessHandle>,
@@ -130,6 +141,7 @@ pub struct Parts {
     pub history: Arc<shield_history::HistorySink>,
     pub notifier: Option<shield_notify::Notifier>,
     pub blocks: Option<Arc<shield_block::AutoBlock>>,
+    pub breaker: Option<Arc<shield_block::breaker::Breaker>>,
 }
 
 /// A checked new configuration, ready to be swapped in.
@@ -140,6 +152,8 @@ struct Prepared {
     restart_required: Vec<String>,
     warnings: Vec<String>,
     dlp_degraded: Vec<&'static str>,
+    /// The classifier model the new registry uses.
+    classifier: Option<Arc<shield_guard::classifier::Engine>>,
     api_cert: Option<(CertSwap, PreparedCert)>,
     admin_cert: Option<(CertSwap, PreparedCert)>,
     /// New admin tokens / `Host` names (checked).
@@ -164,6 +178,7 @@ impl Controller {
             history: p.history,
             notifier: p.notifier,
             blocks: p.blocks,
+            breaker: p.breaker,
             admin_access: OnceLock::new(),
             admin_sso: OnceLock::new(),
             hup_queued: AtomicBool::new(false),
@@ -278,6 +293,11 @@ impl Controller {
                         n.reconfigure(&p.config.notify);
                     }
                 }
+                if changed("halt.") {
+                    if let Some(b) = &self.breaker {
+                        b.reconfigure(&p.config.halt.auto);
+                    }
+                }
                 if let Some((handle, access)) = p.admin_access {
                     handle.install(access);
                 }
@@ -292,6 +312,7 @@ impl Controller {
                 let targets_changed = changed("notify.targets");
                 running.config = p.config.clone();
                 running.dlp_degraded = p.dlp_degraded;
+                running.guard.classifier = p.classifier;
                 report.outcome = ReloadOutcome::Applied;
                 report.applied = p.applied;
                 report.restart_required = p.restart_required;
@@ -454,6 +475,18 @@ fn prepare(
     let plan = shield_config::reload::plan(running, &loaded).map_err(|e| e.to_string())?;
     let mut applied = plan.applied;
     let config = Arc::new(plan.effective);
+    // The models directory is restart-required: the running classifier
+    // keeps the model it loaded, and a start reads the new directory. A
+    // start refuses to run without the classifier's files there, so they
+    // are verified now, not at that start.
+    if loaded.media_models_dir() != config.media_models_dir() {
+        shield_guard::classifier::check(&loaded).map_err(|e| {
+            format!(
+                "Shield would refuse to start with this configuration: \
+                 inbound.detectors.classifier: {e}"
+            )
+        })?;
+    }
 
     // Detectors, policy, request and response DLP from the planned
     // configuration; the guard model, block list, sinks, access record
@@ -489,6 +522,14 @@ fn prepare(
     for m in &guard.moderators {
         fresh = fresh.with_response_moderator(m.clone());
     }
+    // The classifier with the planned settings, on the running model when
+    // it is the same one (loading a new one is blocking work: this runs on
+    // a blocking thread). Turned off, the loaded model is kept (see
+    // `GuardParts`).
+    let (fresh, classifier) =
+        shield_guard::classifier::register(fresh, &config, guard.classifier.as_ref())
+            .map_err(|e| format!("inbound.detectors.classifier: {e}"))?;
+    let classifier = classifier.or_else(|| guard.classifier.clone());
     let registry = shield_proxy::reload::carry_registry(current.registry(), fresh);
     let state = current
         .reconfigured(config.clone(), registry)
@@ -575,6 +616,7 @@ fn prepare(
         restart_required: plan.restart_required,
         warnings,
         dlp_degraded: new_dlp_degraded,
+        classifier,
         api_cert,
         admin_cert,
         admin_access,
@@ -616,5 +658,167 @@ mod tests {
         let s = crate::service::one_line(&reload_outcome(&r));
         assert!(s.starts_with("REJECTED, the running configuration stays: invalid"));
         assert!(!s.contains('\n'));
+    }
+}
+
+/// The in-process classifier across reloads, with its real model: the
+/// directory `SHIELD_CLASSIFIER_MODELS` (else `SHIELD_MEDIA_MODELS`)
+/// names. Skipped without it, unless `SHIELD_CLASSIFIER_MODELS_REQUIRED=1`.
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+
+    fn models_dir() -> Option<PathBuf> {
+        let required = std::env::var("SHIELD_CLASSIFIER_MODELS_REQUIRED").as_deref() == Ok("1");
+        let dir = ["SHIELD_CLASSIFIER_MODELS", "SHIELD_MEDIA_MODELS"]
+            .iter()
+            .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
+        match dir {
+            Some(d)
+                if shield_guard::classifier::files::verify(
+                    &d,
+                    &shield_guard::classifier::MODELS[0],
+                )
+                .is_ok() =>
+            {
+                Some(d)
+            }
+            other => {
+                assert!(
+                    !required,
+                    "SHIELD_CLASSIFIER_MODELS_REQUIRED=1 but the classifier model is not in {other:?}"
+                );
+                eprintln!("SKIPPED: no classifier model (set SHIELD_CLASSIFIER_MODELS)");
+                None
+            }
+        }
+    }
+
+    fn yaml(dir: &Path, settings: &str) -> String {
+        format!(
+            "upstream: {{ url: 'http://127.0.0.1:1' }}\n\
+             auth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
+             history: {{ url: 'sqlite::memory:' }}\n\
+             inbound:\n  \
+               media: {{ inspect: {{ models_dir: '{}' }} }}\n  \
+               detectors:\n    \
+                 classifier: {{ enabled: true{settings} }}\n",
+            dir.display()
+        )
+    }
+
+    /// About 2,700 tokens of ordinary text: six windows.
+    fn report() -> String {
+        let line = "The quarterly report shows that revenue grew by four percent, driven by \
+                    steady demand in the northern region.";
+        vec![line; 120].join(" ")
+    }
+
+    /// A reload applies new classifier settings on the running model (its
+    /// request allowance refuses a request before any inference), and
+    /// verifies the classifier's files in a new models directory: without
+    /// them the reload is refused, as a start would be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_applies_classifier_settings_and_checks_a_new_models_directory() {
+        let Some(dir) = models_dir() else { return };
+        let running = Arc::new(crate::fsafe::parse_config(&yaml(&dir, "")).unwrap());
+        let (registry, engine) =
+            shield_guard::classifier::register(Registry::new(), &running, None).unwrap();
+        let engine = engine.unwrap();
+        let current = AppState::new(running.clone(), registry).unwrap();
+        let guard = GuardParts {
+            classifier: Some(engine.clone()),
+            ..Default::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let prepare_with = |text: String| {
+            std::fs::write(file.path(), text).unwrap();
+            prepare(
+                file.path(),
+                &running,
+                &current,
+                &guard,
+                &[],
+                None,
+                None,
+                None,
+            )
+        };
+
+        // New settings, the same model and directory: the running engine.
+        let p = match prepare_with(yaml(&dir, ", max_request_windows: 4")) {
+            Ok(p) => p,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(Arc::ptr_eq(p.classifier.as_ref().unwrap(), &engine));
+        let live = LiveState::new(current.clone());
+        live.install_prepared(p.snapshot);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(shield_proxy::serve_live(listener, live, None, async {
+            let _ = stopped.await;
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let chat = |text: String| {
+            client
+                .post(&url)
+                .bearer_auth("secret")
+                .json(&serde_json::json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": text}],
+                }))
+                .send()
+        };
+        let before = engine.inferences();
+        let resp = chat(report()).await.unwrap();
+        assert_eq!(resp.status(), 503);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "inspection_unavailable", "{body}");
+        assert_eq!(engine.inferences(), before, "refused before any inference");
+        // A short prompt is judged (one window) and forwarded.
+        let resp = chat("What is the capital of France?".into()).await.unwrap();
+        assert_ne!(resp.status(), 503);
+        assert_eq!(engine.inferences(), before + 1);
+        let _ = stop.send(());
+
+        // Another models directory without the files: refused, as a start
+        // would be.
+        let empty = tempfile::tempdir().unwrap();
+        let e = match prepare_with(yaml(empty.path(), "")) {
+            Ok(_) => panic!("a models directory without the classifier was accepted"),
+            Err(e) => e,
+        };
+        assert!(
+            e.contains("refuse to start")
+                && e.contains("prompt-injection-guard-small")
+                && e.contains(&empty.path().display().to_string()),
+            "{e}"
+        );
+        // With the files there: accepted; the directory is read at the
+        // next start, the running engine stays until then.
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            for f in shield_guard::classifier::MODELS[0].files() {
+                std::os::unix::fs::symlink(dir.join(f.file), other.path().join(f.file)).unwrap();
+            }
+            let p = match prepare_with(yaml(other.path(), "")) {
+                Ok(p) => p,
+                Err(e) => panic!("{e}"),
+            };
+            assert!(
+                p.restart_required
+                    .iter()
+                    .any(|k| k.starts_with("inbound.media")),
+                "{:?}",
+                p.restart_required
+            );
+            assert!(Arc::ptr_eq(p.classifier.as_ref().unwrap(), &engine));
+        }
     }
 }

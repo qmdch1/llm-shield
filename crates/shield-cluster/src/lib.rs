@@ -48,6 +48,11 @@
 //!   acknowledged request ([`protocol::UsageRequest`], at most 4096
 //!   entries); the peer answers with what it applied
 //!   ([`protocol::UsageResponse`]).
+//! - `POST /cluster/v1/halts`: the caller's halts and release tombstones
+//!   with their digest ([`protocol::HaltsRequest`]); the peer merges them
+//!   and answers `same`, or with its own lists
+//!   ([`protocol::HaltsResponse`]), which the caller merges (see
+//!   "Halts").
 //!
 //! Every request carries the sender's node name, a millisecond timestamp,
 //! a random nonce and `HMAC-SHA256(secret, timestamp, nonce, node, method,
@@ -141,10 +146,33 @@
 //! originating instance's decision about the evidence (direct attack from
 //! the TCP peer, or a manual block).
 //!
+//! # Halts (kill switch)
+//!
+//! Once the binary attaches the kill switch ([`Cluster::share_halts`]),
+//! every halt and release (`shield halt`, the admin API, the circuit
+//! breaker) is exchanged with every peer at once, and the lists are
+//! compared every `sync_interval`, right after a peer becomes reachable
+//! again and shortly after start, so an instance that starts or comes back
+//! while a halt is in effect takes it within seconds. A halt taken from a
+//! peer is passed on to the other peers (not back to the sender), which
+//! also covers a link that is down between two of three instances.
+//!
+//! Ordering is the one of blocks: each halt carries the time it was
+//! engaged, the most recent version of a target wins (equal times: the
+//! stricter, then the longer), and a release leaves a tombstone that
+//! older versions cannot undo. Expiry times are absolute; every instance
+//! ends an expired halt by itself. Halts and tombstones stamped more than
+//! 5 minutes ahead of the receiver's clock are refused like unreadable
+//! ones. The fail-safe halt (a halt record that could not be read or
+//! verified at startup) stays on its instance: the damage is local.
+//! A peer without the halt exchange (an older version) answers 404; it is
+//! counted (`halt_failed`, `halt_last_error`) and retried every
+//! `sync_interval`, without marking the link down.
+//!
 //! # Trust model
 //!
-//! Any holder of the shared secret can block or unblock any principal on
-//! every instance, and can claim to be any peer: protect the secret file
+//! Any holder of the shared secret can block or unblock any principal,
+//! and halt or resume the service or any principal, on every instance, and can claim to be any peer: protect the secret file
 //! like the history keys (it is refused when writable by group / others).
 //! TLS (peers verify the listener's certificate against `cluster.tls.ca`,
 //! else the operating system's trust store) protects confidentiality and
@@ -323,6 +351,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shield_block::halt::{HaltBoard, HaltChange, HaltChangeKind};
 use shield_block::{AutoBlock, Change, ChangeHookId};
 use shield_config::{ClusterConfig, ClusterShareConfig};
 use shield_core::datetime::UtcDateTime;
@@ -453,6 +482,11 @@ pub struct PeerStats {
     /// not taken (kind not shared here, table full, unreadable).
     pub usage_received: u64,
     pub usage_refused: u64,
+    /// Halt changes taken from this peer, failed halt exchanges and the
+    /// latest failure ([`Cluster::share_halts`]).
+    pub halts_received: u64,
+    pub halt_failed: u64,
+    pub halt_last_error: Option<String>,
 }
 
 /// State of the replication, for status / metrics.
@@ -830,6 +864,56 @@ impl Cluster {
             interval_ms = i.share.interval_ms,
             "cluster usage sharing started"
         );
+        true
+    }
+
+    /// Replicates the kill switch `board` with the peers (see "Halts"):
+    /// answers the peers' halt exchanges (until this is called the
+    /// listener answers them with 503 and the peers retry), sends every
+    /// halt and release made here or taken from a peer to the other peers
+    /// at once, and compares the lists every `sync_interval`. Returns
+    /// `false` (and does nothing) when it was called before.
+    pub async fn share_halts(&self, board: Arc<HaltBoard>) -> bool {
+        let i = &self.inner;
+        if i.server.halts.set(board.clone()).is_err() {
+            return false;
+        }
+        // Weak: the hook stays on the board after the cluster stops.
+        let peers: Vec<std::sync::Weak<Peer>> = i.peers.iter().map(Arc::downgrade).collect();
+        board.add_hook(Arc::new(move |c: &HaltChange| {
+            // Every instance ends an expired halt by itself.
+            if c.kind == HaltChangeKind::Expired {
+                return;
+            }
+            for p in peers.iter().filter_map(std::sync::Weak::upgrade) {
+                if c.remote.as_deref() != Some(p.name.as_str()) {
+                    p.halt_now.notify_one();
+                }
+            }
+        }));
+        let mut tasks = i.tasks.lock().await;
+        for p in &i.peers {
+            tasks.push(tokio::spawn({
+                let (link, peer, stop) = (i.link.clone(), p.clone(), i.stop_rx.clone());
+                let board = board.clone();
+                let on_panic = {
+                    let peer = peer.clone();
+                    move |why: &str| {
+                        peer.restarts.fetch_add(1, Ordering::Relaxed);
+                        peer.halt_down(&format!("halt exchange task panicked ({why}); restarted"));
+                    }
+                };
+                supervise::supervise(
+                    format!("cluster halt exchange with {}", p.name),
+                    stop.clone(),
+                    move || {
+                        peer::run_halts(link.clone(), peer.clone(), board.clone(), stop.clone())
+                    },
+                    on_panic,
+                )
+            }));
+        }
+        tracing::info!(peers = i.peers.len(), "cluster halt replication started");
         true
     }
 

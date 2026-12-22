@@ -37,7 +37,8 @@ pub const MAX_RISK_ADD: f64 = 1000.0;
 /// Lock stripes of the pending rate usage (recorded on every request).
 const RATE_SHARDS: usize = 16;
 
-/// A rate limiter of [`crate::ratelimit::RateLimits`].
+/// A rate limiter of [`crate::ratelimit::RateLimits`], or a cap of the
+/// autonomy budget (`halt.budget`, tool calls per client).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Limiter {
     /// `per_ip_rpm` (requests without credentials).
@@ -52,16 +53,23 @@ pub enum Limiter {
     JwtUser,
     /// `jwt_org_rpm`.
     JwtOrg,
+    /// `halt.budget.tool_calls_per_minute`. Instances without the budget
+    /// do not know the name and drop these entries.
+    ToolCallsMinute,
+    /// `halt.budget.tool_calls_per_day`.
+    ToolCallsDay,
 }
 
 impl Limiter {
-    pub const ALL: [Limiter; 6] = [
+    pub const ALL: [Limiter; 8] = [
         Limiter::Ip,
         Limiter::IpAuth,
         Limiter::Key,
         Limiter::User,
         Limiter::JwtUser,
         Limiter::JwtOrg,
+        Limiter::ToolCallsMinute,
+        Limiter::ToolCallsDay,
     ];
 
     /// Name on the wire.
@@ -73,6 +81,8 @@ impl Limiter {
             Limiter::User => "user",
             Limiter::JwtUser => "jwt_user",
             Limiter::JwtOrg => "jwt_org",
+            Limiter::ToolCallsMinute => "tool_calls_minute",
+            Limiter::ToolCallsDay => "tool_calls_day",
         }
     }
 
@@ -258,23 +268,39 @@ impl Share {
         cell: Duration,
         now: Instant,
     ) {
+        self.record_rates(limiter, key, 1, cell, now);
+    }
+
+    /// `n` cells counted at once (the tool calls of a response).
+    pub(crate) fn record_rates(
+        &self,
+        limiter: Limiter,
+        key: impl FnOnce() -> Vec<String>,
+        n: u32,
+        cell: Duration,
+        now: Instant,
+    ) {
+        if n == 0 {
+            return;
+        }
         let key = (limiter, key());
         let i = (self.hasher.hash_one(&key) as usize) % self.rates.len();
         let mut m = lock(&self.rates[i]);
         let len = m.len();
+        let cells = cell.saturating_mul(n);
         match m.entry(key) {
             Entry::Occupied(mut o) => {
                 let p = o.get_mut();
-                p.n = p.n.saturating_add(1);
-                p.v = p.v.max(now) + cell;
+                p.n = p.n.saturating_add(n);
+                p.v = p.v.max(now) + cells;
                 p.cell = cell;
             }
             Entry::Vacant(v) => {
                 // Per stripe: `max_keys` in all.
                 if !self.full(len.saturating_mul(self.rates.len())) {
                     v.insert(PendingRate {
-                        n: 1,
-                        v: now + cell,
+                        n,
+                        v: now + cells,
                         cell,
                     });
                 }
@@ -456,6 +482,28 @@ mod tests {
         s.record_risk(r(MAX_RISK_ADD - 1.0, t0, 4));
         s.record_risk(r(MAX_RISK_ADD - 1.0, t0, 5));
         assert_eq!(s.drain().risk[0].add, MAX_RISK_ADD);
+    }
+
+    #[test]
+    fn several_cells_at_once_fold_like_single_ones() {
+        let (a, b) = (on(10), on(10));
+        let t0 = Instant::now();
+        let cell = Duration::from_millis(100);
+        a.record_rates(
+            Limiter::ToolCallsMinute,
+            || vec!["key:k".into()],
+            3,
+            cell,
+            t0,
+        );
+        for _ in 0..3 {
+            b.record_rate(Limiter::ToolCallsMinute, || vec!["key:k".into()], cell, t0);
+        }
+        let (ua, ub) = (a.drain(), b.drain());
+        assert_eq!(ua.rates, ub.rates);
+        assert_eq!((ua.rates[0].n, ua.rates[0].v), (3, t0 + 3 * cell));
+        a.record_rates(Limiter::ToolCallsDay, || vec!["key:k".into()], 0, cell, t0);
+        assert!(a.drain().is_empty(), "nothing counted");
     }
 
     #[test]

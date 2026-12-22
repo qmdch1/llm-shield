@@ -253,7 +253,7 @@ impl Preflight {
 
     /// What `build_registry` (startup) and a reload refuse: invalid
     /// detector settings (free-form `inbound.detectors.<name>`), policy
-    /// options and the guard model client.
+    /// options, the guard model client and the classifier model files.
     fn registry(&mut self, cfg: &Config) {
         if let Err(e) = shield_detect::register(shield_core::Registry::new(), cfg) {
             self.fatal.push(format!("inbound.detectors: {e}"));
@@ -263,6 +263,12 @@ impl Preflight {
         }
         if let Err(e) = shield_guard::register(shield_core::Registry::new(), cfg) {
             self.fatal.push(format!("guard: {e}"));
+        }
+        // The in-process classifier's model files (size and SHA-256 of
+        // about 300 MB): a start refuses to run without them.
+        if let Err(e) = shield_guard::classifier::check(cfg) {
+            self.fatal
+                .push(format!("inbound.detectors.classifier: {e}"));
         }
     }
 

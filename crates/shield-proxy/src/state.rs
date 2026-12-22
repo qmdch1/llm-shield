@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use shield_config::{Config, FailurePolicy, IntegrityProbeConfig, Mode};
+use shield_config::{ClassifierConfig, Config, FailurePolicy, IntegrityProbeConfig, Mode};
 use shield_core::{ActiveRequestTable, Registry};
 use tokio::sync::Semaphore;
 
@@ -92,10 +92,18 @@ pub(crate) struct Inner {
     pub tool_policy: crate::toolguard::ToolPolicyCache,
     /// Media inspection (`inbound.media`): inspector, slots, verdict cache.
     pub media: Arc<crate::media_inspect::MediaService>,
+    /// Settings of the in-process classifier
+    /// (`inbound.detectors.classifier`; `None`: disabled), read once per
+    /// snapshot instead of per request.
+    pub classifier: Option<ClassifierConfig>,
     /// Slots of the requests inspected at the same time
     /// (`inbound.inspect_concurrency`), shared by every snapshot; see
     /// [`AppState::apply_inspect_concurrency`].
     pub inspect_gate: Arc<InspectGate>,
+    /// Slots of the requests whose classifier work runs at the same time
+    /// (`inbound.detectors.classifier.concurrency`, fewer than the
+    /// inspection slots), shared by every snapshot like `inspect_gate`.
+    pub classifier_gate: Arc<InspectGate>,
     /// Requests being handled, for their access records (shared by every
     /// snapshot: a request that started before a reload finishes after it).
     pub access: Arc<crate::access::AccessTable>,
@@ -103,6 +111,12 @@ pub(crate) struct Inner {
     /// (`cluster.share`; off until [`AppState::share_enable`]). Shared by
     /// every snapshot.
     pub share: Arc<crate::share::Share>,
+    /// Requests in flight, ended when a halt or a block covers them (the
+    /// kill switch, see `crate::halt`). Shared by every snapshot.
+    pub halt: Arc<crate::halt::HaltTable>,
+    /// The autonomy budget (`halt.budget`): this snapshot's caps over
+    /// buckets kept while a cap does not change.
+    pub budget: crate::autonomy::ToolBudget,
 }
 
 /// Component name of the refusal-integrity probe in
@@ -228,7 +242,9 @@ impl AppState {
                     r.core().set_share(share.clone());
                     Arc::new(r)
                 },
+                budget: crate::autonomy::ToolBudget::new(&config, share.clone()),
                 share,
+                halt: crate::halt::HaltTable::watching(&registry.halts, &registry.blocklist),
                 response_budget,
                 responses: crate::responses_store::Store::new(
                     &config.inbound.responses_api,
@@ -238,7 +254,9 @@ impl AppState {
                 ),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: Arc::new(crate::media_inspect::MediaService::new(&config)),
+                classifier: classifier_settings(&config),
                 inspect_gate: Arc::new(InspectGate::new(inspect_slots(&config))),
+                classifier_gate: Arc::new(InspectGate::new(classifier_slots(&config))),
                 client,
                 registry,
                 config,
@@ -346,9 +364,13 @@ impl AppState {
                 responses: old.responses.clone(),
                 tool_policy: crate::toolguard::ToolPolicyCache::new(&config.tool_guard),
                 media: old.media.clone(),
+                classifier: classifier_settings(&config),
                 inspect_gate: old.inspect_gate.clone(),
+                classifier_gate: old.classifier_gate.clone(),
                 access: old.access.clone(),
                 share: old.share.clone(),
+                halt: old.halt.clone(),
+                budget: old.budget.reconfigured(&config),
                 registry,
                 config,
             }),
@@ -369,6 +391,7 @@ impl AppState {
             && Arc::ptr_eq(&a.integrity, &b.integrity)
             && Arc::ptr_eq(&a.media, &b.media)
             && Arc::ptr_eq(&a.inspect_gate, &b.inspect_gate)
+            && Arc::ptr_eq(&a.classifier_gate, &b.classifier_gate)
             && Arc::ptr_eq(&a.registry.blocklist, &b.registry.blocklist)
             && a.registry.sinks.len() == b.registry.sinks.len()
             && a.registry
@@ -472,12 +495,21 @@ impl AppState {
         self.inner.inspect_gate.stats()
     }
 
-    /// Sets the running gate to this snapshot's
-    /// `inbound.inspect_concurrency` (when a reload commits).
+    /// The classifier slots now (`inbound.detectors.classifier.concurrency`),
+    /// with the same counters as [`AppState::inspect_slots`].
+    pub fn classifier_slots(&self) -> InspectSlotStats {
+        self.inner.classifier_gate.stats()
+    }
+
+    /// Sets the running gates to this snapshot's
+    /// `inbound.inspect_concurrency` and classifier concurrency (when a
+    /// reload commits).
     pub(crate) fn apply_inspect_concurrency(&self) {
+        let config = &self.inner.config;
+        self.inner.inspect_gate.set_limit(inspect_slots(config));
         self.inner
-            .inspect_gate
-            .set_limit(inspect_slots(&self.inner.config));
+            .classifier_gate
+            .set_limit(classifier_slots(config));
     }
 
     pub(crate) fn integrity_probe_runs(&self) -> bool {
@@ -525,6 +557,17 @@ impl AppState {
         self.inner.config.failure_policy == FailurePolicy::Closed
     }
 
+    /// Base deadline of the in-process classifier pass (`None`: the
+    /// classifier is disabled).
+    pub fn classifier_timeout(&self) -> Option<Duration> {
+        self.inner.classifier.as_ref().map(|c| c.timeout.0)
+    }
+
+    /// Settings of the in-process classifier (`None`: disabled).
+    pub(crate) fn classifier(&self) -> Option<&ClassifierConfig> {
+        self.inner.classifier.as_ref()
+    }
+
     /// Overrides the integrity probe schedule. Configuration enforces
     /// `interval >= 1m`; this exists so tests can run sub-minute probes.
     #[doc(hidden)]
@@ -554,6 +597,7 @@ impl AppState {
     /// Periodic maintenance (rate limiter / quota state cleanup).
     pub fn housekeeping(&self) {
         self.inner.limits.housekeeping();
+        self.inner.budget.housekeeping();
         self.inner.quota.housekeeping();
         self.inner.event_gate.housekeeping();
         self.inner.risk.housekeeping();
@@ -607,7 +651,14 @@ impl AppState {
             let now = std::time::Instant::now();
             let instances = share.instances();
             for r in &usage.rates {
-                match self.inner.limits.charge(r, now, instances, max_keys) {
+                let charged = match r.limiter {
+                    crate::share::Limiter::ToolCallsMinute
+                    | crate::share::Limiter::ToolCallsDay => {
+                        self.inner.budget.charge_shared(r, now, instances, max_keys)
+                    }
+                    _ => self.inner.limits.charge(r, now, instances, max_keys),
+                };
+                match charged {
                     Some(Charged::Applied) => out.applied += 1,
                     Some(Charged::Full) | None => out.dropped += 1,
                 }
@@ -642,6 +693,11 @@ impl AppState {
     /// Counters of the usage sharing (`/admin/status`).
     pub fn share_stats(&self) -> crate::share::ShareStats {
         self.inner.share.stats()
+    }
+
+    /// The autonomy budget's caps and counters (`/admin/status`).
+    pub fn tool_budget_stats(&self) -> crate::autonomy::ToolBudgetStats {
+        self.inner.budget.stats()
     }
 
     /// Forgets the cumulative risk state (scores, trips, oracle
@@ -731,6 +787,25 @@ fn inspect_slots(config: &Config) -> usize {
     }
 }
 
+/// The enabled classifier's settings (a loaded configuration parses).
+fn classifier_settings(config: &Config) -> Option<ClassifierConfig> {
+    ClassifierConfig::from_detectors(&config.inbound.detectors)
+        .ok()
+        .flatten()
+}
+
+/// `inbound.detectors.classifier.concurrency` (`0`: half the inspection
+/// slots), always fewer than the inspection slots when there are two or
+/// more: classifier work never holds every slot.
+fn classifier_slots(config: &Config) -> usize {
+    let slots = inspect_slots(config);
+    let most = slots.saturating_sub(1).max(1);
+    match classifier_settings(config).map_or(0, |c| c.concurrency) {
+        0 => (slots / 2).clamp(1, most),
+        n => n.min(most),
+    }
+}
+
 /// `upstream.max_buffered_response_mb` in KiB permits (`None`: unlimited).
 fn response_budget(config: &Config) -> Option<Arc<Semaphore>> {
     match config.upstream.max_buffered_response_mb {
@@ -752,7 +827,7 @@ fn same_value<T: serde::Serialize>(a: &T, b: &T) -> bool {
 
 /// Directory of a file-backed SQLite history URL (`sqlite:///abs/h.db`,
 /// `sqlite://rel/h.db`, `sqlite:h.db`); `None` for in-memory or other drivers.
-fn sqlite_dir(url: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn sqlite_dir(url: &str) -> Option<std::path::PathBuf> {
     let rest = url
         .strip_prefix("sqlite://")
         .or_else(|| url.strip_prefix("sqlite:"))?;

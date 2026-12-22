@@ -240,6 +240,296 @@ impl GuardConfig {
     }
 }
 
+/// Key of the in-process classifier under `inbound.detectors`.
+pub const CLASSIFIER_KEY: &str = "classifier";
+
+/// Models the in-process classifier can load (`inbound.detectors.classifier.model`).
+/// Each one is pinned (files, sizes, SHA-256) in `shield_guard::classifier`.
+pub const CLASSIFIER_MODELS: &[&str] = &["prompt-injection-guard-small"];
+
+/// Most 512-token windows one text may take (`max_windows` above it is an
+/// error, and its default): about 58,800 tokens, 200 KB or more of English
+/// text. At about 0.1 to 0.3 s of CPU per window, more would hold a core
+/// for minutes. The guard's TEI classifier path has the same cap
+/// (`shield_guard::HARD_MAX_WINDOWS`).
+pub const CLASSIFIER_MAX_WINDOWS: usize = 128;
+
+/// Tokens of text in one classifier window (512 less the two special
+/// tokens) and the step between windows (a tenth overlap), for messages.
+const CLASSIFIER_WINDOW_BODY: usize = 510;
+const CLASSIFIER_WINDOW_STEP: usize = 459;
+
+/// Most windows `max_request_windows` may allow: about 15 minutes of one
+/// core at 0.4 s a window.
+pub const CLASSIFIER_MAX_REQUEST_WINDOWS: usize = 2048;
+
+/// Most `timeout` may be: the base deadline of the classifier for one
+/// request, before the part that grows with its windows.
+pub const CLASSIFIER_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most `timeout_per_window_ms` may be.
+pub const CLASSIFIER_MAX_PER_WINDOW_MS: u64 = 10_000;
+
+/// The deadline of the classifier for one request never exceeds this,
+/// however many windows the request needs (unless `timeout` alone is
+/// longer).
+pub const CLASSIFIER_MAX_DEADLINE: Duration = Duration::from_secs(300);
+
+/// What a positive verdict of the in-process classifier does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierAction {
+    /// A block-level finding (the model's probability, at least 0.7): it
+    /// blocks on its own under the default thresholds.
+    #[default]
+    Block,
+    /// An alert-level finding (0.45): recorded, and counted with the other
+    /// findings of the request; it blocks only together with them.
+    Alert,
+}
+
+impl ClassifierAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClassifierAction::Block => "block",
+            ClassifierAction::Alert => "alert",
+        }
+    }
+}
+
+/// `inbound.detectors.classifier`: the prompt-injection classifier that runs
+/// inside Shield on the CPU (D40), next to `enabled` and `weight`. Off by
+/// default. The model files come from the models directory
+/// ([`crate::Config::media_models_dir`], filled by `shield models fetch`); a
+/// file that is missing or fails its SHA-256 check stops Shield from
+/// starting while the classifier is enabled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierConfig {
+    /// One of [`CLASSIFIER_MODELS`].
+    #[serde(default = "d_classifier_model")]
+    pub model: String,
+    /// Minimum probability of the injection label for a finding.
+    #[serde(default = "d_threshold")]
+    pub threshold: f32,
+    /// Most 512-token windows one text may take, 1 to
+    /// [`CLASSIFIER_MAX_WINDOWS`] (the default). Every window of a text is
+    /// judged; a longer text is not judged at all and fails the classifier
+    /// (the global `failure_policy` applies to the request). A value below
+    /// the default loads with a warning: it refuses shorter texts (16
+    /// windows hold about 7,400 tokens).
+    #[serde(default = "d_classifier_windows")]
+    pub max_windows: usize,
+    /// Most windows the classifier computes for one request: every text of
+    /// it, windows already in the cache not counted, 1 to
+    /// [`CLASSIFIER_MAX_REQUEST_WINDOWS`]. They are counted before any is
+    /// computed: a request that needs more is not judged and fails the
+    /// classifier (`failure_policy`) without using the CPU for it.
+    #[serde(default = "d_classifier_request_windows")]
+    pub max_request_windows: usize,
+    #[serde(default)]
+    pub action: ClassifierAction,
+    /// Base deadline of the classifier for one request (all its texts), at
+    /// most [`CLASSIFIER_MAX_TIMEOUT`]. The deadline is `timeout` plus
+    /// `timeout_per_window_ms` for each window the request needs computed,
+    /// at most [`CLASSIFIER_MAX_DEADLINE`]. Past it the request fails like
+    /// a timed-out detector (`failure_policy`).
+    #[serde(default = "d_classifier_timeout")]
+    pub timeout: DurationSpec,
+    /// Added to the deadline for each window the request needs computed,
+    /// 0 to [`CLASSIFIER_MAX_PER_WINDOW_MS`].
+    #[serde(default = "d_classifier_per_window_ms")]
+    pub timeout_per_window_ms: u64,
+    /// Requests whose classifier work runs at the same time; `0`: half the
+    /// inspection slots (`inbound.inspect_concurrency`), at least 1. Fewer
+    /// than the inspection slots whenever there are two or more (a larger
+    /// value is lowered), so the classifier never holds all of them. A
+    /// request that gets no classifier slot before its deadline fails the
+    /// classifier (`failure_policy`).
+    #[serde(default)]
+    pub concurrency: usize,
+    /// Stages judged: user prompts (`request_prompt`), tool results and
+    /// retrieved documents.
+    #[serde(default = "d_stages")]
+    pub stages: Vec<Stage>,
+    /// Judge the inputs of embeddings requests (`/v1/embeddings`, Ollama's
+    /// `/api/embed`) too, as retrieved documents (`rag_context`, which
+    /// `stages` must hold), within the same window allowance. Off by
+    /// default: an embeddings input is text to index, not a prompt to a
+    /// model; the rule detectors scan it either way.
+    #[serde(default)]
+    pub embeddings: bool,
+    /// Judge the application's own `system` and `developer` messages too
+    /// (as `request_prompt`). Off by default: those messages are
+    /// instructions, which is what an injection classifier flags, so
+    /// ordinary system prompts would be flagged. For a system prompt that
+    /// carries text from outside the application (user data or documents
+    /// filled into a template); measure with `action: alert` or
+    /// `mode: shadow` first.
+    #[serde(default)]
+    pub system_messages: bool,
+}
+
+impl Default for ClassifierConfig {
+    fn default() -> Self {
+        Self {
+            model: d_classifier_model(),
+            threshold: d_threshold(),
+            max_windows: d_classifier_windows(),
+            max_request_windows: d_classifier_request_windows(),
+            action: ClassifierAction::default(),
+            timeout: d_classifier_timeout(),
+            timeout_per_window_ms: d_classifier_per_window_ms(),
+            concurrency: 0,
+            stages: d_stages(),
+            embeddings: false,
+            system_messages: false,
+        }
+    }
+}
+
+impl ClassifierConfig {
+    /// The settings of `inbound.detectors.classifier` when it is enabled
+    /// (`Ok(None)`: absent or disabled). `Err`: keys that do not parse.
+    pub fn from_detectors(
+        detectors: &std::collections::BTreeMap<String, crate::DetectorConfig>,
+    ) -> Result<Option<Self>, String> {
+        match detectors.get(CLASSIFIER_KEY) {
+            Some(d) if d.enabled => d
+                .settings::<Self>()
+                .map(Some)
+                .map_err(|e| format!("inbound.detectors.{CLASSIFIER_KEY}: {e}")),
+            _ => Ok(None),
+        }
+    }
+
+    /// Non-fatal warnings of enabled settings.
+    pub fn warnings(&self) -> Vec<String> {
+        let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
+        let mut w = Vec::new();
+        if (1..CLASSIFIER_MAX_WINDOWS).contains(&self.max_windows) {
+            w.push(format!(
+                "{p}.max_windows {}: a text longer than about {} tokens is not judged and fails \
+                 the classifier, so failure_policy applies to its request (closed: 503 \
+                 inspection_unavailable); the default, {CLASSIFIER_MAX_WINDOWS}, takes texts of \
+                 about {} tokens",
+                self.max_windows,
+                CLASSIFIER_WINDOW_BODY + (self.max_windows - 1) * CLASSIFIER_WINDOW_STEP,
+                CLASSIFIER_WINDOW_BODY + (CLASSIFIER_MAX_WINDOWS - 1) * CLASSIFIER_WINDOW_STEP
+            ));
+        }
+        if self.max_request_windows < self.max_windows {
+            w.push(format!(
+                "{p}.max_request_windows {} is below max_windows {}: a request with one text \
+                 that max_windows allows can still need more windows than the request may \
+                 compute, and then fails the classifier",
+                self.max_request_windows, self.max_windows
+            ));
+        }
+        if self.embeddings && !self.stages.contains(&Stage::RagContext) {
+            w.push(format!(
+                "{p}.embeddings is true but stages lacks rag_context: embeddings inputs are \
+                 judged as rag_context, so they are not judged"
+            ));
+        }
+        let n = self.max_request_windows;
+        if self.uncapped_deadline(n) > self.deadline(n) {
+            w.push(format!(
+                "{p}: timeout + timeout_per_window_ms x max_request_windows is more than {} s; \
+                 the deadline of a request stops there, so a request near max_request_windows \
+                 may time out",
+                CLASSIFIER_MAX_DEADLINE.as_secs()
+            ));
+        }
+        w
+    }
+
+    /// Time added to the deadline per window to compute.
+    pub fn per_window(&self) -> Duration {
+        Duration::from_millis(self.timeout_per_window_ms)
+    }
+
+    /// Deadline of the classifier for a request that needs `windows`
+    /// windows computed: `timeout` plus `timeout_per_window_ms` per window,
+    /// at most [`CLASSIFIER_MAX_DEADLINE`] (or `timeout`, if longer).
+    pub fn deadline(&self, windows: usize) -> Duration {
+        classifier_deadline(self.timeout.0, self.per_window(), windows)
+    }
+
+    fn uncapped_deadline(&self, windows: usize) -> Duration {
+        let per = self
+            .per_window()
+            .saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX));
+        self.timeout.0.saturating_add(per)
+    }
+
+    /// Fatal errors of enabled settings.
+    pub fn validate(&self) -> Vec<String> {
+        let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
+        let mut e = Vec::new();
+        if !CLASSIFIER_MODELS.contains(&self.model.as_str()) {
+            e.push(format!(
+                "{p}.model {:?} is not a known model (known: {})",
+                self.model,
+                CLASSIFIER_MODELS.join(", ")
+            ));
+        }
+        if !(self.threshold > 0.0 && self.threshold <= 1.0) {
+            e.push(format!("{p}.threshold must be in (0, 1]"));
+        }
+        if self.max_windows == 0 || self.max_windows > CLASSIFIER_MAX_WINDOWS {
+            e.push(format!(
+                "{p}.max_windows must be between 1 and {CLASSIFIER_MAX_WINDOWS}"
+            ));
+        }
+        if self.max_request_windows == 0
+            || self.max_request_windows > CLASSIFIER_MAX_REQUEST_WINDOWS
+        {
+            e.push(format!(
+                "{p}.max_request_windows must be between 1 and {CLASSIFIER_MAX_REQUEST_WINDOWS}"
+            ));
+        }
+        if self.timeout.0 == Duration::ZERO || self.timeout.0 > CLASSIFIER_MAX_TIMEOUT {
+            e.push(format!(
+                "{p}.timeout must be > 0 and at most {} s",
+                CLASSIFIER_MAX_TIMEOUT.as_secs()
+            ));
+        }
+        if self.timeout_per_window_ms > CLASSIFIER_MAX_PER_WINDOW_MS {
+            e.push(format!(
+                "{p}.timeout_per_window_ms must be at most {CLASSIFIER_MAX_PER_WINDOW_MS}"
+            ));
+        }
+        if self.stages.is_empty() {
+            e.push(format!("{p}.stages must not be empty"));
+        }
+        for s in &self.stages {
+            if !matches!(
+                s,
+                Stage::RequestPrompt | Stage::ToolResult | Stage::RagContext
+            ) {
+                e.push(format!(
+                    "{p}.stages: {} is not an inbound text stage (request_prompt, tool_result, \
+                     rag_context)",
+                    s.as_str()
+                ));
+            }
+        }
+        e
+    }
+}
+
+/// Deadline of the classifier for a request that needs `windows` windows
+/// computed: `timeout` plus `per_window` per window, at most
+/// [`CLASSIFIER_MAX_DEADLINE`] (or `timeout`, if longer). See
+/// [`ClassifierConfig::deadline`].
+pub fn classifier_deadline(timeout: Duration, per_window: Duration, windows: usize) -> Duration {
+    let per = per_window.saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX));
+    timeout
+        .saturating_add(per)
+        .min(CLASSIFIER_MAX_DEADLINE.max(timeout))
+}
+
 fn is_code(s: &str) -> bool {
     let s = s.trim();
     s.len() >= 2
@@ -302,6 +592,21 @@ fn d_cache_ttl() -> DurationSpec {
 fn d_conc() -> usize {
     8
 }
+fn d_classifier_model() -> String {
+    CLASSIFIER_MODELS[0].into()
+}
+fn d_classifier_windows() -> usize {
+    CLASSIFIER_MAX_WINDOWS
+}
+fn d_classifier_timeout() -> DurationSpec {
+    DurationSpec(Duration::from_secs(10))
+}
+fn d_classifier_request_windows() -> usize {
+    2 * CLASSIFIER_MAX_WINDOWS
+}
+fn d_classifier_per_window_ms() -> u64 {
+    250
+}
 
 #[cfg(test)]
 mod tests {
@@ -337,6 +642,142 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.validate().len(), 1);
+    }
+
+    fn detectors(yaml: &str) -> std::collections::BTreeMap<String, crate::DetectorConfig> {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn classifier_is_read_only_when_enabled() {
+        assert_eq!(
+            ClassifierConfig::from_detectors(&detectors("{}")).unwrap(),
+            None
+        );
+        // The settings of a disabled classifier are not read at all.
+        let off = detectors("classifier: { enabled: false, model: models/x.onnx, bogus: 1 }");
+        assert_eq!(ClassifierConfig::from_detectors(&off).unwrap(), None);
+        let on = detectors("classifier: { weight: 1.2 }");
+        let c = ClassifierConfig::from_detectors(&on).unwrap().unwrap();
+        assert_eq!(c, ClassifierConfig::default());
+        assert_eq!(c.model, "prompt-injection-guard-small");
+        assert_eq!(c.action, ClassifierAction::Block);
+        assert_eq!(c.timeout.0, Duration::from_secs(10));
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn classifier_settings_parse_and_validate() {
+        let c = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, threshold: 0.9, max_windows: 4, action: alert, \
+             timeout: 3s, stages: [tool_result] }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c.threshold, 0.9);
+        assert_eq!(c.max_windows, 4);
+        assert_eq!(c.action, ClassifierAction::Alert);
+        assert_eq!(c.timeout.0, Duration::from_secs(3));
+        assert_eq!(c.stages, vec![Stage::ToolResult]);
+        assert!(c.validate().is_empty());
+        // A misspelt key is an error, not a silently ignored setting.
+        let e = ClassifierConfig::from_detectors(&detectors("classifier: { treshold: 0.9 }"))
+            .unwrap_err();
+        assert!(
+            e.contains("inbound.detectors.classifier") && e.contains("treshold"),
+            "{e}"
+        );
+        let bad = ClassifierConfig {
+            model: "models/prompt_guard.onnx".into(),
+            threshold: 0.0,
+            max_windows: CLASSIFIER_MAX_WINDOWS + 1,
+            timeout: DurationSpec(Duration::ZERO),
+            stages: vec![Stage::ResponseFinal],
+            ..Default::default()
+        };
+        let e = bad.validate();
+        assert_eq!(e.len(), 5, "{e:?}");
+        assert!(e[0].contains("prompt-injection-guard-small"), "{e:?}");
+        let none = ClassifierConfig {
+            stages: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(none.validate().len(), 1);
+    }
+
+    #[test]
+    fn classifier_work_is_bounded() {
+        let c = ClassifierConfig::default();
+        assert_eq!(c.max_request_windows, 2 * CLASSIFIER_MAX_WINDOWS);
+        assert_eq!(c.timeout_per_window_ms, 250);
+        assert_eq!(c.concurrency, 0);
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        // The deadline grows with the windows to compute, up to 300 s.
+        assert_eq!(c.deadline(0), Duration::from_secs(10));
+        assert_eq!(c.deadline(40), Duration::from_secs(20));
+        assert_eq!(c.deadline(256), Duration::from_secs(74));
+        assert_eq!(c.deadline(usize::MAX), CLASSIFIER_MAX_DEADLINE);
+        let parsed = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, max_request_windows: 64, timeout: 5s, \
+             timeout_per_window_ms: 0, concurrency: 2 }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.max_request_windows, 64);
+        assert_eq!(parsed.deadline(64), Duration::from_secs(5));
+        assert_eq!(parsed.concurrency, 2);
+        assert!(parsed.validate().is_empty());
+        // Below max_windows: a warning.
+        assert_eq!(parsed.warnings().len(), 1, "{:?}", parsed.warnings());
+        let bad = ClassifierConfig {
+            max_request_windows: CLASSIFIER_MAX_REQUEST_WINDOWS + 1,
+            timeout: DurationSpec(CLASSIFIER_MAX_TIMEOUT + Duration::from_secs(1)),
+            timeout_per_window_ms: CLASSIFIER_MAX_PER_WINDOW_MS + 1,
+            ..Default::default()
+        };
+        let e = bad.validate();
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[0].contains("max_request_windows"), "{e:?}");
+        assert!(
+            e[1].contains("timeout must be > 0 and at most 60 s"),
+            "{e:?}"
+        );
+        assert!(e[2].contains("timeout_per_window_ms"), "{e:?}");
+        let zero = ClassifierConfig {
+            max_request_windows: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero.validate().len(), 1);
+        // A full allowance past 300 s: the deadline stops there (warned).
+        let long = ClassifierConfig {
+            max_request_windows: CLASSIFIER_MAX_REQUEST_WINDOWS,
+            ..Default::default()
+        };
+        assert!(long.validate().is_empty());
+        assert_eq!(
+            long.deadline(long.max_request_windows),
+            CLASSIFIER_MAX_DEADLINE
+        );
+        assert!(long.warnings().iter().any(|w| w.contains("300 s")));
+    }
+
+    #[test]
+    fn classifier_embeddings_are_off_by_default() {
+        assert!(!ClassifierConfig::default().embeddings);
+        assert!(!ClassifierConfig::default().system_messages);
+        let on = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, embeddings: true, system_messages: true }",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(on.embeddings && on.system_messages && on.warnings().is_empty());
+        // Judged as rag_context: without that stage, nothing is judged.
+        let unseen = ClassifierConfig {
+            embeddings: true,
+            stages: vec![Stage::RequestPrompt],
+            ..Default::default()
+        };
+        assert!(unseen.warnings()[0].contains("rag_context"));
     }
 
     #[test]

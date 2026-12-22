@@ -38,6 +38,14 @@ pub enum EventKind {
     /// `POST /admin/reload`, `shield reload`).
     #[serde(rename = "system.config_reload")]
     ConfigReload,
+    /// The service or a principal was halted (kill switch), by an operator,
+    /// the circuit breaker or the fail-safe after an unreadable halt
+    /// record.
+    #[serde(rename = "system.halted")]
+    Halted,
+    /// A halt was released or expired.
+    #[serde(rename = "system.resumed")]
+    Resumed,
 }
 
 impl EventKind {
@@ -54,6 +62,8 @@ impl EventKind {
             EventKind::SystemDegraded => "system.degraded",
             EventKind::ModelIntegrity => "system.model_integrity",
             EventKind::ConfigReload => "system.config_reload",
+            EventKind::Halted => "system.halted",
+            EventKind::Resumed => "system.resumed",
         }
     }
 }

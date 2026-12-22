@@ -1,17 +1,20 @@
 //! Guard model integration: Llama Guard (OpenAI-compatible chat) and
 //! classifier (TEI `/predict`) backends as an expensive inbound detector and
-//! as a response moderator (D40, D45).
+//! as a response moderator (D40, D45), and the in-process prompt-injection
+//! classifier ([`classifier`], `inbound.detectors.classifier`).
 //!
 //! Wiring in `bin/shield`:
 //!
 //! ```ignore
 //! let registry = shield_guard::register(registry, &cfg)?;
+//! let (registry, engine) = shield_guard::classifier::register(registry, &cfg, None)?;
 //! ```
 #![forbid(unsafe_code)]
 
 mod backend;
 mod breaker;
 mod cache;
+pub mod classifier;
 mod detector;
 mod error;
 mod frame;

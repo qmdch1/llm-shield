@@ -31,6 +31,9 @@
     blockCreate: 'POST /admin/blocks',
     blockRelease: 'POST /admin/blocks/{target}/release',
     blockForgive: 'POST /admin/blocks/{target}/forgive',
+    halts: 'GET /admin/halts',
+    haltEngage: 'POST /admin/halts',
+    haltRelease: 'POST /admin/halts/{target}/release',
     accessLog: 'GET /admin/audit/access-log',
     verify: 'GET /admin/audit/verify',
     reload: 'POST /admin/reload',
@@ -48,7 +51,7 @@
     { id: 'overview', any: ['status', 'stats'] },
     { id: 'events', any: ['events'] },
     { id: 'requests', any: ['requests'] },
-    { id: 'blocks', any: ['blocksActive', 'blocksHistory'] },
+    { id: 'blocks', any: ['blocksActive', 'blocksHistory', 'halts'] },
     { id: 'audit', any: ['accessLog', 'verify'] },
     { id: 'export', any: ['exportData'] },
     { id: 'tokens', any: ['tokensList'] },
@@ -295,6 +298,16 @@
     const bare = s.replace(/^\[/, '').replace(/\]$/, '');
     if (isIpv4(bare) || isIpv6(bare)) return 'ip:' + bare;
     return null;
+  }
+
+  /**
+   * A kill switch target: `global`, or a block target (see
+   * normalizeTarget); null when it is neither.
+   */
+  function normalizeHaltTarget(text) {
+    const s = String(text || '').trim();
+    if (s === 'global') return s;
+    return normalizeTarget(s);
   }
 
   /** Characters (code points) of `s`. */
@@ -980,6 +993,7 @@
     secondsUntil: secondsUntil,
     parseDuration: parseDuration,
     normalizeTarget: normalizeTarget,
+    normalizeHaltTarget: normalizeHaltTarget,
     checkNote: checkNote,
     checkToken: checkToken,
     checkOtp: checkOtp,

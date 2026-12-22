@@ -195,7 +195,9 @@ fn verdict_of(e: &SecurityEvent) -> Option<AccessVerdict> {
         | EventKind::PrincipalReleased
         | EventKind::SystemDegraded
         | EventKind::ModelIntegrity
-        | EventKind::ConfigReload => None,
+        | EventKind::ConfigReload
+        | EventKind::Halted
+        | EventKind::Resumed => None,
     }
 }
 

@@ -83,13 +83,17 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 | 문서 | 내용 |
 |---|---|
 | [install.md](install.md) | 설치(폐쇄망 포함), TLS 인증서, 우회 차단, 업그레이드·제거, 문제 해결 |
+| [deployment-recipes.md](deployment-recipes.md) | 웹서버·CDN·로드밸런서 뒤 배치(nginx, Apache httpd, Tomcat, Cloudflare, HAProxy, Caddy, Traefik, Kubernetes, AWS ALB)와 공통 점검 항목 |
 | [operations.md](operations.md) | 기동·정지, 상태 확인, 차단 해제, 이력·로그, 백업, 키·토큰 교체, 정기 점검 |
 | [acceptance-test.md](acceptance-test.md) | 설치 검수(인수 시험) 절차서 |
 | [admin-security.md](admin-security.md) | 관리자 계정·권한 |
 | [data-protection.md](data-protection.md) | 개인정보·기밀 보호 |
 | [siem.md](siem.md) | SIEM 연동 |
 | [compliance.md](compliance.md) | 컴플라이언스 대응 |
+| [finance-ai-agent.md](finance-ai-agent.md) | 금융권 AI 에이전트 보안 평가기준 대응 |
 | [deployment-ha.md](deployment-ha.md) | 구성·이중화·용량 |
+
+설정 순서: [install.md](install.md) 로 Shield 를 설치한 뒤, 앞에 웹서버나 CDN 을 두거나 Tomcat 의 업무 시스템을 연결하려면 [deployment-recipes.md](deployment-recipes.md) 의 "방법 선택" 표에서 해당 절을 따르십시오. 프록시를 두는 경우에는 Shield 의 `auto_block.trusted_proxies` 에 프록시 주소를 등록해야 클라이언트 주소가 올바르게 기록됩니다. 예제 설정 파일은 [deploy/proxy/](../../deploy/proxy/README.md)에 있습니다.
 
 영문 원문은 [docs/INSTALL.md](../INSTALL.md), [docs/01](../01-overview-architecture.md) ~ [docs/10](../10-guard-model.md), 설정 전체 목록은 [config/shield.example.yaml](../../config/shield.example.yaml) 입니다. 설정 키는 이 파일에 있는 이름을 그대로 사용하십시오.
 
@@ -139,7 +143,7 @@ OpenAI 호환 API 를 제공하는 서버를 지원합니다(Ollama, vLLM, llama
 - 인스턴스 사이에 공유되는 것은 차단 상태(차단·해제·위반 횟수)와 사용량(속도 제한 카운터, 할당량, 위험 점수. 정해진 초과 폭 안의 최종 일관성)이며 `cluster` 설정이 필요합니다. 이력 DB 와 감사 체인은 인스턴스마다 따로 유지합니다. 구성 방안은 [deployment-ha.md](deployment-ha.md) 를 참조하십시오.
 - CC 인증, GS 인증, KCMVP 검증을 보유하고 있지 않습니다. `shield doctor --compliance` 는 자체 점검 보조 도구이며 인증이나 법률 자문이 아닙니다.
 - `history.driver: postgres` 는 아직 구현되지 않았습니다. SQLite 를 사용하십시오.
-- ONNX 분류기(`inbound.detectors.classifier`)는 아직 구현 예정입니다. 외부 가드 모델 연동(`guard`)은 별도 서버가 필요합니다.
+- 프롬프트 인젝션 ONNX 분류기(`inbound.detectors.classifier`, 기본 꺼짐)는 Shield 안에서 CPU 로 동작하며, 모델 파일(약 290 MB)을 `shield models fetch --classifier` 로 따로 설치해야 합니다. 공격처럼 보이는 정상 문장(보안 질문, 공격 예시 인용 등)을 자주 탐지하므로(프로젝트 오탐 세트의 약 30 %) 처음에는 `action: alert` 나 `mode: shadow` 로 확인하십시오. 외부 가드 모델 연동(`guard`)은 별도 서버가 필요합니다.
 - 영상(video) 입력은 거부합니다. 원격 이미지 URL 과 `file_id` 참조도 거부합니다.
 - 모델 서버를 포함하지 않으며 모델의 답변 품질이나 내용 자체를 보증하지 않습니다.
 

@@ -400,13 +400,14 @@ pub(crate) async fn forward(
                         .unwrap_or(hold.input_tokens),
                 );
             }
-            rebuilt.map(|(b, _)| b)
+            rebuilt
+                .map(|(b, _)| b)
+                .ok_or_else(|| ApiError::upstream(StatusCode::BAD_GATEWAY))
         }
         _ => response::inspect_json(state, route, bytes, &ctx, &mut hold).await,
     };
     drop(hold);
-    let out = out.ok_or_else(|| ApiError::upstream(StatusCode::BAD_GATEWAY))?;
-    let resp = h::json_bytes_response(StatusCode::OK, out);
+    let resp = h::json_bytes_response(StatusCode::OK, out?);
     drop(budget);
     Ok(resp)
 }

@@ -272,6 +272,7 @@
 
 pub mod console;
 pub mod export;
+pub mod halts;
 pub mod idle;
 pub mod manage;
 pub mod prometheus;
@@ -846,6 +847,8 @@ impl AdminAccessHandle {
 pub struct AdminState {
     pub history: Arc<HistorySink>,
     pub blocks: Option<Arc<AutoBlock>>,
+    /// The kill switch (`/admin/halts`; 503 when `None`).
+    pub halts: Option<Arc<shield_block::halt::HaltBoard>>,
     pub notifier: Option<Notifier>,
     /// Accepted tokens, `Host` names and networks (see [`AdminAccessHandle`]).
     access: AdminAccessHandle,
@@ -895,6 +898,7 @@ impl AdminState {
         Self {
             history,
             blocks: None,
+            halts: None,
             notifier: None,
             access: AdminAccessHandle(Arc::new(ArcSwap::from_pointee(AdminAccess::new(
                 Vec::new(),
@@ -1020,6 +1024,11 @@ impl AdminState {
     /// the token set; [`AdminAccessHandle::set_sso`] replaces it.
     pub fn with_sso(self, sso: Arc<dyn AdminSso>) -> Self {
         self.access.set_sso(Some(sso));
+        self
+    }
+
+    pub fn with_halts(mut self, halts: Arc<shield_block::halt::HaltBoard>) -> Self {
+        self.halts = Some(halts);
         self
     }
 
@@ -1753,6 +1762,10 @@ pub(crate) fn routes() -> rbac::Routes {
         .add(M::GET, "/admin/blocks/history", block_history)
         .add(M::POST, "/admin/blocks/{target}/release", release_block)
         .add(M::POST, "/admin/blocks/{target}/forgive", forgive_block)
+        .add(M::GET, "/admin/halts", halts::list)
+        .add(M::POST, "/admin/halts", halts::create)
+        .add(M::DELETE, "/admin/halts/{target}", halts::release)
+        .add(M::POST, "/admin/halts/{target}/release", halts::release)
         .add(M::GET, "/admin/deliveries", list_deliveries)
         .add(M::POST, "/admin/deliveries/{id}/retry", retry_delivery)
         .add(M::GET, "/admin/audit/verify", verify_chain)
@@ -2498,6 +2511,24 @@ fn is_mutating(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && path == "/admin/audit/verify"))
 }
 
+/// Engaging a halt (`POST /admin/halts`) runs even when its audit row
+/// cannot be written: an emergency stop must not wait for the audit
+/// database (a full disk is a common part of an incident). Only a halt
+/// that takes service away is accepted then: the route checks, under the
+/// board's lock, that it covers at least what the target's halt in effect
+/// covers ([`AuditUnavailable`]). It is still logged here, handed to the
+/// audit sink (SIEM) like every admin request, and reported as a
+/// `system.halted` event (SIEM, notifications). Releasing a halt, like
+/// every other change, is refused without its audit row.
+fn engages_halt(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == "/admin/halts"
+}
+
+/// Set on a request that runs although its audit row could not be written
+/// (see [`engages_halt`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuditUnavailable;
+
 async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Next) -> Response {
     let facts = RequestFacts::of(&req);
     let peer = facts.peer;
@@ -2671,20 +2702,34 @@ async fn auth_and_audit(State(st): State<AdminState>, mut req: Request, next: Ne
             .log_admin_access_from(&admin_id, &endpoint, query.as_deref(), None, peer)
             .await
         {
-            tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
-            let resp = ApiError::Unavailable(
-                "admin audit log unavailable; state-changing requests are refused",
-            )
-            .into_response();
-            st.emit(|| {
-                facts.record(
-                    st.history.store().now(),
-                    Some(&token),
-                    resp.status().as_u16(),
-                    AdminAuditOutcome::Allowed,
+            if engages_halt(req.method(), req.uri().path()) {
+                // Runs, restricted to a halt at least as strict as the one
+                // in effect; the audit sink gets its record below.
+                tracing::error!(
+                    target: "shield::audit",
+                    error = %e,
+                    admin_id = %admin_id,
+                    endpoint = %endpoint,
+                    "cannot write the admin audit log; engaging the halt anyway (only one at \
+                     least as strict as the halt in effect)"
+                );
+                req.extensions_mut().insert(AuditUnavailable);
+            } else {
+                tracing::error!(error = %e, endpoint = %endpoint, "cannot write the admin audit log; refusing a state-changing request");
+                let resp = ApiError::Unavailable(
+                    "admin audit log unavailable; state-changing requests are refused",
                 )
-            });
-            return resp;
+                .into_response();
+                st.emit(|| {
+                    facts.record(
+                        st.history.store().now(),
+                        Some(&token),
+                        resp.status().as_u16(),
+                        AdminAuditOutcome::Allowed,
+                    )
+                });
+                return resp;
+            }
         }
     }
     let resp = next.run(req).await;
@@ -3610,6 +3655,7 @@ async fn metrics_doc(st: &AdminState) -> Result<Value, ApiError> {
         "circuits": st.notifier.as_ref().map(|n| to_value(&n.circuits())),
         "notify": st.notifier.as_ref().map(|n| to_value(&n.stats())),
         "config_reload": st.reloader.as_ref().map(|r| to_value(&r.stats())),
+        "halt": st.halts.as_ref().map(|h| halts::stats_json(&h.stats())),
     }));
     if AdminState::components_degraded(&doc) {
         doc["degraded"] = json!(true);
@@ -3657,10 +3703,18 @@ async fn status(State(st): State<AdminState>) -> ApiResult {
             "disabled_targets": disabled,
         })
     });
+    // A halt is an operator's decision, not a fault: `ok` stays true,
+    // except for a fail-safe halt (an unreadable halt record) or a halt
+    // record that cannot be written (lost on a restart).
+    let halt = st.halts.as_ref().map(|h| h.stats());
+    let halt_fault = halt
+        .as_ref()
+        .is_some_and(|s| s.failsafe || s.persistence == shield_block::halt::Persistence::Failed);
     let mut doc = st.with_sources(json!({
-        "ok": history.ok,
+        "ok": history.ok && !halt_fault,
         "history": history,
         "notify": notify,
+        "halt": halt.as_ref().map(halts::stats_json),
     }));
     if AdminState::components_degraded(&doc) {
         doc["ok"] = json!(false);

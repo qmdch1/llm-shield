@@ -159,6 +159,108 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/active_blocks"),
     },
     Family {
+        name: "shield_halt_global",
+        kind: "gauge",
+        help: "1 while the whole service is halted (kill switch), by scope: all requests or agent traffic only.",
+        sample: Sample::Labelled {
+            label: "scope",
+            samples: &[("all", "/halt/global_all"), ("agents", "/halt/global_agents")],
+        },
+    },
+    Family {
+        name: "shield_halt_principals",
+        kind: "gauge",
+        help: "Principals (keys, users, addresses) halted by the kill switch, by scope.",
+        sample: Sample::Labelled {
+            label: "scope",
+            samples: &[
+                ("all", "/halt/principals_all"),
+                ("agents", "/halt/principals_agents"),
+            ],
+        },
+    },
+    Family {
+        name: "shield_halt_failsafe",
+        kind: "gauge",
+        help: "1 while the service is halted because the halt record could not be read or verified at startup.",
+        sample: Sample::Number("/halt/failsafe"),
+    },
+    Family {
+        name: "shield_halt_breaker_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the circuit breaker (halt.auto) engaged.",
+        sample: Sample::Number("/autonomy/circuit_breaker/halts"),
+    },
+    Family {
+        name: "shield_halt_breaker_clients",
+        kind: "gauge",
+        help: "Clients with critical agent findings counted by the circuit breaker within its window.",
+        sample: Sample::Number("/autonomy/circuit_breaker/tracked"),
+    },
+    Family {
+        name: "shield_halt_breaker_dropped_total",
+        kind: "counter",
+        help: "Clients the circuit breaker stopped following to make room for others (at most 50000 are followed).",
+        sample: Sample::Number("/autonomy/circuit_breaker/dropped"),
+    },
+    Family {
+        name: "shield_tool_calls_total",
+        kind: "counter",
+        help: "Tool calls in model responses counted by the autonomy budget (halt.budget), refused ones included.",
+        sample: Sample::Number("/autonomy/tool_budget/calls"),
+    },
+    Family {
+        name: "shield_tool_budget_refused_total",
+        kind: "counter",
+        help: "Responses and agent requests refused because a client's tool-call budget was used up.",
+        sample: Sample::Number("/autonomy/tool_budget/refused"),
+    },
+    Family {
+        name: "shield_tool_budget_halts_total",
+        kind: "counter",
+        help: "Agent traffic halts the autonomy budget engaged (action halt).",
+        sample: Sample::Number("/autonomy/tool_budget/halts"),
+    },
+    Family {
+        name: "shield_halt_refused_total",
+        kind: "counter",
+        help: "Requests and egress connections refused or ended by the kill switch, by the halt that applied.",
+        sample: Sample::Labelled {
+            label: "halt",
+            samples: &[
+                ("global_all", "/halt/refused/global_all"),
+                ("global_agents", "/halt/refused/global_agents"),
+                ("principal_all", "/halt/refused/principal_all"),
+                ("principal_agents", "/halt/refused/principal_agents"),
+            ],
+        },
+    },
+    Family {
+        name: "shield_halt_not_kept_total",
+        kind: "counter",
+        help: "Halts not kept by the kill switch: full (the principal halt table was full), invalid (a peer's halt or release this node would not keep) or unreadable (a peer's halt or release that could not be read or was stamped too far ahead of this clock).",
+        sample: Sample::Labelled {
+            label: "reason",
+            samples: &[
+                ("full", "/halt/not_kept/full"),
+                ("invalid", "/halt/not_kept/invalid"),
+                ("unreadable", "/halt/not_kept/unreadable"),
+            ],
+        },
+    },
+    Family {
+        name: "shield_halt_record_write_failures_total",
+        kind: "counter",
+        help: "Failed writes of the halt record (halts stay in effect but are lost on a restart until a write succeeds; retried).",
+        sample: Sample::Number("/halt/record/write_failures"),
+    },
+    Family {
+        name: "shield_halt_evicted_total",
+        kind: "counter",
+        help: "Automatic halts released to make room for an operator's halt in a full halt table.",
+        sample: Sample::Number("/halt/evicted"),
+    },
+    Family {
         name: "shield_notify_targets",
         kind: "gauge",
         help: "Configured webhook targets.",
@@ -375,6 +477,28 @@ const FAMILIES: &[Family] = &[
             id: "name",
             label: "peer",
             field: "restarts",
+        },
+    },
+    Family {
+        name: "shield_cluster_halts_received_total",
+        kind: "counter",
+        help: "Halt changes taken from a cluster peer.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "halts_received",
+        },
+    },
+    Family {
+        name: "shield_cluster_halt_failed_total",
+        kind: "counter",
+        help: "Failed halt exchanges with a cluster peer (retried). A peer of an earlier version without the exchange answers 404: halts are not replicated with it.",
+        sample: Sample::PerItem {
+            pointer: "/cluster/peers",
+            id: "name",
+            label: "peer",
+            field: "halt_failed",
         },
     },
     Family {
@@ -808,6 +932,16 @@ mod tests {
                               "wait_seconds": 1.25},
             "config_reload": {"applied_total": 1, "rejected_total": 2, "last_successful": false,
                               "last_success_unix_s": 1700000000},
+            "halt": {"global_all": 0, "global_agents": 1, "failsafe": false,
+                     "principals_all": 2, "principals_agents": 0,
+                     "refused": {"global_all": 0, "global_agents": 7, "principal_all": 1,
+                                 "principal_agents": 0},
+                     "not_kept": {"full": 5, "invalid": 0, "unreadable": 3}, "evicted": 2,
+                     "record": {"writes": 9, "write_failures": 1}},
+            "autonomy": {"circuit_breaker": {"enabled": true, "tracked": 4, "halts": 1,
+                                             "dropped": 0},
+                         "tool_budget": {"enabled": true, "calls": 12, "refused": 3,
+                                         "events": 1, "halts": 0, "clients": 2}},
         });
         let text = render(&doc);
         assert!(
@@ -824,6 +958,26 @@ mod tests {
         assert!(text.contains("shield_config_reloads_total{result=\"rejected\"} 2\n"));
         assert!(text.contains("shield_config_last_reload_successful 0\n"));
         assert!(text.contains("shield_degraded 0\n"));
+        for line in [
+            "shield_halt_global{scope=\"all\"} 0",
+            "shield_halt_global{scope=\"agents\"} 1",
+            "shield_halt_principals{scope=\"all\"} 2",
+            "shield_halt_failsafe 0",
+            "shield_halt_refused_total{halt=\"global_agents\"} 7",
+            "shield_halt_not_kept_total{reason=\"full\"} 5",
+            "shield_halt_not_kept_total{reason=\"invalid\"} 0",
+            "shield_halt_evicted_total 2",
+            "shield_halt_not_kept_total{reason=\"unreadable\"} 3",
+            "shield_halt_record_write_failures_total 1",
+            "shield_halt_breaker_halts_total 1",
+            "shield_halt_breaker_clients 4",
+            "shield_halt_breaker_dropped_total 0",
+            "shield_tool_calls_total 12",
+            "shield_tool_budget_refused_total 3",
+            "shield_tool_budget_halts_total 0",
+        ] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
+        }
         for line in [
             "shield_inspect_slots 8",
             "shield_inspect_slots_in_use 3",
@@ -846,5 +1000,19 @@ mod tests {
         let text = render(&json!({}));
         assert!(text.contains("# TYPE shield_active_blocks gauge\n"));
         assert!(!text.contains("\nshield_active_blocks "));
+    }
+
+    /// Halt replication per cluster peer: what was taken and what failed.
+    #[test]
+    fn halt_exchanges_per_peer() {
+        let text = render(&json!({"cluster": {"peers": [
+            {"name": "shield-b", "halts_received": 4, "halt_failed": 2}
+        ]}}));
+        for line in [
+            "shield_cluster_halts_received_total{peer=\"shield-b\"} 4",
+            "shield_cluster_halt_failed_total{peer=\"shield-b\"} 2",
+        ] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
+        }
     }
 }
