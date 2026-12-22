@@ -927,7 +927,7 @@
       'err.rejected': 'Refused: {message}',
       'err.second_factor_required': 'Changes need a request that passed a second factor (a token with totp_secret_file, or single sign-on that met admin.jwt.require_amr).',
       'err.management_disabled': 'Token and configuration changes through the admin API are off (admin.manage.enabled). Make the change in the configuration file.',
-      'err.upstream_credentials': 'An upstream credential is set (upstream.api_key, api_key_file or an upstream.headers secret): the upstream scheme, host and port can be changed in the configuration file only.',
+      'err.upstream_credentials': 'An upstream credential is set (api_key, api_key_file or a headers secret): change the upstream scheme, host or port in the configuration file.',
       'tk.changes_off': 'Read only: changes through the admin API are off (admin.manage.enabled). Make changes in the configuration file.',
       'tk.needs_factor': 'Read only: changes need a request that passed a second factor. Sign in with a token that has one, or with single sign-on.',
       'err.config_changed': 'The configuration file changed meanwhile. The list was loaded again: check the change again.',
