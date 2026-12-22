@@ -10,9 +10,14 @@
 //!    charged to `per_ip_rpm` if authentication fails), mTLS identity
 //!    allowlist. Nothing before the rate limit emits more than one event
 //!    per address and rule per minute (OPS-1).
-//!    Protocol upgrade requests (`Upgrade:`, incl. `h2c`, or
-//!    `Connection: upgrade`) get 400, an aggregated event and (HTTP/1) a
-//!    closed connection (D107; after the per-IP rate limit). HTTP/2 never
+//!    Protocol upgrade requests (`Upgrade:` or `Connection: upgrade`)
+//!    get 400, an aggregated event and (HTTP/1) a closed connection (D107;
+//!    after the per-IP rate limit). The one exception is an HTTP/1.1
+//!    offer to switch to `h2c` (sent by default by the JDK HttpClient on
+//!    `http://` URLs): RFC 9110 7.8 lets a server ignore `Upgrade`, so
+//!    [`ignore_h2c_offer`] drops `Upgrade: h2c`, `HTTP2-Settings` and
+//!    their `Connection` tokens and the request is served as HTTP/1.1
+//!    (step 0, before anything else looks at the headers). HTTP/2 never
 //!    gets here: connection-specific headers make the stream malformed.
 //!    `CONNECT` and `TRACE` get 405 with `Allow`, an aggregated event
 //!    (`protocol_connect` / `method_not_allowed`) and (HTTP/1) a closed
@@ -1055,6 +1060,8 @@ async fn handle_inner(
     cors_app: &mut Option<HeaderValue>,
     scope: &crate::halt::RequestScope,
 ) -> Result<Response, ApiError> {
+    let mut req = req;
+    ignore_h2c_offer(req.version(), req.headers_mut());
     // 0. Liveness: answered before anything that can emit an event or
     // touch per-client state, so container health checks (from loopback,
     // whatever `ip_allow` says) never create noise.
@@ -3146,6 +3153,51 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Drops an HTTP/1.1 offer to switch to `h2c` so the request is served as
+/// plain HTTP/1.1 (RFC 9110 7.8: a server may ignore `Upgrade`). Applies
+/// only when every protocol the `Upgrade` header(s) name is `h2c` (any
+/// case): `Upgrade`, `HTTP2-Settings` and the `upgrade` /
+/// `http2-settings` tokens of `Connection` are removed, other `Connection`
+/// tokens stay. Anything else (another protocol, `h2c` together with
+/// another one, HTTP/1.0, HTTP/2) is left alone and refused by
+/// [`wants_upgrade`] as before. Returns whether the offer was dropped.
+fn ignore_h2c_offer(version: axum::http::Version, headers: &mut HeaderMap) -> bool {
+    if version != axum::http::Version::HTTP_11 || !headers.contains_key(header::UPGRADE) {
+        return false;
+    }
+    let mut protocols = headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|t| !t.is_empty())
+        .peekable();
+    if protocols.peek().is_none() || !protocols.all(|t| t.eq_ignore_ascii_case(b"h2c")) {
+        return false;
+    }
+    headers.remove(header::UPGRADE);
+    headers.remove("http2-settings");
+    let kept: Vec<Vec<u8>> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case(b"upgrade")
+                && !t.eq_ignore_ascii_case(b"http2-settings")
+        })
+        .map(<[u8]>::to_vec)
+        .collect();
+    headers.remove(header::CONNECTION);
+    if !kept.is_empty() {
+        if let Ok(v) = HeaderValue::from_bytes(&kept.join(&b", "[..])) {
+            headers.insert(header::CONNECTION, v);
+        }
+    }
+    true
+}
+
 /// 400 `upgrade_not_supported` for a refused upgrade (D107; not 426,
 /// which would have to name a protocol to upgrade to). On HTTP/1 the connection is closed
 /// after the response (`Connection: close`), so bytes a client sends in the
@@ -4739,6 +4791,69 @@ mod tests {
         assert!(!wants_upgrade(&h(&[("connection", "keep-alive")])));
         assert!(!wants_upgrade(&h(&[("connection", "upgraded-thing")])));
         assert!(!wants_upgrade(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn h2c_offers_are_ignored_other_upgrades_kept() {
+        use axum::http::Version;
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        // The JDK HttpClient's offer.
+        let mut m = h(&[
+            ("connection", "Upgrade, HTTP2-Settings"),
+            ("upgrade", "h2c"),
+            ("http2-settings", "AAEAAEAAAAIAAAABAAMAAABkAAQBAAAAAAUAAEAA"),
+            ("content-type", "application/json"),
+        ]);
+        assert!(ignore_h2c_offer(Version::HTTP_11, &mut m));
+        assert!(!wants_upgrade(&m));
+        assert!(!m.contains_key("http2-settings") && !m.contains_key(header::CONNECTION));
+        assert_eq!(m[header::CONTENT_TYPE], "application/json");
+        // Other connection tokens stay.
+        let mut m = h(&[
+            ("connection", "keep-alive"),
+            ("connection", "UPGRADE , http2-settings"),
+            ("upgrade", "H2C"),
+        ]);
+        assert!(ignore_h2c_offer(Version::HTTP_11, &mut m));
+        assert_eq!(m[header::CONNECTION], "keep-alive");
+        assert!(!wants_upgrade(&m));
+        // Left alone: other protocols, mixed lists, empty, HTTP/1.0, HTTP/2.
+        for (version, pairs) in [
+            (
+                Version::HTTP_11,
+                &[("connection", "upgrade"), ("upgrade", "websocket")][..],
+            ),
+            (
+                Version::HTTP_11,
+                &[("connection", "upgrade"), ("upgrade", "h2c, websocket")][..],
+            ),
+            (
+                Version::HTTP_11,
+                &[("upgrade", "h2c"), ("upgrade", "websocket")][..],
+            ),
+            (
+                Version::HTTP_11,
+                &[("connection", "upgrade"), ("upgrade", "")][..],
+            ),
+            (Version::HTTP_11, &[("connection", "upgrade")][..]),
+            (
+                Version::HTTP_10,
+                &[("connection", "upgrade"), ("upgrade", "h2c")][..],
+            ),
+            (Version::HTTP_2, &[("upgrade", "h2c")][..]),
+        ] {
+            let mut m = h(pairs);
+            let before = m.clone();
+            assert!(!ignore_h2c_offer(version, &mut m), "{version:?} {pairs:?}");
+            assert_eq!(m, before);
+            assert!(wants_upgrade(&m), "{version:?} {pairs:?}");
+        }
     }
 
     #[tokio::test]

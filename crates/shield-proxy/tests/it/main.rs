@@ -11,6 +11,7 @@ mod credential_files;
 mod cross_item_dlp;
 mod detect_budget;
 mod followup_audit;
+mod h2c_offer;
 mod halt;
 mod hardening;
 mod health;

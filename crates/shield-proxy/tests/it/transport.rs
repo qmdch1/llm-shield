@@ -564,19 +564,19 @@ async fn h2_rapid_reset_hits_pending_accept_limit() {
 
 // ---------------------------------------------------------------- 4. protocol upgrades
 
-/// `Upgrade:` (incl. h2c) or `Connection: upgrade` gets 400 (not 426, which
-/// must name a protocol to switch to), an aggregated
+/// `Upgrade:` or `Connection: upgrade` gets 400 (not 426, which must name
+/// a protocol to switch to), an aggregated
 /// event and (HTTP/1) a closed connection; nothing reaches the upstream, and
-/// a request pipelined behind the refused one is never served.
+/// a request pipelined behind the refused one is never served. A plain
+/// `h2c` offer is ignored instead (tests/it/proxy_compat.rs); `h2c`
+/// listed with another protocol is still refused.
 #[tokio::test]
 async fn upgrade_requests_get_400() {
-    // `allow_h2c` enables HTTP/2 prior knowledge only, never the HTTP/1
-    // `Upgrade: h2c` dance.
     let s = start(inbound("  http: { allow_h2c: true }\n"), |r| r).await;
     let requests = [
-        "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
+        "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, websocket\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
         "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-        "upgrade: h2c\r\n",
+        "upgrade: websocket\r\n",
         "Connection: keep-alive, UPGRADE\r\n",
         "Connection: keep-alive\r\nConnection: upgrade\r\n",
     ];
