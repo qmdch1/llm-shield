@@ -77,6 +77,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - The systemd unit sets `SystemCallErrorNumber=EPERM`: a system call outside the filter fails with an error in the log instead of ending the calling thread.
 - `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`, so source builds use the bundled AWS-LC like the release builds and the Dockerfile.
 - A release dispatched by hand builds only a tag whose commit is on the default branch.
+- Tool guard: uv, pnpm (`pn`, `pnx` included), yarn 4 and 1, bun and poetry commands are read with each tool's own option tables, including `poetry source add` and `--source`. Settings given by variable in the same command are read (`npm_config_*`, `pnpm_config_*`, `YARN_*`, `BUN_CONFIG_REGISTRY`, through `env` and `export` too), as are configuration files the call writes and names. The word-by-word reading of long calls reads `--package`, `--from`, npm's command abbreviations and quoted values.
 
 ### Fixed
 
