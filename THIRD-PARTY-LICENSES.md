@@ -15,11 +15,11 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 
 ## Summary by licence
 
-337 crates.
+338 crates.
 
 | Licence expression | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 182 |
+| MIT OR Apache-2.0 | 183 |
 | MIT | 56 |
 | Apache-2.0 OR MIT | 29 |
 | Unicode-3.0 | 18 |
@@ -177,7 +177,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
 | hyper | 1.13.1 | MIT | https://github.com/hyperium/hyper |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
-| hyper-util | 0.1.21 | MIT | https://github.com/hyperium/hyper-util |
+| hyper-util | 0.1.22 | MIT | https://github.com/hyperium/hyper-util |
 | icu_collections | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | icu_locale_core | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | icu_normalizer | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -194,6 +194,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | inventory | 0.3.25 | MIT OR Apache-2.0 | https://github.com/dtolnay/inventory |
 | ipnet | 2.12.3 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/is_terminal_polyfill |
+| itertools | 0.13.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itertools | 0.15.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
@@ -256,7 +257,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | quick-error | 2.0.1 | MIT OR Apache-2.0 | http://github.com/tailhook/quick-error |
 | quick-xml | 0.42.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
-| rand | 0.10.4 | MIT OR Apache-2.0 | https://github.com/rust-random/rand |
+| rand | 0.10.5 | MIT OR Apache-2.0 | https://github.com/rust-random/rand |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_core |
 | rand_distr | 0.6.0 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_distr |
 | rapidhash | 4.5.1 | MIT OR Apache-2.0 | https://github.com/hoxxep/rapidhash |
@@ -270,7 +271,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | rustfft | 6.4.1 | MIT OR Apache-2.0 | https://github.com/ejmahler/RustFFT |
 | rusticata-macros | 4.1.0 | MIT OR Apache-2.0 | https://github.com/rusticata/rusticata-macros.git |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix |
-| rustls | 0.23.48 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls-native-certs |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
 | rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 | https://github.com/rustls/rustls-platform-verifier |
@@ -330,7 +331,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | time-macros | 0.2.32 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
 | tinystr | 0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec |
-| tokio | 1.54.1 | MIT | https://github.com/tokio-rs/tokio |
+| tokio | 1.55.0 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-macros | 2.7.2 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls |
 | tokio-stream | 0.1.19 | MIT | https://github.com/tokio-rs/tokio |
@@ -339,20 +340,20 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | tower-http | 0.6.11 | MIT | https://github.com/tower-rs/tower-http |
 | tower-layer | 0.3.3 | MIT | https://github.com/tower-rs/tower |
 | tower-service | 0.3.3 | MIT | https://github.com/tower-rs/tower |
-| tracing | 0.1.44 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-attributes | 0.1.31 | MIT | https://github.com/tokio-rs/tracing |
+| tracing | 0.1.45 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-attributes | 0.1.32 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-log | 0.2.0 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-serde | 0.2.0 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-subscriber | 0.3.23 | MIT | https://github.com/tokio-rs/tracing |
-| tract-core | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-data | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-extra | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-hir | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-linalg | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-nnef | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-onnx | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
-| tract-onnx-opl | 0.23.11 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tracing-subscriber | 0.3.24 | MIT | https://github.com/tokio-rs/tracing |
+| tract-core | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-data | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-extra | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-hir | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-linalg | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-nnef | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-onnx | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
+| tract-onnx-opl | 0.23.12 | MIT OR Apache-2.0 | https://github.com/sonos/tract |
 | transpose | 0.2.3 | MIT OR Apache-2.0 | https://github.com/ejmahler/transpose |
 | try-lock | 0.2.5 | MIT | https://github.com/seanmonstar/try-lock |
 | twox-hash | 2.1.5 | MIT | https://github.com/shepmaster/twox-hash |
@@ -369,7 +370,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | utf_types | 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf_types |
 | uuid | 1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
 | vcpkg | 0.2.15 | MIT OR Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
-| walkdir | 2.5.1 | Unlicense OR MIT | https://github.com/BurntSushi/walkdir |
+| walkdir | 3.1.1 | Unlicense OR MIT | https://github.com/BurntSushi/walkdir |
 | want | 0.3.2 | MIT | https://github.com/seanmonstar/want |
 | web-time | 1.1.0 | MIT OR Apache-2.0 | https://github.com/daxpedda/web-time |
 | weezl | 0.1.12 | MIT OR Apache-2.0 | https://github.com/image-rs/weezl |

@@ -419,6 +419,14 @@ async fn classifier_slots_are_waited_for_until_the_deadline() {
     let (r, _) = run(reg).await.unwrap();
     assert!(r.failures.is_empty(), "{:?}", r.failures);
     assert_eq!(r.findings.len(), 1);
+    // With no cheap detectors the request does not wait for the end of the
+    // normalizer job, which gives its inspection slot back when it ends.
+    for _ in 0..400 {
+        if inspect.stats().in_use == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!((model.stats().in_use, inspect.stats().in_use), (0, 0));
 }
 
