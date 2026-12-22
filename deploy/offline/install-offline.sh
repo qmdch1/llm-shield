@@ -6,7 +6,8 @@
 #                         [--dry-run] [--root DIR]
 #
 #   --prefix DIR         install the binary to DIR/bin (default /usr/local)
-#   --models-dir DIR     media inspection models (default /var/lib/shield/models)
+#   --models-dir DIR     media inspection models, and the classifier model when the
+#                        bundle has it (default /var/lib/shield/models)
 #   --enable             enable and start the service, only if a configuration exists
 #   --require-signature  stop unless SHA256SUMS.asc has a good GPG signature
 #   --skip-config-check  install even if the bundled binary refuses the existing
@@ -425,6 +426,12 @@ while IFS= read -r line; do
     esac
 done <"$SUMS"
 say "models in $M: $models_copied new or changed, $models_kept unchanged"
+# The classifier model travels in models/ when the bundle was made with
+# --with-classifier-model; it is installed with the rest, next to the media
+# models, where the classifier reads it. Enabling it is the operator's choice.
+if grep -q '  models/prompt-injection-guard-small\.onnx$' "$SUMS"; then
+    say "the prompt-injection classifier model is in $M; to use it set inbound.detectors.classifier.enabled: true and restart (shield models verify --classifier --dir $MODELS_DIR checks it)"
+fi
 [ $((models_copied + models_kept)) -gt 0 ] || warn "the bundle has no models: images, audio and files will be refused"
 
 # ---- 6. activate the binary, install the unit

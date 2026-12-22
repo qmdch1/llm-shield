@@ -7,7 +7,7 @@ For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
 | Path | What it is |
 |---|---|
 | `shield` | the binary (static build, runs on any distribution of its architecture) |
-| `models/` | media inspection models (about 1 GB) |
+| `models/` | media inspection models (about 1 GB); with `--with-classifier-model`, also the prompt-injection classifier model (about 300 MB) |
 | `packages/` | optional rpm / deb; for signed packages also their public key (`RPM-GPG-KEY-llm-shield`), `SHA256SUMS` and `SHA256SUMS.asc` |
 | `PACKAGES.md` | package signing: how to verify the rpm / deb |
 | `systemd/shield.service` | the service unit |
@@ -35,7 +35,19 @@ sh scripts/make-offline-bundle.sh --binary ./shield-linux --models ./models \
 `--sign` signs the bundle's checksums; the rpm and deb themselves are signed by
 `build-packages.sh --sign-key` (see `PACKAGES.md` in the bundle).
 The result is `dist/shield-offline-X.Y.Z-<target>.tar.gz` and its `.sha256`.
-Keep about 3 GB free. The build host should be able to run the binary:
+
+**The classifier model** (`inbound.detectors.classifier`, about 300 MB) is not in
+a default bundle. To include it, make a directory with it on a connected
+machine (`shield models fetch --classifier --dir ./classifier`, or the files
+`prompt-injection-guard-small.onnx` and `prompt-injection-guard-small.tokenizer.json`
+from elsewhere) and add `--with-classifier-model ./classifier` to the command
+above. The script compares the size and SHA-256 of each file with the values
+Shield pins (`deploy/offline/classifier-model.pins`) and stops if they differ;
+the files are put in the bundle's `models/`, and the installer (or `shield
+models fetch --from models --classifier --dir /var/lib/shield/models` with a
+package) installs them next to the media models, where the classifier reads
+them. It is used only when you set `inbound.detectors.classifier.enabled: true`.
+Keep about 3 GB free (about 3.3 GB with the classifier model). The build host should be able to run the binary:
 otherwise the script says that the models were not verified there.
 
 ## Carry it across and verify
