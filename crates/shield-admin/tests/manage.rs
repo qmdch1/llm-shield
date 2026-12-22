@@ -1113,3 +1113,48 @@ async fn an_upstream_with_a_credential_is_moved_in_the_file_only() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
 }
+
+/// `upstream.headers.<name>.secret` never shows in a configuration
+/// preview: not as context, not when it changes; a `value` does.
+#[tokio::test]
+async fn upstream_header_secrets_are_redacted_in_the_preview() {
+    let with_headers = |secret: &str| {
+        format!(
+            "{}upstream:\n  url: http://10.0.0.5:8000\n  headers:\n    X-Gateway-Id: {{ value: gw-id-for-the-test }}\n    X-Gateway-Auth:\n      secret: {secret}\n",
+            initial_file()
+        )
+    };
+    let old = with_headers("header-secret-for-the-test-1");
+    let new = with_headers("header-secret-for-the-test-2");
+    let (diff, _) = manage::redacted_diff(&old, &new);
+    let text = diff.join("\n");
+    assert!(!text.contains("header-secret-for-the-test"), "{text}");
+    assert!(
+        diff.iter()
+            .any(|l| l.starts_with('-') && l.contains("secret: <redacted>")),
+        "{text}"
+    );
+    assert!(
+        diff.iter()
+            .any(|l| l.starts_with('+') && l.contains("secret: <redacted, changed>")),
+        "{text}"
+    );
+    // Unchanged, next to a change the API previews: shown redacted.
+    let e = env().await;
+    *e.file.text.lock().unwrap() = format!("{old}mode: enforce\n");
+    let base = config_base(&e).await;
+    let (st, p) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "mode", "value": "shadow", "base": base, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let text = p.to_string();
+    assert!(!text.contains("header-secret-for-the-test"), "{text}");
+    assert!(text.contains("secret: <redacted>"), "{text}");
+    let (_, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert!(!c.to_string().contains("header-secret-for-the-test"), "{c}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+}
