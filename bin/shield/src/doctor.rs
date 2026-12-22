@@ -832,9 +832,37 @@ fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     s
 }
 
-/// Upstream reachability and bypass exposure; `send_key: false` probes
-/// without `upstream.api_key`.
-pub async fn check_upstream_with(cfg: &Config, send_key: bool) -> Vec<Check> {
+/// What the upstream probes leave out: the parts of the configuration
+/// that take `${VAR}` from the environment, when that environment is not
+/// the configuration owner's (see [`run`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Withheld {
+    /// `upstream.api_key`.
+    pub api_key: bool,
+    /// Names of `upstream.headers` entries.
+    pub headers: Vec<String>,
+}
+
+impl Withheld {
+    fn is_empty(&self) -> bool {
+        !self.api_key && self.headers.is_empty()
+    }
+
+    /// `upstream.api_key, upstream.headers.<name>, ...`.
+    fn names(&self) -> String {
+        let mut v = Vec::new();
+        if self.api_key {
+            v.push("upstream.api_key".to_string());
+        }
+        v.extend(self.headers.iter().map(|h| format!("upstream.headers.{h}")));
+        v.join(", ")
+    }
+}
+
+/// Upstream reachability and bypass exposure. The probes carry
+/// `upstream.api_key` and `upstream.headers` as the proxy sends them
+/// (values never appear in a check), except what `withheld` names.
+pub async fn check_upstream_with(cfg: &Config, withheld: &Withheld) -> Vec<Check> {
     let mut out = Vec::new();
     let base = cfg.upstream.url.trim_end_matches('/').to_string();
     let Ok(client) = upstream_probe_client(Duration::from_secs(3)) else {
@@ -845,8 +873,17 @@ pub async fn check_upstream_with(cfg: &Config, send_key: bool) -> Vec<Check> {
     let mut reached = false;
     for p in ["/v1/models", "/api/version", "/health", "/props", "/info"] {
         let mut req = client.get(format!("{base}{p}"));
-        if let Some(k) = cfg.upstream.api_key.as_ref().filter(|_| send_key) {
+        if let Some(k) = cfg.upstream.api_key.as_ref().filter(|_| !withheld.api_key) {
             req = req.bearer_auth(k);
+        }
+        for (name, value) in shield_proxy::upstream_headers(cfg).iter() {
+            if !withheld
+                .headers
+                .iter()
+                .any(|h| name.as_str().eq_ignore_ascii_case(h))
+            {
+                req = req.header(name, value);
+            }
         }
         match req.send().await {
             Ok(r) if r.status().is_success() => {
@@ -868,7 +905,10 @@ pub async fn check_upstream_with(cfg: &Config, send_key: bool) -> Vec<Check> {
             Some(s @ (401 | 403)) => check(
                 "upstream",
                 Status::Warn,
-                format!("{base} answered HTTP {s}; set upstream.api_key if the server needs a key"),
+                format!(
+                    "{base} answered HTTP {s}; set upstream.api_key (or upstream.headers for a \
+                     gateway) if the server needs a key"
+                ),
             ),
             Some(s) => check(
                 "upstream",
@@ -1204,32 +1244,59 @@ fn self_test_refused(path: &Path, why: &str) -> Check {
     )
 }
 
-/// True when `upstream.api_key` in the file at `path` takes anything from
-/// the environment (a `${VAR}` reference; `$$` is a literal `$`), or the
-/// file cannot be read again to tell.
-fn api_key_uses_environment(path: &Path) -> bool {
+/// The parts of `cfg`'s upstream credentials that the file at `path`
+/// takes from the environment (a `${VAR}` reference; `$$` is a literal
+/// `$`): `upstream.api_key` and `upstream.headers` entries. All of them
+/// when the file cannot be read again to tell.
+fn environment_credentials(cfg: &Config, path: &Path) -> Withheld {
     use serde_yaml::Value;
+    let all = || Withheld {
+        api_key: cfg.upstream.api_key.is_some(),
+        headers: cfg.upstream.headers.keys().cloned().collect(),
+    };
     let Ok(text) = crate::fsafe::read_to_string_limited(path, crate::fsafe::MAX_CONFIG_BYTES)
     else {
-        return true;
+        return all();
     };
     let Ok(doc) = serde_yaml::from_str::<Value>(&text) else {
-        return true;
+        return all();
     };
-    let mut key = doc.get("upstream").and_then(|u| u.get("api_key"));
-    while let Some(Value::Tagged(t)) = key {
-        key = Some(&t.value);
-    }
-    match key {
-        Some(Value::String(s)) => {
-            let used = std::cell::Cell::new(false);
-            let _ = shield_config::interpolate_env(s, &|_| {
-                used.set(true);
-                Some(String::new())
-            });
-            used.get()
+    fn uses_environment(v: &Value) -> bool {
+        match v {
+            Value::String(s) => {
+                let used = std::cell::Cell::new(false);
+                let _ = shield_config::interpolate_env(s, &|_| {
+                    used.set(true);
+                    Some(String::new())
+                });
+                used.get()
+            }
+            Value::Tagged(t) => uses_environment(&t.value),
+            Value::Sequence(s) => s.iter().any(uses_environment),
+            Value::Mapping(m) => m
+                .iter()
+                .any(|(k, v)| uses_environment(k) || uses_environment(v)),
+            _ => false,
         }
-        _ => false,
+    }
+    let upstream = doc.get("upstream");
+    let headers = upstream.and_then(|u| u.get("headers"));
+    Withheld {
+        api_key: cfg.upstream.api_key.is_some()
+            && upstream
+                .and_then(|u| u.get("api_key"))
+                .is_some_and(uses_environment),
+        headers: cfg
+            .upstream
+            .headers
+            .keys()
+            .filter(|name| {
+                headers
+                    .and_then(|h| h.get(name.as_str()))
+                    .is_none_or(uses_environment)
+            })
+            .cloned()
+            .collect(),
     }
 }
 
@@ -1267,26 +1334,29 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in
-        // upstream.api_key is resolved from this shell's environment. A
-        // key written in the file is the owner's already and is sent.
+        // upstream.api_key / upstream.headers is resolved from this shell's
+        // environment. A value written in the file is the owner's already
+        // and is sent.
         let foreign = crate::fsafe::foreign_owner(&path);
-        let withhold =
-            foreign.is_some() && cfg.upstream.api_key.is_some() && api_key_uses_environment(&path);
+        let withheld = match foreign {
+            Some(_) => environment_credentials(cfg, &path),
+            None => Withheld::default(),
+        };
         match &untrusted {
-            None => checks.extend(rt.block_on(check_upstream_with(cfg, !withhold))),
+            None => checks.extend(rt.block_on(check_upstream_with(cfg, &withheld))),
             Some(why) => checks.push(upstream_not_probed(&path, why)),
         }
-        if let (Some(uid), true, None) = (foreign, withhold, &untrusted) {
+        if let (Some(uid), false, None) = (foreign, withheld.is_empty(), &untrusted) {
             checks.push(check(
                 "upstream",
                 Status::Info,
                 format!(
-                    "upstream.api_key was not sent with the probes: it takes ${{VAR}} from the \
-                     environment, which is this shell's here, and {} belongs to uid {uid}, \
-                     another account, which could point upstream.url anywhere. A 401 from the \
-                     model server is expected then. To probe with the key, run doctor as that \
-                     account with the service's environment (runuser -u <account> -- shield \
-                     doctor)",
+                    "not sent with the probes: {}, which take ${{VAR}} from the environment, \
+                     which is this shell's here, and {} belongs to uid {uid}, another account, which \
+                     could point upstream.url anywhere. A 401 from the model server is expected \
+                     then. To probe with them, run doctor as that account with the service's \
+                     environment (runuser -u <account> -- shield doctor)",
+                    withheld.names(),
                     path.display()
                 ),
             ));
@@ -1486,7 +1556,7 @@ mod tests {
         assert!(req.starts_with("GET /v1/models"), "{req}");
         assert!(!req.contains(&home), "{req}");
         assert!(!req.to_ascii_lowercase().contains("authorization"), "{req}");
-        assert!(api_key_uses_environment(&path));
+        assert!(environment_credentials(&Config::load(&path).unwrap(), &path).api_key);
         // This user's own configuration: the key is sent.
         let got = serve("key-${HOME}");
         let _ = run(args());
@@ -1495,10 +1565,109 @@ mod tests {
         // (`$$` is a literal `$`): the file's owner knows it; sent, so the
         // documented layout gets no 401 from a model server that needs it.
         let got = serve("KEY-IN-THE-FILE-42$${HOME}");
-        assert!(!api_key_uses_environment(&path));
+        assert!(!environment_credentials(&Config::load(&path).unwrap(), &path).api_key);
         let _ = crate::fsafe::as_another_account(|| run(args()));
         let req = got.join().unwrap();
         assert!(req.contains("Bearer KEY-IN-THE-FILE-42${HOME}"), "{req}");
+    }
+
+    /// The probes carry `upstream.headers` as the proxy sends them, so a
+    /// gateway that requires one answers them; for another account's
+    /// configuration, an entry that takes `${VAR}` from this shell's
+    /// environment stays out, the ones written in the file go.
+    #[test]
+    fn upstream_headers_go_with_the_probes() {
+        use std::io::{Read as _, Write as _};
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        assert!(home.len() > 1, "HOME={home:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shield.yaml");
+        let serve = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let got = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap();
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+                String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+            });
+            std::fs::write(
+                &path,
+                format!(
+                    "upstream:\n  url: 'http://{addr}'\n  headers:\n    X-Gateway-Id: {{ value: gw-1 }}\n    X-Gateway-Auth: {{ secret: 'Bearer gw-secret-77' }}\n    X-Gateway-Env: {{ secret: 'env-${{HOME}}' }}\nauth: {{ required: false }}\ninbound: {{ media: {{ max_items: 0 }} }}\n"
+                ),
+            )
+            .unwrap();
+            got
+        };
+        let args = || DoctorArgs {
+            config: Some(path.clone()),
+            self_test: false,
+            api_key: None,
+            url: None,
+            model: None,
+            insecure: false,
+            json: true,
+            compliance: false,
+            lang: None,
+            implicit_config: false,
+        };
+        // This user's own configuration: every header is sent.
+        let got = serve();
+        let _ = run(args());
+        let req = got.join().unwrap();
+        assert!(req.starts_with("get /v1/models"), "{req}");
+        assert!(req.contains("x-gateway-id: gw-1\r\n"), "{req}");
+        assert!(
+            req.contains("x-gateway-auth: bearer gw-secret-77\r\n"),
+            "{req}"
+        );
+        assert!(
+            req.contains(&format!(
+                "x-gateway-env: env-{}\r\n",
+                home.to_ascii_lowercase()
+            )),
+            "{req}"
+        );
+        // Another account's configuration: the entry from the environment
+        // stays out.
+        let got = serve();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(
+            environment_credentials(&cfg, &path),
+            Withheld {
+                api_key: false,
+                headers: vec!["X-Gateway-Env".into()],
+            }
+        );
+        let _ = crate::fsafe::as_another_account(|| run(args()));
+        let req = got.join().unwrap();
+        assert!(req.contains("x-gateway-id: gw-1\r\n"), "{req}");
+        assert!(
+            req.contains("x-gateway-auth: bearer gw-secret-77\r\n"),
+            "{req}"
+        );
+        assert!(!req.contains("x-gateway-env"), "{req}");
+        assert!(!req.contains(&home.to_ascii_lowercase()), "{req}");
+        // No check names a header value.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let got = serve();
+        let cfg = Config::load(&path).unwrap();
+        let checks = rt.block_on(check_upstream_with(&cfg, &Withheld::default()));
+        got.join().unwrap();
+        let text = format!("{checks:?}");
+        assert!(text.contains("reachable"), "{text}");
+        for v in ["gw-1", "gw-secret-77", "env-"] {
+            assert!(!text.contains(v), "{text}");
+        }
     }
 
     #[test]

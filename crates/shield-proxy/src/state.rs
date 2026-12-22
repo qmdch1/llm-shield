@@ -130,8 +130,9 @@ pub(crate) struct Inner {
 
 /// `upstream.headers` as request headers. Validated at load, so an entry
 /// that does not convert cannot occur; it would be skipped (never sent
-/// half-formed).
-pub(crate) fn upstream_headers(
+/// half-formed). Secret values are marked sensitive. `shield doctor`
+/// probes the upstream with the same headers.
+pub fn upstream_headers(
     config: &Config,
 ) -> Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]> {
     config

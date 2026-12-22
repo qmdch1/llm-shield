@@ -581,7 +581,7 @@ upstream:
     # cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }
 ```
 
-항목마다 `value`(다른 설정처럼 표시) 또는 `secret`(`upstream.api_key` 처럼 보통 `${VAR}` 로 지정, 로그에 남지 않고 관리 API 의 설정 미리보기에서 가려짐) 중 하나를 씁니다. 홉 간 헤더, `Host`, `Content-Length`, `Transfer-Encoding`, Shield 가 직접 넣는 헤더(`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`)는 설정을 읽을 때 거부됩니다. 헤더는 Shield 가 upstream 으로 보내는 모든 요청과 거부 무결성 점검(integrity probe)에 붙으며, 바꾸면 재시작해야 적용됩니다. `shield doctor` 는 이 헤더 없이 upstream 을 확인하므로, 헤더를 요구하는 게이트웨이는 그 확인에 `401` 로 답합니다.
+항목마다 `value`(다른 설정처럼 표시) 또는 `secret`(`upstream.api_key` 처럼 보통 `${VAR}` 로 지정, 로그에 남지 않고 관리 API 의 설정 미리보기에서 가려짐) 중 하나를 씁니다. 홉 간 헤더, `Host`, `Content-Length`, `Transfer-Encoding`, Shield 가 직접 넣는 헤더(`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`)는 설정을 읽을 때 거부됩니다. 헤더는 Shield 가 upstream 으로 보내는 모든 요청, 거부 무결성 점검(integrity probe), `shield doctor` 의 upstream 확인에 붙으며, 바꾸면 재시작해야 적용됩니다.
 
 Shield 는 `upstream.url` 뒤에 `/v1/chat/completions`(및 다른 `/v1` 경로)를 붙이므로 그런 형태의 엔드포인트만 쓸 수 있습니다. 위 REST API 는 맞고, 게이트웨이의 `compat`·제공사 형식 URL(`.../compat/chat/completions`, `.../openai/chat/completions`)은 맞지 않습니다. 모델 이름은 `@cf/author/model` 형식입니다. 실행해 보지 않았으므로 실제 요청 1건(`/v1/models` 포함)으로 확인한 뒤 사용하십시오. 프롬프트가 내부망 밖으로 나갑니다.
 

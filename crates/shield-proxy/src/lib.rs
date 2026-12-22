@@ -71,4 +71,4 @@ pub use server::{
     announce_degraded, serve, serve_live, supervise, OVER_CAP_BUDGET, OVER_CAP_RESPONDERS,
     OVER_CAP_RESPONDERS_PER_IP,
 };
-pub use state::{integrity_prompts, AppState, BuildError, INTEGRITY_PROBE};
+pub use state::{integrity_prompts, upstream_headers, AppState, BuildError, INTEGRITY_PROBE};
