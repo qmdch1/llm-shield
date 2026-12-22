@@ -2,6 +2,7 @@ mod access_records;
 mod agent_defaults;
 mod auth_off_limits;
 mod cache_isolation;
+mod cf_access;
 mod classifier;
 mod client_identity;
 mod common;

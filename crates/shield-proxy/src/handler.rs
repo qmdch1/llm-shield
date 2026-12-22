@@ -41,9 +41,13 @@
 //!    see `responses_api`): creation continues through steps 5-11 on a chat
 //!    view of the request, the stored-response routes are answered after
 //!    step 7
-//! 5. API key / JWT auth. A valid key used from a client address outside
-//!    its `auth.keys[].allowed_ips` (also the `auth.jwt.key` policy key of
-//!    a JWT user) is answered and counted exactly like a wrong key (401
+//! 5. Cloudflare Access assertion (`auth.cloudflare_access`: required on
+//!    every request when set; refused like a wrong key), then API key /
+//!    JWT auth (or, with `auth.cloudflare_access.key` and no
+//!    `Authorization` header, that key's policy for the assertion's
+//!    identity). A valid key used from a client address outside
+//!    its `auth.keys[].allowed_ips` (also the `auth.jwt.key` /
+//!    `auth.cloudflare_access.key` policy key of a verified user) is answered and counted exactly like a wrong key (401
 //!    `invalid_api_key`, `record_auth_failure`, the per-IP rate limit) and
 //!    recorded as `key_ip_not_allowed` with the key id (see
 //!    [`RULE_KEY_IP_NOT_ALLOWED`])
@@ -785,17 +789,18 @@ struct NetworkRefusal {
     who: Source,
     /// The resolved client address; `None` when unknown.
     client: Option<IpAddr>,
-    /// The key is the `auth.jwt.key` policy key of a JWT user.
-    jwt: bool,
+    /// The key is the policy key of a verified user: the setting that
+    /// names it (`auth.jwt.key`, `auth.cloudflare_access.key`).
+    policy_of: Option<&'static str>,
 }
 
 impl NetworkRefusal {
     fn reason(&self) -> String {
         let key = self.who.key_id.as_deref().unwrap_or("-");
-        let whose = if self.jwt {
-            format!("api key {key} (auth.jwt.key policy of a jwt user)")
-        } else {
-            format!("api key {key}")
+        let whose = match self.policy_of {
+            Some("auth.jwt.key") => format!("api key {key} (auth.jwt.key policy of a jwt user)"),
+            Some(setting) => format!("api key {key} ({setting} policy of a verified user)"),
+            None => format!("api key {key}"),
         };
         match self.client {
             Some(ip) => format!(
@@ -1146,9 +1151,15 @@ async fn handle_inner(
     // so blocks earned by unauthenticated traffic from a shared IP (NAT,
     // proxy) never lock out valid keys. Any invalid credential (bogus key,
     // `Basic ...`) on a blocked IP ends in 403 at step 5.
+    // A Cloudflare Access assertion is a credential too (when the section
+    // is set): it is proven at step 5.
     let presents_token = req
         .headers()
-        .contains_key(axum::http::header::AUTHORIZATION);
+        .contains_key(axum::http::header::AUTHORIZATION)
+        || (state.inner.cf_access.is_some()
+            && req
+                .headers()
+                .contains_key(shield_config::CF_ACCESS_ASSERTION_HEADER));
     let ip_blocked = state
         .registry()
         .blocklist
@@ -1458,7 +1469,39 @@ async fn handle_inner(
     // connection info has no known address, so a key with networks fails
     // closed there.
     let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
+    // Cloudflare Access (`auth.cloudflare_access`): every request needs a
+    // valid assertion, before and in addition to the credentials below.
+    // A missing or invalid one is answered and counted like a wrong key,
+    // whatever else the request carries (fail closed: no keys, a key
+    // fetch that failed, an unknown `kid`, a bad claim).
+    let mut cf_user = None;
+    if let Some(cf) = &state.inner.cf_access {
+        if let Some(token) = cf_access_assertion(req.headers()) {
+            match cf.verify(token).await {
+                Ok(user) => cf_user = Some(user),
+                Err(e) => tracing::debug!(error = %e, "Cloudflare Access assertion rejected"),
+            }
+        }
+        if cf_user.is_none() {
+            if ip_blocked {
+                return Err(ApiError::blocked(&cfg.messages));
+            }
+            return Err(refuse_credentials(&cx, presents_token, None).await);
+        }
+    }
+    // `auth.cloudflare_access.key`: a request with a valid assertion and
+    // no `Authorization` header is served under that key's policy as the
+    // assertion's identity (like a JWT user under `auth.jwt.key`).
+    let cf_policy_key = cfg
+        .auth
+        .cloudflare_access
+        .as_ref()
+        .and_then(|c| c.key.as_deref())
+        .filter(|_| cf_user.is_some() && !req.headers().contains_key(header::AUTHORIZATION));
+    // The user whose verified identity selected the policy key (JWT or
+    // Cloudflare Access), and which section named that key.
     let mut jwt_user = None;
+    let mut policy_of = "auth.jwt.key";
     let outcome = match (
         &state.inner.jwt,
         crate::auth::Authenticator::bearer(req.headers()),
@@ -1483,7 +1526,20 @@ async fn handle_inner(
                 }
             }
         }
-        _ => state.inner.auth.authenticate_from(req.headers(), client),
+        _ => match (cf_policy_key, &cf_user) {
+            (Some(k), Some(user)) => {
+                let outcome = state.inner.auth.policy_key(k, client);
+                if matches!(
+                    outcome,
+                    AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
+                ) {
+                    jwt_user = Some(user.clone());
+                    policy_of = "auth.cloudflare_access.key";
+                }
+                outcome
+            }
+            _ => state.inner.auth.authenticate_from(req.headers(), client),
+        },
     };
     let key = match outcome {
         AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
@@ -1511,7 +1567,7 @@ async fn handle_inner(
             let refusal = NetworkRefusal {
                 who,
                 client,
-                jwt: jwt_user.is_some(),
+                policy_of: jwt_user.is_some().then_some(policy_of),
             };
             return Err(refuse_credentials(&cx, presents_token, Some(refusal)).await);
         }
@@ -1530,11 +1586,14 @@ async fn handle_inner(
         }
     }
     source.key_id = key.as_ref().map(|k| k.id.clone());
-    // End-user identity: JWT claim > mTLS certificate > signed header.
-    // Externally verified identities are escaped into unambiguous
-    // principal ids; the signed header must already be one.
+    // End-user identity: JWT claim (or the Cloudflare Access identity
+    // that selected `auth.cloudflare_access.key`) > Cloudflare Access
+    // identity > mTLS certificate > signed header. Externally verified
+    // identities are escaped into unambiguous principal ids; the signed
+    // header must already be one.
     let via_jwt = jwt_user.is_some();
     let verified_user = jwt_user
+        .or(cf_user)
         .or(cert_user)
         .map(|u| crate::auth::escape_principal_id(&u))
         .filter(|u| !u.is_empty());
@@ -3151,6 +3210,19 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
                 .split(|b| *b == b',')
                 .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
         })
+}
+
+/// The Cloudflare Access assertion: exactly one `Cf-Access-Jwt-Assertion`
+/// header with a non-empty value (several are refused).
+fn cf_access_assertion(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers
+        .get_all(shield_config::CF_ACCESS_ASSERTION_HEADER)
+        .iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    first.to_str().ok().map(str::trim).filter(|t| !t.is_empty())
 }
 
 /// Drops an HTTP/1.1 offer to switch to `h2c` so the request is served as

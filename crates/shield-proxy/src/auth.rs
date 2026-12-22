@@ -419,6 +419,7 @@ mod tests {
             signed_user_secret: Some("s".into()),
             legacy_user_signature: false,
             jwt: None,
+            cloudflare_access: None,
         })
     }
 
@@ -510,6 +511,7 @@ mod tests {
             signed_user_secret: None,
             legacy_user_signature: false,
             jwt: None,
+            cloudflare_access: None,
         })
     }
 

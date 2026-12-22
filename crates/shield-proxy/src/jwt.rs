@@ -417,10 +417,15 @@ pub struct VerifiedToken {
     pub user: String,
 }
 
-/// Verifies JWT bearer tokens for `auth.jwt`.
+/// Verifies JWT bearer tokens for `auth.jwt`, and Cloudflare Access
+/// application tokens for `auth.cloudflare_access`
+/// ([`JwtVerifier::cloudflare_access`]).
 pub struct JwtVerifier {
     cfg: JwtConfig,
     keys: KeySource,
+    /// Claims that name the user, in order: the first one present with a
+    /// non-empty string wins (`[user_claim]` for `auth.jwt`).
+    user_claims: Vec<String>,
 }
 
 /// True if `token` has the shape of a compact JWS (`h.p.s`, header JSON).
@@ -477,7 +482,19 @@ impl JwtVerifier {
         Ok(Self {
             cfg: cfg.clone(),
             keys,
+            user_claims: vec![cfg.user_claim.clone()],
         })
+    }
+
+    /// The verifier of `auth.cloudflare_access`: RS256 only (the one
+    /// algorithm Cloudflare Access signs with), keys from the team
+    /// domain's certs endpoint, `iss` = `https://<team_domain>`, `aud`
+    /// one of the configured AUD tags. The user is `email`, or
+    /// `common_name` for a service token (whose `sub` is empty).
+    pub fn cloudflare_access(cfg: &shield_config::CloudflareAccessConfig) -> Result<Self, String> {
+        let mut v = Self::new(&cfg.verifier_config())?;
+        v.user_claims = vec!["email".into(), "common_name".into()];
+        Ok(v)
     }
 
     /// Verifies `token`; returns the user claim.
@@ -583,12 +600,15 @@ impl JwtVerifier {
         if !aud_ok {
             return Err(JwtError::Claims("aud"));
         }
-        match c.get(&self.cfg.user_claim) {
-            Some(Value::String(u)) if !u.trim().is_empty() && u.len() <= 256 => {
-                Ok((u.clone(), exp))
+        for claim in &self.user_claims {
+            match c.get(claim) {
+                None => {}
+                Some(Value::String(u)) if u.trim().is_empty() => {}
+                Some(Value::String(u)) if u.len() <= 256 => return Ok((u.clone(), exp)),
+                Some(_) => return Err(JwtError::Claims("user")),
             }
-            _ => Err(JwtError::Claims("user")),
         }
+        Err(JwtError::Claims("user"))
     }
 }
 
@@ -655,8 +675,10 @@ mod tests {
     }
 
     fn verifier(keys: Vec<PublicKey>) -> JwtVerifier {
+        let cfg = cfg();
         JwtVerifier {
-            cfg: cfg(),
+            user_claims: vec![cfg.user_claim.clone()],
+            cfg,
             keys: KeySource::Static(Arc::new(keys)),
         }
     }
@@ -956,5 +978,214 @@ mod tests {
         assert_eq!(cache.keys(Some("k1")).await.len(), 1);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(cache.keys(Some("k1")).await.is_empty(), "stale keys served");
+    }
+
+    // ------------------------------------------------ Cloudflare Access
+
+    /// Test-only RSA keys (generated for these tests, never used anywhere
+    /// else): base64 PKCS#8 DER.
+    const RSA_K1: &str = include_str!("../tests/fixtures/cf_access_test_rsa_1.pk8.b64");
+    const RSA_K2: &str = include_str!("../tests/fixtures/cf_access_test_rsa_2.pk8.b64");
+
+    struct Rsa(ring::signature::RsaKeyPair);
+
+    impl Rsa {
+        fn load(b64: &str) -> Self {
+            use base64::engine::general_purpose::STANDARD;
+            let der = STANDARD.decode(b64.trim()).unwrap();
+            Self(ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap())
+        }
+        fn jwk(&self, kid: &str) -> Value {
+            let c = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(self.0.public());
+            json!({"kid":kid,"kty":"RSA","alg":"RS256","use":"sig",
+                   "e":URL_SAFE_NO_PAD.encode(&c.e),"n":URL_SAFE_NO_PAD.encode(&c.n)})
+        }
+        fn sign(&self, header: Value, claims: Value) -> String {
+            let msg = format!("{}.{}", enc(&header), enc(&claims));
+            let mut sig = vec![0u8; self.0.public().modulus_len()];
+            self.0
+                .sign(
+                    &signature::RSA_PKCS1_SHA256,
+                    &SystemRandom::new(),
+                    msg.as_bytes(),
+                    &mut sig,
+                )
+                .unwrap();
+            format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig))
+        }
+    }
+
+    fn cf_cfg(url: &str) -> shield_config::CloudflareAccessConfig {
+        shield_config::CloudflareAccessConfig {
+            team_domain: "example.cloudflareaccess.com".into(),
+            audience: vec!["aud-tag-1".into()],
+            key: None,
+            leeway_s: 30,
+            certs_url: Some(url.into()),
+        }
+    }
+
+    fn cf_claims(now: f64) -> Value {
+        json!({"aud":["aud-tag-1"],"email":"alice@example.com","exp":now as i64 + 300,
+               "iat":now as i64,"nbf":now as i64 - 5,"iss":"https://example.cloudflareaccess.com",
+               "type":"app","identity_nonce":"n","sub":"7335d417-61da-459d-899c-0a01c76a2f94",
+               "country":"US"})
+    }
+
+    /// Certs endpoint in Cloudflare's shape (`keys`, `public_cert`,
+    /// `public_certs`); `kids` can be changed while it runs.
+    async fn certs_server(
+        keys: Arc<std::sync::Mutex<Vec<Value>>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().route(
+            "/cdn-cgi/access/certs",
+            axum::routing::get(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                let keys = keys.lock().unwrap().clone();
+                async move {
+                    axum::Json(json!({"keys": keys,
+                        "public_cert": {"kid": "x", "cert": "-----BEGIN CERTIFICATE-----"},
+                        "public_certs": [{"kid": "x", "cert": "-----BEGIN CERTIFICATE-----"}]}))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}/cdn-cgi/access/certs"), hits)
+    }
+
+    fn cf_verifier(url: &str, min_refetch: Duration) -> JwtVerifier {
+        let mut v = JwtVerifier::cloudflare_access(&cf_cfg(url)).unwrap();
+        let c = cf_cfg(url).verifier_config();
+        v.keys = KeySource::Jwks(Arc::new(
+            JwksCache::new(
+                url,
+                Duration::from_secs(c.jwks_refresh_s),
+                Duration::from_secs(c.jwks_max_age_s),
+                min_refetch,
+            )
+            .unwrap(),
+        ));
+        v
+    }
+
+    #[tokio::test]
+    async fn cloudflare_access_tokens() {
+        let k1 = Rsa::load(RSA_K1);
+        let k2 = Rsa::load(RSA_K2);
+        let keys = Arc::new(std::sync::Mutex::new(vec![k1.jwk("k1")]));
+        let (url, _) = certs_server(keys).await;
+        let v = cf_verifier(&url, MIN_REFETCH);
+        let now = now_secs();
+        let hdr = json!({"alg":"RS256","kid":"k1","typ":"JWT"});
+        assert_eq!(
+            v.verify(&k1.sign(hdr.clone(), cf_claims(now)))
+                .await
+                .unwrap(),
+            "alice@example.com"
+        );
+        // A service token: no email, empty sub, the client id in common_name.
+        let mut svc = cf_claims(now);
+        svc.as_object_mut().unwrap().remove("email");
+        svc["sub"] = json!("");
+        svc["common_name"] = json!("0123abcd.access");
+        assert_eq!(
+            v.verify(&k1.sign(hdr.clone(), svc.clone())).await.unwrap(),
+            "0123abcd.access"
+        );
+        svc.as_object_mut().unwrap().remove("common_name");
+        assert_eq!(
+            v.verify(&k1.sign(hdr.clone(), svc)).await.unwrap_err(),
+            JwtError::Claims("user")
+        );
+
+        let bad = |f: &dyn Fn(&mut Value)| {
+            let mut c = cf_claims(now);
+            f(&mut c);
+            k1.sign(hdr.clone(), c)
+        };
+        for (tok, want) in [
+            (
+                bad(&|c| c["aud"] = json!(["other"])),
+                JwtError::Claims("aud"),
+            ),
+            (
+                bad(&|c| c["iss"] = json!("https://other.cloudflareaccess.com")),
+                JwtError::Claims("iss"),
+            ),
+            (
+                bad(&|c| c["iss"] = json!("https://example.cloudflareaccess.com/")),
+                JwtError::Claims("iss"),
+            ),
+            (
+                bad(&|c| c["exp"] = json!(now as i64 - 31)),
+                JwtError::Claims("exp"),
+            ),
+            (
+                bad(&|c| c["nbf"] = json!(now as i64 + 31)),
+                JwtError::Claims("nbf"),
+            ),
+            // Signed by another key under k1's kid.
+            (k2.sign(hdr.clone(), cf_claims(now)), JwtError::Signature),
+            // Unknown kid (the endpoint has no k2).
+            (
+                k2.sign(json!({"alg":"RS256","kid":"k2"}), cf_claims(now)),
+                JwtError::NoKey,
+            ),
+            // Only RS256.
+            (
+                k1.sign(json!({"alg":"PS256","kid":"k1"}), cf_claims(now)),
+                JwtError::Algorithm,
+            ),
+            (
+                format!("{}.{}.", enc(&json!({"alg":"none"})), enc(&cf_claims(now))),
+                JwtError::Algorithm,
+            ),
+        ] {
+            assert_eq!(v.verify(&tok).await.unwrap_err(), want);
+        }
+        // Within the 30 s leeway.
+        assert!(v
+            .verify(&bad(&|c| c["exp"] = json!(now as i64 - 20)))
+            .await
+            .is_ok());
+    }
+
+    /// An unknown `kid` fetches the keys again (key rotation), but at most
+    /// once per `min_refetch`.
+    #[tokio::test]
+    async fn cloudflare_access_unknown_kid_refreshes_rate_limited() {
+        use std::sync::atomic::Ordering;
+        let k1 = Rsa::load(RSA_K1);
+        let k2 = Rsa::load(RSA_K2);
+        let keys = Arc::new(std::sync::Mutex::new(vec![k1.jwk("k1")]));
+        let (url, hits) = certs_server(keys.clone()).await;
+        let v = cf_verifier(&url, Duration::from_millis(400));
+        let now = now_secs();
+        let t1 = k1.sign(json!({"alg":"RS256","kid":"k1"}), cf_claims(now));
+        let t2 = k2.sign(json!({"alg":"RS256","kid":"k2"}), cf_claims(now));
+        assert!(v.verify(&t1).await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Rotation: k2 appears on the endpoint.
+        keys.lock().unwrap().push(k2.jwk("k2"));
+        // Too soon after the last fetch: no new fetch, refused.
+        assert_eq!(v.verify(&t2).await.unwrap_err(), JwtError::NoKey);
+        assert_eq!(v.verify(&t2).await.unwrap_err(), JwtError::NoKey);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unknown kids are rate limited"
+        );
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_eq!(v.verify(&t2).await.unwrap(), "alice@example.com");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // Known kids do not fetch.
+        assert!(v.verify(&t1).await.is_ok());
+        assert!(v.verify(&t2).await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

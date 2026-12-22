@@ -35,6 +35,8 @@ pub enum BuildError {
     ProbePrompts(String),
     #[error("auth.jwt: {0}")]
     Jwt(String),
+    #[error("auth.cloudflare_access: {0}")]
+    CloudflareAccess(String),
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
@@ -76,6 +78,10 @@ pub(crate) struct Inner {
     /// JWT bearer verification (D13). A JWKS verifier (and its key cache)
     /// is shared while `auth.jwt` is unchanged.
     pub jwt: Option<Arc<JwtVerifier>>,
+    /// Cloudflare Access assertion verification
+    /// (`auth.cloudflare_access`). Its key cache is shared while the
+    /// section is unchanged.
+    pub cf_access: Option<Arc<JwtVerifier>>,
     /// Per-address aggregation of low-value transport events (OPS-1).
     pub event_gate: Arc<EventGate>,
     /// Cumulative principal risk and oracle detection (D45, D75): this
@@ -216,6 +222,13 @@ impl AppState {
             .map(|j| JwtVerifier::new(j).map(Arc::new))
             .transpose()
             .map_err(BuildError::Jwt)?;
+        let cf_access = config
+            .auth
+            .cloudflare_access
+            .as_ref()
+            .map(|c| JwtVerifier::cloudflare_access(c).map(Arc::new))
+            .transpose()
+            .map_err(BuildError::CloudflareAccess)?;
         let response_budget = response_budget(&config);
         // Access records: the verdict of a request comes from its events,
         // so the table listens to them. Only when someone records (a
@@ -255,6 +268,7 @@ impl AppState {
                 )),
                 tool_pins: Arc::new(DefinitionPins::default()),
                 jwt,
+                cf_access,
                 event_gate: Arc::new(EventGate::new()),
                 risk: {
                     let r = RiskTracker::new(
@@ -354,6 +368,19 @@ impl AppState {
             (_, Some(b), _) => Some(Arc::new(JwtVerifier::new(b).map_err(BuildError::Jwt)?)),
             (_, None, _) => None,
         };
+        // The key cache is kept while the section is unchanged, like the
+        // JWKS cache above.
+        let cf_access = match (
+            &was.auth.cloudflare_access,
+            &config.auth.cloudflare_access,
+            &old.cf_access,
+        ) {
+            (Some(a), Some(b), Some(v)) if a == b => Some(v.clone()),
+            (_, Some(b), _) => Some(Arc::new(
+                JwtVerifier::cloudflare_access(b).map_err(BuildError::CloudflareAccess)?,
+            )),
+            (_, None, _) => None,
+        };
         let risk = if same_value(&was.inbound.risk, &config.inbound.risk)
             && was.inbound.thresholds == config.inbound.thresholds
         {
@@ -381,6 +408,7 @@ impl AppState {
                 cache_salt,
                 tool_pins: old.tool_pins.clone(),
                 jwt,
+                cf_access,
                 event_gate: old.event_gate.clone(),
                 risk,
                 response_budget,

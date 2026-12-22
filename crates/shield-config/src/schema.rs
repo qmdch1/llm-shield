@@ -646,6 +646,11 @@ pub struct AuthConfig {
     /// JWT bearer tokens (D13), accepted alongside API keys.
     #[serde(default)]
     pub jwt: Option<JwtConfig>,
+    /// Cloudflare Access application tokens (`Cf-Access-Jwt-Assertion`),
+    /// required on every request when set (see
+    /// [`crate::CloudflareAccessConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_access: Option<crate::CloudflareAccessConfig>,
 }
 
 impl Default for AuthConfig {
@@ -656,6 +661,7 @@ impl Default for AuthConfig {
             signed_user_secret: None,
             legacy_user_signature: false,
             jwt: None,
+            cloudflare_access: None,
         }
     }
 }

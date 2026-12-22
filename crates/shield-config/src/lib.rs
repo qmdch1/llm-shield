@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod admin_auth;
+mod cloudflare_access;
 mod cluster;
 mod duration;
 mod egress;
@@ -25,6 +26,7 @@ mod validate;
 use std::path::{Path, PathBuf};
 
 pub use admin_auth::*;
+pub use cloudflare_access::{CloudflareAccessConfig, CF_ACCESS_ASSERTION_HEADER};
 pub use cluster::*;
 pub use duration::{parse_duration, DurationSpec, EscalationStep};
 pub use egress::*;
