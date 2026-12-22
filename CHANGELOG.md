@@ -78,6 +78,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 - `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`, so source builds use the bundled AWS-LC like the release builds and the Dockerfile.
 - A release dispatched by hand builds only a tag whose commit is on the default branch.
 - Tool guard: uv, pnpm (`pn`, `pnx` included), yarn 4 and 1, bun and poetry commands are read with each tool's own option tables, including `poetry source add` and `--source`. Settings given by variable in the same command are read (`npm_config_*`, `pnpm_config_*`, `YARN_*`, `BUN_CONFIG_REGISTRY`, through `env` and `export` too), as are configuration files the call writes and names. The word-by-word reading of long calls reads `--package`, `--from`, npm's command abbreviations and quoted values.
+- Dependencies: tokio 1.55, rustls 0.23.49, hyper-util 0.1.22, tract 0.23.12, tracing 0.1.45 and other patch releases. With rustls 0.23.49 a TLS 1.2 client that offers every group gets P-384 instead of X25519 (rustls now ranks P-384 above X25519 and P-256 for TLS 1.2); TLS 1.3 still prefers X25519MLKEM768.
 
 ### Fixed
 

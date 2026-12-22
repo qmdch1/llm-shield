@@ -133,12 +133,13 @@ fn shield_server_still_accepts_classical_only_clients() {
         let got = handshake(client(other(groups), BOTH, &cert), shield.clone());
         assert_eq!(got, (want, ProtocolVersion::TLSv1_3));
     }
-    // TLS 1.2 has no hybrid groups: a 1.2-only client gets X25519.
+    // TLS 1.2 has no hybrid groups: a 1.2-only client offering every group
+    // gets P-384 (rustls ranks it above X25519 and P-256 since 0.23.49).
     let got = handshake(
         client(shield_tls::shared_crypto_provider(), TLS12_ONLY, &cert),
         shield,
     );
-    assert_eq!(got, (NamedGroup::X25519, ProtocolVersion::TLSv1_2));
+    assert_eq!(got, (NamedGroup::secp384r1, ProtocolVersion::TLSv1_2));
 }
 
 #[test]
