@@ -12,6 +12,16 @@
 #   --packages  also include the *.rpm / *.deb of this directory and, for signed
 #               packages (build-packages.sh --sign-key), their public key
 #               RPM-GPG-KEY-llm-shield, SHA256SUMS and SHA256SUMS.asc
+#   --with-classifier-model DIR
+#               also include the prompt-injection classifier model (about 300 MB;
+#               not in a default bundle) from DIR, which holds the files of
+#               `shield models fetch --classifier --dir DIR` (prompt-injection-
+#               guard-small.onnx and .tokenizer.json) or the upstream repository
+#               layout (DIR/prompt-injection-guard-small/onnx/model_quantized.onnx,
+#               tokenizer.json). Size and SHA-256 of each file are checked against
+#               the values Shield pins (deploy/offline/classifier-model.pins);
+#               the files go to models/ of the bundle, where install-offline.sh
+#               puts them next to the media models. Needs no network access.
 #   --sign      add SHA256SUMS.asc, a detached GPG signature of SHA256SUMS
 #               made with KEYID of the caller's keyring
 #   --sign-key  the same with the ASCII-armored private key in FILE, in a
@@ -20,12 +30,14 @@
 #
 # SOURCE_DATE_EPOCH sets the file times (default: the time of the last commit).
 # SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 skips the Linux binary check (tests only).
+# SHIELD_BUNDLE_CLASSIFIER_PINS=FILE reads the classifier pins from FILE (tests only).
 set -eu
 
 usage() {
     cat <<USAGE
 Usage: make-offline-bundle.sh --binary PATH --models DIR --version X.Y.Z --target TRIPLE --out DIR
-                              [--packages DIR] [--sign KEYID | --sign-key FILE]
+                              [--packages DIR] [--with-classifier-model DIR]
+                              [--sign KEYID | --sign-key FILE]
 USAGE
 }
 
@@ -45,10 +57,11 @@ OUT=""
 PACKAGES=""
 SIGN=""
 SIGN_KEY=""
+CLASSIFIER=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --binary | --models | --version | --target | --out | --packages | --sign | --sign-key)
+        --binary | --models | --version | --target | --out | --packages | --with-classifier-model | --sign | --sign-key)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
                 --binary) BINARY=$2 ;;
@@ -57,6 +70,10 @@ while [ $# -gt 0 ]; do
                 --target) TARGET=$2 ;;
                 --out) OUT=$2 ;;
                 --packages) PACKAGES=$2 ;;
+                --with-classifier-model)
+                    # An empty value must not silently give a bundle without it.
+                    [ -n "$2" ] || die "--with-classifier-model needs a directory"
+                    CLASSIFIER=$2 ;;
                 --sign) SIGN=$2 ;;
                 --sign-key)
                     # An empty value must not silently give an unsigned bundle.
@@ -74,6 +91,7 @@ done
 [ -f "$BINARY" ] || die "no such binary: $BINARY"
 [ -d "$MODELS" ] || die "no such models directory: $MODELS"
 [ -z "$PACKAGES" ] || [ -d "$PACKAGES" ] || die "no such packages directory: $PACKAGES"
+[ -z "$CLASSIFIER" ] || [ -d "$CLASSIFIER" ] || die "no such classifier model directory: $CLASSIFIER"
 case "$VERSION" in
     *[!A-Za-z0-9.+-]*) die "--version contains unexpected characters: $VERSION" ;;
 esac
@@ -109,6 +127,10 @@ sha256_file() {
 }
 
 SRC=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+PINS=${SHIELD_BUNDLE_CLASSIFIER_PINS:-$SRC/deploy/offline/classifier-model.pins}
+if [ -n "$CLASSIFIER" ]; then
+    [ -f "$PINS" ] || die "missing file in the source tree: $PINS"
+fi
 for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md config/shield.example.yaml \
     deploy/systemd/shield.service deploy/offline/install-offline.sh deploy/offline/README.md \
     deploy/packaging/README.md deploy/kernel-drop/shield-block.nft deploy/kernel-drop/README.md; do
@@ -195,6 +217,37 @@ done
 [ "$count" -gt 0 ] || die "no model files in $MODELS"
 log "copied $count model files"
 
+# The classifier model: only what the pins name, only when its size and
+# SHA-256 are the pinned ones (a file Shield would refuse to load is not
+# worth 300 MB of bundle).
+if [ -n "$CLASSIFIER" ]; then
+    count=0
+    while read -r want_sha want_size name alt; do
+        case "$want_sha" in '' | '#'*) continue ;; esac
+        [ -n "$name" ] && [ -n "$alt" ] || die "$PINS: malformed line: $want_sha"
+        plain_name "$name"
+        src=""
+        for cand in "$CLASSIFIER/$name" "$CLASSIFIER/$alt"; do
+            [ ! -L "$cand" ] || die "$cand is a symbolic link; pass regular files"
+            if [ -f "$cand" ]; then src=$cand; break; fi
+        done
+        [ -n "$src" ] || die "$name is not in $CLASSIFIER (expected $name or $alt; shield models fetch --classifier --dir DIR makes it)"
+        got_size=$(wc -c <"$src" | tr -d ' ')
+        [ "$got_size" = "$want_size" ] || die "$src: size $got_size, expected $want_size"
+        got_sha=$(sha256_file "$src" | awk '{ print $1 }')
+        [ "$got_sha" = "$want_sha" ] || die "$src: SHA-256 $got_sha is not the one Shield pins ($want_sha)"
+        if [ -e "$B/models/$name" ]; then
+            [ "$(sha256_file "$B/models/$name" | awk '{ print $1 }')" = "$want_sha" ] ||
+                die "models/$name from --models differs from the classifier model in $CLASSIFIER"
+        else
+            cp "$src" "$B/models/$name"
+        fi
+        count=$((count + 1))
+    done <"$PINS"
+    [ "$count" -gt 0 ] || die "$PINS names no classifier model file"
+    log "copied the classifier model ($count files, verified against the pins of Shield)"
+fi
+
 if [ -n "$PACKAGES" ]; then
     mkdir "$B/packages"
     count=0
@@ -250,6 +303,13 @@ if "$B/shield" --version >/dev/null 2>&1; then
         cd "$WORK"
         "$B/shield" models verify --dir "$B/models"
     ) >&2 || die "the models in $MODELS did not verify"
+    if [ -n "$CLASSIFIER" ]; then
+        (
+            unset SHIELD_CONFIG
+            cd "$WORK"
+            "$B/shield" models verify --classifier --dir "$B/models"
+        ) >&2 || die "the classifier model in $CLASSIFIER did not verify"
+    fi
 else
     log "NOTE: the binary cannot run on this host, so the models were NOT verified here."
     log "      Run 'shield models verify --dir DIR' on a host that can run it."

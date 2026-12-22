@@ -500,6 +500,14 @@ pub struct UpstreamConfig {
     /// served.
     #[serde(default)]
     pub flavor: UpstreamFlavor,
+    /// Extra request headers sent to the upstream on every request (e.g.
+    /// a gateway's own credential such as Cloudflare AI Gateway's
+    /// `cf-aig-authorization`), keyed by header name, each with exactly
+    /// one of `value` or `secret` (see [`crate::UpstreamHeader`]).
+    /// Hop-by-hop headers, `Host`, `Content-Length`, `Transfer-Encoding`
+    /// and the headers Shield sets itself are refused at load.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, crate::UpstreamHeader>,
 }
 
 /// API dialect of the upstream (`upstream.flavor`).
@@ -560,6 +568,7 @@ impl UpstreamConfig {
         if self.max_buffered_response_mb > 1 << 20 {
             e.push("upstream.max_buffered_response_mb must be <= 1048576".into());
         }
+        crate::upstream_headers::validate(&self.headers, &mut e);
         e
     }
 
@@ -580,6 +589,15 @@ impl UpstreamConfig {
             w.push(
                 "upstream.connect_timeout_s is 0: every connection to the model server times out \
                  at once (it does not turn the limit off)"
+                    .into(),
+            );
+        }
+        if self.url.starts_with("http://")
+            && self.headers.values().any(crate::UpstreamHeader::is_secret)
+            && !crate::upstream_headers::local_url(&self.url)
+        {
+            w.push(
+                "upstream.headers has secret values and upstream.url is plain http:// to a                  non-local host: they cross the network unencrypted"
                     .into(),
             );
         }
@@ -628,6 +646,11 @@ pub struct AuthConfig {
     /// JWT bearer tokens (D13), accepted alongside API keys.
     #[serde(default)]
     pub jwt: Option<JwtConfig>,
+    /// Cloudflare Access application tokens (`Cf-Access-Jwt-Assertion`),
+    /// required on every request when set (see
+    /// [`crate::CloudflareAccessConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_access: Option<crate::CloudflareAccessConfig>,
 }
 
 impl Default for AuthConfig {
@@ -638,6 +661,7 @@ impl Default for AuthConfig {
             signed_user_secret: None,
             legacy_user_signature: false,
             jwt: None,
+            cloudflare_access: None,
         }
     }
 }
@@ -2024,6 +2048,14 @@ pub struct HttpLimitsConfig {
     /// Accept HTTP/2 prior-knowledge (h2c) on a plaintext listener.
     #[serde(default)]
     pub allow_h2c: bool,
+    /// Declares that a trusted proxy in front of Shield terminates TLS
+    /// (a load balancer, ingress, Cloudflare Tunnel) and that Shield's
+    /// plain-HTTP listener is reachable only on a private network. It
+    /// changes nothing at runtime: `shield doctor --compliance` then
+    /// passes TLS-01 for a loopback or private `listen.api` with a note
+    /// that TLS is terminated upstream (a public address still fails).
+    #[serde(default)]
+    pub tls_terminated_by_proxy: bool,
     /// Browser origin control and DNS-rebinding Host check (D106).
     #[serde(default)]
     pub browser: BrowserConfig,
@@ -2072,6 +2104,7 @@ impl Default for HttpLimitsConfig {
             max_inflight_per_client_authenticated: None,
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
+            tls_terminated_by_proxy: false,
             browser: BrowserConfig::default(),
             max_connections: d_max_connections(),
             http2_idle_timeout_s: d_h2_idle_timeout(),

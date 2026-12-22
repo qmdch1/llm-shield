@@ -46,12 +46,12 @@ Shield 는 `listen.api`(기본 `0.0.0.0:8443`)에서 HTTP(또는 HTTPS)로 서�
 | | Shield 의 동작 | 조치 |
 |---|---|---|
 | i | 유휴 연결을 `inbound.http.header_read_timeout_s`(10초) 뒤에 닫음 | 프록시의 Shield 쪽 keep-alive 를 그보다 짧게 하거나(예제는 5초) 값을 늘립니다(재시작 필요). 그렇지 않으면 재사용한 연결에서 502 가 날 수 있습니다. |
-| j | `Upgrade` 헤더가 있으면 거부(`400 upgrade_not_supported`). h2c 포함 | `Upgrade` / `Connection: upgrade` 를 전달하지 마십시오. 다른 곳에서 복사한 WebSocket 설정은 지웁니다. |
+| j | `Upgrade` 헤더가 있으면 거부(`400 upgrade_not_supported`). 단, HTTP/1.1 에서 `h2c` 만 제안하는 경우(JDK `HttpClient` 가 `http://` URL 에 보냄)는 제안을 무시하고 HTTP/1.1 로 응답 | `Upgrade` / `Connection: upgrade` 를 전달하지 마십시오. 다른 곳에서 복사한 WebSocket 설정은 지웁니다. |
 | k | 인증은 `Authorization: Bearer` 만 받음 | 프록시는 이 헤더를 그대로 전달해야 하며 자체 `Basic` 인증 정보를 넣으면 안 됩니다. |
 | l | 브라우저 요청은 `Origin`·`Host` 를 검사 | 웹 화면이 프록시를 거쳐 Shield 를 호출하면 공개 이름을 `inbound.http.browser.allowed_hosts` 에, 화면의 출처를 `allowed_origins` 에 추가합니다(reload). 없으면 `403 origin_not_allowed`. SDK 와 `curl` 은 해당 없습니다. |
 | m | `inbound.http.body_read_timeout_s`(30초)는 본문을 받는 **전체** 시간 | 업로드를 그대로 흘려보내는 프록시는 느린 클라이언트의 속도가 Shield 까지 전달됩니다. 느린 회선에서 큰 파일을 보내면 값을 늘리십시오(재시작). nginx 는 기본으로 본문을 모아서 보냅니다. |
 | n | 응답 검사를 위해 끝부분을 잠시 보류함 | 짧은 답변은 마지막에 한꺼번에 도착할 수 있습니다. 긴 답변으로 확인한 뒤에 프록시를 의심하십시오. |
-| o | Ollama 고유 스트림(`/api/chat`, NDJSON)에는 keepalive 가 없음 | 읽기 제한 시간이 가장 긴 침묵 구간보다 길어야 합니다. 가능하면 `/v1` 경로를 쓰십시오. |
+| o | Ollama 고유 스트림(`/api/chat`, `/api/generate`, NDJSON)에는 keepalive 가 없음 | Ollama 클라이언트는 모든 줄을 JSON 으로 해석하므로 채움 데이터를 보낼 수 없습니다. 이 경로의 프록시 읽기·유휴 제한 시간을 `upstream.timeout_s`(120초, 모델 서버의 첫 응답을 기다리는 시간)와 `upstream.idle_timeout_s`(300초, 스트림 중간에 모델 서버의 침묵을 허용하는 시간)를 더한 값 이상으로 하십시오. 예제의 600초는 두 기본값을 모두 감당합니다. Shield 가 완성될 때까지 보류하는 긴 도구 호출은 침묵을 더 늘릴 수 있습니다. 또는 `: keepalive` 가 오는 `/v1` 경로를 쓰십시오. |
 
 ### 프록시 뒤에 둘 때의 Shield 설정
 
@@ -77,11 +77,21 @@ Shield 는 클라이언트 주소를 `X-Forwarded-For` 에서만 읽습니다. `
 
 | 구성 | `shield doctor --compliance` TLS-01 | `shield doctor` `listen` 항목 | `shield init --profile enterprise` |
 |---|---|---|---|
-| 같은 서버의 프록시에서 TLS 종료, Shield 는 `tls` 없이 `127.0.0.1:8443` | WARN(주의) | 경고 없음 | 허용 |
-| 다른 서버의 프록시에서 TLS 종료, Shield 는 `tls` 없이 내부망 주소 | **FAIL(미흡)** | WARN | `--tls-cert` / `--tls-key` 없이는 거부 |
+| 같은 서버의 프록시에서 TLS 종료, Shield 는 `tls` 없이 `127.0.0.1:8443` | WARN(주의). 선언하면 PASS(아래) | 경고 없음 | 허용 |
+| 다른 서버의 프록시에서 TLS 종료, Shield 는 `tls` 없이 내부망 주소 | **FAIL(미흡)**. 선언하면 PASS(아래) | WARN | `--tls-cert` / `--tls-key` 없이는 거부 |
 | 프록시가 Shield 에 TLS 로 접속 (`tls.enabled: true`) | PASS(적합) | 경고 없음 | 허용 |
 
-Shield 는 앞단의 프록시를 알 수 없습니다. 그래서 내부망 주소에서 평문 HTTP 로 받으면, TLS 프록시가 앞에 있어도 점검 결과는 미흡입니다. 앞의 두 구성에서는 `shield --check` 가 `TLS is disabled` 경고를 냅니다. 심사에서 구간 암호화를 모두 요구하면 세 번째 구성을 쓰십시오.
+Shield 는 앞단의 프록시를 알 수 없습니다. 신뢰된 프록시가 앞에서 TLS 를 종료한다면 그 구성을 선언해 점검에 반영하십시오.
+
+```yaml
+listen:
+  api: "10.0.0.5:8443"            # 프록시가 접속하는 루프백 또는 사설 주소
+inbound:
+  http:
+    tls_terminated_by_proxy: true # `shield doctor --compliance` 만 읽는 설정
+```
+
+그러면 `listen.api` 가 루프백 또는 사설 주소(RFC 1918, IPv6 ULA)일 때 TLS-01 이 적합이 되고, 보고서에 TLS 가 앞단에서 종료된다는 설명이 붙습니다. `0.0.0.0` / `::` 이면 주의(프록시를 거치지 않고 평문 포트에 접속할 수 있음), 공인 주소면 그대로 미흡입니다. 이 설정은 실행 동작을 바꾸지 않으므로 방화벽이나 바인딩 주소로 프록시만 이 포트에 접속하게 하십시오. `shield --check` 의 `TLS is disabled` 경고는 그대로 나옵니다. 심사에서 구간 암호화를 모두 요구하면 세 번째 구성을 쓰십시오.
 
 Shield 가 클라이언트 인증서를 요구하는 경우(`tls.client_ca` 와 `client_auth: required`)에는 프록시에 인증서를 지정합니다.
 
@@ -170,7 +180,8 @@ server {
         proxy_buffering    off;
         # Longest silence between two reads (not the whole answer). Streams
         # get a keepalive from Shield every 15 s; a non-streaming answer
-        # sends nothing until it is complete.
+        # sends nothing until it is complete. Native Ollama streams (/api/*)
+        # get no keepalive: 600 s covers Shield's default upstream limits.
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
 
@@ -341,8 +352,9 @@ spring.ai.openai.timeout=10m
 ```
 
 ```java
-// JDK 기본 클라이언트. http:// URL 에는 HTTP_1_1 을 지정하십시오. 기본값은 h2c
-// 업그레이드를 요청하며, Shield 는 400 upgrade_not_supported 로 답합니다.
+// JDK 기본 클라이언트. http:// URL 에서 기본 버전은 h2c 업그레이드를 제안하며,
+// Shield 는 이를 무시하고 HTTP/1.1 로 답합니다. HTTP_1_1 을 지정하면 불필요한
+// 헤더가 빠집니다(이 변경 이전 버전의 Shield 는 400 upgrade_not_supported 로 답하므로 필수).
 HttpClient client = HttpClient.newBuilder()
         .version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(5))
@@ -355,7 +367,7 @@ HttpRequest request = HttpRequest.newBuilder(URI.create(System.getenv("OPENAI_BA
         .build();
 ```
 
-`http://` URL 에 JDK 클라이언트를 쓰면서 `HttpClient.Builder` 를 직접 넘기는 라이브러리도 마찬가지로 `HTTP_1_1` 을 지정합니다. `https://` 라면 필요 없습니다.
+`http://` URL 에 JDK 클라이언트를 쓰는 라이브러리도 기본 버전 그대로 동작합니다. `https://` 라면 버전과 관계없습니다.
 
 ### 사설 CA 신뢰
 
@@ -438,7 +450,7 @@ Windows 서비스나 배포판의 systemd 유닛으로 띄운 Tomcat 은 `setenv
 | 주의할 점 | 결과 |
 |---|---|
 | 신뢰 저장소에 사설 CA 가 없음 | `SSLHandshakeException: PKIX path building failed` |
-| JDK `HttpClient` 를 기본 HTTP 버전으로 `http://` 에 사용 | `400 upgrade_not_supported` |
+| JDK `HttpClient` 를 기본 HTTP 버전으로 이전 버전 Shield 의 `http://` 에 사용 | `400 upgrade_not_supported` (현재 버전은 h2c 제안을 무시) |
 | 유휴 연결을 Shield 의 10초보다 오래 유지 (JDK 기본 30초) | 잠시 쉰 뒤 첫 호출에서 가끔 오류 |
 | Spring AI 1.x 의 base URL 에 `/v1` 을 붙임 | `/v1/v1/chat/completions` 가 되어 `404` |
 
@@ -452,7 +464,7 @@ Cloudflare 는 자사 구간에서 TLS 를 종료하므로 **프롬프트와 답
 |---|---|
 | [Tunnel](#cloudflare-tunnel) (권장) | 인바운드 포트를 열지 않고 Cloudflare 를 앞에 두려 할 때 |
 | [프록시 DNS](#공개-원본-서버에-프록시-dns) | Shield 또는 앞단 프록시에 이미 공인 주소가 있을 때 |
-| [Access](#cloudflare-access-를-앞에-두기) | 정해진 서비스·사용자만 접속하게 할 때 (위 두 방법과 함께) |
+| [Access](#cloudflare-access-를-앞에-두기) | 정해진 서비스·사용자만 접속하게 할 때 (위 두 방법과 함께). Shield 가 Access 토큰을 직접 검증할 수 있음 |
 | [AI Gateway](#ai-gateway-를-shield-의-upstream-으로) | 모델이 외부 제공사에 있고 Shield 와 제공사 사이에 Cloudflare 를 둘 때 |
 
 ### Cloudflare Tunnel
@@ -495,6 +507,7 @@ ingress:
       #   required: true
       #   teamName: your-team-name
       #   audTag: ["your-access-application-aud-tag"]
+      # Shield can check the same token itself: auth.cloudflare_access.
   - service: http_status:404
 ```
 
@@ -533,19 +546,44 @@ client = OpenAI(base_url="https://llm.example.com/v1", api_key=key,
 
 Java: OpenAI SDK 빌더의 `.putHeader(name, value)`, LangChain4j 의 `.customHeaders(Map.of(...))`.
 
-Shield 는 Access 가 붙이는 `Cf-Access-Jwt-Assertion` 헤더를 검증할 수 없습니다. `auth.jwt` 는 `Authorization: Bearer` 만 읽습니다. Shield 의 API 키(또는 사내 IdP 의 JWT)를 계속 쓰십시오. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 가 Access 토큰을 확인하게 할 수 있습니다.
+Shield 는 Access 가 통과시킨 요청에 붙이는 `Cf-Access-Jwt-Assertion` 헤더를 검증할 수 있습니다. 설정하면 Access 를 거치지 않은 요청(예: 원본 서버에 직접 접속)은 유효한 API 키가 있어도 거부됩니다.
+
+```yaml
+auth:
+  cloudflare_access:
+    team_domain: your-team-name.cloudflareaccess.com
+    audience: ["<애플리케이션 AUD 태그>"]   # Access, 애플리케이션, 개요
+    # key: sso-users   # 선택, 아래 참고
+```
+
+| | |
+|---|---|
+| 검증 내용 | `https://<team_domain>/cdn-cgi/access/certs` 의 키로 RS256 서명 확인(Shield 가 받아 캐시하며, 모르는 키 ID 가 오면 최대 30초에 한 번 다시 받음), `iss` = `https://<team_domain>`, `aud` 에 `audience` 중 하나 포함, `exp` / `nbf` 는 30초 오차 허용(`leeway_s`) |
+| 실패하면 | 헤더 없음·여러 개, 서명·클레임 오류, 모르는 키 ID, 키를 받을 수 없고 캐시도 없음: `401`, 잘못된 키와 같이 집계 |
+| 사용자 식별 | `email`, 서비스 토큰이면 `common_name`(클라이언트 ID). 이벤트와 `shield requests` 의 사용자로 기록 |
+| `key` 없음 (기본) | Shield 자체 인증에 **더해** 토큰이 필요합니다. 클라이언트는 계속 Shield 키(또는 `auth.jwt` 토큰)를 `Authorization: Bearer` 로 보냅니다 |
+| `key: <auth.keys 의 id>` | 유효한 토큰이 있고 `Authorization` 헤더가 없는 요청은 그 키의 정책(모델, 제한, 할당량, `allowed_ips`)으로 처리하며, 사용자마다 속도 제한을 따로 둡니다. `Authorization` 을 보낸 요청은 평소대로 확인합니다 |
+
+Shield 가 `https://<team_domain>` 에 직접 접속할 수 있어야 합니다(외부 방화벽에서 허용. `auth.jwt.jwks_url` 처럼 HTTP 프록시를 거치지 않습니다). `/healthz` 는 토큰이 필요 없습니다. 설정하면 모든 API 요청에 토큰이 필요하므로 모든 클라이언트가 Access 를 거칠 때만 설정하십시오. 키와 토큰을 모두 요구하는 것이 기본인 이유는 서로 독립된 두 가지 확인을 유지하기 때문입니다. `key` 를 쓰면 접속 허용 여부는 Access 만 결정합니다. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 도 토큰을 확인하게 할 수 있습니다.
 
 ### AI Gateway 를 Shield 의 upstream 으로
 
-Shield 는 제공사 인증 정보를 직접 보냅니다. `upstream.api_key` 를 `Authorization: Bearer` 로 보내며, 클라이언트의 키는 전달하지 않고, 다른 헤더는 추가할 수 없습니다. 따라서 `cf-aig-authorization`, `cf-aig-gateway-id` 헤더를 쓸 수 없고, 인증을 요구하는 게이트웨이의 제공사 형식 URL 은 사용할 수 없습니다. Bearer 토큰만 받는 Cloudflare REST API 를 씁니다.
+Shield 는 제공사 인증 정보를 직접 보냅니다. `upstream.api_key` 를 `Authorization: Bearer` 로 보내며, 클라이언트의 키와 헤더는 전달하지 않습니다. 게이트웨이가 요구하는 헤더는 `upstream.headers` 로 추가합니다. Cloudflare REST API 는 Bearer 토큰을 받고, `cf-aig-gateway-id` 로 게이트웨이를 고릅니다(없으면 계정의 `default` 게이트웨이).
 
 ```yaml
 upstream:
   url: "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai"
   api_key: ${CLOUDFLARE_API_TOKEN}
+  headers:
+    cf-aig-gateway-id: { value: "<GATEWAY_ID>" }
+    # gateway.ai.cloudflare.com 의 인증 게이트웨이는 토큰을 별도 헤더로 받습니다.
+    # 값은 파일에 적지 마십시오:
+    # cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }
 ```
 
-Shield 가 뒤에 `/v1/chat/completions` 를 붙입니다. 모델 이름은 `author/model` 형식이고 요청은 계정의 기본 게이트웨이를 거칩니다. 실행해 보지 않았으므로 `shield doctor` 와 실제 요청 1건(`/v1/models` 포함)으로 확인한 뒤 사용하십시오. 프롬프트가 내부망 밖으로 나갑니다.
+항목마다 `value`(다른 설정처럼 표시) 또는 `secret`(`upstream.api_key` 처럼 보통 `${VAR}` 로 지정, 로그에 남지 않고 관리 API 의 설정 미리보기에서 가려짐) 중 하나를 씁니다. 홉 간 헤더, `Host`, `Content-Length`, `Transfer-Encoding`, Shield 가 직접 넣는 헤더(`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`)는 설정을 읽을 때 거부됩니다. 헤더는 Shield 가 upstream 으로 보내는 모든 요청, 거부 무결성 점검(integrity probe), `shield doctor` 의 upstream 확인에 붙으며, 바꾸면 재시작해야 적용됩니다.
+
+Shield 는 `upstream.url` 뒤에 `/v1/chat/completions`(및 다른 `/v1` 경로)를 붙이므로 그런 형태의 엔드포인트만 쓸 수 있습니다. 위 REST API 는 맞고, 게이트웨이의 `compat`·제공사 형식 URL(`.../compat/chat/completions`, `.../openai/chat/completions`)은 맞지 않습니다. 모델 이름은 `@cf/author/model` 형식입니다. 실행해 보지 않았으므로 실제 요청 1건(`/v1/models` 포함)으로 확인한 뒤 사용하십시오. 프롬프트가 내부망 밖으로 나갑니다.
 
 ### 적용 확인
 
@@ -561,7 +599,7 @@ Shield 가 뒤에 `/v1/chat/completions` 를 붙입니다. 모델 이름은 `aut
 
 | 주의할 점 | 결과 | 조치 |
 |---|---|---|
-| 프록시 읽기 제한 시간 (기본 125초) | `524` | 스트림은 15초마다의 keepalive 로 유지됩니다. 125초를 넘는 비스트리밍 응답은 끊기므로 스트리밍을 쓰십시오. Ollama 고유 스트림에는 keepalive 가 없습니다. Enterprise 요금제는 늘릴 수 있습니다 |
+| 프록시 읽기 제한 시간 (기본 125초) | `524` | 스트림은 15초마다의 keepalive 로 유지됩니다. 125초를 넘는 비스트리밍 응답은 끊기므로 스트리밍을 쓰십시오. Ollama 고유 스트림에는 keepalive 가 없으므로([점검 항목 o](#공통-점검-항목)) Cloudflare 를 거칠 때는 `/v1` 경로를 쓰십시오. Enterprise 요금제는 늘릴 수 있습니다 |
 | 요금제별 요청 본문 제한 (Free·Pro 100 MB, Business 200 MB) | `413` | Shield 의 32 MiB 보다 커서 조치 불필요 |
 | Bot Fight Mode | API 클라이언트가 확인 절차(challenge)에 걸릴 수 있고, WAF 규칙으로 건너뛸 수 없음 | 해당 영역에서 끄십시오 |
 | WAF 관리 규칙, 속도 제한, challenge | 코드·SQL 이 든 프롬프트가 차단됨. SDK 는 challenge 를 통과할 수 없음 | `http.host eq "llm.example.com"` 에 Skip 동작을 주는 WAF 사용자 규칙. API 이름에서 그 보호가 빠지며, 요청 검사는 Shield 가 계속합니다 |
@@ -597,6 +635,8 @@ defaults
     timeout http-keep-alive 10s
     # Inactivity, not total duration. Streams get a keepalive from Shield
     # every 15 s; a non-streaming answer sends nothing until it is complete.
+    # Native Ollama streams (/api/*) get no keepalive: 600 s covers Shield's
+    # default upstream limits.
     timeout client          600s
     timeout server          600s
 
@@ -899,7 +939,7 @@ spec:
 | `externalTrafficPolicy: Cluster` | Shield 에 클라이언트 대신 노드 주소가 보일 수 있음 |
 | Service 에 관리 포트 추가 | 클러스터 안에서 관리 API 에 접속할 수 있게 됨 |
 
-파드에 TLS 가 없으면 TLS-01 은 미흡입니다([위 표](#프록시와-shield-사이의-tls)). 이 매니페스트는 스키마 검사만 했고 클러스터에서 실행하지는 않았습니다.
+파드에 TLS 가 없으면 TLS-01 은 미흡이며, `inbound.http.tls_terminated_by_proxy: true` 를 선언해도 파드가 모든 인터페이스에서 수신하므로 주의입니다([위 표](#프록시와-shield-사이의-tls)). 이 매니페스트는 스키마 검사만 했고 클러스터에서 실행하지는 않았습니다.
 
 ## AWS Application Load Balancer
 

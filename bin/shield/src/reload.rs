@@ -475,10 +475,12 @@ fn prepare(
     let plan = shield_config::reload::plan(running, &loaded).map_err(|e| e.to_string())?;
     let mut applied = plan.applied;
     let config = Arc::new(plan.effective);
-    // The models directory is restart-required: the running classifier
-    // keeps the model it loaded, and a start reads the new directory. A
-    // start refuses to run without the classifier's files there, so they
-    // are verified now, not at that start.
+    // The models directory is restart-required: the running classifier and
+    // media inspector keep the models they loaded, and a start reads the
+    // new directory. A start refuses to run without the classifier's files
+    // there and would refuse every image, audio file and scanned page
+    // without the media models, so both are verified (size and SHA-256, the
+    // way a start verifies them) now, not at that start.
     if loaded.media_models_dir() != config.media_models_dir() {
         shield_guard::classifier::check(&loaded).map_err(|e| {
             format!(
@@ -486,6 +488,15 @@ fn prepare(
                  inbound.detectors.classifier: {e}"
             )
         })?;
+        if let Some(problem) = crate::preflight::media_problem(&loaded, MediaCheck::Files) {
+            let (crate::preflight::MediaProblem::Disabled(why)
+            | crate::preflight::MediaProblem::Degraded(why)) = problem;
+            return Err(format!(
+                "inbound.media.inspect.models_dir: the media inspection models in {} do not \
+                 verify, so the running models directory stays: {why}",
+                loaded.media_models_dir().display()
+            ));
+        }
     }
 
     // Detectors, policy, request and response DLP from the planned
@@ -701,7 +712,7 @@ mod classifier_tests {
              auth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
              history: {{ url: 'sqlite::memory:' }}\n\
              inbound:\n  \
-               media: {{ inspect: {{ models_dir: '{}' }} }}\n  \
+               media: {{ max_items: 0, inspect: {{ models_dir: '{}' }} }}\n  \
                detectors:\n    \
                  classifier: {{ enabled: true{settings} }}\n",
             dir.display()
@@ -819,6 +830,131 @@ mod classifier_tests {
                 p.restart_required
             );
             assert!(Arc::ptr_eq(p.classifier.as_ref().unwrap(), &engine));
+        }
+    }
+}
+
+/// A reload that names another models directory verifies the media
+/// inspection models there (size and SHA-256, as a start does) and is
+/// refused when they do not verify; the running configuration stays.
+#[cfg(test)]
+mod media_models_tests {
+    use super::*;
+
+    /// A configuration with media on, audio off (OCR models only) and the
+    /// classifier off, whose models directory is `dir`.
+    fn yaml(dir: &Path, media: &str) -> String {
+        format!(
+            "upstream: {{ url: 'http://127.0.0.1:1' }}\n\
+             auth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
+             history: {{ url: 'sqlite::memory:' }}\n\
+             inbound:\n  \
+               media: {{ {media}inspect: {{ models_dir: '{}', audio: {{ enabled: false }} }} }}\n",
+            dir.display()
+        )
+    }
+
+    /// Runs `prepare` for the configuration `text` against a running one
+    /// whose models directory is `running_dir`.
+    fn reload(running_dir: &Path, text: &str) -> Result<Prepared, String> {
+        let running = Arc::new(crate::fsafe::parse_config(&yaml(running_dir, "")).unwrap());
+        let current = AppState::new(running.clone(), Registry::new()).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        prepare(
+            file.path(),
+            &running,
+            &current,
+            &GuardParts::default(),
+            &[],
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn rejected(r: Result<Prepared, String>) -> String {
+        match r {
+            Ok(_) => panic!("a models directory that does not verify was accepted"),
+            Err(e) => e,
+        }
+    }
+
+    fn ocr_files() -> Vec<&'static shield_media::models::ModelFile> {
+        let cfg = crate::fsafe::parse_config(&yaml(Path::new("/unused"), "")).unwrap();
+        shield_media::models::required_for(&shield_proxy::inspect_config(&cfg))
+    }
+
+    #[test]
+    fn a_new_models_directory_without_the_media_models_is_refused() {
+        let running = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let e = rejected(reload(running.path(), &yaml(empty.path(), "")));
+        assert!(
+            e.contains("inbound.media.inspect.models_dir")
+                && e.contains(&empty.path().display().to_string())
+                && e.contains("do not verify")
+                && e.contains(ocr_files()[0].file),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_new_models_directory_with_a_wrong_file_is_refused() {
+        let running = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for f in ocr_files() {
+            std::fs::write(other.path().join(f.file), b"not the model").unwrap();
+        }
+        let e = rejected(reload(running.path(), &yaml(other.path(), "")));
+        assert!(
+            e.contains("do not verify") && e.contains("size 13 != expected"),
+            "{e}"
+        );
+    }
+
+    /// Nothing to verify when media inspection is off or the directory is
+    /// the running one (the models of a running Shield were verified when
+    /// it started).
+    #[test]
+    fn the_media_models_are_not_checked_when_the_directory_does_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let p = reload(dir.path(), &yaml(dir.path(), "")).map(|_| ());
+        assert!(p.is_ok(), "{p:?}");
+        let p = reload(dir.path(), &yaml(other.path(), "max_items: 0, ")).map(|_| ());
+        assert!(p.is_ok(), "{p:?}");
+    }
+
+    /// With the verified files in the new directory (a directory that has
+    /// them: `SHIELD_MEDIA_MODELS`), the reload is accepted and the new
+    /// directory waits for a restart.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_models_directory_with_the_media_models_is_accepted() {
+        let Some(models) = std::env::var_os("SHIELD_MEDIA_MODELS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        else {
+            eprintln!("SKIPPED: no media models (set SHIELD_MEDIA_MODELS)");
+            return;
+        };
+        if shield_media::models::verify_files(&models, &ocr_files()).is_err() {
+            eprintln!("SKIPPED: SHIELD_MEDIA_MODELS does not hold the OCR models");
+            return;
+        }
+        let running = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for f in ocr_files() {
+            std::os::unix::fs::symlink(models.join(f.file), other.path().join(f.file)).unwrap();
+        }
+        let p = reload(running.path(), &yaml(other.path(), "")).map(|p| p.restart_required);
+        match p {
+            Ok(keys) => assert!(
+                keys.iter().any(|k| k.starts_with("inbound.media")),
+                "{keys:?}"
+            ),
+            Err(e) => panic!("{e}"),
         }
     }
 }

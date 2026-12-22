@@ -57,6 +57,10 @@ jobs:
       # Which workspace crate may depend on which (docs/08, "Layering").
       - name: crate layering
         run: python3 scripts/check-layering.py
+      # The popular-package lists the tool guard compares names with are pinned
+      # by SHA-256 in the script; a hand edit of a list fails here. No network.
+      - name: popular-package lists match their pinned hashes
+        run: python3 scripts/gen-popular-packages.py --check
 
   # The media inspection tests need every registry model file: the OCR models (~107 MB: the
   # detector, the Korean, Chinese/Japanese and English recognisers and the eight opt-in

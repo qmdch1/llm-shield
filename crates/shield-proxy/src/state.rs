@@ -35,6 +35,8 @@ pub enum BuildError {
     ProbePrompts(String),
     #[error("auth.jwt: {0}")]
     Jwt(String),
+    #[error("auth.cloudflare_access: {0}")]
+    CloudflareAccess(String),
 }
 
 /// Cheap to clone; all state is behind an `Arc`.
@@ -57,6 +59,9 @@ pub(crate) struct Inner {
     pub limits: Limits,
     pub client: reqwest::Client,
     pub upstream_base: String,
+    /// `upstream.headers`, parsed once per snapshot (secret values marked
+    /// sensitive, so `Debug` never shows them).
+    pub upstream_headers: Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
     pub concurrency: Arc<Semaphore>,
     /// Open connections per peer address.
     pub connections: Arc<Counter>,
@@ -73,6 +78,10 @@ pub(crate) struct Inner {
     /// JWT bearer verification (D13). A JWKS verifier (and its key cache)
     /// is shared while `auth.jwt` is unchanged.
     pub jwt: Option<Arc<JwtVerifier>>,
+    /// Cloudflare Access assertion verification
+    /// (`auth.cloudflare_access`). Its key cache is shared while the
+    /// section is unchanged.
+    pub cf_access: Option<Arc<JwtVerifier>>,
     /// Per-address aggregation of low-value transport events (OPS-1).
     pub event_gate: Arc<EventGate>,
     /// Cumulative principal risk and oracle detection (D45, D75): this
@@ -117,6 +126,26 @@ pub(crate) struct Inner {
     /// The autonomy budget (`halt.budget`): this snapshot's caps over
     /// buckets kept while a cap does not change.
     pub budget: crate::autonomy::ToolBudget,
+}
+
+/// `upstream.headers` as request headers. Validated at load, so an entry
+/// that does not convert cannot occur; it would be skipped (never sent
+/// half-formed). Secret values are marked sensitive. `shield doctor`
+/// probes the upstream with the same headers.
+pub fn upstream_headers(
+    config: &Config,
+) -> Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]> {
+    config
+        .upstream
+        .headers
+        .iter()
+        .filter_map(|(name, h)| {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+            let mut value = reqwest::header::HeaderValue::from_str(h.sent_value()?).ok()?;
+            value.set_sensitive(h.is_secret());
+            Some((name, value))
+        })
+        .collect()
 }
 
 /// Component name of the refusal-integrity probe in
@@ -194,6 +223,13 @@ impl AppState {
             .map(|j| JwtVerifier::new(j).map(Arc::new))
             .transpose()
             .map_err(BuildError::Jwt)?;
+        let cf_access = config
+            .auth
+            .cloudflare_access
+            .as_ref()
+            .map(|c| JwtVerifier::cloudflare_access(c).map(Arc::new))
+            .transpose()
+            .map_err(BuildError::CloudflareAccess)?;
         let response_budget = response_budget(&config);
         // Access records: the verdict of a request comes from its events,
         // so the table listens to them. Only when someone records (a
@@ -211,6 +247,7 @@ impl AppState {
                 auth: Authenticator::from_config(&config.auth),
                 limits: Limits::with_share(&config.inbound.rate_limit, Some(share.clone())),
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
+                upstream_headers: upstream_headers(&config),
                 concurrency: Arc::new(Semaphore::new(crate::clock::permits(
                     config.inbound.http.max_concurrent_requests,
                 ))),
@@ -232,6 +269,7 @@ impl AppState {
                 )),
                 tool_pins: Arc::new(DefinitionPins::default()),
                 jwt,
+                cf_access,
                 event_gate: Arc::new(EventGate::new()),
                 risk: {
                     let r = RiskTracker::new(
@@ -331,6 +369,19 @@ impl AppState {
             (_, Some(b), _) => Some(Arc::new(JwtVerifier::new(b).map_err(BuildError::Jwt)?)),
             (_, None, _) => None,
         };
+        // The key cache is kept while the section is unchanged, like the
+        // JWKS cache above.
+        let cf_access = match (
+            &was.auth.cloudflare_access,
+            &config.auth.cloudflare_access,
+            &old.cf_access,
+        ) {
+            (Some(a), Some(b), Some(v)) if a == b => Some(v.clone()),
+            (_, Some(b), _) => Some(Arc::new(
+                JwtVerifier::cloudflare_access(b).map_err(BuildError::CloudflareAccess)?,
+            )),
+            (_, None, _) => None,
+        };
         let risk = if same_value(&was.inbound.risk, &config.inbound.risk)
             && was.inbound.thresholds == config.inbound.thresholds
         {
@@ -349,6 +400,7 @@ impl AppState {
                     .reconfigured(&was.inbound.rate_limit, &config.inbound.rate_limit),
                 client,
                 upstream_base: config.upstream.url.trim_end_matches('/').to_string(),
+                upstream_headers: upstream_headers(&config),
                 concurrency: old.concurrency.clone(),
                 connections: old.connections.clone(),
                 inflight: old.inflight.clone(),
@@ -357,6 +409,7 @@ impl AppState {
                 cache_salt,
                 tool_pins: old.tool_pins.clone(),
                 jwt,
+                cf_access,
                 event_gate: old.event_gate.clone(),
                 risk,
                 response_budget,
@@ -588,6 +641,7 @@ impl AppState {
             client: self.inner.client.clone(),
             upstream_base: self.inner.upstream_base.clone(),
             api_key: cfg.upstream.api_key.clone(),
+            headers: self.inner.upstream_headers.clone(),
             registry: self.inner.registry.clone(),
             shared: self.inner.integrity.clone(),
             require_request_id_echo: cfg.upstream.require_request_id_echo,

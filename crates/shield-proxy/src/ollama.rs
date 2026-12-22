@@ -21,7 +21,10 @@
 //!   An upstream error, a block or an incomplete stream ends with an
 //!   NDJSON error object (`{"error": "..."}`, the Ollama convention).
 //!   NDJSON has no comments, so no keepalive is sent (the upstream idle
-//!   timeout still applies).
+//!   timeout still applies): the official clients (ollama-python,
+//!   ollama-js, the Go client of the CLI) JSON-parse every line, and a
+//!   blank or whitespace-only line fails all three. Proxies in front need
+//!   a read timeout that covers the silence (docs/DEPLOYMENT.md).
 //! * Non-streamed answers are translated into a chat completion, inspected
 //!   by [`crate::response::inspect_json_response`] and translated back.
 //!   Embeddings are rebuilt from an allowlist (numbers only).

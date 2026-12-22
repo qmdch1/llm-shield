@@ -40,6 +40,12 @@ pub(crate) fn upstream_api_key<'de, D: Deserializer<'de>>(
     optional(d, "upstream.api_key")
 }
 
+pub(crate) fn upstream_header_secret<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    optional(d, "upstream.headers.*.secret")
+}
+
 pub(crate) fn cache_salt_secret<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<String>, D::Error> {

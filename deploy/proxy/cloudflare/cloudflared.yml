@@ -26,4 +26,5 @@ ingress:
       #   required: true
       #   teamName: your-team-name
       #   audTag: ["your-access-application-aud-tag"]
+      # Shield can check the same token itself: auth.cloudflare_access.
   - service: http_status:404

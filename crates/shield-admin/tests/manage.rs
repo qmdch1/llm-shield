@@ -1113,3 +1113,97 @@ async fn an_upstream_with_a_credential_is_moved_in_the_file_only() {
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
     assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
 }
+
+/// `upstream.headers.<name>.secret` never shows in a configuration
+/// preview: not as context, not when it changes; a `value` does.
+#[tokio::test]
+async fn upstream_header_secrets_are_redacted_in_the_preview() {
+    let with_headers = |secret: &str| {
+        format!(
+            "{}upstream:\n  url: http://10.0.0.5:8000\n  headers:\n    X-Gateway-Id: {{ value: gw-id-for-the-test }}\n    X-Gateway-Auth:\n      secret: {secret}\n",
+            initial_file()
+        )
+    };
+    let old = with_headers("header-secret-for-the-test-1");
+    let new = with_headers("header-secret-for-the-test-2");
+    let (diff, _) = manage::redacted_diff(&old, &new);
+    let text = diff.join("\n");
+    assert!(!text.contains("header-secret-for-the-test"), "{text}");
+    assert!(
+        diff.iter()
+            .any(|l| l.starts_with('-') && l.contains("secret: <redacted>")),
+        "{text}"
+    );
+    assert!(
+        diff.iter()
+            .any(|l| l.starts_with('+') && l.contains("secret: <redacted, changed>")),
+        "{text}"
+    );
+    // Unchanged, next to a change the API previews: shown redacted.
+    let e = env().await;
+    *e.file.text.lock().unwrap() = format!("{old}mode: enforce\n");
+    let base = config_base(&e).await;
+    let (st, p) = post(
+        &e.app,
+        "/admin/config",
+        BOSS,
+        json!({"setting": "mode", "value": "shadow", "base": base, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let text = p.to_string();
+    assert!(!text.contains("header-secret-for-the-test"), "{text}");
+    assert!(text.contains("secret: <redacted>"), "{text}");
+    let (_, c) = get(&e.app, "/admin/config", BOSS).await;
+    assert!(!c.to_string().contains("header-secret-for-the-test"), "{c}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+}
+
+/// An `upstream.headers` secret is an upstream credential like
+/// `upstream.api_key`: the upstream is moved to another address in the
+/// file only; a plain header `value` does not count.
+#[tokio::test]
+async fn an_upstream_with_a_header_secret_is_moved_in_the_file_only() {
+    let e = env().await;
+    let file = |header: &str| {
+        format!(
+            "{}upstream:\n  url: http://10.0.0.5:8000\n  headers:\n    X-Gateway-Id: {{ value: gw-id-for-the-test }}\n{header}",
+            initial_file()
+        )
+    };
+    let preview = |url: &'static str| {
+        let e = &e;
+        async move {
+            let base = config_base(e).await;
+            post(
+                &e.app,
+                "/admin/config",
+                BOSS,
+                json!({"setting": "upstream", "value": url, "base": base, "dry_run": true}),
+            )
+            .await
+        }
+    };
+    for secret in [
+        "    X-Gateway-Auth:\n      secret: header-secret-for-the-test\n",
+        "    X-Gateway-Auth: { secret: '${GATEWAY_AUTH}' }\n",
+    ] {
+        *e.file.text.lock().unwrap() = file(secret);
+        for url in ["http://evil.example:8000", "https://10.0.0.5:8000"] {
+            let (st, b) = preview(url).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{url}: {b}");
+            assert_eq!(b["error"], "upstream_credentials", "{url}");
+            assert!(!b.to_string().contains("header-secret-for-the-test"), "{b}");
+        }
+        // Same scheme, host and port: the change goes on (the fake file
+        // refuses it later, as not part of these tests).
+        let (st, b) = preview("http://10.0.0.5:8000/v1").await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    }
+    // Header values only: the check does not apply.
+    *e.file.text.lock().unwrap() = file("");
+    let (st, b) = preview("http://evil.example:8000").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.reloader.calls.load(Ordering::SeqCst), 0);
+}

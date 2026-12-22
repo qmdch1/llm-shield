@@ -10644,6 +10644,62 @@ mod package_tests {
         }
     }
 
+    /// The commands of uv, pnpm, yarn, bun and poetry, and npm's settings
+    /// given by variables, are read as each tool reads them: the package
+    /// after an option with a value is judged, and so is the registry the
+    /// option or variable names.
+    #[test]
+    fn package_tools_read_as_each_defines_them() {
+        let alert = ToolGuardConfig::default();
+        let typo = |via: &str| {
+            (
+                "toolguard.package_typosquat".to_string(),
+                format!(
+                    r#"Bash: npm "lodahs" via {via} (typosquat of the popular package "lodash")"#
+                ),
+            )
+        };
+        let registry = |via: &str| {
+            (
+                "toolguard.package_source".to_string(),
+                format!("Bash: npm registry via {via}"),
+            )
+        };
+        let net = "https://files.example.net/";
+        let cases: Vec<(String, Vec<(String, String)>)> = vec![
+            ("uvx -b build.txt reqeusts".into(), vec![(
+                "toolguard.package_typosquat".into(),
+                r#"Bash: pypi "reqeusts" via uvx (typosquat of the popular package "requests")"#.into(),
+            )]),
+            ("pnpm dlx -C app lodahs".into(), vec![typo("pnpm")]),
+            ("yarn dlx -p=lodahs lodash-cli".into(), vec![typo("yarn")]),
+            ("bunx -p lodahs lodash-cli".into(), vec![typo("bunx")]),
+            ("bun add -c lodahs".into(), vec![typo("bun")]),
+            ("yarn --emoji true add lodahs".into(), vec![typo("yarn")]),
+            (format!("yarn --registry {net} add lodash"), vec![registry("yarn")]),
+            (format!("bunx --registry={net} lodash"), vec![registry("bunx")]),
+            (format!("env npm_config_registry={net} npx cowsay"), vec![registry("npx")]),
+            (format!("export NPM_CONFIG_REGISTRY={net}; npm i lodash"), vec![registry("npm")]),
+            (format!("PNPM_CONFIG_REGISTRY={net} pnpm add lodash"), vec![registry("pnpm")]),
+            (
+                format!("echo registry={net} > ci.cfg && npm i --userconfig ci.cfg lodash"),
+                vec![registry(".npmrc")],
+            ),
+            ("poetry add --source corp reqeusts".into(), vec![(
+                "toolguard.package_typosquat".into(),
+                r#"Bash: pypi "reqeusts" via poetry (typosquat of the popular package "requests")"#.into(),
+            )]),
+        ];
+        for (cmd, want) in cases {
+            let mut v: Vec<(String, String)> = found(&alert, &cmd)
+                .into_iter()
+                .map(|f| (f.0, f.2))
+                .collect();
+            v.sort();
+            assert_eq!(v, want, "{cmd}");
+        }
+    }
+
     /// A call is judged past the limits of the package walk: popular and
     /// allowed names do not count toward the names kept, what is nested or
     /// long past the walk is read word by word for every installer, and

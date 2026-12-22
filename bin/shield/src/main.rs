@@ -572,10 +572,9 @@ fn inspect_cache_status(state: &shield_proxy::AppState) -> serde_json::Value {
     })
 }
 
-/// `inspect_slots` of `/admin/status` and `/admin/metrics`
-/// (`inbound.inspect_concurrency`).
-fn inspect_slots_status(state: &shield_proxy::AppState) -> serde_json::Value {
-    let s = state.inspect_slots();
+/// A gate's counters as the JSON object of `inspect_slots` and
+/// `classifier_slots`.
+fn slot_stats_json(s: shield_proxy::InspectSlotStats) -> serde_json::Value {
     serde_json::json!({
         "slots": s.slots,
         "in_use": s.in_use,
@@ -584,6 +583,25 @@ fn inspect_slots_status(state: &shield_proxy::AppState) -> serde_json::Value {
         "waits": s.waits,
         "wait_seconds": s.wait.as_secs_f64(),
     })
+}
+
+/// `inspect_slots` of `/admin/status` and `/admin/metrics`
+/// (`inbound.inspect_concurrency`).
+fn inspect_slots_status(state: &shield_proxy::AppState) -> serde_json::Value {
+    slot_stats_json(state.inspect_slots())
+}
+
+/// `classifier_slots` of `/admin/status` and `/admin/metrics`: the slots
+/// of the in-process classifier's work
+/// (`inbound.detectors.classifier.concurrency`), with the counters of
+/// [`inspect_slots_status`]; `null` while the classifier is off. `busy`
+/// counts the classifier passes that got no slot before their deadline
+/// (they fail like any classifier failure).
+fn classifier_slots_status(state: &shield_proxy::AppState) -> serde_json::Value {
+    match state.classifier_timeout() {
+        Some(_) => slot_stats_json(state.classifier_slots()),
+        None => serde_json::Value::Null,
+    }
 }
 
 /// `siem` of `/admin/status` and `/admin/metrics`: one object per target.
@@ -1226,6 +1244,10 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
                     let live = live.clone();
                     Arc::new(move || inspect_slots_status(&live.state()))
                 })
+                .with_status_source("classifier_slots", {
+                    let live = live.clone();
+                    Arc::new(move || classifier_slots_status(&live.state()))
+                })
                 .with_status_source("autonomy", halt::status_source(&breaker, &live))
                 .with_status_source("access_records", {
                     let live = live.clone();
@@ -1537,6 +1559,33 @@ async fn start_egress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `classifier_slots` of the status: the classifier's own gate with the
+    /// counters of `inspect_slots`; `null` while the classifier is off.
+    #[test]
+    fn classifier_slots_are_in_the_status() {
+        let base =
+            "upstream: { url: 'http://127.0.0.1:1' }\nauth: { keys: [ { id: a, key: secret } ] }\n";
+        let state = |extra: &str| {
+            let cfg = Config::from_yaml_str_with(&format!("{base}{extra}"), |_| None).unwrap();
+            shield_proxy::AppState::new(Arc::new(cfg), Registry::new()).unwrap()
+        };
+        let off = state("");
+        assert!(classifier_slots_status(&off).is_null());
+        assert!(inspect_slots_status(&off)["slots"].as_u64().unwrap() >= 1);
+
+        let on = state(
+            "inbound:\n  inspect_concurrency: 4\n  detectors:\n    classifier: { enabled: true, concurrency: 2 }\n",
+        );
+        let s = classifier_slots_status(&on);
+        assert_eq!(s["slots"], 2);
+        for key in ["in_use", "waiting", "busy", "waits"] {
+            assert_eq!(s[key], 0, "{key}: {s}");
+        }
+        assert_eq!(s["wait_seconds"], 0.0);
+        // Not the inspection slots.
+        assert_eq!(inspect_slots_status(&on)["slots"], 4);
+    }
 
     /// Blocking work still running when the shutdown sequence is done
     /// does not hold the process beyond the bound.

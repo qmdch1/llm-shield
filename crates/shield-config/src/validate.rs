@@ -183,6 +183,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         }
     }
 
+    let key_ids: Vec<&str> = cfg.auth.keys.iter().map(|k| k.id.as_str()).collect();
+    crate::cloudflare_access::validate(cfg.auth.cloudflare_access.as_ref(), &key_ids, &mut e);
+
     // admin
     let mut admin_ids = HashSet::new();
     for t in &cfg.admin.tokens {
@@ -739,6 +742,7 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.tool_guard.warnings());
     w.extend(cfg.stream.warnings());
     w.extend(cfg.upstream.warnings());
+    crate::cloudflare_access::warnings(cfg.auth.cloudflare_access.as_ref(), &mut w);
     let ib = &cfg.inbound;
     shared_admin_secrets(cfg, &mut w);
 
