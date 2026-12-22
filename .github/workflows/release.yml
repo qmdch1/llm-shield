@@ -84,6 +84,12 @@ jobs:
             sha="$GITHUB_SHA"
           else
             sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)"
+            # A dispatch runs in the default branch's cache scope: only code that is
+            # already on the default branch may run there.
+            rel="$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$sha" --jq .status)"
+            if [ "$rel" != "identical" ] && [ "$rel" != "behind" ]; then
+              echo "::error::tag '$tag' ($sha) is not on $DEFAULT_BRANCH; release it by pushing the tag instead"; exit 1
+            fi
           fi
           # Only check runs of GitHub Actions count: another app (or an API client with
           # checks: write) could report a run named "test" as successful.
