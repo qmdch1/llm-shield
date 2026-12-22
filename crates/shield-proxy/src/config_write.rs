@@ -11285,7 +11285,7 @@ fn innermost_to<'a>(mut w: &'a [String], stop: &str) -> (&'a [String], bool) {
         // `env` also sets names a shell does not (`npm_config_@acme:registry`).
         let assigned = |x: &String| {
             x.split_once('=')
-                .is_some_and(|(k, _)| var_key(k).is_some() || npm_env_name(k).is_some())
+                .is_some_and(|(k, _)| var_key(k).is_some() || tool_env_name(k).is_some())
         };
         let start = w.iter().position(|x| !assigned(x)).unwrap_or(w.len());
         w = &w[start..];
@@ -15311,7 +15311,7 @@ impl TransferScan {
                 .iter()
                 .filter_map(|w| {
                     let (k, v) = w.split_once('=')?;
-                    let k = var_key(k).or_else(|| npm_env_name(k))?;
+                    let k = var_key(k).or_else(|| tool_env_name(k))?;
                     Some((k, unmarked(&expand(v, env))))
                 })
                 .collect();
@@ -19789,10 +19789,18 @@ const RUNNERS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// Variables that point a package manager elsewhere: (name as [`var_key`]
-/// gives it, ecosystem, label, kind). `GOSUMDB`, `GOFLAGS` and
-/// `NODE_TLS_REJECT_UNAUTHORIZED` count with the values that turn
-/// verification off only. npm's and pnpm's settings by variable:
-/// [`npm_env_setting`].
+/// gives it, ecosystem, label, kind). `GOSUMDB`, `GOFLAGS`,
+/// `NODE_TLS_REJECT_UNAUTHORIZED`, `YARN_STRICT_SSL` and
+/// `YARN_ENABLE_STRICT_SSL` count with the values that turn verification
+/// off only. npm's and pnpm's settings by variable: [`npm_env_setting`];
+/// yarn 1's `YARN_@SCOPE:registry`: [`TransferScan::variable`].
+///
+/// yarn 4.19.0 reads `YARN_*` in any case (`YARN_NPM_REGISTRY_SERVER`,
+/// `YARN_ENABLE_STRICT_SSL`, `YARN_UNSAFE_HTTP_WHITELIST`: the hosts it
+/// may reach over plain http; it takes no map such as `YARN_NPM_SCOPES`
+/// from a variable); yarn 1.22.22 reads `yarn_KEY` in any case, `KEY`
+/// with `_` as `-` (`YARN_REGISTRY`, `YARN_STRICT_SSL`,
+/// `YARN_@acme:registry`); bun 1.5.0 reads `BUN_CONFIG_REGISTRY`.
 const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ("pip_index_url", Ecosystem::PyPI, "pip", SourceKind::Index),
     (
@@ -19839,6 +19847,24 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ),
     ("yarn_registry", Ecosystem::Npm, "yarn", SourceKind::Index),
     (
+        "yarn_strict_ssl",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Unverified,
+    ),
+    (
+        "yarn_enable_strict_ssl",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Unverified,
+    ),
+    (
+        "yarn_unsafe_http_whitelist",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Unverified,
+    ),
+    (
         "yarn_npm_registry_server",
         Ecosystem::Npm,
         "yarn",
@@ -19860,7 +19886,7 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
 ];
 
 /// The setting of npm (`npm`) or pnpm (`pnpm`) a variable gives, by its
-/// name as [`var_key`] or [`npm_env_name`] gives it: npm 11.21.3 reads
+/// name as [`var_key`] or [`tool_env_name`] gives it: npm 11.21.3 reads
 /// `npm_config_KEY` in any case, `KEY` with `_` as `-` but at its start
 /// and lower-cased (`NPM_CONFIG_STRICT_SSL` is `strict-ssl`,
 /// `npm_config_@acme:registry` is `@acme:registry`); pnpm 12.30.1 reads
@@ -19885,12 +19911,16 @@ fn npm_env_setting(name: &str) -> Option<(&'static str, String)> {
     Some((via, out))
 }
 
-/// A variable's name `k` as written, lower-cased, when npm or pnpm read it
-/// ([`npm_env_setting`]) and [`var_key`] takes no such name: one that only
-/// `env` sets (`env 'npm_config_@acme:registry=URL' npm i x`).
-fn npm_env_name(k: &str) -> Option<String> {
+/// A variable's name `k` as written, lower-cased, when npm, pnpm or yarn
+/// read it ([`npm_env_setting`], [`TransferScan::variable`]) and
+/// [`var_key`] takes no such name: one that only `env` sets
+/// (`env 'npm_config_@acme:registry=URL' npm i x`,
+/// `env 'YARN_@acme:registry=URL' yarn add x`).
+fn tool_env_name(k: &str) -> Option<String> {
     let l = k.to_ascii_lowercase();
-    let ok = (l.starts_with("npm_config_") || l.starts_with("pnpm_config_"))
+    let ok = ["npm_config_", "pnpm_config_", "yarn_"]
+        .iter()
+        .any(|p| l.starts_with(p))
         && !l.contains(char::is_whitespace);
     ok.then_some(l)
 }
@@ -21717,6 +21747,20 @@ impl TransferScan {
             }
             return;
         }
+        // yarn 1: `YARN_@acme:registry`, which only `env` sets.
+        let scope = name
+            .strip_prefix("yarn_")
+            .is_some_and(|k| k.starts_with('@') && k.ends_with(":registry"));
+        if scope {
+            let via = via
+                .filter(|v| !matches!(*v, "python" | "easy_install"))
+                .unwrap_or("yarn");
+            let v = value.trim();
+            if !v.is_empty() {
+                self.source(Ecosystem::Npm, via, SourceKind::Index, v.to_string());
+            }
+            return;
+        }
         let cargo = name.starts_with("cargo_registries_") && name.ends_with("_index");
         let found = PACKAGE_VARIABLES
             .iter()
@@ -21732,7 +21776,10 @@ impl TransferScan {
         let v = value.trim();
         let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
         match name {
-            "gosumdb" | "node_tls_reject_unauthorized" => {
+            "gosumdb"
+            | "node_tls_reject_unauthorized"
+            | "yarn_strict_ssl"
+            | "yarn_enable_strict_ssl" => {
                 if off(v) {
                     self.source(eco, via, kind, String::new());
                 }
@@ -23022,7 +23069,7 @@ fn named_config_files(text: &str) -> Vec<(String, &'static str)> {
             kind.zip(inline.or(next))
         } else {
             w.split_once('=').and_then(|(n, v)| {
-                let (_, key) = npm_env_setting(&npm_env_name(n)?)?;
+                let (_, key) = npm_env_setting(&tool_env_name(n)?)?;
                 matches!(key.as_str(), "userconfig" | "globalconfig").then_some((".npmrc", v))
             })
         };
@@ -23521,19 +23568,68 @@ impl TransferScan {
 /// [`package_sources_in_text`]): quotes, backslashes and backquotes as
 /// blanks, which flattens nested shells, the escapes `\n`, `\r` and `\t`
 /// of quoted text as what they stand for, and command separators as ` ; `.
+/// Quoted text with no blank in it is one word, as a shell reads it, and is
+/// kept as written (empty quotes stay a blank) (`--python '>=3.9'`, `'--python=>=3.9'`); in quoted text
+/// with blanks, `>=` and `<=` are kept too (version ranges).
 fn flat_text(text: &str) -> String {
     let mut flat = String::with_capacity(text.len() + 16);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    flat_into(text, &mut flat, 0);
+    flat
+}
+
+/// [`flat_text`] of `text`, quoted `depth` times, onto `flat`.
+fn flat_into(text: &str, flat: &mut String, depth: u8) {
+    let mut chars = text.char_indices().peekable();
+    // Once a quote has no end, none after it of the same kind has.
+    let mut open = [false; 2];
+    while let Some((i, c)) = chars.next() {
         match c {
-            '\\' if chars.next_if(|n| matches!(n, 'n' | 'r')).is_some() => flat.push_str(" ; "),
-            '\\' if chars.next_if(|n| *n == 't').is_some() => flat.push(' '),
+            '\\' if chars.next_if(|(_, n)| matches!(n, 'n' | 'r')).is_some() => {
+                flat.push_str(" ; ")
+            }
+            '\\' if chars.next_if(|(_, n)| *n == 't').is_some() => flat.push(' '),
+            '"' | '\'' if depth < 8 && !open[usize::from(c == '"')] => {
+                let rest = &text[i + 1..];
+                let Some(end) = quote_end(rest, c) else {
+                    open[usize::from(c == '"')] = true;
+                    flat.push(' ');
+                    continue;
+                };
+                let inner = &rest[..end];
+                let word = !inner.is_empty()
+                    && !inner.contains(|x: char| {
+                        x.is_whitespace() || matches!(x, '\\' | '`' | '"' | '\'')
+                    });
+                if word {
+                    flat.push_str(inner);
+                } else {
+                    flat.push(' ');
+                    flat_into(inner, flat, depth + 1);
+                    flat.push(' ');
+                }
+                while chars.next_if(|(j, _)| *j <= i + end + 1).is_some() {}
+            }
             '"' | '\'' | '\\' | '`' => flat.push(' '),
+            '<' | '>' if depth > 0 && chars.peek().is_some_and(|(_, n)| *n == '=') => flat.push(c),
             ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n' | '\r' => flat.push_str(" ; "),
             _ => flat.push(c),
         }
     }
-    flat
+}
+
+/// Where the text quoted by `q` that `rest` starts ends: the byte offset of
+/// the closing quote (`\"` escapes one in double quotes).
+fn quote_end(rest: &str, q: char) -> Option<usize> {
+    let mut escaped = false;
+    for (j, x) in rest.char_indices() {
+        match x {
+            _ if escaped => escaped = false,
+            '\\' if q == '"' => escaped = true,
+            _ if x == q => return Some(j),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where a call takes packages from, read word by word in `text`: the
@@ -23587,7 +23683,7 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
         } else if w.starts_with("git+") {
             s.source(pypi, "pip", SourceKind::Vcs, known(w));
         } else if let Some((k, v)) = w.split_once('=') {
-            if let Some(k) = var_key(k) {
+            if let Some(k) = var_key(k).or_else(|| tool_env_name(k)) {
                 s.variable(&k, &known(v), None);
             }
         }
@@ -32409,6 +32505,42 @@ mod package_tests {
             ("npm_config_strict_ssl=true npm i widget", &[]),
             ("npm_config_registry= npm i widget", &[]),
             ("npm_config_loglevel=warn npm i widget", &[]),
+            // yarn 4, yarn 1 and bun.
+            (
+                "YARN_NPM_REGISTRY_SERVER=https://npm.example.com yarn add widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "env yarn_registry=https://npm.example.com yarn add widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "env 'YARN_@acme:registry=https://npm.example.com' yarn add @acme/widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "export BUN_CONFIG_REGISTRY=https://npm.example.com; bun add widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "YARN_ENABLE_STRICT_SSL=false yarn add widget",
+                &["Unverified "],
+            ),
+            ("YARN_ENABLE_STRICT_SSL=0 yarn add widget", &["Unverified "]),
+            (
+                "env YARN_STRICT_SSL=false yarn add widget",
+                &["Unverified "],
+            ),
+            ("YARN_ENABLE_STRICT_SSL=true yarn add widget", &[]),
+            (
+                "YARN_UNSAFE_HTTP_WHITELIST=npm.example.com,example.net yarn add widget",
+                &["Unverified example.net", "Unverified npm.example.com"],
+            ),
+            (
+                "NODE_TLS_REJECT_UNAUTHORIZED=0 bun add widget",
+                &["Unverified "],
+            ),
+            ("YARN_ENABLE_TELEMETRY=0 yarn add widget", &[]),
         ]);
     }
 
@@ -32824,6 +32956,15 @@ mod package_tests {
             ["crates:serde", "npm:widget"]
         );
         assert_eq!(got("p\"\"ip install widget"), Vec::<String>::new());
+        // Quoted text with no blank in it is one word.
+        assert_eq!(
+            got("poetry add --python '>=3.9' widget '--python=>=3.9' gadget"),
+            ["pypi:gadget", "pypi:widget"]
+        );
+        assert_eq!(
+            got("bash -c \"pip install 'gizmo>=1' widget > log; npm i gadget\""),
+            ["npm:gadget", "pypi:gizmo", "pypi:widget"]
+        );
         assert_eq!(got("echo done"), Vec::<String>::new());
         // Every installer, with the subcommand that installs.
         assert_eq!(
