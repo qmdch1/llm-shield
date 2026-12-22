@@ -386,6 +386,42 @@ const FAMILIES: &[Family] = &[
         sample: Sample::Number("/inspect_slots/wait_seconds"),
     },
     Family {
+        name: "shield_classifier_slots",
+        kind: "gauge",
+        help: "Classifier passes that may run at the same time (inbound.detectors.classifier.concurrency; absent while the classifier is off).",
+        sample: Sample::Number("/classifier_slots/slots"),
+    },
+    Family {
+        name: "shield_classifier_slots_in_use",
+        kind: "gauge",
+        help: "Classifier slots in use.",
+        sample: Sample::Number("/classifier_slots/in_use"),
+    },
+    Family {
+        name: "shield_classifier_waiting",
+        kind: "gauge",
+        help: "Classifier passes waiting for a classifier slot.",
+        sample: Sample::Number("/classifier_slots/waiting"),
+    },
+    Family {
+        name: "shield_classifier_busy_total",
+        kind: "counter",
+        help: "Classifier passes that got no slot before their deadline (they fail like any classifier failure, see failure_policy).",
+        sample: Sample::Number("/classifier_slots/busy"),
+    },
+    Family {
+        name: "shield_classifier_waits_total",
+        kind: "counter",
+        help: "Waits for a classifier slot that ended (with a slot, refused, or the client went away).",
+        sample: Sample::Number("/classifier_slots/waits"),
+    },
+    Family {
+        name: "shield_classifier_wait_seconds_total",
+        kind: "counter",
+        help: "Time spent waiting for classifier slots, in seconds.",
+        sample: Sample::Number("/classifier_slots/wait_seconds"),
+    },
+    Family {
         name: "shield_access_records_suppressed_total",
         kind: "counter",
         help: "Access records not written: refusals before a model was named (wrong key, rate limit, unknown path, blocked client) beyond the per-client allowance.",
@@ -930,6 +966,8 @@ mod tests {
                        "bookkeeping_failures": 0, "backoff_remaining_s": 0},
             "inspect_slots": {"slots": 8, "in_use": 3, "waiting": 2, "busy": 5, "waits": 9,
                               "wait_seconds": 1.25},
+            "classifier_slots": {"slots": 3, "in_use": 1, "waiting": 4, "busy": 6, "waits": 7,
+                                 "wait_seconds": 0.5},
             "config_reload": {"applied_total": 1, "rejected_total": 2, "last_successful": false,
                               "last_success_unix_s": 1700000000},
             "halt": {"global_all": 0, "global_agents": 1, "failsafe": false,
@@ -985,6 +1023,12 @@ mod tests {
             "shield_inspect_busy_total 5",
             "shield_inspect_waits_total 9",
             "shield_inspect_wait_seconds_total 1.25",
+            "shield_classifier_slots 3",
+            "shield_classifier_slots_in_use 1",
+            "shield_classifier_waiting 4",
+            "shield_classifier_busy_total 6",
+            "shield_classifier_waits_total 7",
+            "shield_classifier_wait_seconds_total 0.5",
         ] {
             assert!(text.contains(&format!("\n{line}\n")), "{line}: {text}");
         }
@@ -1000,6 +1044,25 @@ mod tests {
         let text = render(&json!({}));
         assert!(text.contains("# TYPE shield_active_blocks gauge\n"));
         assert!(!text.contains("\nshield_active_blocks "));
+    }
+
+    /// The classifier's slots are samples only while it is on (`null`).
+    #[test]
+    fn classifier_slots_follow_the_classifier() {
+        let text = render(&json!({"classifier_slots": null}));
+        assert!(text.contains("# TYPE shield_classifier_slots gauge\n"));
+        assert!(text.contains("# TYPE shield_classifier_busy_total counter\n"));
+        assert!(!text.contains("\nshield_classifier_slots "), "{text}");
+        assert!(!text.contains("\nshield_classifier_busy_total "), "{text}");
+        let text = render(
+            &json!({"classifier_slots": {"slots": 2, "in_use": 0, "waiting": 0,
+            "busy": 0, "waits": 3, "wait_seconds": 0.0}}),
+        );
+        assert!(text.contains("\nshield_classifier_slots 2\n"), "{text}");
+        assert!(
+            text.contains("\nshield_classifier_busy_total 0\n"),
+            "{text}"
+        );
     }
 
     /// Halt replication per cluster peer: what was taken and what failed.

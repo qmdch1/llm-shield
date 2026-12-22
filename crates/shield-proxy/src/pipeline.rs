@@ -43,7 +43,11 @@
 //!   request is judged by the other detectors alone) and a
 //!   `system.degraded` event is published, except for fail-fast calls
 //!   while the circuit breaker is open, which are announced once per open
-//!   window.
+//!   window. Like the local model pass it is not started when the request
+//!   is refused anyway: the findings so far (those of the earlier passes and
+//!   the `known` findings the caller already holds, such as tool-hygiene or
+//!   media findings) block, or a failure under `failure_policy: closed`
+//!   fails the request. The outcome is the same, without the model call.
 //!
 //! The request task cannot stop a job it stopped waiting for, so each job
 //! also runs inside a detection budget ([`shield_core::budget`], D114): the
@@ -1112,7 +1116,7 @@ pub async fn run_inbound(
     segments: &[Segment],
     timeouts: impl Into<PassTimeouts>,
 ) -> InboundResult {
-    run_inbound_gated(registry, base, segments, timeouts, None)
+    run_inbound_gated(registry, base, segments, timeouts, None, &[])
         .await
         .expect("no gate, never busy")
 }
@@ -1130,13 +1134,16 @@ async fn take_slot(slots: Option<&Admission<'_>>) -> Result<Option<Slot>, Busy> 
 /// each CPU-bound hop (the cheap pass and its raw-text fallback, the hops
 /// of the local model pass) first takes an inspection slot; [`Busy`]: one
 /// did not come free in time, nothing more was run and the request must
-/// not count as inspected.
+/// not count as inspected. `known` are findings the request already has
+/// from outside this pipeline (they are not part of the result): the model
+/// passes are not started when they block together with the findings so far.
 pub(crate) async fn run_inbound_gated(
     registry: &Registry,
     base: &InspectCtx,
     segments: &[Segment],
     timeouts: impl Into<PassTimeouts>,
     gates: Option<&Slots<'_>>,
+    known: &[Finding],
 ) -> Result<InboundResult, Busy> {
     let timeouts = timeouts.into();
     let slots = gates.map(|g| &g.inspect);
@@ -1198,8 +1205,14 @@ pub(crate) async fn run_inbound_gated(
             .iter()
             .any(|d| pass_of(d.as_ref()) == pass)
     };
-    let decided_block =
-        |result: &InboundResult| registry.policy.decide(base, &result.findings).is_blocking();
+    let decided_block = |result: &InboundResult| {
+        if known.is_empty() {
+            registry.policy.decide(base, &result.findings).is_blocking()
+        } else {
+            let all: Vec<Finding> = known.iter().chain(&result.findings).cloned().collect();
+            registry.policy.decide(base, &all).is_blocking()
+        }
+    };
     // A failure the global policy refuses the request for: the local model
     // could not change the outcome.
     let refused_anyway = |result: &InboundResult| {
@@ -1228,7 +1241,9 @@ pub(crate) async fn run_inbound_gated(
             push_failure(&mut result, id, e);
         }
     }
-    if has(Pass::Remote) && !decided_block(&result) {
+    // The guard model costs a call to a model server: not made for a request
+    // that is refused whatever it says.
+    if has(Pass::Remote) && !decided_block(&result) && !refused_anyway(&result) {
         let mut expensive = InboundResult::default();
         let opened = run_pass(
             registry,
