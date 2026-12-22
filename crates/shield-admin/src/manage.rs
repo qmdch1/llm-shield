@@ -56,8 +56,10 @@
 //!   least one admin token (the caller's, or the environment's or single
 //!   sign-on administrator) always remains.
 //! - `upstream` cannot be moved to another scheme, host or port while
-//!   `upstream.api_key` is set (409 `upstream_credentials`): the key would
-//!   be sent to the new address. That change is made in the file.
+//!   the file sets an upstream credential (`upstream.api_key`,
+//!   `upstream.api_key_file` or an `upstream.headers.<name>.secret`; 409
+//!   `upstream_credentials`): it would be sent to the new address. That
+//!   change is made in the file.
 //! - New tokens get no second factor here: enrolment (`shield totp new`)
 //!   writes a secret file and stays on the machine.
 
@@ -1075,8 +1077,9 @@ use crate::{AdminPrincipal, AdminState, Reloader, RequestContext};
 pub const SECOND_FACTOR_REQUIRED: &str = "second_factor_required";
 /// `reason` of a 403: changes are off (`admin.manage.enabled` is false).
 pub const MANAGEMENT_DISABLED: &str = "management_disabled";
-/// `error` of a 409: an upstream change that would send `upstream.api_key`
-/// to another address.
+/// `error` of a 409: an upstream change that would send an upstream
+/// credential (`upstream.api_key`, `upstream.api_key_file`, an
+/// `upstream.headers` secret) to another address.
 pub const UPSTREAM_CREDENTIALS: &str = "upstream_credentials";
 
 /// `(scheme, host, port)` of a URL, lower case, the port filled in for
@@ -1113,8 +1116,18 @@ fn origin(url: &str) -> Option<(String, String, u16)> {
     Some((scheme, host, port))
 }
 
+/// `v` without its YAML tags.
+fn untagged(mut v: &Value) -> &Value {
+    while let Value::Tagged(t) = v {
+        v = &t.value;
+    }
+    v
+}
+
 /// Refuses an upstream change to another scheme, host or port while the
-/// file sets an upstream credential (`upstream.api_key`): through the
+/// file sets an upstream credential (`upstream.api_key`,
+/// `upstream.api_key_file`, or a `secret` of `upstream.headers`, which
+/// goes with every upstream request too): through the
 /// admin API that would send the credential to an address of the caller's
 /// choice. A URL that cannot be read (an environment reference) counts as
 /// another address.
@@ -1122,18 +1135,31 @@ pub fn check_upstream_change(root: &Mapping, new_url: &str) -> Result<(), String
     let Some(upstream) = root.get("upstream").and_then(Value::as_mapping) else {
         return Ok(());
     };
-    let has_credential = ["api_key", "api_key_file"]
+    let set = |v: &Value| !v.is_null();
+    let has_key = ["api_key", "api_key_file"]
         .iter()
-        .any(|k| upstream.get(*k).is_some_and(|v| !v.is_null()));
-    if !has_credential {
+        .any(|k| upstream.get(*k).is_some_and(set));
+    // A header entry counts unless it is a mapping without a `secret`
+    // (an entry that cannot be read as one is taken as a credential).
+    let has_header_secret = match upstream.get("headers").map(untagged) {
+        None | Some(Value::Null) => false,
+        Some(Value::Mapping(headers)) => headers.values().any(|h| match untagged(h) {
+            Value::Mapping(h) => h.get("secret").is_some_and(set),
+            _ => true,
+        }),
+        Some(_) => true,
+    };
+    if !has_key && !has_header_secret {
         return Ok(());
     }
     let old = upstream.get("url").and_then(Value::as_str).and_then(origin);
     match (old, origin(new_url)) {
         (Some(a), Some(b)) if a == b => Ok(()),
         _ => Err(
-            "upstream.api_key is set: the upstream can be moved to another scheme, host or port \
-             only in the configuration file (the key would be sent to the new address)"
+            "an upstream credential is set (upstream.api_key, upstream.api_key_file or an \
+             upstream.headers secret): the upstream can be moved to another scheme, host or \
+             port only in the configuration file (the credential would be sent to the new \
+             address)"
                 .into(),
         ),
     }
@@ -2015,9 +2041,25 @@ mod tests {
         }
         let file = root("upstream:\n  url: http://a:1\n  api_key_file: /k\n");
         assert!(check_upstream_change(&file, "http://b:1").is_err());
+        // A header secret is a credential too, in any YAML form; a plain
+        // header value is not.
+        for with in [
+            "upstream:\n  url: http://a:1\n  headers:\n    X-Gw:\n      secret: s\n",
+            "upstream: { url: 'http://a:1', headers: { X-Gw: { secret: '${GW}' } } }\n",
+            "upstream:\n  url: http://a:1\n  headers:\n    X-Id: { value: v }\n    X-Gw: !t { secret: s }\n",
+            "upstream:\n  url: http://a:1\n  headers:\n    X-Gw: s\n",
+            "upstream:\n  url: http://a:1\n  headers: [x]\n",
+        ] {
+            assert!(check_upstream_change(&root(with), "http://b:1").is_err(), "{with}");
+            assert!(check_upstream_change(&root(with), "http://a:1/v1").is_ok(), "{with}");
+        }
         for none in [
             "upstream:\n  url: http://a:1\n",
             "upstream:\n  url: http://a:1\n  api_key: null\n",
+            "upstream:\n  url: http://a:1\n  headers:\n    X-Id: { value: v }\n",
+            "upstream:\n  url: http://a:1\n  headers:\n    X-Gw: { secret: null }\n",
+            "upstream:\n  url: http://a:1\n  headers: {}\n",
+            "upstream:\n  url: http://a:1\n  headers: null\n",
             "mode: enforce\n",
         ] {
             assert!(

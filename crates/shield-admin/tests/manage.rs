@@ -1158,3 +1158,52 @@ async fn upstream_header_secrets_are_redacted_in_the_preview() {
     assert!(!c.to_string().contains("header-secret-for-the-test"), "{c}");
     assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
 }
+
+/// An `upstream.headers` secret is an upstream credential like
+/// `upstream.api_key`: the upstream is moved to another address in the
+/// file only; a plain header `value` does not count.
+#[tokio::test]
+async fn an_upstream_with_a_header_secret_is_moved_in_the_file_only() {
+    let e = env().await;
+    let file = |header: &str| {
+        format!(
+            "{}upstream:\n  url: http://10.0.0.5:8000\n  headers:\n    X-Gateway-Id: {{ value: gw-id-for-the-test }}\n{header}",
+            initial_file()
+        )
+    };
+    let preview = |url: &'static str| {
+        let e = &e;
+        async move {
+            let base = config_base(e).await;
+            post(
+                &e.app,
+                "/admin/config",
+                BOSS,
+                json!({"setting": "upstream", "value": url, "base": base, "dry_run": true}),
+            )
+            .await
+        }
+    };
+    for secret in [
+        "    X-Gateway-Auth:\n      secret: header-secret-for-the-test\n",
+        "    X-Gateway-Auth: { secret: '${GATEWAY_AUTH}' }\n",
+    ] {
+        *e.file.text.lock().unwrap() = file(secret);
+        for url in ["http://evil.example:8000", "https://10.0.0.5:8000"] {
+            let (st, b) = preview(url).await;
+            assert_eq!(st, StatusCode::CONFLICT, "{url}: {b}");
+            assert_eq!(b["error"], "upstream_credentials", "{url}");
+            assert!(!b.to_string().contains("header-secret-for-the-test"), "{b}");
+        }
+        // Same scheme, host and port: the change goes on (the fake file
+        // refuses it later, as not part of these tests).
+        let (st, b) = preview("http://10.0.0.5:8000/v1").await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    }
+    // Header values only: the check does not apply.
+    *e.file.text.lock().unwrap() = file("");
+    let (st, b) = preview("http://evil.example:8000").await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert_eq!(e.file.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(e.reloader.calls.load(Ordering::SeqCst), 0);
+}
