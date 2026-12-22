@@ -1,0 +1,5 @@
+# Build with the AWS-LC sources bundled in aws-lc-sys (the post-quantum TLS key
+# exchange), never with a copy installed on the build machine. Release builds
+# (.github/workflows/release.yml) and the Dockerfile set the same value.
+[env]
+AWS_LC_SYS_USE_SYSTEM = "0"
