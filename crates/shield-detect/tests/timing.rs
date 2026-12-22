@@ -60,3 +60,63 @@ async fn adversarial_60k_within_budget() {
         }
     }
 }
+
+/// The cost of the injection rules alone (`rules.injection`, the normalizer
+/// and the other detectors left out) on the adversarial text above: the
+/// mean time to scan the normalized text alone, and that text with each of
+/// its variants (what a request costs the rules), over `ITERATIONS` scans
+/// after a warm-up. Prints the means; asserts nothing.
+///
+/// ```text
+/// cargo test --release -p shield-detect --test timing -- --ignored --nocapture rules_alone
+/// ```
+#[tokio::test]
+#[ignore = "measurement: prints the mean cost of the rules alone"]
+async fn rules_alone_on_the_adversarial_text() {
+    const ITERATIONS: u32 = 500;
+    let reg = common::build();
+    let rules = reg
+        .detectors
+        .iter()
+        .find(|d| d.id() == "rules.injection")
+        .expect("the injection rules are registered")
+        .clone();
+    let text = adversarial(60_000);
+    let n = reg.normalizer.normalize(&text);
+    let mut texts = vec![n.primary.clone()];
+    texts.extend(n.variants.iter().cloned());
+    let ctx = shield_core::InspectCtx::new(
+        uuid::Uuid::nil(),
+        shield_core::Source::from_peer("127.0.0.1".parse().unwrap()),
+        Stage::RequestPrompt,
+        "/v1/chat/completions",
+    );
+    let scan = |texts: &[String]| {
+        let texts = texts.to_vec();
+        let (rules, ctx) = (rules.clone(), ctx.clone());
+        async move {
+            for t in &texts {
+                rules.inspect(&ctx, t).await.unwrap();
+            }
+        }
+    };
+    let mean_ms = |texts: Vec<String>| async move {
+        for _ in 0..50 {
+            scan(&texts).await;
+        }
+        let t = Instant::now();
+        for _ in 0..ITERATIONS {
+            scan(&texts).await;
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / f64::from(ITERATIONS)
+    };
+    let primary = mean_ms(texts[..1].to_vec()).await;
+    let all = mean_ms(texts.clone()).await;
+    eprintln!(
+        "rules.injection alone: normalized text ({} bytes) mean {primary:.3} ms; \
+         with its {} variants ({} bytes) mean {all:.3} ms; {ITERATIONS} scans each",
+        texts[0].len(),
+        texts.len() - 1,
+        texts.iter().map(String::len).sum::<usize>(),
+    );
+}

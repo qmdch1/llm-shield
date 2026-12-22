@@ -774,5 +774,5 @@ Content of a deployment's own that can match:
 - Building the built-in rules (release) takes about 0.11 s longer than without the new rules (0.47 s against 0.36 s). The new patterns avoid `\w`, which compiles to an automaton of every script at each use.
 - Ordinary text costs as before (128 KiB: 0.5 ms).
 - Text crafted from the new rules' parts (30 texts of 128 KiB) costs each new pattern at most 2.2 ms, 11 ms for all of them together (regex engine alone, release).
-- The adversarial text of `tests/timing.rs` costs the rules 1.67 ms instead of 1.59 ms.
+- The adversarial text of `tests/timing.rs` (60,000 characters), scanned by the injection rules alone (release, mean of 3 runs of 500 scans each; `cargo test --release -p shield-detect --test timing -- --ignored --nocapture rules_alone`): 2.1 ms on its normalized text instead of 0.5 ms, and 20 ms instead of 19 ms with its 18 variants.
 - Package checks (release): about 7 µs for a call with an install (3 µs without them) and 21 ms for a 360 KB script (11 ms without); in answers, 10 ms for 260 KB of code and under 0.5 ms for 1 MB of inline code or unclosed backtick runs.

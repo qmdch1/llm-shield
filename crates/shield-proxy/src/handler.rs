@@ -2048,12 +2048,21 @@ async fn handle_inner(
             inspect: cx.inspection_slots(),
             model: Some(&state.inner.classifier_gate),
         };
+        // Findings that join the detectors' below: when they already block,
+        // the model passes are not started.
+        let known: Vec<Finding> = hygiene
+            .block
+            .iter()
+            .chain(&media.findings)
+            .cloned()
+            .collect();
         let inspected = run_inbound_gated(
             state.registry(),
             &ictx,
             &prepared.segments,
             timeouts,
             Some(&slots),
+            &known,
         )
         .await;
         match inspected {

@@ -10,7 +10,9 @@
 # and the models; a bundle whose files change after the checksums were
 # verified (a flaky medium, or another account swapping them) installs and
 # runs nothing it did not verify; a bundle others can write is refused; a
-# replaced unit lists what the new one changes and what was local. Needs
+# replaced unit lists what the new one changes and what was local; the opt-in
+# classifier model (--with-classifier-model) is checked against the pins,
+# bundled and installed, and a default bundle has none. Needs
 # sha256sum or shasum. Everything lives in a temporary directory that is
 # removed.
 set -eu
@@ -169,5 +171,80 @@ bundle "$W/b5"
 install_into "$W/r5" --dry-run || fail "dry run"
 [ -z "$(find "$W/r5" -mindepth 1 -print | head -n 1)" ] || fail "the dry run changed something"
 ok "the dry run changes nothing"
+
+# ---- 6. the classifier model (opt-in): pinned, bundled, installed
+sha_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+size_of() { wc -c <"$1" | tr -d ' '; }
+mkdir "$W/cls" "$W/cls/upstream" "$W/cls/upstream/prompt-injection-guard-small"
+printf 'classifier graph\n' >"$W/cls/prompt-injection-guard-small.onnx"
+printf '{"tokenizer":1}\n' >"$W/cls/upstream/prompt-injection-guard-small/tokenizer.json"
+# The model of the test pins: the graph under its registry name, the
+# tokenizer in the upstream layout.
+cp "$W/cls/prompt-injection-guard-small.onnx" "$W/cls/upstream/prompt-injection-guard-small.onnx"
+{
+    echo "# test pins"
+    echo "$(sha_of "$W/cls/prompt-injection-guard-small.onnx") $(size_of "$W/cls/prompt-injection-guard-small.onnx") prompt-injection-guard-small.onnx prompt-injection-guard-small/onnx/model_quantized.onnx"
+    echo "$(sha_of "$W/cls/upstream/prompt-injection-guard-small/tokenizer.json") $(size_of "$W/cls/upstream/prompt-injection-guard-small/tokenizer.json") prompt-injection-guard-small.tokenizer.json prompt-injection-guard-small/tokenizer.json"
+} >"$W/cls/pins"
+cls_bundle() { # cls_bundle OUT DIR: a bundle with the classifier model of DIR (log in $W/make.log)
+    SHIELD_BUNDLE_CLASSIFIER_PINS="$W/cls/pins" SHIELD_BUNDLE_ALLOW_ANY_BINARY=1 SOURCE_DATE_EPOCH=1765411200 \
+        sh "$MAKE" --binary "$W/in/shield" --models "$W/models" --version 0.0.0 \
+        --target aarch64-unknown-linux-musl --out "$1" --with-classifier-model "$2" >"$W/make.log" 2>&1
+}
+NAME=shield-offline-0.0.0-aarch64-unknown-linux-musl
+bundle "$W/b6a"
+[ ! -e "$B/models/prompt-injection-guard-small.onnx" ] || fail "a default bundle has the classifier model"
+cls_bundle "$W/b6b" "$W/cls/upstream" || {
+    cat "$W/make.log"
+    fail "a bundle with the classifier model"
+}
+B="$W/b6b/$NAME"
+for f in prompt-injection-guard-small.onnx prompt-injection-guard-small.tokenizer.json; do
+    [ -f "$B/models/$f" ] || fail "the bundle has no models/$f"
+    grep -q "  models/$f\$" "$B/SHA256SUMS" || fail "models/$f is not in SHA256SUMS"
+done
+cmp -s "$B/models/prompt-injection-guard-small.onnx" "$W/cls/prompt-injection-guard-small.onnx" || fail "the bundled model differs"
+install_into "$W/r6" || {
+    cat "$W/out"
+    fail "install of a bundle with the classifier model"
+}
+for f in prompt-injection-guard-small.onnx prompt-injection-guard-small.tokenizer.json; do
+    cmp -s "$W/r6/var/lib/shield/models/$f" "$B/models/$f" || fail "$f was not installed next to the media models"
+done
+grep -q 'classifier model is in' "$W/out" || {
+    cat "$W/out"
+    fail "the installer does not say that the classifier model is there"
+}
+ok "the classifier model: opt-in, checked against the pins, installed next to the media models"
+# A file that is not the pinned one stops the bundle, and nothing is left.
+printf 'tampered\n' >"$W/cls/upstream/prompt-injection-guard-small.onnx"
+if cls_bundle "$W/b6c" "$W/cls/upstream"; then fail "a classifier file that is not the pinned one was bundled"; fi
+grep -q "size\|is not the one Shield pins" "$W/make.log" || {
+    cat "$W/make.log"
+    fail "the refusal does not say why"
+}
+[ ! -e "$W/b6c/$NAME" ] && [ ! -e "$W/b6c/$NAME.tar.gz" ] || fail "a half-made bundle was left"
+# A same-sized file with other content is refused by its hash.
+printf 'classifier grapH\n' >"$W/cls/upstream/prompt-injection-guard-small.onnx"
+if cls_bundle "$W/b6f" "$W/cls/upstream"; then fail "a file with another hash was bundled"; fi
+grep -q "is not the one Shield pins" "$W/make.log" || {
+    cat "$W/make.log"
+    fail "the refusal of another hash does not say why"
+}
+# A missing file and a link are refused too.
+mkdir "$W/cls/partial"
+cp "$W/cls/prompt-injection-guard-small.onnx" "$W/cls/partial/"
+if cls_bundle "$W/b6d" "$W/cls/partial"; then fail "a bundle without the tokenizer was made"; fi
+grep -q "tokenizer.json is not in" "$W/make.log" || {
+    cat "$W/make.log"
+    fail "the refusal does not name the missing file"
+}
+mkdir "$W/cls/linked"
+ln -s "$W/cls/prompt-injection-guard-small.onnx" "$W/cls/linked/prompt-injection-guard-small.onnx"
+if cls_bundle "$W/b6e" "$W/cls/linked"; then fail "a symbolic link was bundled"; fi
+grep -q "symbolic link" "$W/make.log" || fail "the refusal of a link does not say why"
+ok "a wrong, missing or linked classifier file stops the bundle"
 
 echo "test-install-offline.sh: all checks passed"

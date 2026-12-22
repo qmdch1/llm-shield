@@ -1,0 +1,9 @@
+# The prompt-injection classifier model that scripts/make-offline-bundle.sh
+# --with-classifier-model checks the operator's files against: the files Shield
+# pins itself (crates/shield-guard/src/classifier/files.rs, MODELS), copied
+# here. A test in shield-guard fails when the two differ.
+#
+# sha256 (lower-case hex)  size in bytes  file name in the models directory  path below
+# the operator's directory when it holds the upstream repository layout
+5e4511b71f5010358ea714c3dd829187f3c11f3dbbf7f59bf5746b74ed804ef7 268409234 prompt-injection-guard-small.onnx prompt-injection-guard-small/onnx/model_quantized.onnx
+d7b0f29200689f4cfd05500ca27aefde6b640efed487b8d9f8f7005beeac61b1 34388095 prompt-injection-guard-small.tokenizer.json prompt-injection-guard-small/tokenizer.json

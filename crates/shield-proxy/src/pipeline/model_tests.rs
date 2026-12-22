@@ -389,7 +389,7 @@ async fn classifier_slots_are_waited_for_until_the_deadline() {
                 model: Some(&model),
             };
             let started = Instant::now();
-            let r = run_inbound_gated(&reg, &base(), &user("INJECT"), t, Some(&slots)).await;
+            let r = run_inbound_gated(&reg, &base(), &user("INJECT"), t, Some(&slots), &[]).await;
             (r.unwrap(), started.elapsed())
         })
     };
@@ -420,4 +420,76 @@ async fn classifier_slots_are_waited_for_until_the_deadline() {
     assert!(r.failures.is_empty(), "{:?}", r.failures);
     assert_eq!(r.findings.len(), 1);
     assert_eq!((model.stats().in_use, inspect.stats().in_use), (0, 0));
+}
+
+/// A request that is refused anyway does not cost a guard model call: the
+/// findings block (those of this pipeline, or `known` ones the handler
+/// holds), or a failure under the global `failure_policy: closed`. Requests
+/// that are not refused still ask the guard.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_is_not_asked_when_the_request_is_refused_anyway() {
+    let guard = Fake::new("guard.test", Cost::Expensive, Act::Flag(0.7));
+    let blocking = Finding::new(
+        "rules.known",
+        "test",
+        Category::PromptInjection,
+        Method::Deterministic,
+        0.95,
+    )
+    .with_stage(Stage::RequestPrompt);
+    let reg = Registry::new()
+        .with_detector(guard.clone())
+        .with_detector(Fake::new("rules.block", Cost::Cheap, Act::Flag(0.9)));
+    let t = timeouts(FailurePolicy::Open);
+
+    // The rules block: no guard call.
+    let r = run_inbound(&reg, &base(), &user("INJECT"), t).await;
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(guard.calls(), 0);
+
+    // Findings from outside the pipeline already block: no guard call, and
+    // none of them is in the result.
+    let plain = Registry::new().with_detector(guard.clone());
+    let none: &[Finding] = &[];
+    let r = run_inbound_gated(
+        &plain,
+        &base(),
+        &user("hello"),
+        t,
+        None,
+        std::slice::from_ref(&blocking),
+    )
+    .await
+    .unwrap();
+    assert!(r.findings.is_empty() && r.failures.is_empty());
+    assert_eq!(guard.calls(), 0);
+
+    // A failure refuses the request under `failure_policy: closed`: no guard
+    // call. Under `open` the guard is asked as before.
+    let failing = Registry::new()
+        .with_detector(guard.clone())
+        .with_detector(Fake::new("rules.fail", Cost::Cheap, Act::Fail));
+    let closed = t.with_failure(FailurePolicy::Closed);
+    let r = run_inbound(&failing, &base(), &user("hello"), closed).await;
+    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    assert_eq!(guard.calls(), 0);
+    let r = run_inbound(
+        &failing,
+        &base(),
+        &user("hello"),
+        t.with_failure(FailurePolicy::Open),
+    )
+    .await;
+    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    assert!(guard.calls() > 0);
+
+    // Allowed requests (nothing blocks, or only a finding that does not
+    // block) still go to the guard, and its findings count.
+    let calls = guard.calls();
+    let r = run_inbound_gated(&plain, &base(), &user("INJECT"), t, None, none)
+        .await
+        .unwrap();
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.findings[0].detector, "guard.test");
+    assert!(guard.calls() > calls);
 }

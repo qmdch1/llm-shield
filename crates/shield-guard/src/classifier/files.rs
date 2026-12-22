@@ -736,4 +736,37 @@ mod tests {
         assert_eq!(fs::read(&partial).unwrap(), b"abc");
         drop(done);
     }
+
+    /// `deploy/offline/classifier-model.pins`, which the offline bundle
+    /// script checks an operator's model files against, holds exactly the
+    /// values pinned here (name, size, SHA-256, upstream layout path).
+    #[test]
+    fn the_offline_bundle_pins_are_these_pins() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/offline/classifier-model.pins");
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let lines: Vec<Vec<&str>> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        let want: Vec<Vec<String>> = MODELS
+            .iter()
+            .flat_map(|spec| {
+                spec.files().into_iter().map(move |m| {
+                    vec![
+                        m.sha256.to_string(),
+                        m.size.to_string(),
+                        m.file.to_string(),
+                        source_names(spec, m)[1].clone(),
+                    ]
+                })
+            })
+            .collect();
+        let got: Vec<Vec<String>> = lines
+            .iter()
+            .map(|l| l.iter().map(|f| f.to_string()).collect())
+            .collect();
+        assert_eq!(got, want, "update deploy/offline/classifier-model.pins");
+    }
 }
