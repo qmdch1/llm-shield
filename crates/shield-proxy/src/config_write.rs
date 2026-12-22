@@ -11282,7 +11282,11 @@ fn innermost_to<'a>(mut w: &'a [String], stop: &str) -> (&'a [String], bool) {
         while w.first().is_some_and(|x| KEYWORDS.contains(&x.as_str())) {
             w = &w[1..];
         }
-        let assigned = |x: &String| x.split_once('=').is_some_and(|(k, _)| var_key(k).is_some());
+        // `env` also sets names a shell does not (`npm_config_@acme:registry`).
+        let assigned = |x: &String| {
+            x.split_once('=')
+                .is_some_and(|(k, _)| var_key(k).is_some() || npm_env_name(k).is_some())
+        };
         let start = w.iter().position(|x| !assigned(x)).unwrap_or(w.len());
         w = &w[start..];
         let Some(first) = w.first() else { break };
@@ -13917,6 +13921,12 @@ struct Options<'a> {
 impl<'a> Options<'a> {
     /// `short`: the one-letter options with a value.
     fn read(rest: &'a [String], short: &str, long: &Long) -> Self {
+        Self::read_with(rest, short, long, false)
+    }
+
+    /// [`Options::read`]; `eq`: a one-letter option takes what follows
+    /// `=` as its value (`-p=V`, as clap and clipanion read it).
+    fn read_with(rest: &'a [String], short: &str, long: &Long, eq: bool) -> Self {
         let mut o = Self::default();
         let mut i = 0;
         while let Some(w) = rest.get(i) {
@@ -13968,8 +13978,12 @@ impl<'a> Options<'a> {
                     continue;
                 }
                 let glued = &cluster[end..];
-                o.given
-                    .push((name, if glued.is_empty() { next() } else { glued }));
+                let value = match glued.strip_prefix('=') {
+                    Some(v) if eq => v,
+                    _ if glued.is_empty() => next(),
+                    _ => glued,
+                };
+                o.given.push((name, value));
                 i += usize::from(glued.is_empty());
                 break;
             }
@@ -15297,7 +15311,8 @@ impl TransferScan {
                 .iter()
                 .filter_map(|w| {
                     let (k, v) = w.split_once('=')?;
-                    Some((var_key(k)?, unmarked(&expand(v, env))))
+                    let k = var_key(k).or_else(|| npm_env_name(k))?;
+                    Some((k, unmarked(&expand(v, env))))
                 })
                 .collect();
         }
@@ -19744,8 +19759,9 @@ fn package_program(prog: &str) -> Option<&'static str> {
         "pipx" => "pipx",
         "npm" => "npm",
         "npx" => "npx",
-        "pnpm" => "pnpm",
-        "pnpx" => "pnpx",
+        // `pn` and `pnx` are pnpm's other names (pnpm 12.30).
+        "pnpm" | "pn" => "pnpm",
+        "pnpx" | "pnx" => "pnpx",
         "yarn" => "yarn",
         "bun" => "bun",
         "bunx" => "bunx",
@@ -19773,9 +19789,10 @@ const RUNNERS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// Variables that point a package manager elsewhere: (name as [`var_key`]
-/// gives it, ecosystem, label, kind). `GOSUMDB`, `GOFLAGS`,
-/// `NPM_CONFIG_STRICT_SSL` and `NODE_TLS_REJECT_UNAUTHORIZED` count with
-/// the values that turn verification off only.
+/// gives it, ecosystem, label, kind). `GOSUMDB`, `GOFLAGS` and
+/// `NODE_TLS_REJECT_UNAUTHORIZED` count with the values that turn
+/// verification off only. npm's and pnpm's settings by variable:
+/// [`npm_env_setting`].
 const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ("pip_index_url", Ecosystem::PyPI, "pip", SourceKind::Index),
     (
@@ -19815,18 +19832,6 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ),
     ("pdm_pypi_url", Ecosystem::PyPI, "pdm", SourceKind::Index),
     (
-        "npm_config_registry",
-        Ecosystem::Npm,
-        "npm",
-        SourceKind::Index,
-    ),
-    (
-        "npm_config_strict_ssl",
-        Ecosystem::Npm,
-        "npm",
-        SourceKind::Unverified,
-    ),
-    (
         "node_tls_reject_unauthorized",
         Ecosystem::Npm,
         "npm",
@@ -19853,6 +19858,42 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ("gosumdb", Ecosystem::Go, "go", SourceKind::Unverified),
     ("goflags", Ecosystem::Go, "go", SourceKind::Unverified),
 ];
+
+/// The setting of npm (`npm`) or pnpm (`pnpm`) a variable gives, by its
+/// name as [`var_key`] or [`npm_env_name`] gives it: npm 11.21.3 reads
+/// `npm_config_KEY` in any case, `KEY` with `_` as `-` but at its start
+/// and lower-cased (`NPM_CONFIG_STRICT_SSL` is `strict-ssl`,
+/// `npm_config_@acme:registry` is `@acme:registry`); pnpm 12.30.1 reads
+/// `pnpm_config_KEY` the same way (and not `npm_config_*`). yarn 1 and bun
+/// read `npm_config_registry` too.
+fn npm_env_setting(name: &str) -> Option<(&'static str, String)> {
+    let (via, key) = if let Some(k) = name.strip_prefix("npm_config_") {
+        ("npm", k)
+    } else {
+        ("pnpm", name.strip_prefix("pnpm_config_")?)
+    };
+    if key.is_empty() {
+        return None;
+    }
+    if key.starts_with("//") {
+        return Some((via, key.to_string()));
+    }
+    let mut out = String::with_capacity(key.len());
+    for (i, c) in key.chars().enumerate() {
+        out.push(if c == '_' && i > 0 { '-' } else { c });
+    }
+    Some((via, out))
+}
+
+/// A variable's name `k` as written, lower-cased, when npm or pnpm read it
+/// ([`npm_env_setting`]) and [`var_key`] takes no such name: one that only
+/// `env` sets (`env 'npm_config_@acme:registry=URL' npm i x`).
+fn npm_env_name(k: &str) -> Option<String> {
+    let l = k.to_ascii_lowercase();
+    let ok = (l.starts_with("npm_config_") || l.starts_with("pnpm_config_"))
+        && !l.contains(char::is_whitespace);
+    ok.then_some(l)
+}
 
 /// The variables `words` set when they are an assignment ([`assign`]):
 /// `X=v`, `export X=v`, cmd `set X=v`, fish `set -x X v`, PowerShell
@@ -19903,8 +19944,8 @@ fn assignments(words: &[String], env: &Env) -> Vec<(String, String)> {
 
 /// One-letter options with a value of pip, `uv pip`, uv and pipx.
 const PIP_SHORT: &str = "rceiftCpPd";
-/// One-letter options with a value of Poetry, pipenv and pdm (their `-d`
-/// is a flag).
+/// One-letter options with a value of pipenv and pdm (their `-d` is a
+/// flag).
 const PROJECT_SHORT: &str = "rceiGECPpL";
 /// Long options with a value of pip, `uv pip`, uv, pipx, Poetry, pipenv and
 /// pdm.
@@ -20137,10 +20178,6 @@ const PIPX_SOURCES: &[SourceOption] = &[
     ("find-links", EXACT),
     ("trusted-host", EXACT),
 ];
-/// The same of pnpm, read as npm reads it (`--reg`, [`npm_options`]);
-/// pnpm 12 reads no prefix.
-const NODE_SOURCES: &[SourceOption] = &[("registry", 3)];
-
 /// One-letter options with a value of pipx install, inject and run (pipx
 /// 1.22): `-i` (`--index-url`) and `-r` (`--requirement`); `-e`
 /// (`--editable`) and `-f` (`--force`) take none.
@@ -20876,123 +20913,280 @@ fn npm_command(c: &str) -> Option<&'static str> {
     npm_abbrev(NPM_COMMANDS, c).map(|&(_, to)| to)
 }
 
-/// Whether npm (`npx`: npx) takes the word after the option `w` as its
-/// value ([`npm_options`], [`npx_words`]).
-fn npm_valued(w: &str, npx: bool) -> bool {
-    let words = [w, "x"];
-    let words = match npx {
-        true => npx_words(&words),
-        false => words.map(Cow::Borrowed).to_vec(),
-    };
-    let words: Vec<&str> = words.iter().map(|w| w.as_ref()).collect();
-    npm_options(&words).operands.is_empty()
-}
-
-/// One-letter options with a value of the commands that run a tool from a
-/// registry (`uvx`, `uv run`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`;
-/// `pipx run`: [`PIPX_SHORT`]; `npx` and `npm exec`: [`npm_options`]),
-/// before the tool's name.
-const RUN_SHORT: &str = "pciwf";
+/// One-letter options with a value of `uv tool run` (`uvx`) and `uv run`,
+/// before the tool or command (uv 0.14.0, `uv tool run --help`, `uv run
+/// --help` and their hidden options; uv reads options as clap does: no
+/// abbreviation, `-pV`, `-p=V`, `--opt=V`). The test `uv_tables_are_uvs`
+/// compares them with the uv on the PATH.
+const UV_RUN_SHORT: &str = "CPbcfipw";
 /// Their long options with a value.
-const RUN_LONG: &[&str] = &[
+const UV_RUN_LONG: &[&str] = &[
     "allow-insecure-host",
+    "build-constraint",
     "build-constraints",
     "cache-dir",
-    "call",
     "color",
     "config-file",
+    "config-setting",
+    "config-settings",
+    "config-settings-package",
+    "constraint",
     "constraints",
-    "cwd",
     "default-index",
     "directory",
     "env-file",
     "exclude-newer",
+    "exclude-newer-package",
     "extra",
     "extra-index-url",
     "find-links",
+    "fork-strategy",
     "from",
+    "generate-shell-completion",
     "group",
     "index",
     "index-strategy",
     "index-url",
     "keyring-provider",
     "link-mode",
-    "node-options",
+    "max-recursion-depth",
+    "no-binary-package",
+    "no-build-isolation-package",
+    "no-build-package",
+    "no-editable-package",
+    "no-extra",
+    "no-group",
+    "no-sources-package",
+    "only-group",
+    "override",
     "overrides",
     "package",
-    "pip-args",
-    "prefix",
     "prerelease",
+    "prerelease-package",
+    "preview-feature",
+    "preview-features",
     "project",
     "python",
     "python-platform",
     "python-preference",
-    "registry",
+    "refresh-package",
+    "reinstall-package",
     "resolution",
-    "script",
-    "shell",
-    "spec",
-    "suffix",
-    "userconfig",
+    "tls-ca-store",
+    "torch-backend",
+    "trusted-host",
+    "upgrade-group",
+    "upgrade-package",
+    "variants-target",
     "with",
     "with-editable",
     "with-requirements",
-    "workspace",
 ];
-/// Long options with a value of pnpm.
+/// uv's own options with a value, the ones it reads before its command (uv
+/// 0.14.0); none of its one-letter ones takes a value there.
+const UV_GLOBAL_LONG: &[&str] = &[
+    "allow-insecure-host",
+    "cache-dir",
+    "color",
+    "config-file",
+    "directory",
+    "preview-feature",
+    "preview-features",
+    "project",
+    "python-preference",
+    "tls-ca-store",
+    "trusted-host",
+    "variants-target",
+];
+/// One-letter options with a value of pnpm (pnpm 12.30.1, which reads
+/// options as clap does: no abbreviation, before or after its command, and
+/// the words after `dlx`'s command are the command's). `-c` of `dlx` is
+/// `--shell-mode`, a flag. The test `pnpm_tables_are_pnpms` compares them
+/// with the pnpm on the PATH.
+const PNPM_SHORT: &str = "CF";
+/// pnpm 12 reads `--registry` as written; pnpm 10 (nopt) reads it from
+/// `--reg`, as npm does ([`npm_options`]). Either may be the one
+/// installed, so the prefix counts.
+const PNPM_SOURCES: &[SourceOption] = &[("registry", 3)];
+/// Long options with a value of pnpm, `pnpm add` and `pnpm dlx`.
 const PNPM_LONG: &[&str] = &[
+    "allow-build",
     "changed-files-ignore-pattern",
-    "child-concurrency",
+    "cpu",
     "dir",
+    "env-file",
     "filter",
     "filter-prod",
-    "global-bin-dir",
-    "global-dir",
+    "http-proxy",
+    "https-proxy",
+    "libc",
     "lockfile-dir",
     "loglevel",
-    "modules-dir",
-    "network-concurrency",
-    "node-linker",
+    "no-proxy",
+    "npmrc-auth-file",
+    "os",
     "package",
+    "prefix",
     "registry",
     "reporter",
-    "resolution-mode",
+    "save-catalog-name",
+    "save-prefix",
+    "state-dir",
+    "store",
     "store-dir",
     "test-pattern",
-    "use-node-version",
-    "virtual-store-dir",
+    "userconfig",
+    "workspace-concurrency",
+    "workspace-packages",
 ];
-/// Long options with a value of yarn.
-const YARN_LONG: &[&str] = &[
-    "cache-folder",
-    "cwd",
-    "global-folder",
-    "link-folder",
-    "modules-folder",
-    "mutex",
-    "network-concurrency",
-    "network-timeout",
-    "otp",
-    "package",
-    "preferred-cache-folder",
-    "registry",
-    "use-yarnrc",
+/// The options of `yarn dlx` (yarn 4.19.0, clipanion): `-p,--package` with
+/// a value (`-p V`, `-p=V`, `--package=V`), `-q,--quiet`; the words after
+/// the command are the command's.
+const YARN_DLX_SHORT: &str = "p";
+/// Its long options with a value.
+const YARN_DLX_LONG: &[&str] = &["package"];
+/// Long options with a value of `yarn add` (yarn 4.19.0); its one-letter
+/// options are flags. yarn 4 reads `--cwd DIR` before its command only.
+const YARN_ADD_LONG: &[&str] = &["mode"];
+/// The options of yarn 1.22.22 (commander 2) that take the next word:
+/// yarn's own, which it reads before and after its command, and those of
+/// `add` and `global add`. yarn 1 finds its command as the first word that
+/// is neither an option nor the value of one of its own options that it
+/// names as written (`--registry URL`, not `--registry=URL`).
+const YARN1_VALUED: &[&str] = &[
+    "--cache-folder",
+    "--cwd",
+    "--global-folder",
+    "--https-proxy",
+    "--link-folder",
+    "--modules-folder",
+    "--mutex",
+    "--network-concurrency",
+    "--network-timeout",
+    "--otp",
+    "--preferred-cache-folder",
+    "--prefix",
+    "--proxy",
+    "--registry",
+    "--use-yarnrc",
 ];
-/// Long options with a value of bun.
+/// Those of its options that take the next word if it does not start with
+/// `-`; an option it does not have takes it the same way.
+const YARN1_OPTIONAL: &[&str] = &[
+    "--emoji",
+    "--prod",
+    "--production",
+    "--scripts-prepend-node-path",
+];
+/// Its flags (yarn's own, and those of `add` and `global add`).
+const YARN1_FLAGS: &[&str] = &[
+    "--audit",
+    "--check-files",
+    "--dev",
+    "--disable-pnp",
+    "--enable-pnp",
+    "--exact",
+    "--flat",
+    "--focus",
+    "--force",
+    "--frozen-lockfile",
+    "--har",
+    "--help",
+    "--ignore-engines",
+    "--ignore-optional",
+    "--ignore-platform",
+    "--ignore-scripts",
+    "--ignore-workspace-root-check",
+    "--json",
+    "--latest",
+    "--link-duplicates",
+    "--no-bin-links",
+    "--no-default-rc",
+    "--no-lockfile",
+    "--no-node-version-check",
+    "--no-progress",
+    "--non-interactive",
+    "--offline",
+    "--optional",
+    "--peer",
+    "--pnp",
+    "--prefer-offline",
+    "--pure-lockfile",
+    "--silent",
+    "--skip-integrity-check",
+    "--strict-semver",
+    "--tilde",
+    "--update-checksums",
+    "--verbose",
+    "--version",
+    "-A",
+    "-D",
+    "-E",
+    "-O",
+    "-P",
+    "-T",
+    "-W",
+    "-h",
+    "-s",
+    "-v",
+];
+/// The options of bun's `add` / `install` with a value (bun 1.5.0, `bun
+/// add --help`; a value as the next word or after `=`): `-F` is
+/// `--filter`; `-c` / `--config` and `--catalog` take one only after `=`.
+/// bun's command is its first word that does not start with `-`, and it
+/// reads options after `--` too.
+const BUN_SHORT: &str = "F";
+/// Their long options with a value.
 const BUN_LONG: &[&str] = &[
     "backend",
+    "ca",
     "cache-dir",
+    "cafile",
     "concurrent-scripts",
-    "config",
     "cpu",
     "cwd",
+    "env-file",
     "filter",
+    "libc",
     "linker",
+    "minimum-release-age",
+    "minimum-release-age-excludes",
     "network-concurrency",
     "omit",
     "os",
+    "registry",
+];
+/// The options of `bunx` / `bun x` with a value, before the package (bun
+/// 1.5.0, `bunx --help`): `-p` is `--package` (`-p V`, `-p=V`,
+/// `--package=V`).
+const BUNX_SHORT: &str = "p";
+/// Their long options with a value.
+const BUNX_LONG: &[&str] = &[
+    "ca",
+    "cafile",
+    "cwd",
+    "env-file",
+    "minimum-release-age",
     "package",
     "registry",
+];
+/// One-letter options with a value of poetry (poetry 2.5.3, cleo: no
+/// abbreviation, options anywhere before `--`): its own `-C`
+/// (`--directory`) and `-P` (`--project`), `add`'s `-G` (`--group`) and
+/// `-E` (`--extras`), and `source add`'s `-p` (`--priority`).
+const POETRY_SHORT: &str = "CEGPp";
+/// Its long options with a value.
+const POETRY_LONG: &[&str] = &[
+    "directory",
+    "extras",
+    "group",
+    "markers",
+    "optional",
+    "platform",
+    "priority",
+    "project",
+    "python",
+    "source",
 ];
 /// Long options with a value of `cargo add`, `cargo install` and `cargo
 /// binstall`.
@@ -21072,6 +21266,124 @@ const NUGET_VALUED: &[&str] = &[
     "-msbuildversion",
     "-validauthenticationtypes",
 ];
+
+/// The options yarn 1 was given, with their words, and its other words
+/// ([`yarn1_words`]).
+type Yarn1Words = (Vec<(String, String)>, Vec<String>);
+
+/// The words of yarn 1.22.22 as it reads them (commander 2): the options
+/// given, with the words they took, and the other words, its command
+/// first; `None` without a command. Before the command an option takes
+/// the next word only when it is one of yarn's own, named as written
+/// ([`YARN1_VALUED`], [`YARN1_OPTIONAL`]); then every word is read anew,
+/// `--x=v` as `--x v` and `-ab` as `-a -b`: an option with a value takes
+/// the next word, an optional one or one yarn does not have takes it if it
+/// does not start with `-`, and the words after `--` are kept.
+fn yarn1_words(rest: &[String]) -> Option<Yarn1Words> {
+    let end = rest.iter().position(|w| w == "--").unwrap_or(rest.len());
+    let bound = |w: &str| YARN1_VALUED.contains(&w) || YARN1_OPTIONAL.contains(&w);
+    (0..end).find(|&i| !rest[i].starts_with('-') && (i == 0 || !bound(&rest[i - 1])))?;
+    let mut words: Vec<String> = Vec::with_capacity(rest.len());
+    for w in &rest[..end] {
+        match w.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => words.extend([k.to_string(), v.to_string()]),
+            _ if w.len() > 2 && w.starts_with('-') && !w.starts_with("--") => {
+                words.extend(w[1..].chars().map(|c| format!("-{c}")));
+            }
+            _ => words.push(w.clone()),
+        }
+    }
+    let mut given = Vec::new();
+    let mut kept = Vec::new();
+    let mut words = words.into_iter().peekable();
+    while let Some(w) = words.next() {
+        if w.len() < 2 || !w.starts_with('-') {
+            kept.push(w);
+            continue;
+        }
+        let takes = match words.peek() {
+            _ if YARN1_FLAGS.contains(&w.as_str()) => false,
+            Some(_) if YARN1_VALUED.contains(&w.as_str()) => true,
+            Some(n) => !n.starts_with('-') || n == "-",
+            None => false,
+        };
+        let value = if takes { words.next() } else { None };
+        given.push((w, value.unwrap_or_default()));
+    }
+    kept.extend(rest.get(end + 1..).unwrap_or(&[]).iter().cloned());
+    Some((given, kept))
+}
+
+/// How a command that runs a tool from a registry reads its options
+/// before the tool's name ([`TransferScan::tool_run`]).
+struct RunOptions {
+    /// One-letter options with a value.
+    short: &'static str,
+    /// Long options with a value.
+    long: &'static [&'static str],
+    /// Those read by a prefix ([`Long::Abbrev`]).
+    sources: &'static [SourceOption],
+    /// A one-letter option takes what follows `=` ([`Options::read_with`]).
+    eq: bool,
+    /// Options that name the package the tool comes from: the tool's name
+    /// is then a command of it.
+    named: &'static [&'static str],
+    /// Options that name more packages.
+    with: &'static [&'static str],
+    /// `-c` / `--shell-mode` runs the tool's name as a shell command.
+    shell: bool,
+}
+
+/// The options of the command `via` runs a tool with: `uvx` and `uv tool
+/// run` (uv 0.14.0), `pipx run` (pipx 1.22), `pnpx` and `pnpm dlx` (pnpm
+/// 12.30.1), `yarn dlx` (yarn 4.19.0), `bunx` and `bun x` (bun 1.5.0).
+fn run_options(via: &str) -> RunOptions {
+    let r = RunOptions {
+        short: "",
+        long: &[],
+        sources: &[],
+        eq: true,
+        named: &["p", "package"],
+        with: &[],
+        shell: false,
+    };
+    match via {
+        "uv" | "uvx" => RunOptions {
+            short: UV_RUN_SHORT,
+            long: UV_RUN_LONG,
+            named: &["from"],
+            with: &["w", "with", "with-editable"],
+            ..r
+        },
+        "pipx" => RunOptions {
+            short: PIPX_SHORT,
+            long: PIPX_LONG,
+            sources: PIPX_SOURCES,
+            eq: false,
+            named: &["spec"],
+            with: &["with"],
+            ..r
+        },
+        "pnpm" | "pnpx" => RunOptions {
+            short: PNPM_SHORT,
+            long: PNPM_LONG,
+            sources: PNPM_SOURCES,
+            named: &["package"],
+            shell: true,
+            ..r
+        },
+        "yarn" => RunOptions {
+            short: YARN_DLX_SHORT,
+            long: YARN_DLX_LONG,
+            ..r
+        },
+        _ => RunOptions {
+            short: BUNX_SHORT,
+            long: BUNX_LONG,
+            ..r
+        },
+    }
+}
 
 impl TransferScan {
     /// The package walk ([`package_installs`]): a command that installs or
@@ -21395,6 +21707,16 @@ impl TransferScan {
     /// manager at ([`PACKAGE_VARIABLES`]). `via`: the label of the program
     /// it is set for, if one installs packages.
     fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>) {
+        if let Some((label, key)) = npm_env_setting(name) {
+            let via = via
+                .filter(|v| !matches!(*v, "python" | "easy_install"))
+                .unwrap_or(label);
+            // npm takes no empty value.
+            if !value.is_empty() {
+                self.npm_setting(via, &key, value);
+            }
+            return;
+        }
         let cargo = name.starts_with("cargo_registries_") && name.ends_with("_index");
         let found = PACKAGE_VARIABLES
             .iter()
@@ -21410,7 +21732,7 @@ impl TransferScan {
         let v = value.trim();
         let off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
         match name {
-            "gosumdb" | "npm_config_strict_ssl" | "node_tls_reject_unauthorized" => {
+            "gosumdb" | "node_tls_reject_unauthorized" => {
                 if off(v) {
                     self.source(eco, via, kind, String::new());
                 }
@@ -21444,6 +21766,19 @@ impl TransferScan {
                     self.source(eco, via, kind, u.to_string());
                 }
             }
+        }
+    }
+
+    /// A setting of npm or pnpm given by a variable ([`npm_env_setting`]),
+    /// for the program `via`: `registry` and `@SCOPE:registry`, and
+    /// `strict-ssl` off.
+    fn npm_setting(&mut self, via: &'static str, key: &str, value: &str) {
+        let v = value.trim();
+        let off = matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
+        if key == "registry" || (key.starts_with('@') && key.ends_with(":registry")) {
+            self.source(Ecosystem::Npm, via, SourceKind::Index, v.to_string());
+        } else if key == "strict-ssl" && off {
+            self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
         }
     }
 
@@ -21597,7 +21932,7 @@ impl TransferScan {
     /// uv: `uv pip install|sync`, `uv add`, `uv sync|lock`, `uv tool
     /// install|upgrade|run`, `uv run [--with SPEC]... CMD`.
     fn uv(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
-        let Some(at) = first_operand(rest, PIP_SHORT, PIP_LONG) else {
+        let Some(at) = first_operand(rest, "", UV_GLOBAL_LONG) else {
             return false;
         };
         let x = |w: &str| unmarked(&expand(w, env));
@@ -21630,7 +21965,9 @@ impl TransferScan {
             }
             "tool" => match args.split_first() {
                 Some((t, more)) if t == "run" => {
-                    self.tool_run(Ecosystem::PyPI, "uv", more, depth, env)
+                    let mut words = rest[..at].to_vec();
+                    words.extend_from_slice(more);
+                    self.tool_run(Ecosystem::PyPI, "uv", &words, depth, env)
                 }
                 Some((t, more)) if t == "install" || t == "upgrade" => {
                     let o = Options::read(more, PIP_SHORT, &Long::Exact(PIP_LONG));
@@ -21647,11 +21984,18 @@ impl TransferScan {
                 _ => false,
             },
             "run" => {
-                // Its options end before the command it runs.
-                let cmd = first_operand(args, RUN_SHORT, RUN_LONG).unwrap_or(args.len());
-                let o = Options::read(&args[..cmd], RUN_SHORT, &Long::Exact(RUN_LONG));
+                // Its options end before the command it runs; uv's own
+                // options before `run` count too.
+                let cmd = first_operand(args, UV_RUN_SHORT, UV_RUN_LONG).unwrap_or(args.len());
+                let mut words = rest[..at].to_vec();
+                words.extend_from_slice(&args[..cmd]);
+                let long = Long::Exact(UV_RUN_LONG);
+                let o = Options::read_with(&words, UV_RUN_SHORT, &long, true);
                 self.pip_sources("uv", &o, env);
-                judge(self, o.values(&["with", "with-editable"]).map(x).collect());
+                judge(
+                    self,
+                    o.values(&["w", "with", "with-editable"]).map(x).collect(),
+                );
                 if cmd < args.len() {
                     self.run_words(&args[cmd..], depth, env);
                 }
@@ -21664,8 +22008,9 @@ impl TransferScan {
     /// A tool run from a registry: `uvx [--from SPEC] [--with SPEC]...
     /// NAME[@V] ARGS`, `pipx run [--spec SPEC] NAME ARGS`, `pnpx`, `pnpm
     /// dlx`, `yarn dlx`, `bunx` (`npx` and `npm exec`: [`Self::npm_run`]).
-    /// Its options end before the tool's name; the arguments after it are
-    /// the tool's.
+    /// Its options, read with the program's own ([`run_options`]), end
+    /// before the tool's name; the arguments after it are the tool's.
+    /// pnpm's `-c` (`--shell-mode`) runs that word as a shell command.
     fn tool_run(
         &mut self,
         eco: Ecosystem,
@@ -21679,29 +22024,21 @@ impl TransferScan {
             Ecosystem::PyPI => pip_spec,
             _ => npm_spec,
         };
-        // The programs that read abbreviated options ([`Long::Abbrev`]).
-        let sources = match via {
-            "pnpm" | "pnpx" => NODE_SOURCES,
-            "pipx" => PIPX_SOURCES,
-            _ => &[],
-        };
-        let (short, long) = match via {
-            "pipx" => (PIPX_SHORT, PIPX_LONG),
-            _ => (RUN_SHORT, RUN_LONG),
-        };
-        let first = first_operand_abbrev(rest, short, long, sources).unwrap_or(rest.len());
+        let r = run_options(via);
+        let first = first_operand_abbrev(rest, r.short, r.long, r.sources).unwrap_or(rest.len());
         let o = match via {
-            "pipx" => pipx_options(&rest[..first], sources),
-            _ => Options::read(&rest[..first], short, &Long::Abbrev(long, sources)),
-        };
-        // Options that name the packages; for PyPI tools `-p` is a Python.
-        let named: &[&str] = match eco {
-            Ecosystem::PyPI => &["from", "spec"],
-            _ => &["p", "package"],
+            "pipx" => pipx_options(&rest[..first], r.sources),
+            _ => Options::read_with(
+                &rest[..first],
+                r.short,
+                &Long::Abbrev(r.long, r.sources),
+                r.eq,
+            ),
         };
         let words: Vec<String> = o
-            .values(named)
-            .chain(o.values(&["with", "with-editable"]))
+            .values(r.named)
+            .chain(o.values(r.with))
+            .filter(|w| !w.is_empty())
             .map(x)
             .collect();
         for w in &words {
@@ -21713,16 +22050,18 @@ impl TransferScan {
             for r in o.values(&["registry"]) {
                 self.source(Ecosystem::Npm, via, SourceKind::Index, x(r));
             }
-            if let Some(c) = o.values(&["c", "call"]).next() {
-                let text = match c.starts_with('$') {
-                    true => expand(c, env),
-                    false => nested_text(c),
-                };
-                self.run(&text, depth + 1, env, &Flow::default());
+            if r.shell && o.has(&["c", "shell-mode"]) {
+                if let Some(c) = rest.get(first) {
+                    let text = match c.starts_with('$') {
+                        true => expand(c, env),
+                        false => nested_text(c),
+                    };
+                    self.run(&text, depth + 1, env, &Flow::default());
+                }
                 return true;
             }
         }
-        if !o.has(named) {
+        if !o.has(r.named) {
             if let Some(w) = rest.get(first) {
                 self.spec(eco, via, &x(w), parse, env);
             }
@@ -21755,10 +22094,13 @@ impl TransferScan {
         }
     }
 
-    /// Poetry, pipenv and pdm: `poetry add|self add`, `pipenv install`,
-    /// `pdm add`; `poetry source add NAME URL [--priority P]`, `pdm config
-    /// pypi[.NAME].url URL`; the command `run` runs.
+    /// pipenv and pdm: `pipenv install`, `pdm add`, `pdm config
+    /// pypi[.NAME].url URL`; the command `run` runs (poetry:
+    /// [`Self::poetry`]).
     fn py_project(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
+        if via == "poetry" {
+            return self.poetry(rest, depth, env);
+        }
         let Some(at) = first_operand(rest, PROJECT_SHORT, PIP_LONG) else {
             return false;
         };
@@ -21772,18 +22114,8 @@ impl TransferScan {
         let o = Options::read(rest, PROJECT_SHORT, &Long::Exact(PIP_LONG));
         let x = |w: &str| unmarked(&expand(w, env));
         let specs: &[&str] = match (via, o.operands.as_slice()) {
-            ("poetry", ["add", s @ ..] | ["self", "add", s @ ..]) => s,
             ("pipenv", ["install", s @ ..]) => s,
             ("pdm", ["add", s @ ..]) => s,
-            ("poetry", ["source", "add", _, url, ..]) => {
-                let priority = o.values(&["priority"]).next().map(str::to_ascii_lowercase);
-                let kind = match priority.as_deref() {
-                    Some("supplemental" | "secondary") => SourceKind::ExtraIndex,
-                    _ => SourceKind::Index,
-                };
-                self.source(Ecosystem::PyPI, via, kind, x(url));
-                return true;
-            }
             ("pdm", ["config", key, value, ..]) => {
                 let key = key.to_ascii_lowercase();
                 let kind = match key.split('.').collect::<Vec<_>>().as_slice() {
@@ -21812,31 +22144,80 @@ impl TransferScan {
         true
     }
 
+    /// poetry 2.5.3 (cleo: options anywhere before `--`, as written;
+    /// [`POETRY_SHORT`], [`POETRY_LONG`]): `add` and `self add` (the source
+    /// of `--source` is one the project names), `source add NAME [URL]
+    /// [--priority P]`, and the command `run` runs.
+    fn poetry(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let Some(at) = first_operand(rest, "CP", &["directory", "project"]) else {
+            return false;
+        };
+        if rest[at] == "run" {
+            let after = &rest[at + 1..];
+            if let Some(i) = first_operand(after, "", &[]) {
+                self.run_words(&after[i..], depth, env);
+            }
+            return true;
+        }
+        let o = Options::read(rest, POETRY_SHORT, &Long::Exact(POETRY_LONG));
+        let x = |w: &str| unmarked(&expand(w, env));
+        let specs: &[&str] = match o.operands.as_slice() {
+            ["add", s @ ..] | ["self", "add", s @ ..] => s,
+            ["source", "add", _, url, ..] => {
+                let priority = o.values(&["p", "priority"]).last();
+                let kind = match priority.map(str::to_ascii_lowercase).as_deref() {
+                    Some("supplemental" | "secondary") => SourceKind::ExtraIndex,
+                    _ => SourceKind::Index,
+                };
+                self.source(Ecosystem::PyPI, "poetry", kind, x(url));
+                return true;
+            }
+            _ => return false,
+        };
+        let words: Vec<String> = specs.iter().map(|w| x(w)).collect();
+        for w in &words {
+            self.spec(Ecosystem::PyPI, "poetry", w, pip_spec, env);
+        }
+        true
+    }
+
     /// pnpm, yarn and bun: installs, `dlx` / `x`, `create`, `config set`
-    /// (npm: [`Self::npm`]).
+    /// (npm: [`Self::npm`]; yarn: [`Self::yarn`]). pnpm's command is its
+    /// first word that is not an option or an option's value
+    /// ([`PNPM_LONG`]), bun's the first that does not start with `-`.
     fn node(&mut self, via: &'static str, rest: &[String], depth: u8, env: &Env) -> bool {
         let (short, long, sources): (&str, &'static [&str], &'static [SourceOption]) = match via {
             "npm" => return self.npm(rest, depth, env),
-            "pnpm" => ("CF", PNPM_LONG, NODE_SOURCES),
-            "yarn" => ("p", YARN_LONG, &[]),
-            _ => ("c", BUN_LONG, &[]),
+            "yarn" => return self.yarn(rest, depth, env),
+            "pnpm" => (PNPM_SHORT, PNPM_LONG, PNPM_SOURCES),
+            _ => (BUN_SHORT, BUN_LONG, &[]),
         };
-        let Some(at) = first_operand_abbrev(rest, short, long, sources) else {
+        let at = match via {
+            "pnpm" => first_operand_abbrev(rest, short, long, sources),
+            _ => rest.iter().position(|w| !w.starts_with('-')),
+        };
+        let Some(at) = at else {
             return false;
         };
         let x = |w: &str| unmarked(&expand(w, env));
         let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
-        let install = match (via, sub) {
-            ("pnpm", "add" | "install" | "i") => true,
-            ("yarn", "add") => true,
-            ("yarn", "global") => args.first().is_some_and(|w| w == "add"),
-            ("bun", "add" | "a" | "install" | "i") => true,
-            _ => false,
+        let install = matches!(
+            (via, sub),
+            ("pnpm", "add" | "install" | "i") | ("bun", "add" | "a" | "install" | "i")
+        );
+        // bun reads its command's options after the command only, and
+        // after `--` too.
+        let bun_args: Vec<String>;
+        let read = if via == "bun" {
+            bun_args = args.iter().filter(|w| *w != "--").cloned().collect();
+            &bun_args[..]
+        } else {
+            rest
         };
-        let o = Options::read(rest, short, &Long::Abbrev(long, sources));
+        let o = Options::read_with(read, short, &Long::Abbrev(long, sources), true);
         if install {
             self.node_registry(via, &o, env);
-            let skip = if sub == "global" { 2 } else { 1 };
+            let skip = usize::from(via == "pnpm");
             let words: Vec<String> = o.operands.iter().skip(skip).map(|w| x(w)).collect();
             for w in &words {
                 self.spec(Ecosystem::Npm, via, w, npm_spec, env);
@@ -21844,14 +22225,15 @@ impl TransferScan {
             return true;
         }
         match (via, sub) {
-            ("pnpm" | "yarn", "dlx") | ("bun", "x") => {
-                // The options before the subcommand count too (`pnpm
+            ("pnpm", "dlx") => {
+                // pnpm's options before `dlx` count too (`pnpm
                 // --package=x dlx cmd`).
                 let mut words = rest[..at].to_vec();
                 words.extend_from_slice(args);
                 self.tool_run(Ecosystem::Npm, via, &words, depth, env)
             }
-            ("pnpm" | "yarn" | "bun", "create") => {
+            ("bun", "x") => self.tool_run(Ecosystem::Npm, "bun", args, depth, env),
+            (_, "create") => {
                 self.node_registry(via, &o, env);
                 self.node_create(via, args, env)
             }
@@ -21868,6 +22250,92 @@ impl TransferScan {
             }
             _ => false,
         }
+    }
+
+    /// yarn, read both as yarn 4 and as yarn 1 read it, since either may
+    /// be the one installed: `add`, `global add` (yarn 1), `dlx` (yarn 4),
+    /// `create`, `workspace NAME COMMAND`, `config set`.
+    fn yarn(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let berry = self.yarn_berry(rest, depth, env);
+        let classic = self.yarn_classic(rest, env);
+        berry || classic
+    }
+
+    /// yarn 4.19.0 (clipanion): `--cwd DIR` before its command; `add`'s
+    /// options anywhere before `--` ([`YARN_ADD_LONG`]); `dlx`
+    /// ([`run_options`]).
+    fn yarn_berry(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
+        let Some(at) = first_operand(rest, "", &["cwd"]) else {
+            return false;
+        };
+        let (sub, args) = (rest[at].as_str(), &rest[at + 1..]);
+        let x = |w: &str| unmarked(&expand(w, env));
+        match sub {
+            "add" => {
+                let o = Options::read_with(args, "", &Long::Exact(YARN_ADD_LONG), true);
+                let words: Vec<String> = o.operands.iter().map(|w| x(w)).collect();
+                for w in &words {
+                    self.spec(Ecosystem::Npm, "yarn", w, npm_spec, env);
+                }
+                true
+            }
+            "dlx" => self.tool_run(Ecosystem::Npm, "yarn", args, depth, env),
+            "create" => self.node_create("yarn", args, env),
+            "workspace" => match args.get(1..) {
+                Some(cmd) if !cmd.is_empty() => self.yarn_berry(cmd, depth, env),
+                _ => false,
+            },
+            "config" => match args.split_first() {
+                Some((s, more)) if s == "set" => {
+                    self.node_config("yarn", more, env);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// yarn 1.22.22 ([`yarn1_words`]): `add`, `global add`, `create NAME`,
+    /// `workspace NAME COMMAND`, `config set`; `--registry`.
+    fn yarn_classic(&mut self, rest: &[String], env: &Env) -> bool {
+        if rest.first().is_some_and(|w| w == "-v") {
+            return false;
+        }
+        let Some((given, words)) = yarn1_words(rest) else {
+            return false;
+        };
+        let x = |w: &str| unmarked(&expand(w, env));
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let names: &[&str] = match words.as_slice() {
+            ["add", names @ ..] | ["global", "add", names @ ..] => names,
+            ["create", name, ..] => return self.node_create_word("yarn", name, env),
+            ["workspace", _, ..] => {
+                // The words after the workspace's name are a command of yarn.
+                let at = rest.iter().position(|w| w == "workspace").unwrap_or(0);
+                let after: Vec<String> = rest[at + 1..]
+                    .iter()
+                    .skip_while(|w| w.starts_with('-'))
+                    .skip(1)
+                    .cloned()
+                    .collect();
+                return !after.is_empty() && self.yarn_classic(&after, env);
+            }
+            ["config", "set", ..] => {
+                let at = rest.iter().position(|w| w == "set").unwrap_or(0);
+                self.node_config("yarn", &rest[at + 1..], env);
+                return true;
+            }
+            _ => return false,
+        };
+        for (_, r) in given.iter().filter(|(n, _)| n == "--registry") {
+            self.source(Ecosystem::Npm, "yarn", SourceKind::Index, x(r));
+        }
+        let names: Vec<String> = names.iter().map(|w| x(w)).collect();
+        for w in &names {
+            self.spec(Ecosystem::Npm, "yarn", w, npm_spec, env);
+        }
+        true
     }
 
     /// `npm install|exec|init|config set ...`, read as npm reads its words
@@ -22506,13 +22974,73 @@ pub(super) fn package_config_sources(
         known,
         ..Default::default()
     }));
+    let named = named_config_files(raw);
     for (path, content, _) in &fx.contents {
         s.package_file(path, content);
+        // A file the call names as npm's or yarn's configuration.
+        let as_config = named.iter().find(|(p, _)| same_path(p, path));
+        if let Some(&(_, kind)) = as_config {
+            s.node_file(kind, content);
+        }
         if s.sent.is_some() {
             break;
         }
     }
     s.pkgs.map(|p| p.scan).unwrap_or_default()
+}
+
+/// The files `text` names as the configuration of npm or pnpm
+/// (`--userconfig FILE`, `--globalconfig FILE`, npm's abbreviations of
+/// them, `npm_config_userconfig=FILE`, `pnpm_config_userconfig=FILE`), as
+/// `.npmrc`, or of yarn 1 (`--use-yarnrc FILE`), as `.yarnrc`, read word by
+/// word. Files on the agent's machine are not read: only those the call
+/// writes count ([`package_config_sources`]).
+fn named_config_files(text: &str) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    // `--userc` and `--globalc` are the shortest of npm's abbreviations.
+    if !["userc", "globalc", "config", "yarnrc"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
+        return out;
+    }
+    let flat = flat_text(text);
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    for (k, w) in words.iter().enumerate() {
+        let next = words.get(k + 1).copied().filter(|n| *n != ";");
+        let found = if let Some(l) = w.strip_prefix("--") {
+            let (n, inline) = match l.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (l, None),
+            };
+            let n = npm_abbrev(NPM_SETTINGS, n).map_or(n, |(n, _)| *n);
+            let kind = match n {
+                "userconfig" | "globalconfig" => Some(".npmrc"),
+                "use-yarnrc" => Some(".yarnrc"),
+                _ => None,
+            };
+            kind.zip(inline.or(next))
+        } else {
+            w.split_once('=').and_then(|(n, v)| {
+                let (_, key) = npm_env_setting(&npm_env_name(n)?)?;
+                matches!(key.as_str(), "userconfig" | "globalconfig").then_some((".npmrc", v))
+            })
+        };
+        if let Some((kind, path)) = found.filter(|(_, p)| !p.is_empty()) {
+            if out.len() < MAX_PACKAGES {
+                out.push((path.to_string(), kind));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` name the same file, as far as can be told here.
+fn same_path(a: &str, b: &str) -> bool {
+    match (normalize_path(a), normalize_path(b)) {
+        (Some(a), Some(b)) => a.raw() == b.raw(),
+        _ => a.trim() == b.trim(),
+    }
 }
 
 /// Lines of a configuration file read for settings.
@@ -23071,8 +23599,8 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
 /// ([`package_sources_in_text`]), in the order their abbreviations are
 /// read, each from the shortest prefix that a command line or a
 /// requirements file reads as it: pip's ([`PIP_SOURCES`],
-/// [`REQUIREMENTS_SOURCES`]), npm's ([`NODE_SOURCES`]), and those of uv
-/// and pipenv (clap, click), which read none.
+/// [`REQUIREMENTS_SOURCES`]), npm's (`--reg`, [`npm_options`]), and those
+/// of uv and pipenv (clap, click), which read none.
 const TEXT_SOURCES: &[SourceOption] = &[
     ("index-url", 1),
     ("extra-index-url", 2),
@@ -23251,8 +23779,12 @@ const TEXT_SUBCOMMAND_WORDS: usize = 6;
 /// flattens nested shells, and every program of [`package_program`] is
 /// recognised: its subcommand within the next words
 /// ([`text_subcommands`]), then the names up to the end of the command, or
-/// the first. Names of `known` are not kept ([`KnownNames`]), and do not
-/// count toward [`MAX_PACKAGES`].
+/// the first. Options are read with the program's own lists where it has
+/// them ([`text_valued`]): the packages of a tool run's options
+/// (`--package`, `-p`, `--from`, `--with`, `--spec`) count, and the name
+/// after such an option is then the tool's command. npm and npx are read as
+/// npm reads them ([`npm_text_names`]). Names of `known` are not kept
+/// ([`KnownNames`]), and do not count toward [`MAX_PACKAGES`].
 pub(super) fn package_names_in_text(
     text: &str,
     known: Option<&super::PackagePolicy>,
@@ -23261,6 +23793,21 @@ pub(super) fn package_names_in_text(
     let words: Vec<&str> = flat.split_whitespace().collect();
     let mut out: Vec<Install> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut keep =
+        |eco: Ecosystem, via: &'static str, parse: Parse, w: &str, out: &mut Vec<Install>| {
+            if let Spec::Name(Some(n)) = parse(w) {
+                let kept = known.is_none_or(|k| !k.known(eco, &n));
+                let found = Install {
+                    eco,
+                    via,
+                    name: Some(n),
+                    origin: Origin::Registry,
+                };
+                if kept && out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
+                    out.push(found);
+                }
+            }
+        };
     let mut i = 0;
     while i < words.len() && out.len() < MAX_PACKAGES {
         let base = basename(words[i]);
@@ -23272,6 +23819,18 @@ pub(super) fn package_names_in_text(
             i += 1;
             continue;
         };
+        if matches!(label, "npm" | "npx") {
+            let stop = words[i + 1..]
+                .iter()
+                .take(TEXT_COMMAND_WORDS)
+                .position(|w| *w == ";")
+                .map_or((i + 1 + TEXT_COMMAND_WORDS).min(words.len()), |e| i + 1 + e);
+            for w in npm_text_names(label == "npx", &words[i + 1..stop]) {
+                keep(Ecosystem::Npm, label, npm_spec, &w, &mut out);
+            }
+            i += 1;
+            continue;
+        }
         let subs = match prog {
             "cargo-binstall" => &[(&[][..], true)][..],
             _ => text_subcommands(label),
@@ -23301,30 +23860,53 @@ pub(super) fn package_names_in_text(
             i += 1;
             continue;
         };
+        let run = (!all)
+            .then(|| text_run(label, sub))
+            .flatten()
+            .map(run_options);
+        let valued = text_valued(label, sub);
+        // A tool run's option named the package: its first name is a
+        // command. The program's options before the subcommand count too
+        // (`pnpm --package=x dlx cmd`).
+        let mut named = false;
+        if let Some(r) = run.as_ref().filter(|_| !sub.is_empty()) {
+            let mut k = i + 1;
+            while k + sub.len() < j {
+                let w = words[k];
+                let next = words.get(k + 1).copied();
+                let (given, took) = text_option(w, next, &valued);
+                k += 1 + usize::from(took);
+                if let Some((name, v)) = given.filter(|_| w.starts_with('-')) {
+                    if r.named.contains(&name) {
+                        named = true;
+                        keep(eco, via, parse, v, &mut out);
+                    } else if r.with.contains(&name) {
+                        keep(eco, via, parse, v, &mut out);
+                    }
+                }
+            }
+        }
         while let Some(w) = words.get(j) {
             if *w == ";" {
                 break;
             }
-            if w.starts_with('-') {
-                let valued = match label {
-                    "npm" | "npx" => npm_valued(w, label == "npx"),
-                    _ => TEXT_VALUED.contains(w),
-                };
-                j += 1 + usize::from(!w.contains('=') && valued);
+            if w.starts_with('-') && *w != "-" {
+                let next = words.get(j + 1).copied().filter(|n| *n != ";");
+                let (given, took) = text_option(w, next, &valued);
+                j += 1 + usize::from(took);
+                if let (Some(r), Some((name, v))) = (&run, given) {
+                    if r.named.contains(&name) {
+                        named = true;
+                        keep(eco, via, parse, v, &mut out);
+                    } else if r.with.contains(&name) {
+                        keep(eco, via, parse, v, &mut out);
+                    }
+                }
                 continue;
             }
             j += 1;
-            if let Spec::Name(Some(n)) = parse(w) {
-                let kept = known.is_none_or(|k| !k.known(eco, &n));
-                let found = Install {
-                    eco,
-                    via,
-                    name: Some(n),
-                    origin: Origin::Registry,
-                };
-                if kept && out.len() < MAX_PACKAGES && seen.insert(found.clone()) {
-                    out.push(found);
-                }
+            if !named {
+                keep(eco, via, parse, w, &mut out);
             }
             if !all {
                 break;
@@ -23333,6 +23915,149 @@ pub(super) fn package_names_in_text(
         i = j.max(i + 1);
     }
     out
+}
+
+/// Words after npm or npx that the word-by-word reading reads as one
+/// command ([`npm_text_names`]).
+const TEXT_COMMAND_WORDS: usize = 256;
+
+/// The names `words` (the words after `npm`, or `npx`, to the end of the
+/// command) install, as npm reads them ([`npm_options`], [`npx_words`],
+/// [`npm_command`]): those after `install` and its aliases and
+/// abbreviations (`i`, `add`, `isntall`, `install-test`, ...), and those of
+/// `exec` / npx (`--package`, else the first word).
+fn npm_text_names(npx: bool, words: &[&str]) -> Vec<String> {
+    let rewritten;
+    let words = if npx {
+        rewritten = npx_words(words);
+        rewritten.iter().map(|w| w.as_ref()).collect::<Vec<&str>>()
+    } else {
+        words.to_vec()
+    };
+    let o = npm_options(&words);
+    let packages = || o.values(&["package"]).filter(|w| !w.is_empty());
+    let run = |args: &[&str]| -> Vec<String> {
+        let named: Vec<String> = packages().map(str::to_string).collect();
+        match named.is_empty() {
+            true => args.first().map(|w| w.to_string()).into_iter().collect(),
+            false => named,
+        }
+    };
+    if npx {
+        return run(&o.operands);
+    }
+    let found = o
+        .operands
+        .iter()
+        .enumerate()
+        .find_map(|(k, w)| Some((k, npm_command(w)?)));
+    match found {
+        Some((k, "install" | "install-test")) => {
+            o.operands[k + 1..].iter().map(|w| w.to_string()).collect()
+        }
+        Some((k, "exec")) => run(&o.operands[k + 1..]),
+        _ => Vec::new(),
+    }
+}
+
+/// The command that runs a tool from a registry as the word-by-word
+/// reading names it ([`text_subcommands`]), by the label of its program
+/// and its subcommand words ([`run_options`]).
+fn text_run(label: &str, sub: &[&str]) -> Option<&'static str> {
+    Some(match (label, sub) {
+        ("uvx", _) | ("uv", ["tool", "run"]) => "uv",
+        ("pipx", ["run"]) => "pipx",
+        ("pnpx", _) | ("pnpm", ["dlx"]) => "pnpm",
+        ("yarn", ["dlx"]) => "yarn",
+        ("bunx", _) | ("bun", ["x"]) => "bun",
+        _ => return None,
+    })
+}
+
+/// The options with a value that the word-by-word reading skips for a
+/// program (by its label) and subcommand: its own lists where it has them,
+/// else [`TEXT_VALUED`].
+struct TextValued {
+    short: &'static str,
+    long: &'static [&'static str],
+    sources: &'static [SourceOption],
+    /// Long options as written in `--x` form, one-letter ones as `-x`
+    /// ([`TEXT_VALUED`], [`YARN1_VALUED`]).
+    words: &'static [&'static str],
+}
+
+/// [`TextValued`] of `label` and `sub`.
+fn text_valued(label: &str, sub: &[&str]) -> TextValued {
+    let lists = |short, long, sources| TextValued {
+        short,
+        long,
+        sources,
+        words: &[],
+    };
+    match text_run(label, sub) {
+        Some("pipx") => return lists(PIPX_SHORT, PIPX_LONG, PIPX_SOURCES),
+        Some(r) => {
+            let r = run_options(r);
+            return lists(r.short, r.long, r.sources);
+        }
+        None => {}
+    }
+    match label {
+        "pnpm" => lists(PNPM_SHORT, PNPM_LONG, PNPM_SOURCES),
+        "bun" => lists(BUN_SHORT, BUN_LONG, &[]),
+        "poetry" => lists(POETRY_SHORT, POETRY_LONG, &[]),
+        "yarn" => TextValued {
+            words: YARN1_VALUED,
+            ..lists("", YARN_ADD_LONG, &[])
+        },
+        _ => TextValued {
+            words: TEXT_VALUED,
+            ..lists("", &[], &[])
+        },
+    }
+}
+
+/// The option `w` (`next`: the word after it) as the word-by-word reading
+/// takes it with `valued`: its name and value, if it has one, and whether
+/// it took `next`.
+fn text_option<'a>(
+    w: &'a str,
+    next: Option<&'a str>,
+    valued: &TextValued,
+) -> (Option<(&'a str, &'a str)>, bool) {
+    if let Some(l) = w.strip_prefix("--") {
+        if let Some((n, v)) = l.split_once('=') {
+            return (Some((abbrev(n, valued.sources), v)), false);
+        }
+        let name = abbrev(l, valued.sources);
+        let takes = valued.long.contains(&name)
+            || is_source(name, valued.sources)
+            || valued.words.contains(&w);
+        return match (takes, next) {
+            (true, Some(v)) => (Some((name, v)), true),
+            _ => (None, false),
+        };
+    }
+    if valued.words.contains(&w) {
+        return match next {
+            Some(v) => (Some((&w[1..], v)), true),
+            None => (None, false),
+        };
+    }
+    let cluster = &w[1..];
+    for (at, c) in cluster.char_indices() {
+        if valued.short.contains(c) {
+            let end = at + c.len_utf8();
+            let glued = &cluster[end..];
+            let glued = glued.strip_prefix('=').unwrap_or(glued);
+            return match (glued.is_empty(), next) {
+                (false, _) => (Some((&cluster[at..end], glued)), false),
+                (true, Some(v)) => (Some((&cluster[at..end], v)), true),
+                (true, None) => (None, false),
+            };
+        }
+    }
+    (None, false)
 }
 
 // ----------------------------------------------------------------- tests
@@ -23407,6 +24132,245 @@ for (const k of [...commands, ...Object.keys(aliases)].sort()) out(k, q(aliases[
             ours += &format!("    ({}, {}),\n", q(k), q(c));
         }
         assert!(ours == theirs, "the tables of {npm}:\n{theirs}");
+    }
+
+    /// What `cmd args` prints, run in an empty folder of its own.
+    fn tool_says(cmd: &str, args: &[&str]) -> String {
+        let dir = std::env::temp_dir().join(format!("shield-tables-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new(cmd)
+            .args(args)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+        s += &String::from_utf8_lossy(&out.stderr);
+        s
+    }
+
+    /// The long options `--x` a help text names.
+    fn help_longs(help: &str) -> Vec<String> {
+        let mut v: Vec<String> = help
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter_map(|w| w.strip_prefix("--"))
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase()))
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The options of a clap program (`cmd` with the words `pre`) that take
+    /// a value, as clap says when one is given none: the letters, and the
+    /// long options among `longs`.
+    fn clap_valued(cmd: &str, pres: &[&[&str]], longs: &[String]) -> (String, Vec<String>) {
+        let valued = |opt: &str| {
+            pres.iter().any(|pre| {
+                let args: Vec<&str> = pre.iter().copied().chain([opt]).collect();
+                tool_says(cmd, &args).contains("a value is required for")
+            })
+        };
+        let short: String = ('A'..='Z')
+            .chain('a'..='z')
+            .filter(|c| valued(&format!("-{c}")))
+            .collect();
+        let long = longs
+            .iter()
+            .filter(|l| valued(&format!("--{l}")))
+            .cloned()
+            .collect();
+        (short, long)
+    }
+
+    /// The letters of `s`, sorted, each once.
+    fn letters(s: &str) -> String {
+        let mut v: Vec<char> = s.chars().collect();
+        v.sort_unstable();
+        v.dedup();
+        v.into_iter().collect()
+    }
+
+    /// The candidates of `ours` and of the help texts of `cmd` with each of
+    /// `pres`.
+    fn candidates(cmd: &str, pres: &[&[&str]], ours: &[&str]) -> Vec<String> {
+        let mut c: Vec<String> = ours.iter().map(|o| o.to_string()).collect();
+        for pre in pres {
+            let args: Vec<&str> = pre.iter().copied().chain(["--help"]).collect();
+            c.extend(help_longs(&tool_says(cmd, &args)));
+        }
+        c.sort();
+        c.dedup();
+        c
+    }
+
+    /// uv's tables ([`UV_RUN_SHORT`], [`UV_RUN_LONG`], [`UV_GLOBAL_LONG`])
+    /// against the uv on the PATH: `cargo test -p shield-proxy
+    /// uv_tables_are_uvs -- --ignored` prints that uv's when they differ.
+    #[test]
+    #[ignore = "needs uv"]
+    fn uv_tables_are_uvs() {
+        let pres: &[&[&str]] = &[&["tool", "run"], &["run"]];
+        let (short, long) = clap_valued("uv", pres, &candidates("uv", pres, UV_RUN_LONG));
+        let top = candidates("uv", &[&[]], UV_GLOBAL_LONG);
+        let (top_short, top_long) = clap_valued("uv", &[&[]], &top);
+        let version = tool_says("uv", &["--version"]);
+        assert_eq!(top_short, "", "{version}");
+        assert!(
+            letters(UV_RUN_SHORT) == short && UV_RUN_LONG == long && UV_GLOBAL_LONG == top_long,
+            "{version}: UV_RUN_SHORT {short:?}\nUV_RUN_LONG {long:#?}\nUV_GLOBAL_LONG {top_long:#?}"
+        );
+    }
+
+    /// pnpm's tables ([`PNPM_SHORT`], [`PNPM_LONG`]) against the pnpm on
+    /// the PATH (pnpm 12 reads its options as clap does).
+    #[test]
+    #[ignore = "needs pnpm"]
+    fn pnpm_tables_are_pnpms() {
+        let pres: &[&[&str]] = &[&[], &["add"], &["dlx"]];
+        let (short, long) = clap_valued("pnpm", pres, &candidates("pnpm", pres, PNPM_LONG));
+        let version = tool_says("pnpm", &["--version"]);
+        assert!(
+            letters(PNPM_SHORT) == short && PNPM_LONG == long,
+            "pnpm {version}: PNPM_SHORT {short:?}\nPNPM_LONG {long:#?}"
+        );
+    }
+
+    /// The options a help text lists as `-x, --name=<val>` / `--name <val>`
+    /// / `--name #0` / `--name=NAME` (with a value) and as `-x, --name`
+    /// (without one): (letters with a value, long options with a value,
+    /// long options without).
+    fn help_options(help: &str) -> (String, Vec<String>, Vec<String>) {
+        let (mut short, mut valued, mut flags) = (String::new(), Vec::new(), Vec::new());
+        for line in help
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with('-'))
+        {
+            let spec = line.split("  ").next().unwrap_or("");
+            let takes = spec.contains('<') || spec.contains('#') || spec.contains('=');
+            for part in spec.split([',', '|']).map(str::trim) {
+                let name = part.split([' ', '=', '<', '[']).next().unwrap_or("");
+                if let Some(l) = name.strip_prefix("--") {
+                    match takes {
+                        true => valued.push(l.to_string()),
+                        false => flags.push(l.to_string()),
+                    }
+                } else if let Some(c) = name.strip_prefix('-').filter(|c| c.len() == 1) {
+                    if takes {
+                        short += c;
+                    }
+                }
+            }
+        }
+        valued.sort();
+        valued.dedup();
+        flags.sort();
+        flags.dedup();
+        (letters(&short), valued, flags)
+    }
+
+    /// bun's tables ([`BUN_SHORT`], [`BUN_LONG`], [`BUNX_SHORT`],
+    /// [`BUNX_LONG`]) against the help of the bun on the PATH; `--config`
+    /// and `--catalog` take a value only after `=`.
+    #[test]
+    #[ignore = "needs bun"]
+    fn bun_tables_are_buns() {
+        let version = tool_says("bun", &["--version"]);
+        let (short, mut long, _) = help_options(&tool_says("bun", &["add", "--help"]));
+        let (x_short, x_long, _) = help_options(&tool_says("bun", &["x", "--help"]));
+        let only_eq = ["catalog", "config"];
+        assert!(
+            only_eq.iter().all(|o| long.iter().any(|l| l == o)),
+            "{long:?}"
+        );
+        long.retain(|l| !only_eq.contains(&l.as_str()));
+        let short = short.replace('c', "");
+        assert!(
+            letters(BUN_SHORT) == short
+                && BUN_LONG == long
+                && letters(BUNX_SHORT) == x_short
+                && BUNX_LONG == x_long,
+            "bun {version}: BUN_SHORT {short:?}\nBUN_LONG {long:#?}\nBUNX_SHORT {x_short:?}\nBUNX_LONG {x_long:#?}"
+        );
+    }
+
+    /// yarn 4's tables ([`YARN_DLX_SHORT`], [`YARN_DLX_LONG`],
+    /// [`YARN_ADD_LONG`]) against the help of the yarn on the PATH.
+    #[test]
+    #[ignore = "needs yarn 4"]
+    fn yarn_tables_are_yarns() {
+        let version = tool_says("yarn", &["--version"]);
+        let (dlx_short, dlx_long, _) = help_options(&tool_says("yarn", &["dlx", "--help"]));
+        let (add_short, add_long, _) = help_options(&tool_says("yarn", &["add", "--help"]));
+        assert!(
+            letters(YARN_DLX_SHORT) == dlx_short
+                && YARN_DLX_LONG == dlx_long
+                && add_short.is_empty()
+                && YARN_ADD_LONG == add_long,
+            "yarn {version}: dlx {dlx_short:?} {dlx_long:?}, add {add_short:?} {add_long:?}"
+        );
+    }
+
+    /// yarn 1's tables ([`YARN1_VALUED`], [`YARN1_OPTIONAL`],
+    /// [`YARN1_FLAGS`]) against the help of yarn 1 (`SHIELD_YARN1`: the
+    /// command that runs it, `yarn` by default): `<x>` takes a value, `[x]`
+    /// takes one if it does not start with `-`.
+    #[test]
+    #[ignore = "needs yarn 1"]
+    fn yarn1_tables_are_yarn1s() {
+        let yarn = std::env::var("SHIELD_YARN1").unwrap_or_else(|_| "yarn".into());
+        let version = tool_says(&yarn, &["--version"]);
+        assert!(version.trim().starts_with("1."), "{yarn}: {version}");
+        let mut help = tool_says(&yarn, &["add", "--help"]);
+        help += &tool_says(&yarn, &["global", "--help"]);
+        let (mut valued, mut optional, mut flags) = (Vec::new(), Vec::new(), Vec::new());
+        for line in help
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with('-'))
+        {
+            let spec = line.split("  ").next().unwrap_or("");
+            let list = if spec.contains('<') {
+                &mut valued
+            } else if spec.contains('[') {
+                &mut optional
+            } else {
+                &mut flags
+            };
+            for part in spec.split(", ").map(str::trim) {
+                list.push(part.split(' ').next().unwrap_or("").to_string());
+            }
+        }
+        for v in [&mut valued, &mut optional, &mut flags] {
+            v.sort();
+            v.dedup();
+        }
+        let mut ours_flags: Vec<String> = YARN1_FLAGS.iter().map(|f| f.to_string()).collect();
+        ours_flags.sort();
+        assert!(
+            YARN1_VALUED == valued && YARN1_OPTIONAL == optional && ours_flags == flags,
+            "yarn {version}: YARN1_VALUED {valued:#?}\nYARN1_OPTIONAL {optional:#?}\nYARN1_FLAGS {flags:#?}"
+        );
+    }
+
+    /// poetry's tables ([`POETRY_SHORT`], [`POETRY_LONG`]) against the help
+    /// of the poetry on the PATH (`add`, `self add`, `source add`).
+    #[test]
+    #[ignore = "needs poetry"]
+    fn poetry_tables_are_poetrys() {
+        let version = tool_says("poetry", &["--version"]);
+        let mut help = String::new();
+        for cmd in [&["add"][..], &["self", "add"], &["source", "add"]] {
+            let args: Vec<&str> = cmd.iter().copied().chain(["--help"]).collect();
+            help += &tool_says("poetry", &args);
+        }
+        let (short, long, _) = help_options(&help);
+        assert!(
+            letters(POETRY_SHORT) == short && POETRY_LONG == long,
+            "{version}: POETRY_SHORT {short:?}\nPOETRY_LONG {long:#?}"
+        );
     }
 
     /// npm's tables are sorted (they are searched by halves), their types
@@ -31264,6 +32228,233 @@ mod package_tests {
         ]);
     }
 
+    /// The commands that run a tool from a registry read their options
+    /// with each tool's own lists (uv 0.14.0, pnpm 12.30.1, yarn 4.19.0,
+    /// bun 1.5.0): the word after an option with a value is its value, and
+    /// the tool is the first word after them.
+    #[test]
+    fn tool_runs_read_each_tools_options() {
+        each(&[
+            ("uvx -b build.txt widget", &["pypi:widget"]),
+            ("uvx -c constraints.txt widget", &["pypi:widget"]),
+            ("uvx -C key=value widget", &["pypi:widget"]),
+            ("uvx -P gadget widget", &["pypi:widget"]),
+            ("uvx -p3.12 widget", &["pypi:widget"]),
+            ("uvx -p=3.12 widget", &["pypi:widget"]),
+            ("uvx -w gadget widget", &["pypi:gadget", "pypi:widget"]),
+            ("uvx -qw gadget widget", &["pypi:gadget", "pypi:widget"]),
+            ("uvx --from gadget widget", &["pypi:gadget"]),
+            ("uvx --from=gadget widget", &["pypi:gadget"]),
+            ("uvx -- widget", &["pypi:widget"]),
+            ("uvx widget --from gadget", &["pypi:widget"]),
+            ("uv tool run -b build.txt widget", &["pypi:widget"]),
+            ("uv --cache-dir /tmp/c tool run widget", &["pypi:widget"]),
+            ("uv run -w gadget script.py", &["pypi:gadget"]),
+            (
+                "uv run -C key=value --with gadget script.py",
+                &["pypi:gadget"],
+            ),
+            ("pnpm dlx -C app widget", &["npm:widget"]),
+            ("pnpm dlx widget --package gadget", &["npm:widget"]),
+            (
+                "pnpm dlx --package gadget -c 'gadget-cli --help'",
+                &["npm:gadget"],
+            ),
+            ("pnpm dlx -c 'pip install widget'", &["pypi:widget"]),
+            ("pnpx --allow-build gadget widget", &["npm:widget"]),
+            ("pnx widget", &["npm:widget"]),
+            ("pn add widget", &["npm:widget"]),
+            ("pnpm add -p widget", &["npm:widget"]),
+            ("pnpm add widget -F app", &["npm:widget"]),
+            ("yarn dlx -p gadget widget", &["npm:gadget"]),
+            ("yarn dlx -p=gadget widget", &["npm:gadget"]),
+            ("yarn dlx --package=gadget widget", &["npm:gadget"]),
+            (
+                "yarn dlx -q -p gadget -p doohickey widget",
+                &["npm:doohickey", "npm:gadget"],
+            ),
+            ("yarn dlx widget -p gadget", &["npm:widget"]),
+            ("bunx -p gadget widget", &["npm:gadget"]),
+            ("bunx -p=gadget widget", &["npm:gadget"]),
+            ("bun x --package=gadget widget", &["npm:gadget"]),
+            ("bunx --cwd app widget", &["npm:widget"]),
+            ("bunx --bun widget", &["npm:widget"]),
+            ("bunx widget -p gadget", &["npm:widget"]),
+        ]);
+    }
+
+    /// yarn is read both as yarn 4 (clipanion) and as yarn 1 (commander 2)
+    /// read it, bun as bun 1.5.0 and poetry as poetry 2.5.3 (cleo) read
+    /// them.
+    #[test]
+    fn yarn_bun_and_poetry_read_their_options() {
+        each(&[
+            ("yarn add widget -D gadget", &["npm:gadget", "npm:widget"]),
+            ("yarn add -DE widget", &["npm:widget"]),
+            ("yarn add --mode update-lockfile widget", &["npm:widget"]),
+            ("yarn add -- widget", &["npm:widget"]),
+            ("yarn --cwd app add widget", &["npm:widget"]),
+            ("yarn workspace app add widget", &["npm:widget"]),
+            ("yarn --emoji true add widget", &["npm:widget"]),
+            ("yarn -s add widget", &["npm:widget"]),
+            (
+                "yarn global add widget --prefix /usr/local",
+                &["npm:widget"],
+            ),
+            (
+                "yarn add --registry https://npm.example.com widget",
+                &["npm:widget"],
+            ),
+            ("yarn --mutex file add widget", &["npm:widget"]),
+            ("yarn create widget", &["npm:create-widget"]),
+            ("yarn run build", &[]),
+            ("bun add -c widget gadget", &["npm:gadget", "npm:widget"]),
+            ("bun add --config=bunfig.toml widget", &["npm:widget"]),
+            ("bun add -F app widget", &["npm:widget"]),
+            ("bun add --omit dev widget", &["npm:widget"]),
+            ("bun add -dE widget", &["npm:widget"]),
+            ("bun --silent add widget", &["npm:widget"]),
+            ("bun i widget", &["npm:widget"]),
+            ("bun install -g widget", &["npm:widget"]),
+            ("bun add widget -- gadget", &["npm:gadget", "npm:widget"]),
+            ("bun add widget -- --exact", &["npm:widget"]),
+            ("bun run add", &[]),
+            ("poetry add widget", &["pypi:widget"]),
+            ("poetry add --source corp widget", &["pypi:widget"]),
+            ("poetry add -G dev widget", &["pypi:widget"]),
+            ("poetry add widget --group dev", &["pypi:widget"]),
+            ("poetry -C app add widget", &["pypi:widget"]),
+            ("poetry add -C app widget", &["pypi:widget"]),
+            ("poetry --directory=app add widget", &["pypi:widget"]),
+            ("poetry add -E extra widget", &["pypi:widget"]),
+            ("poetry add -e widget", &["pypi:widget"]),
+            (
+                "poetry add --markers 'os_name==\"nt\"' widget",
+                &["pypi:widget"],
+            ),
+            ("poetry add -- widget", &["pypi:widget"]),
+            ("poetry self add widget", &["pypi:widget"]),
+            (
+                "poetry source add corp https://pypi.example.com/simple",
+                &[],
+            ),
+        ]);
+        each_source(&[
+            (
+                "yarn --registry https://npm.example.com add widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "yarn add widget --registry=https://npm.example.com",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "bun add widget --registry https://npm.example.com",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "bunx --registry=https://npm.example.com widget",
+                &["Index https://npm.example.com"],
+            ),
+            ("bunx widget --registry https://npm.example.com", &[]),
+            (
+                "pnpm --registry https://npm.example.com dlx widget",
+                &["Index https://npm.example.com"],
+            ),
+            ("pnpm dlx widget --registry https://npm.example.com", &[]),
+            (
+                "uv --allow-insecure-host files.example.net tool run widget",
+                &["Unverified files.example.net"],
+            ),
+            (
+                "poetry source add -p supplemental corp https://pypi.example.com/simple",
+                &["ExtraIndex https://pypi.example.com/simple"],
+            ),
+            (
+                "poetry source add --priority=primary corp https://pypi.example.com/simple",
+                &["Index https://pypi.example.com/simple"],
+            ),
+            ("poetry source add pypi", &[]),
+            ("poetry add --source corp widget", &[]),
+        ]);
+    }
+
+    /// npm's settings given by variables, as npm reads them (any case,
+    /// `_` as `-`), and pnpm's (`pnpm_config_*`).
+    #[test]
+    fn npm_settings_from_variables() {
+        each_source(&[
+            (
+                "env npm_config_registry=https://npm.example.com npx widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "export npm_config_registry=https://npm.example.com; npm i widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "NPM_CONFIG_REGISTRY=https://npm.example.com npm i widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "env 'npm_config_@acme:registry=https://npm.example.com' npm i @acme/widget",
+                &["Index https://npm.example.com"],
+            ),
+            (
+                "PNPM_CONFIG_REGISTRY=https://npm.example.com pnpm add widget",
+                &["Index https://npm.example.com"],
+            ),
+            ("npm_config_strict_ssl=false npm i widget", &["Unverified "]),
+            ("NPM_CONFIG_STRICT_SSL=false npm i widget", &["Unverified "]),
+            ("npm_config_strict_ssl=true npm i widget", &[]),
+            ("npm_config_registry= npm i widget", &[]),
+            ("npm_config_loglevel=warn npm i widget", &[]),
+        ]);
+    }
+
+    /// A file the call writes and names as npm's or yarn 1's configuration
+    /// (`--userconfig`, `npm_config_userconfig`, `--use-yarnrc`) is read
+    /// as `.npmrc` / `.yarnrc`; files the call does not write are not
+    /// read.
+    #[test]
+    fn configuration_files_named_by_the_call() {
+        let rc = "registry=https://npm.example.com/";
+        for (cmd, want) in [
+            (
+                format!("printf '{rc}\\n' > /tmp/rc && npm i --userconfig /tmp/rc widget"),
+                &["Index https://npm.example.com/"][..],
+            ),
+            (
+                format!("echo {rc} > ci.cfg; npm i --userc=ci.cfg widget"),
+                &["Index https://npm.example.com/"],
+            ),
+            (
+                format!("echo {rc} > ci.cfg; npm_config_userconfig=ci.cfg npm ci"),
+                &["Index https://npm.example.com/"],
+            ),
+            (
+                format!("echo {rc} > ci.cfg; pnpm --userconfig ci.cfg add widget"),
+                &["Index https://npm.example.com/"],
+            ),
+            (
+                "echo 'registry \"https://npm.example.com/\"' > ci.cfg; yarn --use-yarnrc ci.cfg add widget"
+                    .to_string(),
+                &["Index https://npm.example.com/"],
+            ),
+            (format!("echo {rc} > notes.txt; npm i widget"), &[]),
+            ("npm i --userconfig /etc/team.npmrc widget".to_string(), &[]),
+        ] {
+            let args = json!({ "command": cmd });
+            let mut got: Vec<String> = package_config_sources("Bash", Some(&args), &args.to_string(), None)
+                .sources
+                .iter()
+                .map(|s| format!("{:?} {}", s.kind, s.at))
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{cmd}");
+        }
+    }
+
     #[test]
     fn other_installs() {
         each(&[
@@ -31658,6 +32849,36 @@ mod package_tests {
         );
         // Escapes of quoted text stand for what they mean.
         assert_eq!(got("echo start\\npdm add a\\tb"), ["pypi:a", "pypi:b"]);
+        // npm's commands by their aliases and abbreviations, and npm's
+        // options with a value.
+        assert_eq!(
+            got("npm isntall a; npm add b; npm --loglevel warn i c; npm -C dir in d"),
+            ["npm:a", "npm:b", "npm:c", "npm:d"]
+        );
+        assert_eq!(
+            got("npm run build e; npm -w app test"),
+            Vec::<String>::new()
+        );
+        assert_eq!(got("npm exec --package=f -- g"), ["npm:f"]);
+        // The packages of a tool run's options; the name after them is the
+        // tool's command.
+        assert_eq!(got("npx -p f g; npx --package=h i"), ["npm:f", "npm:h"]);
+        assert_eq!(
+            got("pnpm --package f dlx g; bunx -p=h i"),
+            ["npm:f", "npm:h"]
+        );
+        assert_eq!(
+            got("uvx --from j k; pnpm dlx --package l m; yarn dlx -p=n o; bunx -p q r"),
+            ["npm:l", "npm:n", "npm:q", "pypi:j"]
+        );
+        assert_eq!(
+            got("uvx -w s t; uv tool run -b c.txt u; pipx run --spec v w"),
+            ["pypi:s", "pypi:t", "pypi:u", "pypi:v"]
+        );
+        assert_eq!(
+            got("bun add -c x y; poetry add -G dev z; yarn add --mutex file aa"),
+            ["npm:aa", "npm:x", "npm:y", "pypi:z"]
+        );
     }
 
     #[test]
