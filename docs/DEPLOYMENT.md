@@ -46,12 +46,12 @@ Also check these; they cause most of the surprises:
 | | Behaviour of Shield | What to do |
 |---|---|---|
 | i | An idle connection is closed after `inbound.http.header_read_timeout_s` (10 s) | Set the proxy's idle keep-alive to Shield below that (the examples use 5 s), or raise the setting (restart). Otherwise a reused connection can fail with 502. |
-| j | Any `Upgrade` header is refused (`400 upgrade_not_supported`), h2c included | Do not forward `Upgrade` / `Connection: upgrade`; remove WebSocket snippets copied from other sites. |
+| j | An `Upgrade` header is refused (`400 upgrade_not_supported`). The one exception is an HTTP/1.1 offer of `h2c` alone (the JDK `HttpClient` sends one on `http://` URLs): Shield ignores it and answers over HTTP/1.1 | Do not forward `Upgrade` / `Connection: upgrade`; remove WebSocket snippets copied from other sites. |
 | k | Only `Authorization: Bearer` is accepted | The proxy must pass the header through and must not add its own `Basic` credentials to it. |
 | l | Browser requests are checked (`Origin`, `Host`) | If a web page calls Shield through the proxy, add the public name to `inbound.http.browser.allowed_hosts` and the page's origin to `allowed_origins` (reload). Otherwise `403 origin_not_allowed`. SDKs and `curl` are not affected. |
 | m | `inbound.http.body_read_timeout_s` (30 s) is the total time to receive a body | A proxy that streams uploads passes slow clients on to Shield; raise it (restart) for large files over slow links. nginx buffers request bodies by default. |
 | n | The response checks hold back the end of the text | A short answer can arrive in one piece at the end. Test streaming with a long answer before blaming the proxy. |
-| o | Native Ollama streams (`/api/chat`, NDJSON) carry no keepalive | The read timeout must cover the longest silent gap, or use the `/v1` routes. |
+| o | Native Ollama streams (`/api/chat`, `/api/generate`, NDJSON) carry no keepalive | Ollama clients parse every line as JSON, so no filler can be sent. Set the proxy's read/idle timeout for these routes to at least `upstream.timeout_s` (120 s, the wait for the model server's first answer) plus `upstream.idle_timeout_s` (300 s, the longest silence Shield accepts from it mid-stream); 600 s, as in the examples, covers both defaults. A long tool call that Shield holds back until it is complete can add to the silence. Or use the `/v1` routes, which get `: keepalive`. |
 
 ### Shield settings behind any proxy
 
@@ -77,11 +77,21 @@ Without this setting every client looks like the proxy: they share rate limits, 
 
 | Layout | `shield doctor --compliance`, check TLS-01 | `shield doctor`, check `listen` | `shield init --profile enterprise` |
 |---|---|---|---|
-| TLS ends at a proxy on the same host; Shield on `127.0.0.1:8443` without `tls` | WARN | no warning | allowed |
-| TLS ends at a proxy on another host; Shield on a private address without `tls` | **FAIL** | WARN | refused without `--tls-cert` / `--tls-key` |
+| TLS ends at a proxy on the same host; Shield on `127.0.0.1:8443` without `tls` | WARN; PASS when declared (below) | no warning | allowed |
+| TLS ends at a proxy on another host; Shield on a private address without `tls` | **FAIL**; PASS when declared (below) | WARN | refused without `--tls-cert` / `--tls-key` |
 | Proxy connects to Shield with TLS (`tls.enabled: true`) | PASS | no warning | allowed |
 
-Shield cannot see the proxy, so the compliance check fails a plain-HTTP listener on a network address even when a TLS proxy stands in front. `shield --check` warns `TLS is disabled` in the first two layouts. Where a review requires encryption on every hop, use the third layout.
+Shield cannot see the proxy. When a trusted proxy terminates TLS in front of it, declare that deployment so the compliance check can take it into account:
+
+```yaml
+listen:
+  api: "10.0.0.5:8443"            # loopback or a private address the proxy connects to
+inbound:
+  http:
+    tls_terminated_by_proxy: true # only read by `shield doctor --compliance`
+```
+
+TLS-01 then passes for a loopback or private (RFC 1918, IPv6 unique local) `listen.api`, and the report notes that TLS is terminated upstream. With `0.0.0.0` / `::` it warns (the plain-HTTP port may be reachable without the proxy), and with a public address it still fails. The setting changes nothing at runtime: make sure, with a firewall or the bind address, that only the proxy reaches the port. `shield --check` still warns `TLS is disabled`. Where a review requires encryption on every hop, use the third layout.
 
 If Shield requires client certificates (`tls.client_ca` with `client_auth: required`), give the proxy one:
 
@@ -170,7 +180,8 @@ server {
         proxy_buffering    off;
         # Longest silence between two reads (not the whole answer). Streams
         # get a keepalive from Shield every 15 s; a non-streaming answer
-        # sends nothing until it is complete.
+        # sends nothing until it is complete. Native Ollama streams (/api/*)
+        # get no keepalive: 600 s covers Shield's default upstream limits.
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
 
@@ -337,8 +348,10 @@ spring.ai.openai.timeout=10m
 ```
 
 ```java
-// Plain JDK. Keep HTTP_1_1 for an http:// URL: the default asks for an h2c
-// upgrade, which Shield answers with 400 upgrade_not_supported.
+// Plain JDK. On an http:// URL the default version offers an h2c upgrade;
+// Shield ignores the offer and answers over HTTP/1.1. HTTP_1_1 saves the
+// extra headers (and is required with Shield versions before this change,
+// which answer the offer with 400 upgrade_not_supported).
 HttpClient client = HttpClient.newBuilder()
         .version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(5))
@@ -351,7 +364,7 @@ HttpRequest request = HttpRequest.newBuilder(URI.create(System.getenv("OPENAI_BA
         .build();
 ```
 
-The same applies to any library that uses the JDK client for a plain `http://` URL with its own `HttpClient.Builder`: set `HTTP_1_1` there. With `https://` nothing is needed.
+Libraries that use the JDK client for a plain `http://` URL work with the default version too. With `https://` the version does not matter.
 
 ### Trusting a private CA
 
@@ -431,7 +444,7 @@ A Tomcat started as a Windows service, or by a distribution's systemd unit, may 
 | Pitfall | What happens |
 |---|---|
 | Private CA not in the trust store | `SSLHandshakeException: PKIX path building failed` |
-| JDK `HttpClient` to `http://` with the default HTTP version | `400 upgrade_not_supported` |
+| JDK `HttpClient` to `http://` with the default HTTP version, against an older Shield | `400 upgrade_not_supported` (current versions ignore the h2c offer) |
 | Idle connections kept longer than Shield's 10 s (JDK default 30 s) | Occasional errors on the first call after a pause |
 | Spring AI 1.x base URL with `/v1` | `/v1/v1/chat/completions`, `404` |
 
@@ -445,7 +458,7 @@ Cloudflare ends TLS at its edge, so **prompts and answers are readable there**. 
 |---|---|
 | [Tunnel](#cloudflare-tunnel) (recommended) | You want Cloudflare in front without opening an inbound port |
 | [Proxied DNS](#proxied-dns-to-a-public-origin) | Shield, or a proxy in front of it, already has a public address |
-| [Access](#cloudflare-access-in-front) | Only known services or people may reach the hostname (with either of the above) |
+| [Access](#cloudflare-access-in-front) | Only known services or people may reach the hostname (with either of the above); Shield can verify the Access token itself |
 | [AI Gateway](#ai-gateway-as-shields-upstream) | The model is at a provider and you want Cloudflare between Shield and it |
 
 ### Cloudflare Tunnel
@@ -488,6 +501,7 @@ ingress:
       #   required: true
       #   teamName: your-team-name
       #   audTag: ["your-access-application-aud-tag"]
+      # Shield can check the same token itself: auth.cloudflare_access.
   - service: http_status:404
 ```
 
@@ -525,19 +539,44 @@ client = OpenAI(base_url="https://llm.example.com/v1", api_key=key,
 
 Java: `.putHeader(name, value)` on the OpenAI SDK builder, `.customHeaders(Map.of(...))` on LangChain4j.
 
-Shield cannot validate the `Cf-Access-Jwt-Assertion` header that Access adds: `auth.jwt` reads `Authorization: Bearer` only. Keep using Shield's own keys (or your identity provider's JWTs). With a tunnel, `originRequest.access` can make `cloudflared` check the Access token.
+Shield can verify the `Cf-Access-Jwt-Assertion` header that Access adds to every request it lets through. Then a request that did not pass Access, for example one that reaches the origin directly, is refused even with a valid API key:
+
+```yaml
+auth:
+  cloudflare_access:
+    team_domain: your-team-name.cloudflareaccess.com
+    audience: ["<the application's AUD tag>"]   # Access, application, Overview
+    # key: sso-users   # optional, see below
+```
+
+| | |
+|---|---|
+| What is checked | RS256 signature with a key from `https://<team_domain>/cdn-cgi/access/certs` (fetched by Shield, cached, fetched again for an unknown key id at most every 30 s), `iss` = `https://<team_domain>`, `aud` contains one of `audience`, `exp` / `nbf` with 30 s of clock skew (`leeway_s`) |
+| When it fails | Missing or several headers, a bad signature or claim, an unknown key id, keys that cannot be fetched and none cached: `401`, counted like a wrong key |
+| Identity | `email`, or `common_name` (the client id) for a service token. It is the request's user in events and `shield requests` |
+| Without `key` (default) | The token is required **in addition** to Shield's own authentication: clients still send `Authorization: Bearer` with a Shield key (or `auth.jwt` token) |
+| With `key: <auth.keys id>` | A request with a valid token and no `Authorization` header is served under that key's policy (models, limits, quota, `allowed_ips`), each identity with its own rate-limit bucket. A request that sends `Authorization` is checked as usual |
+
+Shield must be able to reach `https://<team_domain>` directly (an outbound firewall must allow it; like `auth.jwt.jwks_url`, the fetch does not go through an HTTP proxy). `/healthz` needs no token. The token is required on every API request once the section is set, so set it only when every client comes through Access. Requiring the token as well as a key is the default because it keeps two independent checks; with `key`, Access alone decides who gets in. With a tunnel, `originRequest.access` can also make `cloudflared` check the token.
 
 ### AI Gateway as Shield's upstream
 
-Shield sends the provider credential itself: `upstream.api_key` as `Authorization: Bearer`. Client keys are not forwarded, and no other header can be added. So the `cf-aig-authorization` and `cf-aig-gateway-id` headers are not available, and the provider-native gateway URLs of a gateway that requires authentication cannot be used. Cloudflare's REST API takes a plain bearer token:
+Shield sends the provider credential itself: `upstream.api_key` as `Authorization: Bearer`. Client keys and client headers are not forwarded; headers a gateway needs come from `upstream.headers`. Cloudflare's REST API takes a plain bearer token, and `cf-aig-gateway-id` picks the gateway (the account's `default` gateway without it):
 
 ```yaml
 upstream:
   url: "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai"
   api_key: ${CLOUDFLARE_API_TOKEN}
+  headers:
+    cf-aig-gateway-id: { value: "<GATEWAY_ID>" }
+    # An authenticated gateway on gateway.ai.cloudflare.com takes its token in
+    # its own header; keep it out of the file:
+    # cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }
 ```
 
-Shield appends `/v1/chat/completions`. Model names have the form `author/model`, and the requests go through the account's default gateway. This was not run: check `shield doctor` and one request before relying on it, `/v1/models` included. Prompts leave your network.
+Each entry has `value` (shown like any setting) or `secret` (written like `upstream.api_key`, usually `${VAR}`; never logged, redacted in the admin API's configuration previews). Hop-by-hop headers, `Host`, `Content-Length`, `Transfer-Encoding` and the headers Shield sets itself (`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`) are refused when the configuration loads. The headers go with every request Shield proxies to the upstream and with the refusal-integrity probe; a change takes effect after a restart. `shield doctor` probes the upstream without them, so a gateway that requires one answers its probe with `401`.
+
+Shield appends `/v1/chat/completions` (and the other `/v1` paths) to `upstream.url`, so only endpoints of that shape work: the REST API above does, the gateway's `compat` and provider-native URLs (`.../compat/chat/completions`, `.../openai/chat/completions`) do not. Model names have the form `@cf/author/model`. This was not run: check one request before relying on it, `/v1/models` included. Prompts leave your network.
 
 ### Check that it works
 
@@ -553,7 +592,7 @@ Shield appends `/v1/chat/completions`. Model names have the form `author/model`,
 
 | Pitfall | What happens | What to do |
 |---|---|---|
-| Proxy read timeout, 125 s by default | `524` | Streams survive (keepalive every 15 s). A non-streaming answer over 125 s does not: stream it. Native Ollama streams have no keepalive. Enterprise plans can raise the limit |
+| Proxy read timeout, 125 s by default | `524` | Streams survive (keepalive every 15 s). A non-streaming answer over 125 s does not: stream it. Native Ollama streams have no keepalive ([checklist o](#common-checklist)): use the `/v1` routes through Cloudflare. Enterprise plans can raise the limit |
 | Request body limit of the plan (Free and Pro 100 MB, Business 200 MB) | `413` | Above Shield's 32 MiB, so nothing to do |
 | Bot Fight Mode | API clients can be challenged; it cannot be skipped by a WAF rule | Turn it off for the zone |
 | WAF managed rules, rate limiting, challenges | Prompts that contain code or SQL are blocked; SDKs cannot solve a challenge | A WAF custom rule with the Skip action for `http.host eq "llm.example.com"`. This removes those protections for the API name; Shield still inspects the requests |
@@ -589,6 +628,8 @@ defaults
     timeout http-keep-alive 10s
     # Inactivity, not total duration. Streams get a keepalive from Shield
     # every 15 s; a non-streaming answer sends nothing until it is complete.
+    # Native Ollama streams (/api/*) get no keepalive: 600 s covers Shield's
+    # default upstream limits.
     timeout client          600s
     timeout server          600s
 
@@ -883,7 +924,7 @@ spec:
 | `externalTrafficPolicy: Cluster` | Shield can see node addresses instead of clients |
 | Admin port added to the Service | The admin API becomes reachable in the cluster |
 
-Without TLS in the pod, TLS-01 fails (see [above](#tls-between-the-proxy-and-shield)). The manifest was checked against the schemas, not run in a cluster.
+Without TLS in the pod, TLS-01 fails; with `inbound.http.tls_terminated_by_proxy: true` it warns, because the pod listens on every interface (see [above](#tls-between-the-proxy-and-shield)). The manifest was checked against the schemas, not run in a cluster.
 
 ## AWS Application Load Balancer
 
