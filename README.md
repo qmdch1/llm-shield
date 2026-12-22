@@ -108,7 +108,7 @@ The config file is `--config FILE`, else `$SHIELD_CONFIG`, else `/etc/shield/shi
 
 ## Deployment options
 
-Shield works on its own, or behind a web server, CDN or load balancer. Steps and tested example files: [deployment recipes](docs/DEPLOYMENT.md) and [deploy/proxy/](deploy/proxy/README.md).
+Shield works on its own, or behind a web server, CDN or load balancer. Steps and tested example files: [deployment recipes](docs/DEPLOYMENT.md) and [deploy/proxy/](deploy/proxy/README.md). Behind Cloudflare, Shield can verify Cloudflare Access tokens itself (`auth.cloudflare_access`) and send AI Gateway headers upstream (`upstream.headers`).
 
 | Method | For | Settings that matter | Recipe |
 |---|---|---|---|
