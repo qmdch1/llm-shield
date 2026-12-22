@@ -570,7 +570,7 @@ POST /admin/config     # {setting, value, min_severity, index, base, dry_run}
 
 | `setting` | 같은 명령 | 값 |
 |---|---|---|
-| `upstream` | `shield set upstream <url>` | 주소. `upstream.api_key` 가 설정되어 있으면 스킴·호스트·포트가 같은 주소만 받습니다(다르면 409 `upstream_credentials`: 키가 새 주소로 전송되기 때문이며, 이 변경은 설정 파일에서 합니다). |
+| `upstream` | `shield set upstream <url>` | 주소. 업스트림 자격 증명(`upstream.api_key`, `upstream.api_key_file`, `upstream.headers` 의 `secret`)이 설정되어 있으면 스킴·호스트·포트가 같은 주소만 받습니다(다르면 409 `upstream_credentials`: 자격 증명이 새 주소로 전송되기 때문이며, 이 변경은 설정 파일에서 합니다). |
 | `input` | `shield set input` | `block`, `alert`, `off` |
 | `output` | `shield set output` | `block`, `mask`, `mask-full`, `alert`, `off` |
 | `mode` | `shield set mode` | `enforce`, `shadow` |

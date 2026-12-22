@@ -820,7 +820,7 @@ POST /admin/config     # {setting, value, min_severity, index, base, dry_run}
 
 | `setting` | Same as | Value |
 |---|---|---|
-| `upstream` | `shield set upstream <url>` | the URL; while `upstream.api_key` is set, only a URL with the same scheme, host and port (409 `upstream_credentials` otherwise: the key would be sent to the new address; change it in the file) |
+| `upstream` | `shield set upstream <url>` | the URL; while an upstream credential is set (`upstream.api_key`, `upstream.api_key_file` or an `upstream.headers` secret), only a URL with the same scheme, host and port (409 `upstream_credentials` otherwise: the credential would be sent to the new address; change it in the file) |
 | `input` | `shield set input` | `block`, `alert`, `off` |
 | `output` | `shield set output` | `block`, `mask`, `mask-full`, `alert`, `off` |
 | `mode` | `shield set mode` | `enforce`, `shadow` |
