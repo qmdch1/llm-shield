@@ -39,6 +39,11 @@ upstream:
   require_request_id_echo: false # D81: true = 502 when a 2xx response lacks Shield's x-request-id (vLLM echoes it; Ollama/llama.cpp do not). a wrong id fails only in this mode
   cache_isolation: off           # D112 (vLLM only): off | per_key | per_user. Per-tenant prefix-cache isolation
   # cache_salt_secret: ${SHIELD_CACHE_SALT_SECRET}   # at least 16 bytes. If unset, random at each startup
+  # headers:                     # extra headers on every upstream request (e.g. a gateway's own credential). Restart to apply
+  #   cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }   # secret: written like api_key, never logged or shown
+  #   cf-aig-gateway-id: { value: "my-gateway" }                   # value: not a secret
+  #   # refused at load: hop-by-hop headers, Host, Content-Length, Transfer-Encoding, and headers Shield sets itself
+  #   # (Authorization = api_key, Accept, Accept-Encoding, Content-Type, Content-Encoding, Expect, X-Request-Id, X-Shield-*)
 
 mode: enforce                    # enforce | shadow (detect and log only, never block)
 failure_policy: closed           # closed | open (on detector error or timeout)
@@ -73,6 +78,13 @@ auth:
   #   key: team-a-prod           # auth.keys id whose permissions and limits apply
   #   leeway_s: 60
   #   jwks_refresh_s: 300
+  # cloudflare_access:           # Cloudflare Access: Cf-Access-Jwt-Assertion required on EVERY API request (401 without a valid one)
+  #   team_domain: your-team-name.cloudflareaccess.com   # RS256 keys from https://<team_domain>/cdn-cgi/access/certs; iss = https://<team_domain>
+  #   audience: ["<application AUD tag>"]
+  #   leeway_s: 30               # clock skew for exp / nbf (<= 300)
+  #   key: team-a-prod           # optional: requests with a valid token and no Authorization header get this key's policy.
+  #                              # Unset (default): the token is required in addition to an API key / JWT. The token's
+  #                              # email (service token: common_name) is the request's user
 
 inbound:
   action: block                  # block | alert (detect + notify, never block) | off (skip detectors)
@@ -189,6 +201,8 @@ inbound:
     http2_max_pending_accept_reset_streams: 20
     http2_max_local_error_reset_streams: 256
     http2_max_streams_per_sec: 500   # 0 = off
+    tls_terminated_by_proxy: false   # true declares that a trusted proxy in front terminates TLS: `shield doctor --compliance`
+                                     # TLS-01 then passes for a loopback or private listen.api (public still fails). No runtime effect
     # Browser origin control + DNS-rebinding Host check (D106). Defaults shown.
     # Requests without an Origin header (SDKs, curl, app backends) are unaffected.
     # browser:

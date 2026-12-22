@@ -577,6 +577,44 @@ fn report_on_a_default_configuration() {
     assert_eq!(before, after);
 }
 
+/// Plain HTTP on a private address behind a TLS-terminating proxy passes
+/// TLS-01 once it is declared (`inbound.http.tls_terminated_by_proxy`),
+/// with a note in the report; a public address still fails and without
+/// the declaration nothing changes.
+#[test]
+fn tls_terminated_by_a_declared_proxy() {
+    let t = Tmp::new();
+    assert!(t.init(&[]).status.success());
+    let generated = t.read("shield.yaml");
+    assert!(generated.contains("api: \"0.0.0.0:8443\""));
+    let write = |api: &str, declared: bool| {
+        let mut y = generated.replace("api: \"0.0.0.0:8443\"", &format!("api: \"{api}\""));
+        if declared {
+            y.push_str("inbound:\n  http:\n    tls_terminated_by_proxy: true\n");
+        }
+        std::fs::write(t.path("shield.yaml"), y).unwrap();
+    };
+
+    write("10.0.0.5:8443", false);
+    assert_eq!(compliance(&t.cfg(), &[]).1["TLS-01"], "FAIL");
+
+    write("10.0.0.5:8443", true);
+    assert_eq!(compliance(&t.cfg(), &[]).1["TLS-01"], "PASS");
+    let out = shield(&["doctor", "--compliance", "--config", &t.cfg()]);
+    let report = text(&out);
+    assert!(
+        report.contains("TLS is terminated upstream"),
+        "the pass carries a note: {report}"
+    );
+
+    write("127.0.0.1:8443", true);
+    assert_eq!(compliance(&t.cfg(), &[]).1["TLS-01"], "PASS");
+    write("0.0.0.0:8443", true);
+    assert_eq!(compliance(&t.cfg(), &[]).1["TLS-01"], "WARN");
+    write("203.0.113.7:8443", true);
+    assert_eq!(compliance(&t.cfg(), &[]).1["TLS-01"], "FAIL");
+}
+
 #[test]
 fn report_on_an_unloadable_configuration_and_flag_rules() {
     let t = Tmp::new();
