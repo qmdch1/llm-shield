@@ -706,6 +706,14 @@ fn no_admin(l: Lang) -> Outcome {
 
 // ---------------------------------------------------------------- transport
 
+/// A private-network address (RFC 1918, IPv6 unique local) or loopback.
+fn private_or_loopback(a: SocketAddr) -> bool {
+    match a.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 fn tls_01(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
     let api = cfg.listen.api;
     if tls_on(cfg.tls.as_ref()) {
@@ -714,6 +722,45 @@ fn tls_01(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
             "tls.enabled is true: the API listener {api} serves TLS.",
             "tls.enabled 가 true 이며 API 리스너({api})는 TLS 로 서비스합니다."
         ));
+    }
+    // Declared deployment: a trusted proxy in front terminates TLS. Only a
+    // loopback or private listener passes; every address and a public one
+    // do not.
+    if cfg.inbound.http.tls_terminated_by_proxy {
+        if private_or_loopback(api) {
+            return Outcome::pass(tr!(
+                l,
+                "TLS is terminated upstream: inbound.http.tls_terminated_by_proxy declares a trusted TLS proxy in front of Shield, and listen.api {api} is a loopback or private address (plain HTTP only between the proxy and Shield).",
+                "TLS 는 앞단에서 종료됩니다. inbound.http.tls_terminated_by_proxy 로 Shield 앞의 신뢰된 TLS 프록시가 선언되어 있고, listen.api({api})는 루프백 또는 사설 주소입니다(프록시와 Shield 사이만 평문 HTTP)."
+            ))
+            .noted();
+        }
+        if api.ip().is_unspecified() {
+            return Outcome::warn(
+                tr!(
+                    l,
+                    "inbound.http.tls_terminated_by_proxy declares a TLS proxy in front, but listen.api {api} listens on every interface: clients may reach the plain-HTTP listener without the proxy.",
+                    "inbound.http.tls_terminated_by_proxy 로 앞단 TLS 프록시가 선언되어 있지만 listen.api({api})가 모든 인터페이스에서 수신합니다. 클라이언트가 프록시를 거치지 않고 평문 HTTP 리스너에 접속할 수 있습니다."
+                ),
+                tr!(
+                    l,
+                    "Set listen.api to the private address the proxy connects to (e.g. \"10.0.0.5:8443\" or \"127.0.0.1:8443\"), or make sure a firewall lets only the proxy reach the port.",
+                    "listen.api 를 프록시가 접속하는 사설 주소(예: \"10.0.0.5:8443\" 또는 \"127.0.0.1:8443\")로 설정하거나, 방화벽으로 프록시만 이 포트에 접속하도록 하십시오."
+                ),
+            );
+        }
+        return Outcome::fail(
+            tr!(
+                l,
+                "TLS is off and listen.api {api} is a public address: inbound.http.tls_terminated_by_proxy applies only to a loopback or private listener; API keys and prompts can reach Shield unencrypted.",
+                "TLS 가 꺼져 있고 listen.api({api})가 공인 주소입니다. inbound.http.tls_terminated_by_proxy 는 루프백 또는 사설 주소 리스너에만 적용되며, API 키와 프롬프트가 평문으로 Shield 에 전달될 수 있습니다."
+            ),
+            tr!(
+                l,
+                "Set listen.api to a private address behind the TLS proxy, or set tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }}.",
+                "listen.api 를 TLS 프록시 뒤의 사설 주소로 설정하거나, tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }} 를 설정하십시오."
+            ),
+        );
     }
     if loopback(api) {
         return Outcome::warn(
@@ -724,8 +771,8 @@ fn tls_01(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
             ),
             tr!(
                 l,
-                "Confirm that a TLS proxy on this host is the only way to reach Shield, or set tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }}.",
-                "이 호스트의 TLS 프록시를 통해서만 접속되는지 확인하거나, tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }} 를 설정하십시오."
+                "Confirm that a TLS proxy on this host is the only way to reach Shield and declare it with inbound.http.tls_terminated_by_proxy: true, or set tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }}.",
+                "이 호스트의 TLS 프록시를 통해서만 접속되는지 확인한 뒤 inbound.http.tls_terminated_by_proxy: true 로 선언하거나, tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }} 를 설정하십시오."
             ),
         );
     }
@@ -737,8 +784,8 @@ fn tls_01(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
         ),
         tr!(
             l,
-            "Set tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }}, or listen.api: \"127.0.0.1:8443\" behind a TLS proxy.",
-            "tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }} 를 설정하거나, listen.api: \"127.0.0.1:8443\" 으로 바꾸고 TLS 프록시를 앞단에 두십시오."
+            "Set tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }}, or put Shield behind a TLS proxy on a loopback or private listen.api and declare it with inbound.http.tls_terminated_by_proxy: true.",
+            "tls: {{ enabled: true, cert: /etc/shield/tls/cert.pem, key: /etc/shield/tls/key.pem }} 를 설정하거나, TLS 프록시 뒤에서 루프백 또는 사설 주소로 listen.api 를 두고 inbound.http.tls_terminated_by_proxy: true 로 선언하십시오."
         ),
     )
 }
@@ -2394,6 +2441,42 @@ mod tests {
                 Status::Fail,
             );
         }
+
+        // A TLS proxy in front, declared: loopback and private listeners
+        // pass with a note, every interface warns, a public address fails.
+        let behind = |addr: &str| {
+            cfg(&format!(
+                "listen: {{ api: '{addr}' }}\ninbound: {{ http: {{ tls_terminated_by_proxy: true }} }}\n"
+            ))
+        };
+        for addr in [
+            "127.0.0.1:8443",
+            "[::1]:8443",
+            "10.0.0.5:8443",
+            "172.16.4.2:8443",
+            "192.168.1.10:8443",
+            "[fd00::5]:8443",
+            "[::ffff:10.0.0.5]:8443",
+        ] {
+            let x = expect("TLS-01", &behind(addr), &f, Status::Pass);
+            assert!(
+                x.noted && x.detail.contains("terminated upstream"),
+                "{addr}: {}",
+                x.detail
+            );
+        }
+        expect("TLS-01", &behind("0.0.0.0:8443"), &f, Status::Warn);
+        expect("TLS-01", &behind("[::]:8443"), &f, Status::Warn);
+        for addr in ["203.0.113.7:8443", "[2001:db8::1]:8443", "100.64.0.1:8443"] {
+            expect("TLS-01", &behind(addr), &f, Status::Fail);
+        }
+        // Without the declaration nothing changed.
+        expect(
+            "TLS-01",
+            &cfg("listen: { api: '10.0.0.5:8443' }\n"),
+            &f,
+            Status::Fail,
+        );
 
         let upstream = |url: &str| {
             parse(&format!(

@@ -2048,6 +2048,14 @@ pub struct HttpLimitsConfig {
     /// Accept HTTP/2 prior-knowledge (h2c) on a plaintext listener.
     #[serde(default)]
     pub allow_h2c: bool,
+    /// Declares that a trusted proxy in front of Shield terminates TLS
+    /// (a load balancer, ingress, Cloudflare Tunnel) and that Shield's
+    /// plain-HTTP listener is reachable only on a private network. It
+    /// changes nothing at runtime: `shield doctor --compliance` then
+    /// passes TLS-01 for a loopback or private `listen.api` with a note
+    /// that TLS is terminated upstream (a public address still fails).
+    #[serde(default)]
+    pub tls_terminated_by_proxy: bool,
     /// Browser origin control and DNS-rebinding Host check (D106).
     #[serde(default)]
     pub browser: BrowserConfig,
@@ -2096,6 +2104,7 @@ impl Default for HttpLimitsConfig {
             max_inflight_per_client_authenticated: None,
             http2_keep_alive_timeout_s: d_h2_keepalive_timeout(),
             allow_h2c: false,
+            tls_terminated_by_proxy: false,
             browser: BrowserConfig::default(),
             max_connections: d_max_connections(),
             http2_idle_timeout_s: d_h2_idle_timeout(),
