@@ -333,11 +333,43 @@ jobs:
         run: |
           set -euo pipefail
           keyfile="$RUNNER_TEMP/pkg-signing.asc"
-          trap 'rm -f "$keyfile"; rm -rf "$RUNNER_TEMP/throwaway-gnupg"' EXIT
+          pin_home="$RUNNER_TEMP/pin-gnupg"
+          trap 'rm -f "$keyfile"; GNUPGHOME="$pin_home" gpgconf --kill all 2>/dev/null || true; rm -rf "$RUNNER_TEMP/throwaway-gnupg" "$pin_home"' EXIT
+          # The fingerprints of the primary keys in a key file (public or
+          # secret), space-separated; empty when gpg cannot read the file.
+          primary_fprs() {
+            { gpg --homedir "$pin_home" --batch --no-tty --quiet --with-colons --show-keys "$1" || true; } |
+              awk -F: '$1 == "pub" || $1 == "sec" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }' |
+              paste -sd ' ' -
+          }
+          mkdir -m 700 "$pin_home"
+          # The release key is pinned by the public key in the repository: every
+          # run checks that the file holds exactly one key; a release must be
+          # signed, by that key and no other. (A fork without the file releases
+          # with the key of its secret, or unsigned with a warning.)
+          pin_file=deploy/packaging/RPM-GPG-KEY-llm-shield
+          pinned=""
+          if [ -e "$pin_file" ]; then
+            pinned="$(primary_fprs "$pin_file")"
+            case "$pinned" in
+              "" | *" "*)
+                echo "::error::$pin_file must hold exactly one public key (found: ${pinned:-none})"
+                exit 1
+                ;;
+            esac
+          fi
           if [ -n "$PKG_SIGNING_KEY" ]; then
             (umask 077; printf '%s\n' "$PKG_SIGNING_KEY" > "$keyfile")
             pass="$PKG_SIGNING_PASSPHRASE"
-            summary="Signed with the key of the secret PKG_SIGNING_KEY."
+            found="$(primary_fprs "$keyfile")"
+            if [ -n "$pinned" ] && [ "$found" != "$pinned" ]; then
+              echo "::error::the secret PKG_SIGNING_KEY is not the release key $pinned of $pin_file (found: ${found:-no readable key})"
+              exit 1
+            fi
+            summary="Signed with the key ${found:-?} of the secret PKG_SIGNING_KEY${pinned:+, the release key of $pin_file}."
+          elif [ "$PUBLISH" = "true" ] && [ -n "$pinned" ]; then
+            echo "::error::a release must be signed with the release key $pinned of $pin_file: the secret PKG_SIGNING_KEY is not set (deploy/packaging/README.md)"
+            exit 1
           elif [ "$PUBLISH" = "true" ]; then
             keyfile=""
             pass=""

@@ -72,3 +72,12 @@ Testing your own deployment of Shield is welcome. Do not test against systems yo
 ## Verifying what you run
 
 Release archives come with SHA-256 checksums, and both the archives and the Docker image (`ghcr.io/qmdch1/llm-shield`) carry build-provenance attestations; `install.sh` verifies the checksum, and the attestation too when `gh` is installed (see [docs/INSTALL.md](docs/INSTALL.md)). Media inspection models are downloaded from pinned URLs and verified by SHA-256 (`shield models verify`). Releases after v0.1.0 embed their dependency list in the binary (cargo-auditable), so `cargo audit bin "$(command -v shield)"`, Trivy or Syft can check an installed binary or the image for vulnerable crates.
+
+From v0.3.0 the rpm and deb packages and the `SHA256SUMS` of a release are signed with this OpenPGP key (RSA 4096, sign only, valid until 2028-12-28):
+
+```
+37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC
+LLM Shield package signing (https://github.com/qmdch1/llm-shield)
+```
+
+The public key is [deploy/packaging/RPM-GPG-KEY-llm-shield](deploy/packaging/RPM-GPG-KEY-llm-shield) in this repository and `RPM-GPG-KEY-llm-shield` in every signed release. Compare all 40 digits of the fingerprint with the value above and, for a contract, with the one in your contract documents: a key that arrives only next to the packages proves nothing. A new or extended key is announced here and in the release notes before it signs anything.

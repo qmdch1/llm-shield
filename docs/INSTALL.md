@@ -745,7 +745,7 @@ sh install-offline.sh --require-signature                         # root; --dry-
 shield setup --upstream http://127.0.0.1:11434                    # configure, start and verify (the installer's last lines say so)
 ```
 
-A release publishes the bundle and the packages for x86_64 and aarch64. Every asset of a release is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` with the key `RPM-GPG-KEY-llm-shield` (compare its fingerprint with one received by another channel):
+A release publishes the bundle and the packages for x86_64 and aarch64. Every asset of a release is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` with the key `RPM-GPG-KEY-llm-shield`. Releases of qmdch1/llm-shield from v0.3.0 are signed with the key `37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC` (also in [SECURITY.md](../SECURITY.md) and [deploy/packaging/README.md](../deploy/packaging/README.md)); compare all 40 digits of `gpg --show-keys --with-fingerprint RPM-GPG-KEY-llm-shield` with it, and with the one in your contract documents when a supplier signs with its own key:
 
 ```sh
 gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS

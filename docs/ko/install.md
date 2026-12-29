@@ -79,7 +79,11 @@ CSR 은 5.6 단계에서 만듭니다.
 | 위 파일의 SHA-256 값(`.sha256`) | 매체와 **다른** 경로. 매체와 함께 온 체크섬은 손상만 확인할 수 있습니다. |
 | 서명 번들인 경우 GPG 공개키와 지문 | 매체와 **다른** 경로 |
 
-릴리스는 x86_64 와 aarch64 두 아키텍처의 번들과 패키지를 제공하며, 모두 정적 바이너리라 RHEL / Rocky Linux 8·9·10, Ubuntu, Debian 에서 그대로 실행됩니다. 릴리스에서 직접 내려받은 경우에는 전체 자산 목록인 `SHA256SUMS` 와 그 서명 `SHA256SUMS.asc` 로 확인합니다(공개키 `RPM-GPG-KEY-llm-shield` 의 지문은 다른 경로로 받은 값과 비교하십시오).
+릴리스는 x86_64 와 aarch64 두 아키텍처의 번들과 패키지를 제공하며, 모두 정적 바이너리라 RHEL / Rocky Linux 8·9·10, Ubuntu, Debian 에서 그대로 실행됩니다. 릴리스에서 직접 내려받은 경우에는 전체 자산 목록인 `SHA256SUMS` 와 그 서명 `SHA256SUMS.asc` 로 확인합니다. qmdch1/llm-shield 의 v0.3.0 이후 릴리스는 아래 키로 서명됩니다. `gpg --show-keys --with-fingerprint RPM-GPG-KEY-llm-shield` 의 지문 40자리 전체를 이 값과, 공급자가 자체 키로 서명한 경우에는 계약 문서 등 다른 경로로 받은 값과 비교하십시오(같은 값이 [SECURITY.md](../../SECURITY.md) 와 [deploy/packaging/README.md](../../deploy/packaging/README.md) 에도 있습니다).
+
+```
+37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC
+```
 
 ```sh
 gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
