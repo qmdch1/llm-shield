@@ -15,20 +15,20 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 
 ## Summary by licence
 
-337 crates.
+345 crates.
 
 | Licence expression | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 182 |
-| MIT | 56 |
+| MIT OR Apache-2.0 | 187 |
+| MIT | 57 |
 | Apache-2.0 OR MIT | 29 |
 | Unicode-3.0 | 18 |
 | MPL-2.0 | 9 |
 | Unlicense OR MIT | 6 |
 | Apache-2.0 | 4 |
+| (MIT OR Apache-2.0) AND Unicode-3.0 | 3 |
 | Apache-2.0 OR ISC OR MIT | 3 |
 | BSD-3-Clause | 3 |
-| (MIT OR Apache-2.0) AND Unicode-3.0 | 2 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 2 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | BSD-3-Clause OR Apache-2.0 | 2 |
@@ -40,6 +40,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | Apache-2.0 AND ISC | 1 |
 | Apache-2.0 OR BSL-1.0 | 1 |
+| Apache-2.0 OR BSL-1.0 OR MIT | 1 |
 | BSD-3-Clause OR MIT | 1 |
 | BlueOak-1.0.0 OR MIT OR Apache-2.0 | 1 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
@@ -122,6 +123,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | derive-new | 0.7.0 | MIT | https://github.com/nrc/derive-new |
 | digest | 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc |
+| dotenvy | 0.15.7 | MIT | https://github.com/allan2/dotenvy |
 | downcast-rs | 2.0.2 | MIT OR Apache-2.0 | https://github.com/marcianx/downcast-rs |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/dyn-clone |
@@ -168,6 +170,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | hayro-jpeg2000 | 0.6.0 | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | heck | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | https://github.com/KokaKiwi/rust-hex |
+| hkdf | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/KDFs/ |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
 | http | 1.6.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
 | http-body | 1.1.0 | MIT | https://github.com/hyperium/http-body |
@@ -210,6 +213,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | matchers | 0.2.0 | MIT | https://github.com/hawkw/matchers |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | https://github.com/ibraheemdev/matchit |
 | matrixmultiply | 0.3.11 | MIT OR Apache-2.0 | https://github.com/bluss/matrixmultiply/ |
+| md-5 | 0.11.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | memchr | 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | metrics | 0.24.6 | MIT | https://github.com/metrics-rs/metrics |
@@ -299,10 +303,12 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | spin | 0.9.9 | MIT | https://github.com/mvdnes/spin-rs.git |
 | sqlx | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
 | sqlx-core | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
+| sqlx-postgres | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
 | sqlx-sqlite | 0.9.1 | MIT OR Apache-2.0 | https://github.com/launchbadge/sqlx |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | https://github.com/storyyeller/stable_deref_trait |
 | strength_reduce | 0.2.4 | MIT OR Apache-2.0 | http://github.com/ejmahler/strength_reduce |
 | string-interner | 0.20.0 | MIT OR Apache-2.0 | https://github.com/robbepop/string-interner |
+| stringprep | 0.1.5 | MIT OR Apache-2.0 | https://github.com/sfackler/rust-stringprep |
 | strsim | 0.11.1 | MIT | https://github.com/rapidfuzz/strsim-rs |
 | subtle | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
 | symphonia-bundle-flac | 0.6.1 | MPL-2.0 | https://github.com/pdeljanov/Symphonia |
@@ -358,8 +364,10 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | twox-hash | 2.1.5 | MIT | https://github.com/shepmaster/twox-hash |
 | typeid | 1.0.3 | MIT OR Apache-2.0 | https://github.com/dtolnay/typeid |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | https://github.com/paholg/typenum |
+| unicode-bidi | 0.3.18 | MIT OR Apache-2.0 | https://github.com/servo/unicode-bidi |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/unicode-rs/unicode-normalization |
+| unicode-properties | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/unicode-rs/unicode-properties |
 | universal-hash | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | unsafe-libyaml-norway | 0.2.15 | MIT | https://github.com/cafkafk/unsafe-libyaml-norway |
 | untrusted | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
@@ -373,6 +381,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | want | 0.3.2 | MIT | https://github.com/seanmonstar/want |
 | web-time | 1.1.0 | MIT OR Apache-2.0 | https://github.com/daxpedda/web-time |
 | weezl | 0.1.12 | MIT OR Apache-2.0 | https://github.com/image-rs/weezl |
+| whoami | 2.1.3 | Apache-2.0 OR BSL-1.0 OR MIT | https://github.com/ardaku/whoami |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | x509-parser | 0.18.1 | MIT OR Apache-2.0 | https://github.com/rusticata/x509-parser.git |
 | xattr | 1.7.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/xattr |
