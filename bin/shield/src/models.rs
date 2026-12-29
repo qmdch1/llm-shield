@@ -46,6 +46,7 @@ use serde_json::json;
 use shield_guard::classifier::files as classifier;
 use shield_media::models::{self, ModelFile, ModelSource};
 use shield_media::{Availability, EngineStatus, InspectConfig, OcrLanguage};
+use shield_proxy::auth::outbound;
 
 #[derive(Debug, clap::Args)]
 pub struct ModelsArgs {
@@ -106,6 +107,10 @@ pub struct VerifyArgs {
                   --from also takes its files in the Hugging Face layout \
                   (DIR/prompt-injection-guard-small/onnx/model_quantized.onnx, tokenizer.json). \
                   The files in DIR must be regular files: symbolic links are refused. \
+                  Downloads read HTTPS_PROXY / https_proxy, ALL_PROXY / all_proxy and NO_PROXY \
+                  from the environment, like curl (the Shield server itself never does); the \
+                  proxy in use is printed before anything is downloaded, without its user \
+                  name and password. \
                   Restart Shield afterwards so it loads the models."
 )]
 pub struct FetchArgs {
@@ -350,7 +355,7 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
     if !args.target.json {
         let verb = match &source {
             ModelSource::Dir(d) => format!("Copying from {}", d.display()),
-            ModelSource::Mirror(m) => format!("Downloading from {m}"),
+            ModelSource::Mirror(m) => format!("Downloading from {}", redact(m)),
             _ => "Downloading (pinned revisions)".to_string(),
         };
         let classifier = match t.classifier {
@@ -381,6 +386,9 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
                  and no model is loaded until it is raised."
             );
         }
+        for line in proxy_lines(&download_urls(&t, &source), outbound::env_proxy_for) {
+            println!("{line}");
+        }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -398,10 +406,13 @@ fn fetch(args: FetchArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
             if args.target.json {
                 println!(
                     "{}",
-                    json!({"ok": false, "dir": t.dir, "error": e.to_string()})
+                    json!({"ok": false, "dir": t.dir, "error": redact(&e.to_string())})
                 );
             } else {
-                eprintln!("error: fetching the models failed: {e}");
+                eprintln!(
+                    "error: fetching the models failed: {}",
+                    redact(&e.to_string())
+                );
                 eprintln!(
                     "No file was installed under a partial name. Retry, use --mirror URL, or \
                      copy the files listed by `shield models verify --all` with --from DIR."
@@ -537,6 +548,82 @@ fn pin_dir(dir: &Path) -> Result<PinnedDir, String> {
     Ok(PinnedDir {
         path: dir.to_path_buf(),
     })
+}
+
+/// `text` without the user info of any URL in it (a mirror URL or a proxy
+/// may carry `user:password@`).
+fn redact(text: &str) -> String {
+    outbound::redact_url_userinfo(text)
+}
+
+/// The URLs a fetch from `source` downloads (none for `--from`).
+fn download_urls(t: &Target, source: &ModelSource) -> Vec<String> {
+    match source {
+        ModelSource::Dir(_) => Vec::new(),
+        ModelSource::Mirror(m) => vec![m.clone()],
+        _ => t
+            .files
+            .iter()
+            .map(|m| m.url)
+            .chain(t.classifier.iter().flat_map(|c| c.files().map(|m| m.url)))
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+/// What `shield models fetch` prints about proxies before downloading:
+/// downloads read the proxy environment like curl, so say which proxy
+/// (from which variable, without its user info) each host goes through,
+/// or that they connect directly. `env_proxy` resolves the environment.
+fn proxy_lines(
+    urls: &[String],
+    env_proxy: impl Fn(&str) -> Option<outbound::EnvProxy>,
+) -> Vec<String> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    // (proxy, hosts) in first-seen order.
+    let mut groups: Vec<(Option<outbound::EnvProxy>, Vec<String>)> = Vec::new();
+    for url in urls {
+        let host = url
+            .split_once("://")
+            .map_or(url.as_str(), |(_, r)| r)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = redact(host);
+        let proxy = env_proxy(url);
+        match groups.iter_mut().find(|(p, _)| *p == proxy) {
+            Some((_, hosts)) => {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            None => groups.push((proxy, vec![host])),
+        }
+    }
+    if let [(None, _)] = groups.as_slice() {
+        return vec![
+            "Proxy: none (no HTTPS_PROXY / ALL_PROXY in the environment, or NO_PROXY covers the \
+             hosts): connecting directly."
+                .into(),
+        ];
+    }
+    groups
+        .into_iter()
+        .map(|(proxy, hosts)| match proxy {
+            Some(p) => format!(
+                "Proxy: {} (from {}) for {}; downloads read the proxy environment like curl.",
+                p.url,
+                p.var,
+                hosts.join(", ")
+            ),
+            None => format!(
+                "Proxy: none for {} (NO_PROXY): connecting directly.",
+                hosts.join(", ")
+            ),
+        })
+        .collect()
 }
 
 /// Fetches `files` into `dir` (see [`PinnedDir`]); errors name `dir`.
@@ -733,6 +820,42 @@ fn verify(args: &DirArgs, global_config: Option<&Path>) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shield models fetch` names the proxy each download host goes
+    /// through (from the environment, like curl), without its user info,
+    /// or says the hosts are reached directly.
+    #[test]
+    fn fetch_prints_the_environment_proxy_without_credentials() {
+        let secret = ["pa", "ss%40w0rd"].concat();
+        let proxy = format!("http://user:{secret}@proxy.example.com:3128");
+        let urls = vec![
+            "https://models.example.com/a.onnx".to_string(),
+            "https://models.example.com/b.onnx".to_string(),
+            "https://mirror.example.net/c.onnx".to_string(),
+        ];
+        let lines = proxy_lines(&urls, |u| {
+            (!u.contains("example.net")).then(|| outbound::EnvProxy {
+                var: "HTTPS_PROXY",
+                url: outbound::redact_proxy_value(&proxy),
+            })
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("http://<redacted>@proxy.example.com:3128"));
+        assert!(lines[0].contains("from HTTPS_PROXY"));
+        assert!(lines[0].contains("for models.example.com;"), "{lines:?}");
+        assert!(
+            lines[1].contains("none for mirror.example.net"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains(&secret)));
+        let direct = proxy_lines(&urls, |_| None);
+        assert_eq!(direct.len(), 1);
+        assert!(direct[0].contains("connecting directly"), "{direct:?}");
+        assert!(proxy_lines(&[], |_| None).is_empty());
+        // A mirror URL with user info is printed without it.
+        let mirror = format!("https://user:{secret}@mirror.example.net/models");
+        assert!(!redact(&mirror).contains(&secret));
+    }
 
     fn args(dir: Option<&str>, cfg: &Path, all: bool) -> DirArgs {
         DirArgs {

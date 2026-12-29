@@ -421,3 +421,77 @@ async fn assertion_checked_before_the_route() {
         "an authenticated probe keeps its strike too"
     );
 }
+
+/// Without an assertion, a request to a probe path earns one strike (the
+/// probe), not an authentication failure on top; served and other unknown
+/// paths are counted as authentication failures, as before.
+#[tokio::test]
+async fn probe_without_assertion_earns_one_strike() {
+    let k1 = Rsa::load(RSA_K1);
+    let c = certs(vec![k1.jwk("k1")]).await;
+    let bl = Arc::new(TestBlockList::default());
+    let b = bl.clone();
+    let s = start(cf_yaml(c.addr, ""), move |r| r.with_blocklist(b)).await;
+    let get = |path: &str| s.client.get(format!("{}{path}", s.url)).send();
+    let failures = || *bl.auth_failures.lock().unwrap();
+    let strikes = || bl.violations.lock().unwrap().len();
+
+    assert_eq!(get("/admin/config").await.unwrap().status(), 401);
+    assert_eq!((strikes(), failures()), (1, 0));
+    assert!(
+        s.sink
+            .events()
+            .iter()
+            .any(|e| e.findings.iter().any(|f| f.rule_id == "auth_failure")),
+        "the refusal is still recorded"
+    );
+    assert_eq!(get("/v1/models").await.unwrap().status(), 401);
+    assert_eq!((strikes(), failures()), (1, 1));
+    assert_eq!(get("/v1/no-such-route").await.unwrap().status(), 401);
+    assert_eq!((strikes(), failures()), (1, 2));
+}
+
+/// A CORS preflight needs no assertion and gets the same answer for a
+/// served path and an unknown one.
+#[tokio::test]
+async fn cors_preflight_under_access_does_not_depend_on_the_path() {
+    let k1 = Rsa::load(RSA_K1);
+    let c = certs(vec![k1.jwk("k1")]).await;
+    let origin = "https://chat.example.internal";
+    let s = start(
+        move |y| {
+            cf_yaml(c.addr, "")(y).replace(
+                "inbound:\n",
+                &format!(
+                    "inbound:\n  http:\n    browser:\n      allowed_origins: [\"{origin}\"]\n"
+                ),
+            )
+        },
+        |r| r,
+    )
+    .await;
+    let preflight = |path: &'static str| {
+        let rb = s
+            .client
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", s.url))
+            .header("origin", origin)
+            .header("access-control-request-method", "POST");
+        async move {
+            let r = rb.send().await.unwrap();
+            let mut h: Vec<(String, String)> = r
+                .headers()
+                .iter()
+                .filter(|(n, _)| n.as_str().starts_with("access-control-"))
+                .map(|(n, v)| (n.to_string(), v.to_str().unwrap().to_string()))
+                .collect();
+            h.sort();
+            (r.status().as_u16(), h, r.text().await.unwrap())
+        }
+    };
+    let served = preflight("/v1/chat/completions").await;
+    assert_eq!(served.0, 204);
+    assert!(!served.1.is_empty(), "{served:?}");
+    for path in ["/v1/no-such-route", "/v2/anything", "/admin/config"] {
+        assert_eq!(preflight(path).await, served, "{path}");
+    }
+}

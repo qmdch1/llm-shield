@@ -1004,6 +1004,10 @@ pub async fn fetch_only(
         ModelSource::Mirror(base) if !base.starts_with("https://") => {
             return Err(FetchError::InsecureUrl(base.clone()))
         }
+        // Run by `shield models fetch` (and the `fetch_models` example)
+        // only, never by the server: like curl it uses the proxy that
+        // `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` name (reqwest's
+        // default), and the command prints which one before downloading.
         _ => Some(
             with_time_limits(reqwest::Client::builder(), IDLE_TIMEOUT)
                 .https_only(true)

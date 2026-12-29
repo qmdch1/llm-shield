@@ -87,6 +87,8 @@ auth:
   #                              # Unset (default): the token is required in addition to an API key / JWT. The token's
   #                              # email (service token: common_name) is the request's user
   # key_fetch_proxy: "http://proxy.example.com:3128"   # HTTP(S) proxy for fetching signing keys (jwt.jwks_url, cloudflare_access certs, admin.jwt.jwks_url) on a host without direct internet access; user:password@ goes to the proxy only. HTTP_PROXY / HTTPS_PROXY are never read
+  # check_before_routing: false  # true: a request without a valid API key / JWT gets the same 401 for every path but /healthz (unknown paths
+  #                              # still raise their probe event). false (default): unknown paths get 404 + the route list before the key is checked
 
 inbound:
   action: block                  # block | alert (detect + notify, never block) | off (skip detectors)

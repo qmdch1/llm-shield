@@ -673,6 +673,19 @@ pub fn check_classifier(cfg: &Config) -> Check {
     }
 }
 
+/// The guard model is reached directly (never through `HTTP_PROXY` /
+/// `HTTPS_PROXY` / `ALL_PROXY`, which earlier versions read for it): a
+/// warning when the environment names a proxy for `guard.endpoint`, so an
+/// operator whose guard host is reachable only through it knows why its
+/// calls fail. `env_proxy` resolves the environment.
+pub fn check_guard_proxy(
+    cfg: &Config,
+    env_proxy: impl Fn(&str) -> Option<shield_proxy::auth::outbound::EnvProxy>,
+) -> Option<Check> {
+    shield_proxy::auth::outbound::guard_env_proxy_note(cfg, env_proxy)
+        .map(|note| check("guard.proxy", Status::Warn, note))
+}
+
 /// Admin listener exposure: loopback is fine; a non-loopback listener is
 /// fine with `admin.tls` (mTLS noted) and a warning without (the token
 /// travels in clear text). Without `admin.allow_non_loopback` it is not
@@ -1338,6 +1351,10 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
         }
         checks.push(check_media(cfg));
         checks.push(check_classifier(cfg));
+        checks.extend(check_guard_proxy(
+            cfg,
+            shield_proxy::auth::outbound::env_proxy_for,
+        ));
         checks.extend(crate::halt::doctor_checks(cfg));
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
@@ -1465,6 +1482,31 @@ mod tests {
     /// `shield doctor` reports the classifier: off (info), its model
     /// missing (fail naming the fix), verified (ok, with
     /// SHIELD_CLASSIFIER_MODELS).
+    /// A guard endpoint the environment would proxy gets a warning naming
+    /// the variable (never the proxy's user info); none without a proxy.
+    #[test]
+    fn guard_endpoint_behind_an_environment_proxy_is_noted() {
+        let cfg = cfg_with("guard: { enabled: true, endpoint: 'http://guard.example.net:8000' }\n");
+        let secret = ["pw", "%2Fsecret"].concat();
+        let proxy = format!("http://u:{secret}@proxy.example.com:3128");
+        let c = check_guard_proxy(&cfg, |u| {
+            shield_proxy::auth::outbound::env_proxy_with(u, |k| {
+                (k == "HTTP_PROXY").then(|| proxy.clone())
+            })
+        })
+        .unwrap();
+        assert!(matches!(c.status, Status::Warn));
+        assert!(c.message.contains("HTTP_PROXY"), "{}", c.message);
+        assert!(!c.message.contains(&secret), "{}", c.message);
+        assert!(check_guard_proxy(&cfg, |_| None).is_none());
+        assert!(check_guard_proxy(&cfg_with(""), |u| {
+            shield_proxy::auth::outbound::env_proxy_with(u, |k| {
+                (k == "HTTP_PROXY").then(|| proxy.clone())
+            })
+        })
+        .is_none());
+    }
+
     #[test]
     fn classifier_check_reports_its_model() {
         let c = check_classifier(&cfg_with(""));

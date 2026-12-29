@@ -762,6 +762,14 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
                 .into(),
         );
     }
+    if cfg.auth.check_before_routing && !cfg.auth.required {
+        w.push(
+            "auth.check_before_routing is set but auth.required is false: requests without \
+             credentials are still routed (404 lists the served routes); only wrong credentials \
+             are refused before the route is looked up"
+                .into(),
+        );
+    }
     let ib = &cfg.inbound;
     shared_admin_secrets(cfg, &mut w);
 
@@ -1711,6 +1719,38 @@ mod tests {
         assert!(!c.warnings().iter().any(|w| w.contains("key_fetch_proxy")));
         // Unset by default.
         assert!(load("").unwrap().auth.key_fetch_proxy.is_none());
+    }
+
+    /// `auth.check_before_routing`: off by default; without
+    /// `auth.required` it only refuses wrong credentials first (a warning).
+    #[test]
+    fn check_before_routing_defaults_off_and_warns_without_required_auth() {
+        let c = load("").unwrap();
+        assert!(!c.auth.check_before_routing);
+        assert!(!c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("check_before_routing")));
+        let on = |required: bool| {
+            crate::Config::from_yaml_str_with(
+                &format!(
+                    "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: {required}, \
+                     keys: [ {{ id: a, key: k }} ], check_before_routing: true }}\n"
+                ),
+                |_| None,
+            )
+            .unwrap()
+        };
+        let c = on(true);
+        assert!(c.auth.check_before_routing);
+        assert!(!c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("check_before_routing")));
+        assert!(on(false)
+            .warnings()
+            .iter()
+            .any(|w| w.contains("check_before_routing")));
     }
 
     fn upstream(fields: &str) -> Result<crate::Config, crate::ConfigError> {
