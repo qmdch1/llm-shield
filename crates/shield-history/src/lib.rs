@@ -23,6 +23,7 @@ pub mod clock;
 pub mod crypto;
 mod db;
 mod fsutil;
+pub mod halt_anchor;
 pub mod health;
 mod integrity;
 pub mod model;
@@ -50,6 +51,9 @@ pub use chain::WalkPause;
 pub use chain::{ChainHead, Checkpoint, TableReport, Truncation};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use crypto::{ChainKey, Cipher};
+pub use halt_anchor::{
+    read_halt_anchor, AdminRecord, HaltAnchorRow, HALT_AUDIT_PREFIX, HALT_RECORD_META,
+};
 pub use health::{
     supervise, DegradedComponent, Health, HealthSnapshot, LogThrottle, TaskSnapshot, TaskState,
 };
