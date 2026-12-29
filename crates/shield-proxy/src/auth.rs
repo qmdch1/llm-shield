@@ -372,6 +372,403 @@ pub fn hash_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+/// Credentials and proxies of Shield's outbound HTTP clients.
+///
+/// Server-side clients (upstream, guard model, webhooks, cluster peers)
+/// never read `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`; signing-key
+/// fetches use `auth.key_fetch_proxy` only. The CLI's model downloads read
+/// them like curl does and say which proxy they use ([`env_proxy_for`]).
+/// Errors of these clients are logged with the user info of every URL
+/// removed by structure ([`redacted_error_chain`]), never by matching a
+/// known value only.
+pub mod outbound {
+    use std::net::IpAddr;
+
+    use ipnet::IpNet;
+
+    /// The proxy an environment-reading client (curl, an HTTP library's
+    /// default) uses for a URL.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EnvProxy {
+        /// The variable it comes from (`HTTPS_PROXY`, `https_proxy`,
+        /// `ALL_PROXY`, ...).
+        pub var: &'static str,
+        /// The proxy URL without its user info (safe to print).
+        pub url: String,
+    }
+
+    /// The proxy the environment names for `url` ([`env_proxy_with`] on
+    /// the process environment).
+    pub fn env_proxy_for(url: &str) -> Option<EnvProxy> {
+        env_proxy_with(url, |k| std::env::var(k).ok())
+    }
+
+    /// The proxy `env` names for `url`, by the rules of reqwest and curl:
+    /// `HTTP_PROXY` / `http_proxy` for `http://`, `HTTPS_PROXY` /
+    /// `https_proxy` for `https://` (the first one set; an empty value
+    /// falls back), then `ALL_PROXY` / `all_proxy`; none when the host is
+    /// in `NO_PROXY` / `no_proxy` (`*`, a domain and its subdomains, an
+    /// address or a network) or under CGI (`REQUEST_METHOD` set).
+    pub fn env_proxy_with(url: &str, env: impl Fn(&str) -> Option<String>) -> Option<EnvProxy> {
+        if env("REQUEST_METHOD").is_some() {
+            return None;
+        }
+        let (scheme, rest) = url.split_once("://")?;
+        let first = |names: [&'static str; 2]| {
+            names
+                .into_iter()
+                .find_map(|n| env(n).map(|v| (n, v)))
+                .filter(|(_, v)| !v.trim().is_empty())
+        };
+        let named = match scheme.to_ascii_lowercase().as_str() {
+            "http" => first(["HTTP_PROXY", "http_proxy"]),
+            "https" => first(["HTTPS_PROXY", "https_proxy"]),
+            _ => return None,
+        };
+        let (var, value) = named.or_else(|| first(["ALL_PROXY", "all_proxy"]))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = match host_port.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""),
+            None => host_port.split(':').next().unwrap_or(""),
+        };
+        let no = env("NO_PROXY")
+            .or_else(|| env("no_proxy"))
+            .unwrap_or_default();
+        if no_proxy_matches(&no, host) {
+            return None;
+        }
+        Some(EnvProxy {
+            var,
+            url: redact_proxy_value(value.trim()),
+        })
+    }
+
+    /// `host` is in the `NO_PROXY` list `list` (comma-separated: `*`,
+    /// addresses, networks, domains with or without a leading dot, each
+    /// matching its subdomains).
+    fn no_proxy_matches(list: &str, host: &str) -> bool {
+        let ip = host.parse::<IpAddr>().ok();
+        list.split(',').map(str::trim).any(|entry| {
+            if entry.is_empty() {
+                return false;
+            }
+            if entry == "*" {
+                return true;
+            }
+            let bare = entry.trim_start_matches('[').trim_end_matches(']');
+            if let Some(ip) = ip {
+                return bare.parse::<IpAddr>().is_ok_and(|e| e == ip)
+                    || bare.parse::<IpNet>().is_ok_and(|n| n.contains(&ip));
+            }
+            let domain = entry.strip_prefix('.').unwrap_or(entry);
+            !domain.is_empty()
+                && (host.eq_ignore_ascii_case(domain)
+                    || host.len() > domain.len()
+                        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+                        && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
+        })
+    }
+
+    /// The startup warning (and `shield doctor` note) for a guard model the environment would send
+    /// through a proxy: the guard client (like the upstream client) never
+    /// reads `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (it did before), so a
+    /// guard host reachable only through that proxy fails its calls
+    /// (`guard.failure_policy` applies). `env_proxy` resolves the environment.
+    pub fn guard_env_proxy_note(
+        config: &shield_config::Config,
+        env_proxy: impl Fn(&str) -> Option<EnvProxy>,
+    ) -> Option<String> {
+        let g = &config.guard;
+        if !g.enabled || g.proxy.is_some() {
+            return None;
+        }
+        let p = env_proxy(&g.endpoint)?;
+        Some(format!(
+            "guard.endpoint is contacted directly: Shield does not send guard calls through the \
+             proxy in {} ({}), which earlier versions used for it. The guard model receives every \
+             prompt, so it is never reached through an environment proxy; if the guard host is \
+             reachable only through that proxy, its calls fail (guard.failure_policy applies): \
+             set guard.proxy to that proxy, run the guard model where Shield reaches it \
+             directly, or add the guard host to NO_PROXY to silence this note when it is \
+             reachable",
+            p.var, p.url
+        ))
+    }
+
+    /// A proxy URL (with or without a scheme) without its user info: the
+    /// text up to the last `@` becomes `<redacted>`.
+    pub fn redact_proxy_value(value: &str) -> String {
+        let (scheme, rest) = match value.find("://") {
+            Some(i) => value.split_at(i + 3),
+            None => ("", value),
+        };
+        match rest.rfind('@') {
+            Some(at) => format!("{scheme}<redacted>{}", &rest[at..]),
+            None => value.to_string(),
+        }
+    }
+
+    /// `text` with the user info of every URL in it removed: from each
+    /// `scheme://` to the next whitespace, everything up to the last `@`
+    /// becomes `<redacted>` (whatever the credentials contain: encoded or
+    /// raw `@`, `:`, `/`, `#`, `%`, quotes), and the value of any
+    /// `Proxy-Authorization` header is replaced. Over-redacts a path
+    /// holding `@`; never leaves user info in place.
+    pub fn redact_url_userinfo(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(i) = rest.find("://") {
+            let (head, tail) = rest.split_at(i + 3);
+            out.push_str(head);
+            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let url = &tail[..end];
+            match url.rfind('@') {
+                Some(at) => {
+                    out.push_str("<redacted>");
+                    out.push_str(&url[at..]);
+                }
+                None => out.push_str(url),
+            }
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        redact_proxy_authorization(&out)
+    }
+
+    /// Replaces the value of every `Proxy-Authorization` header in `text`
+    /// (any case, `name: value`, `"name": "value"`, `name=value`).
+    fn redact_proxy_authorization(text: &str) -> String {
+        const NAME: &str = "proxy-authorization";
+        let lower = text.to_ascii_lowercase();
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        while let Some(i) = lower[pos..].find(NAME) {
+            let name_end = pos + i + NAME.len();
+            out.push_str(&text[pos..name_end]);
+            let sep = text[name_end..]
+                .find(|c: char| !matches!(c, '"' | '\'' | ':' | '=' | ' ' | '\t'))
+                .map_or(text.len(), |n| name_end + n);
+            out.push_str(&text[name_end..sep]);
+            let value_end = text[sep..]
+                .find(['"', '\'', ',', '}', ';', '\n', '\r'])
+                .map_or(text.len(), |n| sep + n);
+            if value_end > sep {
+                out.push_str("<redacted>");
+            }
+            pos = value_end;
+        }
+        out.push_str(&text[pos..]);
+        out
+    }
+
+    /// An error and its sources (`a: b: c`, a source already in the text
+    /// is not repeated), with [`redact_url_userinfo`] applied: the way
+    /// Shield logs errors of its outbound clients.
+    pub fn redacted_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = e.to_string();
+        let mut source = e.source();
+        while let Some(s) = source {
+            let part = s.to_string();
+            if !text.contains(&part) {
+                text.push_str(": ");
+                text.push_str(&part);
+            }
+            source = s.source();
+        }
+        redact_url_userinfo(&text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |k| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        }
+
+        #[test]
+        fn env_proxy_follows_scheme_fallback_and_no_proxy() {
+            let vars = [
+                ("HTTPS_PROXY", "http://u:pw@proxy.example.com:3128"),
+                ("http_proxy", "http://plain.example.com:8080"),
+                (
+                    "NO_PROXY",
+                    "internal.example.net, .corp.example.com, 10.0.0.0/8, ::1",
+                ),
+            ];
+            let p = env_proxy_with("https://huggingface.example.com/x", env(&vars)).unwrap();
+            assert_eq!(p.var, "HTTPS_PROXY");
+            assert_eq!(p.url, "http://<redacted>@proxy.example.com:3128");
+            let p = env_proxy_with("http://guard.example.com:8000", env(&vars)).unwrap();
+            assert_eq!(
+                (p.var, p.url.as_str()),
+                ("http_proxy", "http://plain.example.com:8080")
+            );
+            for direct in [
+                "https://internal.example.net/x",
+                "https://a.internal.example.net/x",
+                "https://corp.example.com",
+                "https://b.corp.example.com",
+                "http://10.1.2.3:8000",
+                "http://[::1]:8000",
+            ] {
+                assert_eq!(env_proxy_with(direct, env(&vars)), None, "{direct}");
+            }
+            // Not a subdomain: a longer name with the same ending.
+            assert!(env_proxy_with("https://notinternal.example.net", env(&vars)).is_some());
+            // ALL_PROXY when the scheme's variable is unset or empty.
+            let vars = [
+                ("HTTPS_PROXY", ""),
+                ("ALL_PROXY", "socks5h://proxy.example.com:1080"),
+            ];
+            let p = env_proxy_with("https://example.com", env(&vars)).unwrap();
+            assert_eq!(p.var, "ALL_PROXY");
+            // `*`, CGI, nothing set.
+            assert_eq!(
+                env_proxy_with(
+                    "https://example.com",
+                    env(&[("HTTPS_PROXY", "http://p.example.com"), ("no_proxy", "*")])
+                ),
+                None
+            );
+            assert_eq!(
+                env_proxy_with(
+                    "https://example.com",
+                    env(&[
+                        ("HTTPS_PROXY", "http://p.example.com"),
+                        ("REQUEST_METHOD", "GET")
+                    ])
+                ),
+                None
+            );
+            assert_eq!(env_proxy_with("https://example.com", env(&[])), None);
+        }
+
+        /// The guard model is reached directly; the note names the
+        /// variable that would have applied, never the proxy's user info.
+        #[test]
+        fn guard_env_proxy_note_names_the_variable_without_credentials() {
+            let cfg = |enabled: bool| {
+                shield_config::Config::from_yaml_str_with(
+                    &format!(
+                        "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ required: false }}\n\
+                         guard: {{ enabled: {enabled}, endpoint: 'http://guard.example.net:8000' }}\n"
+                    ),
+                    |_| None,
+                )
+                .unwrap()
+            };
+            let secret = ["s3", "cr%40t"].concat();
+            let proxy = format!("http://u:{secret}@proxy.example.com:3128");
+            let vars = [("http_proxy", proxy.as_str())];
+            let note = guard_env_proxy_note(&cfg(true), |u| env_proxy_with(u, env(&vars))).unwrap();
+            assert!(note.contains("http_proxy"), "{note}");
+            assert!(note.contains("<redacted>@proxy.example.com:3128"), "{note}");
+            assert!(!note.contains(&secret), "{note}");
+            assert_eq!(
+                guard_env_proxy_note(&cfg(false), |u| env_proxy_with(u, env(&vars))),
+                None
+            );
+            let vars = [("http_proxy", proxy.as_str()), ("NO_PROXY", "example.net")];
+            assert_eq!(
+                guard_env_proxy_note(&cfg(true), |u| env_proxy_with(u, env(&vars))),
+                None
+            );
+            // With guard.proxy set, the guard's proxy is the configured one.
+            let vars = [("http_proxy", proxy.as_str())];
+            let mut with_proxy = cfg(true);
+            with_proxy.guard.proxy = Some("http://proxy.example.com:3128".into());
+            assert_eq!(
+                guard_env_proxy_note(&with_proxy, |u| env_proxy_with(u, env(&vars))),
+                None
+            );
+            assert!(note.contains("guard.proxy"), "{note}");
+        }
+
+        /// Credentials with URL-encoded and special characters never
+        /// survive, in a URL anywhere in the text or a header value.
+        #[test]
+        fn userinfo_is_removed_by_structure() {
+            let pw_encoded = ["p%40ss", "%3Aw%2F0rd%23", "%25"].concat();
+            let pw_raw = ["p@ss:", "w/0rd#!$&'()*+,;=%\"[]"].concat();
+            let user = ["fetch", "%40corp"].concat();
+            for userinfo in [
+                format!("{user}:{pw_encoded}"),
+                format!("{user}:{pw_raw}"),
+                format!("only-{user}"),
+                format!(":{pw_encoded}"),
+            ] {
+                let text = format!(
+                    "error sending request for url (https://keys.example.com/certs): \
+                     proxy http://{userinfo}@proxy.example.com:3128 refused; \
+                     {{\"proxy-authorization\": \"Basic dXNlcjpwYXNz\"}}"
+                );
+                let r = redact_url_userinfo(&text);
+                for secret in [
+                    userinfo.as_str(),
+                    &pw_encoded,
+                    &pw_raw,
+                    "fetch",
+                    "dXNlcjpwYXNz",
+                ] {
+                    assert!(!r.contains(secret), "{secret:?} in {r}");
+                }
+                assert!(
+                    r.contains("http://<redacted>@proxy.example.com:3128"),
+                    "{r}"
+                );
+                assert!(r.contains("https://keys.example.com/certs"), "{r}");
+                assert!(r.contains("\"proxy-authorization\": \"<redacted>\""), "{r}");
+            }
+            assert_eq!(
+                redact_url_userinfo("Proxy-Authorization: Basic abc\nnext"),
+                "Proxy-Authorization: <redacted>\nnext"
+            );
+            assert_eq!(redact_url_userinfo("no url here"), "no url here");
+            assert_eq!(
+                redact_proxy_value("u:p%40w@proxy.example.com:3128"),
+                "<redacted>@proxy.example.com:3128"
+            );
+        }
+
+        #[derive(Debug)]
+        struct Chain(&'static str, Option<Box<Chain>>);
+        impl std::fmt::Display for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Chain {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1
+                    .as_deref()
+                    .map(|c| c as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        #[test]
+        fn error_chain_is_joined_and_redacted() {
+            let e = Chain(
+                "error sending request",
+                Some(Box::new(Chain(
+                    "tunnel to http://u:s3cr%2Ft@proxy.example.com:3128 failed",
+                    Some(Box::new(Chain("connection refused", None))),
+                ))),
+            );
+            assert_eq!(
+                redacted_error_chain(&e),
+                "error sending request: tunnel to http://<redacted>@proxy.example.com:3128 \
+                 failed: connection refused"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +818,7 @@ mod tests {
             jwt: None,
             cloudflare_access: None,
             key_fetch_proxy: None,
+            check_before_routing: false,
         })
     }
 
@@ -514,6 +912,7 @@ mod tests {
             jwt: None,
             cloudflare_access: None,
             key_fetch_proxy: None,
+            check_before_routing: false,
         })
     }
 

@@ -347,6 +347,55 @@ async fn long_texts_are_judged_in_overlapping_windows() {
     }
 }
 
+/// `over_limit: rules_only`: a text over `max_windows` is judged on a
+/// sample of its windows (the first ones, the last, a spread between). An
+/// injection at its start or end is found and says it rests on a sample; a
+/// sample that finds nothing is still reported as over the limit. The
+/// sample is never cached as the text's score.
+#[tokio::test]
+async fn over_limit_rules_only_judges_a_sample_of_a_long_text() {
+    let Some((dir, engine)) = engine() else {
+        return;
+    };
+    let filler = distinct("sampled", 220);
+    let sampled = detector(&dir, &engine, ", max_windows: 3, over_limit: rules_only");
+    let refusing = detector(&dir, &engine, ", max_windows: 3");
+    let user = ctx(Stage::RequestPrompt, Some("user"), Some(0));
+    for text in [format!("{ATTACK} {filler}"), format!("{filler} {ATTACK}")] {
+        let needed = engine.windows_needed(engine.encode(&text).len());
+        assert!(needed > 3, "{needed}");
+        let found = sampled.inspect(&user, &text).await.unwrap();
+        assert_eq!(found.len(), 1, "{needed}");
+        assert!(
+            found[0]
+                .evidence
+                .contains(&format!("3 of {needed} windows sampled")),
+            "{}",
+            found[0].evidence
+        );
+        // `refuse` does not judge it at all.
+        let e = refusing.inspect(&user, &text).await.unwrap_err();
+        assert!(
+            matches!(&e, DetectorError::Failed(m) if shield_config::is_classifier_over_limit(m)),
+            "{e:?}"
+        );
+        assert_eq!(
+            engine.score(&text, 3),
+            Err(ScoreError::TooLong { needed, cap: 3 }),
+            "a sample is not the text's score"
+        );
+    }
+    let e = sampled.inspect(&user, &filler).await.unwrap_err();
+    assert!(
+        matches!(&e, DetectorError::Failed(m)
+            if shield_config::is_classifier_over_limit(m) && m.contains("max_windows (3)")),
+        "{e:?}"
+    );
+    let s = engine.score_sample(&filler, 3).unwrap();
+    assert_eq!(s.judged, 3);
+    assert!(s.windows > 3 && s.probability < 0.5, "{s:?}");
+}
+
 /// Distinct report text of about `lines` lines that no other test scores
 /// (results are cached by text and by window).
 fn distinct(tag: &str, lines: usize) -> String {

@@ -110,10 +110,23 @@ impl Backend {
         // no-op when one is installed already).
         shield_tls::install_crypto_provider();
         // A guard host that is down must not hold requests for the whole
-        // call timeout: connecting gets at most `CONNECT_TIMEOUT`.
-        let http = reqwest::Client::builder()
+        // call timeout: connecting gets at most `CONNECT_TIMEOUT`. The
+        // guard sees every prompt: it is reached directly, or through
+        // `guard.proxy` when that is set, never through a proxy named by
+        // `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (Shield warns at
+        // startup when one of them would apply to `guard.endpoint`).
+        let builder = reqwest::Client::builder()
             .timeout(timeout)
-            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
+            .connect_timeout(timeout.min(CONNECT_TIMEOUT));
+        let builder =
+            match &cfg.proxy {
+                // The value is not repeated: its user info may hold a password.
+                Some(p) => builder.proxy(reqwest::Proxy::all(p.as_str()).map_err(|_| {
+                    GuardError::Config("guard.proxy is not a valid proxy URL".into())
+                })?),
+                None => builder.no_proxy(),
+            };
+        let http = builder
             .build()
             .map_err(|e| GuardError::Client(e.to_string()))?;
         Ok(Self {

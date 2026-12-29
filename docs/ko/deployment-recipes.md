@@ -65,6 +65,28 @@ inbound:
       allowed_origins: ["https://chat.example.com"]
 ```
 
+### 키 없는 클라이언트가 보는 응답
+
+| 요청 | 기본 | `auth.check_before_routing: true` |
+|---|---|---|
+| Shield 가 제공하는 경로 | `401` | `401` |
+| 제공하는 경로에 다른 메서드 | `405` 와 `Allow` | `401` |
+| Shield 가 제공하지 않는 경로 | 제공하는 경로 목록이 담긴 `404` | `401` (제공하는 경로와 같은 응답) |
+| 허용된 origin 의 CORS preflight (`Origin`, `Access-Control-Request-Method` 가 있는 `OPTIONS`) | 경로와 관계없이 같은 `204` | 같음 |
+| `GET /healthz` | `200` | `200` |
+
+`auth.check_before_routing`(기본 `false`, reload 로 적용)은 `auth.cloudflare_access` 가 토큰을 확인하듯, Shield 가 경로를 보기 전에 키나 JWT 를 확인합니다. 유효한 인증 정보가 없는 클라이언트는 어떤 경로가 있는지 알 수 없습니다. 유효한 키가 있으면 기본 열과 같이 응답합니다. 제공하지 않는 경로로 온 요청은 그대로 이벤트를 남기고(관리·스캐너 경로는 `admin_endpoint_probe`, 나머지는 `path_not_allowed`), 탐색 경로 요청은 차단 목록 위반 1회(탐색)만 기록하며 인증 실패를 함께 세지 않습니다. 그 밖의 거부는 모두 인증 실패로 셉니다(`auto_block.auth_failure_threshold`). 그래서 키 없이 `/health` 나 `/api/tags` 를 주기적으로 묻는 프런트엔드도 인증 실패로 셉니다. 기본값이 꺼짐인 이유는, 제공하는 경로를 알려 주는 `404` 가 기본 URL 을 잘못 적은 클라이언트에 도움이 되고, 켜면 그런 주기적 요청이 인증 실패로 쌓이기 때문입니다. `auth.required: false` 에서는 잘못된 인증 정보만 경로 확인 전에 거부합니다.
+
+### 외부 연결과 프록시
+
+| 연결 | 프록시 |
+|---|---|
+| 업스트림 모델 서버, guard 모델(`guard.endpoint`), 웹훅, 클러스터 노드 | 항상 직접 연결합니다. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` 는 읽지 않습니다 |
+| 서명 키(`auth.jwt.jwks_url`, `auth.cloudflare_access`, `admin.jwt.jwks_url`) | 설정되어 있으면 `auth.key_fetch_proxy`([아래](#cloudflare-access-를-앞에-두기)), 환경 변수는 읽지 않습니다 |
+| `shield models fetch` (서버가 아니라 명령) | curl 처럼 `HTTPS_PROXY` / `https_proxy`, `ALL_PROXY`, `NO_PROXY` 를 읽고, 내려받기 전에 사용하는 프록시를 출력합니다(사용자 이름과 비밀번호는 빼고) |
+
+이전 버전은 guard 모델 호출을 환경 변수에 적힌 프록시로 보냈습니다. 이 변수들이 `guard.endpoint` 에 적용될 프록시를 가리키면 Shield 는 시작할 때 경고를 남기고 `shield doctor` 는 `guard.proxy` 를 보고합니다. guard 모델은 모든 프롬프트를 받으므로 Shield 가 직접 닿는 곳에서 실행하십시오(직접 닿는다면 그 호스트를 `NO_PROXY` 에 적어 경고를 없앨 수 있습니다). 이 연결들의 오류는 그 안의 URL 에서 사용자 이름과 비밀번호를 뺀 뒤 기록합니다.
+
 ### 클라이언트 주소
 
 Shield 는 클라이언트 주소를 `X-Forwarded-For` 에서만 읽습니다. `Forwarded`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP` 는 읽지 않습니다. 접속해 온 상대가 `auto_block.trusted_proxies` 에 있을 때만 이 헤더를 믿습니다. 오른쪽에서 왼쪽으로 읽으면서 신뢰하는 주소는 건너뛰고 처음 만나는 다른 주소를 클라이언트로 봅니다. 따라서 CDN, 로드밸런서, 웹서버처럼 거치는 장비를 모두 등록해야 합니다. 모든 주소를 포함하는 대역은 거부됩니다.
@@ -564,7 +586,7 @@ auth:
 | `key` 없음 (기본) | Shield 자체 인증에 **더해** 토큰이 필요합니다. 클라이언트는 계속 Shield 키(또는 `auth.jwt` 토큰)를 `Authorization: Bearer` 로 보냅니다 |
 | `key: <auth.keys 의 id>` | 유효한 토큰이 있고 `Authorization` 헤더가 없는 요청은 그 키의 정책(모델, 제한, 할당량, `allowed_ips`)으로 처리하며, 사용자마다 속도 제한을 따로 둡니다. `Authorization` 을 보낸 요청은 평소대로 확인합니다 |
 
-Shield 는 `https://<team_domain>` 에서 키를 직접 가져옵니다(외부 방화벽에서 허용). 인터넷에 HTTP 프록시로만 나갈 수 있는 호스트는 `auth.key_fetch_proxy` 에 그 프록시를 적습니다(아래). `/healthz` 는 토큰이 필요 없습니다. 설정하면 그 밖의 모든 경로에 토큰이 필요하고, Shield 가 경로를 보기 전에 확인합니다. 유효한 토큰이 없으면 Shield 가 제공하는 경로든 아니든 같은 `401` 을 받으므로, Access 를 거치지 않은 클라이언트는 어떤 경로가 있는지 알 수 없습니다(관리 경로 탐색은 그대로 `admin_endpoint_probe` 로 기록됩니다). 모든 클라이언트가 Access 를 거칠 때만 설정하십시오. 키와 토큰을 모두 요구하는 것이 기본인 이유는 서로 독립된 두 가지 확인을 유지하기 때문입니다. `key` 를 쓰면 접속 허용 여부는 Access 만 결정합니다. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 도 토큰을 확인하게 할 수 있습니다.
+Shield 는 `https://<team_domain>` 에서 키를 직접 가져옵니다(외부 방화벽에서 허용). 인터넷에 HTTP 프록시로만 나갈 수 있는 호스트는 `auth.key_fetch_proxy` 에 그 프록시를 적습니다(아래). `/healthz` 는 토큰이 필요 없습니다. 설정하면 그 밖의 모든 경로에 토큰이 필요하고, Shield 가 경로를 보기 전에 확인합니다. 유효한 토큰이 없으면 Shield 가 제공하는 경로든 아니든 같은 `401` 을 받으므로, Access 를 거치지 않은 클라이언트는 어떤 경로가 있는지 알 수 없습니다(관리 경로 탐색은 그대로 `admin_endpoint_probe` 로 기록되며, 차단 목록 위반은 1회만 세고 인증 실패를 함께 세지 않습니다). CORS preflight 는 토큰이 필요 없고 경로와 관계없이 같은 응답을 받습니다. 모든 클라이언트가 Access 를 거칠 때만 설정하십시오. 키와 토큰을 모두 요구하는 것이 기본인 이유는 서로 독립된 두 가지 확인을 유지하기 때문입니다. `key` 를 쓰면 접속 허용 여부는 Access 만 결정합니다. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 도 토큰을 확인하게 할 수 있습니다.
 
 ```yaml
 auth:
@@ -628,7 +650,7 @@ upstream:
 | 스트리밍 | [스트리밍 명령](#확인-명령) | 글이 조금씩 나뉘어 도착 |
 | 클라이언트 주소 | `shield requests --limit 1` | 프록시가 아닌 본인 PC 주소 |
 | 본문 크기 제한 | [5 MB 요청](#확인-명령) | `413` 이 아님 |
-| 관리 API 미노출 | `curl -i https://llm.example.com/admin/status` | `404` (`auth.cloudflare_access` 를 쓰고 Access 토큰이 없으면 `401`) |
+| 관리 API 미노출 | `curl -i https://llm.example.com/admin/status` | `404` (`auth.cloudflare_access` 를 쓰고 Access 토큰이 없거나 `auth.check_before_routing` 을 켜면 `401`) |
 
 ### 주의할 점
 

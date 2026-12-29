@@ -26,7 +26,10 @@
 //!    lock itself out, and a refused tunnel gains an attacker nothing.
 //!    Browser origin control + DNS-rebinding Host check (D106, after the
 //!    per-IP rate limit; `/healthz` gets the Host check only); CORS
-//!    preflights from allowlisted origins are answered here. App origins
+//!    preflights from allowlisted origins are answered here, the same way
+//!    for every path (served or not: the answer does not tell them apart;
+//!    a path that is not served raises its step-4 event without a strike).
+//!    App origins
 //!    (`null`, `file://`, `app://`...) with credentials are decided after
 //!    authentication (a valid key or JWT passes).
 //! 3. per-client in-flight cap (credentialed requests counted apart,
@@ -38,9 +41,14 @@
 //!    required on every request but `/healthz` when set; refused like a
 //!    wrong key) before the route is looked up, so the answer without a
 //!    valid one is the same 401 for every path; a path that is not served
-//!    still raises its step-4 event. CORS preflights of the served paths
-//!    carry no credentials and are answered at step 2, as without the
-//!    section
+//!    still raises its step-4 event (one strike per request: a probe path
+//!    earns its probe strike, not an authentication failure on top). CORS
+//!    preflights carry no credentials and are answered at step 2, as
+//!    without the section.
+//!    Then (3b, `auth.check_before_routing`) step 5 itself, before the
+//!    route, with the same rules: without valid credentials every path but
+//!    `/healthz` gets the same answer, a path that is not served raises
+//!    its step-4 event (a probe path with its one strike)
 //! 4. path/method allowlist (probe events). With `upstream.flavor:
 //!    ollama | auto`, Ollama's native routes map to the `/v1` endpoint whose
 //!    pipeline inspects them (`crate::ollama`; `auto` is confirmed after
@@ -820,28 +828,39 @@ impl NetworkRefusal {
     }
 }
 
-/// The step 5 refusal of presented credentials. A wrong, disabled or
-/// expired key, a refused JWT (`network: None`) and a valid key from a
-/// forbidden network (`Some`) get the same answer (401 `invalid_api_key`,
-/// 429 once the per-IP bucket is empty) and the same accounting
-/// (`record_auth_failure`, the per-IP bucket, a resulting block); only the
-/// event differs: `auth_failure` (low) or [`RULE_KEY_IP_NOT_ALLOWED`]
-/// (medium, the key id, the client address in the reason). Both are
-/// aggregated per client address and rule (OPS-1); the rules have gates
-/// of their own, so a wrong key sent first does not hide a stolen one.
-/// The event of a request to a path Shield does not serve (step 4, and
-/// step 3a for a request without a valid Cloudflare Access assertion):
+/// The event of a request to a path Shield does not serve (step 4; step
+/// 3a for a request without a valid Cloudflare Access assertion; step 5
+/// with `auth.check_before_routing`; a CORS preflight at step 2):
 /// `admin_endpoint_probe` (a block-list violation) for paths only an
 /// attacker asks for, `path_not_allowed` for the others (see
-/// `crate::probe`).
+/// `crate::probe`). Returns whether a strike was recorded.
+///
+/// A CORS preflight (`preflight`) is sent by a browser for a page, so it
+/// earns its address no strike (like an origin rejection): the event is
+/// raised, marked.
 async fn unserved_path_event(
     cx: &Ctx<'_>,
     method: &Method,
     headers: &HeaderMap,
     tls: Option<bool>,
     auth_required: bool,
-) {
+    preflight: bool,
+) -> bool {
     match crate::probe::classify(&cx.path) {
+        crate::probe::ProbeClass::Probe if preflight => {
+            cx.transport_event_full(
+                DETECTOR,
+                Category::AdminEndpointProbe,
+                "admin_endpoint_probe",
+                Severity::High,
+                "admin endpoint probe (CORS preflight from a browser: no strike)",
+                Some("(cors preflight, no strike)"),
+                false,
+                false,
+            )
+            .await;
+            false
+        }
         // A request a web page can make a visitor's browser send (plain
         // HTTP, no required authentication, a browser's own shape)
         // earns its address no strike: the event is raised, marked.
@@ -860,6 +879,7 @@ async fn unserved_path_event(
                 false,
             )
             .await;
+            false
         }
         crate::probe::ProbeClass::Probe => {
             cx.transport_event(
@@ -870,6 +890,7 @@ async fn unserved_path_event(
                 true,
             )
             .await;
+            true
         }
         // Health / discovery polls of chat front-ends: informational.
         crate::probe::ProbeClass::Discovery => {
@@ -881,6 +902,7 @@ async fn unserved_path_event(
                 false,
             )
             .await;
+            false
         }
         crate::probe::ProbeClass::Other => {
             cx.transport_event(
@@ -891,6 +913,7 @@ async fn unserved_path_event(
                 false,
             )
             .await;
+            false
         }
     }
 }
@@ -904,14 +927,31 @@ fn serves_path(path: &str, cfg: &shield_config::Config) -> bool {
         || crate::responses_api::Route::is_served_path(path, cfg)
 }
 
+/// The step 5 refusal of presented credentials. A wrong, disabled or
+/// expired key, a refused JWT (`network: None`) and a valid key from a
+/// forbidden network (`Some`) get the same answer (401 `invalid_api_key`,
+/// 429 once the per-IP bucket is empty) and the same accounting
+/// (`record_auth_failure`, the per-IP bucket, a resulting block); only the
+/// event differs: `auth_failure` (low) or [`RULE_KEY_IP_NOT_ALLOWED`]
+/// (medium, the key id, the client address in the reason). Both are
+/// aggregated per client address and rule (OPS-1); the rules have gates
+/// of their own, so a wrong key sent first does not hide a stolen one.
+/// `count: false` leaves the failure off the block list (the event is
+/// still raised): the request to a path Shield does not serve already
+/// earned its probe strike, and one request earns one strike.
 async fn refuse_credentials(
     cx: &Ctx<'_>,
     presents_token: bool,
     network: Option<NetworkRefusal>,
+    count: bool,
 ) -> ApiError {
     let state = cx.state;
     let source = &cx.source;
-    let block = state.registry().blocklist.record_auth_failure(source).await;
+    let block = if count {
+        state.registry().blocklist.record_auth_failure(source).await
+    } else {
+        None
+    };
     // Failed credentials count against the per-IP bucket (before
     // authentication they only met the credentialed ceiling).
     let err = match presents_token.then(|| state.inner.limits.check_ip(&source.client_ip)) {
@@ -980,6 +1020,150 @@ async fn refuse_credentials(
     state.registry().publish(&ev).await;
     cx.publish_quarantine(block).await;
     err
+}
+
+/// The principal step 5 proved: the API key (none for an anonymous request
+/// with `auth.required: false`) and the user whose verified identity (JWT
+/// or Cloudflare Access) selected a policy key.
+struct Authenticated {
+    key: Option<crate::auth::KeyEntry>,
+    jwt_user: Option<String>,
+}
+
+/// Why step 5 refused a request.
+enum Refused {
+    /// The client address is blocked and the request proved no identity
+    /// that could lift it (step 6 judges valid credentials).
+    Blocked,
+    /// Missing, wrong, disabled or expired credentials, a refused JWT
+    /// (`None`), or a valid key from a forbidden network (`Some`).
+    Credentials(Option<Box<NetworkRefusal>>),
+}
+
+impl Refused {
+    /// The answer, with its accounting ([`refuse_credentials`]). `count`:
+    /// record the authentication failure on the block list (false when the
+    /// request already earned a probe strike for the same path).
+    async fn answer(
+        self,
+        cx: &Ctx<'_>,
+        cfg: &shield_config::Config,
+        presents_token: bool,
+        count: bool,
+    ) -> ApiError {
+        match self {
+            Refused::Blocked => ApiError::blocked(&cfg.messages),
+            Refused::Credentials(network) => {
+                refuse_credentials(cx, presents_token, network.map(|n| *n), count).await
+            }
+        }
+    }
+}
+
+/// Step 5: authenticates the request.
+/// JWT bearer tokens (D13) carry the policy of `auth.jwt.key`. A key's
+/// `allowed_ips` meet the resolved client address `client` (the peer, or
+/// the forwarded address behind a trusted proxy); a request without
+/// connection info has no known address (`None`), so a key with networks
+/// fails closed there. `cf_user`: the verified Cloudflare Access identity
+/// (step 3a).
+#[allow(clippy::too_many_arguments)]
+async fn authenticate(
+    state: &AppState,
+    cfg: &shield_config::Config,
+    headers: &HeaderMap,
+    source: &Source,
+    client: Option<IpAddr>,
+    cf_user: Option<&String>,
+    ip_blocked: bool,
+    trace: Option<&Arc<crate::access::Trace>>,
+) -> Result<Authenticated, Refused> {
+    // `auth.cloudflare_access.key`: a request with a valid assertion and
+    // no `Authorization` header is served under that key's policy as the
+    // assertion's identity (like a JWT user under `auth.jwt.key`).
+    let cf_policy_key = cfg
+        .auth
+        .cloudflare_access
+        .as_ref()
+        .and_then(|c| c.key.as_deref())
+        .filter(|_| cf_user.is_some() && !headers.contains_key(header::AUTHORIZATION));
+    // The user whose verified identity selected the policy key (JWT or
+    // Cloudflare Access), and which section named that key.
+    let mut jwt_user = None;
+    let mut policy_of = "auth.jwt.key";
+    let outcome = match (
+        &state.inner.jwt,
+        crate::auth::Authenticator::bearer(headers),
+    ) {
+        (Some(jwt), Some(token)) if crate::jwt::looks_like_jwt(token) => {
+            match jwt.verify(token).await {
+                Ok(user) => {
+                    let outcome = cfg.auth.jwt.as_ref().map_or(AuthOutcome::Failed, |j| {
+                        state.inner.auth.policy_key(&j.key, client)
+                    });
+                    if matches!(
+                        outcome,
+                        AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
+                    ) {
+                        jwt_user = Some(user);
+                    }
+                    outcome
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "JWT rejected");
+                    AuthOutcome::Failed
+                }
+            }
+        }
+        _ => match (cf_policy_key, cf_user) {
+            (Some(k), Some(user)) => {
+                let outcome = state.inner.auth.policy_key(k, client);
+                if matches!(
+                    outcome,
+                    AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
+                ) {
+                    jwt_user = Some(user.clone());
+                    policy_of = "auth.cloudflare_access.key";
+                }
+                outcome
+            }
+            _ => state.inner.auth.authenticate_from(headers, client),
+        },
+    };
+    match outcome {
+        AuthOutcome::Ok(idx) => Ok(Authenticated {
+            key: Some(state.inner.auth.key(idx).clone()),
+            jwt_user,
+        }),
+        AuthOutcome::Anonymous if ip_blocked => Err(Refused::Blocked),
+        AuthOutcome::Anonymous => Ok(Authenticated {
+            key: None,
+            jwt_user,
+        }),
+        AuthOutcome::Failed | AuthOutcome::KeyIpNotAllowed(_) if ip_blocked => {
+            Err(Refused::Blocked)
+        }
+        AuthOutcome::Failed => Err(Refused::Credentials(None)),
+        // Answered and counted exactly like a wrong key; recorded with the
+        // real reason and the key id (the event and the access record).
+        AuthOutcome::KeyIpNotAllowed(idx) => {
+            let k = state.inner.auth.key(idx);
+            let mut who = source.clone();
+            who.key_id = Some(k.id.clone());
+            who.user_id = jwt_user
+                .as_deref()
+                .map(crate::auth::escape_principal_id)
+                .filter(|u| !u.is_empty());
+            if let Some(t) = trace {
+                t.set_source(&who);
+            }
+            Err(Refused::Credentials(Some(Box::new(NetworkRefusal {
+                who,
+                client,
+                policy_of: jwt_user.is_some().then_some(policy_of),
+            }))))
+        }
+    }
 }
 
 /// 403 for a browser origin / Host rejection, naming the setting that
@@ -1330,11 +1514,8 @@ async fn handle_inner(
                 .check_origin(req.headers())
                 .map_err(|rej| (rej, false)),
         };
-        let preflight = crate::origin::is_preflight(&method, req.headers())
-            && ((Endpoint::from_path(&path).is_some()
-                && cfg.inbound.allowed_paths.contains(&path))
-                || crate::ollama::route(cfg, &path).is_some()
-                || crate::responses_api::Route::is_served_path(&path, cfg));
+        // Every path: the answer must not tell served paths from others.
+        let preflight = crate::origin::is_preflight(&method, req.headers());
         let app_origin = guard.app_origin(req.headers());
         let cors = match (verdict, app_origin) {
             (Ok(origin), _) => origin,
@@ -1353,10 +1534,20 @@ async fn handle_inner(
                 None
             }
         };
-        // CORS preflight (carries no credentials): answered before auth
-        // for the served API paths. Without an allowlisted origin (alert
-        // mode) the answer has no CORS headers, so the browser fails it.
+        // CORS preflight (carries no credentials): answered before auth,
+        // the same way for every path (a served one, an unknown one), so
+        // the answer does not tell which paths exist; the request that
+        // follows meets the route and authentication. A path Shield does
+        // not serve still raises its step-4 event (no strike: a browser
+        // sends preflights for a page). Without an allowlisted origin
+        // (alert mode) the answer has no CORS headers, so the browser
+        // fails it.
         if preflight {
+            if !serves_path(&path, cfg) {
+                let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
+                unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required, true)
+                    .await;
+            }
             return Ok(guard.preflight_response(cors));
         }
     }
@@ -1449,16 +1640,58 @@ async fn handle_inner(
             }
         }
         if cf_user.is_none() {
-            if !serves_path(&path, cfg) {
+            // One strike per request: a probe path earns its probe strike
+            // and the refusal is not counted as an authentication failure
+            // on top of it (the `auth_failure` event is still raised).
+            let struck = !serves_path(&path, cfg) && {
                 let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
-                unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required).await;
-            }
+                unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required, false)
+                    .await
+            };
             if ip_blocked {
                 return Err(ApiError::blocked(&cfg.messages));
             }
-            return Err(refuse_credentials(&cx, presents_token, None).await);
+            return Err(refuse_credentials(&cx, presents_token, None, !struck).await);
         }
     }
+
+    // A key's `allowed_ips` meet the resolved client address (the peer, or
+    // the forwarded address behind a trusted proxy); a request without
+    // connection info has no known address, so a key with networks fails
+    // closed (step 5).
+    let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
+    // `auth.check_before_routing`: step 5 runs here, before the route is
+    // looked up, like the assertion check of step 3a: without valid
+    // credentials every path but `/healthz` gets the same answer (a
+    // served path, a wrong method on it, an unknown path), and a path
+    // that is not served still raises its step-4 event, a probe path
+    // with its one strike instead of an authentication failure.
+    let early = if cfg.auth.check_before_routing && path != HEALTH_PATH {
+        match authenticate(
+            state,
+            cfg,
+            req.headers(),
+            &source,
+            client,
+            cf_user.as_ref(),
+            ip_blocked,
+            trace.as_ref(),
+        )
+        .await
+        {
+            Ok(a) => Some(a),
+            Err(refused) => {
+                let struck = !serves_path(&path, cfg) && {
+                    let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
+                    unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required, false)
+                        .await
+                };
+                return Err(refused.answer(&cx, cfg, presents_token, !struck).await);
+            }
+        }
+    } else {
+        None
+    };
 
     // Responses API routes (`inbound.responses_api`): creation runs the chat
     // pipeline below on a chat view of the request (`responses_api`); the
@@ -1498,7 +1731,7 @@ async fn handle_inner(
         .or(responses.as_ref().map(|_| Endpoint::ChatCompletions));
     let Some(endpoint) = endpoint else {
         let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
-        unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required).await;
+        unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required, false).await;
         return Err(route_not_found(&path, &cfg.inbound));
     };
     let route_method = native.map_or_else(|| endpoint.method(), crate::ollama::Route::method);
@@ -1524,95 +1757,25 @@ async fn handle_inner(
         return Ok(resp);
     }
 
-    // 5. Authentication.
-    // JWT bearer tokens (D13) carry the policy of `auth.jwt.key`. A key's
-    // `allowed_ips` meet the resolved client address (the peer, or the
-    // forwarded address behind a trusted proxy); a request without
-    // connection info has no known address, so a key with networks fails
-    // closed there.
-    let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
-    // `auth.cloudflare_access.key`: a request with a valid assertion and
-    // no `Authorization` header is served under that key's policy as the
-    // assertion's identity (like a JWT user under `auth.jwt.key`).
-    let cf_policy_key = cfg
-        .auth
-        .cloudflare_access
-        .as_ref()
-        .and_then(|c| c.key.as_deref())
-        .filter(|_| cf_user.is_some() && !req.headers().contains_key(header::AUTHORIZATION));
-    // The user whose verified identity selected the policy key (JWT or
-    // Cloudflare Access), and which section named that key.
-    let mut jwt_user = None;
-    let mut policy_of = "auth.jwt.key";
-    let outcome = match (
-        &state.inner.jwt,
-        crate::auth::Authenticator::bearer(req.headers()),
-    ) {
-        (Some(jwt), Some(token)) if crate::jwt::looks_like_jwt(token) => {
-            match jwt.verify(token).await {
-                Ok(user) => {
-                    let outcome = cfg.auth.jwt.as_ref().map_or(AuthOutcome::Failed, |j| {
-                        state.inner.auth.policy_key(&j.key, client)
-                    });
-                    if matches!(
-                        outcome,
-                        AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
-                    ) {
-                        jwt_user = Some(user);
-                    }
-                    outcome
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "JWT rejected");
-                    AuthOutcome::Failed
-                }
-            }
-        }
-        _ => match (cf_policy_key, &cf_user) {
-            (Some(k), Some(user)) => {
-                let outcome = state.inner.auth.policy_key(k, client);
-                if matches!(
-                    outcome,
-                    AuthOutcome::Ok(_) | AuthOutcome::KeyIpNotAllowed(_)
-                ) {
-                    jwt_user = Some(user.clone());
-                    policy_of = "auth.cloudflare_access.key";
-                }
-                outcome
-            }
-            _ => state.inner.auth.authenticate_from(req.headers(), client),
+    // 5. Authentication (already done before the route with
+    // `auth.check_before_routing`).
+    let Authenticated { key, jwt_user } = match early {
+        Some(a) => a,
+        None => match authenticate(
+            state,
+            cfg,
+            req.headers(),
+            &source,
+            client,
+            cf_user.as_ref(),
+            ip_blocked,
+            trace.as_ref(),
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(refused) => return Err(refused.answer(&cx, cfg, presents_token, true).await),
         },
-    };
-    let key = match outcome {
-        AuthOutcome::Ok(idx) => Some(state.inner.auth.key(idx).clone()),
-        AuthOutcome::Anonymous if ip_blocked => return Err(ApiError::blocked(&cfg.messages)),
-        AuthOutcome::Anonymous => None,
-        AuthOutcome::Failed | AuthOutcome::KeyIpNotAllowed(_) if ip_blocked => {
-            return Err(ApiError::blocked(&cfg.messages))
-        }
-        AuthOutcome::Failed => {
-            return Err(refuse_credentials(&cx, presents_token, None).await);
-        }
-        // Answered and counted exactly like a wrong key; recorded with the
-        // real reason and the key id (the event and the access record).
-        AuthOutcome::KeyIpNotAllowed(idx) => {
-            let k = state.inner.auth.key(idx);
-            let mut who = source.clone();
-            who.key_id = Some(k.id.clone());
-            who.user_id = jwt_user
-                .as_deref()
-                .map(crate::auth::escape_principal_id)
-                .filter(|u| !u.is_empty());
-            if let Some(t) = &trace {
-                t.set_source(&who);
-            }
-            let refusal = NetworkRefusal {
-                who,
-                client,
-                policy_of: jwt_user.is_some().then_some(policy_of),
-            };
-            return Err(refuse_credentials(&cx, presents_token, Some(refusal)).await);
-        }
     };
     // App origin with credentials (step 2): a valid key or JWT passes and
     // gets CORS headers; anything else gets the deferred rejection.
@@ -2150,6 +2313,7 @@ async fn handle_inner(
             timeouts = timeouts
                 .with_model(c.timeout.0)
                 .with_model_work(c.per_window(), c.max_request_windows)
+                .with_over_limit(c.over_limit())
                 .with_model_inputs(inputs);
         }
         let slots = Slots {
@@ -2322,6 +2486,7 @@ async fn handle_inner(
             .filter(|f| f.detector == MEDIA_DETECTOR)
             .map(|f| f.rule_id.clone())
             .collect();
+        let classifier_limits = classifier_limit_rules(&findings);
         findings.extend(tool_alerts);
         findings.extend(media.sources_for(&result.finding_segments));
         if !inspection_failed {
@@ -2343,6 +2508,8 @@ async fn handle_inner(
         if enforced {
             return Err(if inspection_failed {
                 inspection_error(&result.failures)
+            } else if let Some(rules) = classifier_limits {
+                classifier_limit_exceeded(&rules)
             } else {
                 media_blocked(&cfg.messages, &media_rules)
             });
@@ -2801,6 +2968,48 @@ impl MediaOutcome {
             .map(|(_, f)| f.clone())
             .collect()
     }
+}
+
+/// The classifier size limits (`over_limit.*` rules) of `findings` when
+/// they are the only findings, i.e. the request was refused only because
+/// it is too large for the classifier to judge (`over_limit: refuse`).
+fn classifier_limit_rules(findings: &[Finding]) -> Option<Vec<&'static str>> {
+    if findings.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::new();
+    for f in findings {
+        let rule = match (f.detector == shield_config::CLASSIFIER_KEY).then_some(f.rule_id.as_str())
+        {
+            Some("over_limit.max_windows") => "inbound.detectors.classifier.max_windows",
+            Some("over_limit.max_request_windows") => {
+                "inbound.detectors.classifier.max_request_windows"
+            }
+            Some("over_limit.deadline") => "the classifier's longest deadline",
+            _ => return None,
+        };
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Some(rules)
+}
+
+/// 413 for a request refused only because it is larger than the
+/// prompt-injection classifier may judge (`over_limit: refuse`): the
+/// client did nothing wrong but must send less text; retrying the same
+/// request cannot help.
+fn classifier_limit_exceeded(rules: &[&str]) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        "classifier_limit_exceeded",
+        format!(
+            "The request has more text than the security classifier may judge (limit reached: \
+             {}). Send less text, for example fewer or shorter messages or documents.",
+            rules.join(", ")
+        ),
+    )
 }
 
 /// 403 for a request blocked by the policy: `media_attack_detected` naming

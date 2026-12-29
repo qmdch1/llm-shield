@@ -127,8 +127,11 @@ pub struct PackageTrustConfig {
     /// written to `.npmrc`, `pip.conf`, `pyproject.toml`, requirements
     /// files, `.cargo/config.toml`, `nuget.config` and the like); an extra
     /// index (`--extra-index-url`), where a name on both indexes can come
-    /// from either (dependency confusion); TLS or checksum verification
-    /// turned off (`--trusted-host`, `GOSUMDB=off`, `strict-ssl false`).
+    /// from either (dependency confusion); a proxy (`npm_config_https_proxy`,
+    /// `--proxy`, yarn `httpsProxy`); a certificate authority of the call's
+    /// choosing (`cafile`, `caFilePath`; never approved); TLS or checksum
+    /// verification turned off (`--trusted-host`, `GOSUMDB=off`,
+    /// `strict-ssl false`).
     /// Evidence names the registry, the kind of place and the program or
     /// file, never the place.
     #[serde(default = "d_alert")]

@@ -428,12 +428,14 @@ impl JwksCache {
             }
             // Keep serving the previous keys until they reach `max_age`.
             Err(e) => {
-                let e = match &self.proxy_userinfo {
-                    Some(u) => e.replace(u.as_str(), "<redacted>"),
-                    None => e,
-                };
+                // By structure (the user info of every URL in the text), then
+                // the proxy's own user info wherever else it appears.
+                let mut e = crate::auth::outbound::redact_url_userinfo(&e);
+                if let Some(u) = &self.proxy_userinfo {
+                    e = e.replace(u.as_str(), "<redacted>");
+                }
                 tracing::warn!(
-                    url = %self.url,
+                    url = %crate::auth::outbound::redact_url_userinfo(&self.url),
                     via_proxy = self.uses_proxy,
                     error = %e,
                     "JWKS fetch failed"
@@ -449,14 +451,14 @@ impl JwksCache {
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::auth::outbound::redacted_error_chain(&e))?;
         if !resp.status().is_success() {
             return Err(format!("status {}", resp.status()));
         }
         let mut buf = Vec::new();
         let mut body = resp.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
+            let chunk = chunk.map_err(|e| crate::auth::outbound::redacted_error_chain(&e))?;
             if buf.len() + chunk.len() > MAX_JWKS_BYTES {
                 return Err("JWKS too large".into());
             }
@@ -1203,11 +1205,11 @@ mod tests {
                 JwtError::Claims("iss"),
             ),
             (
-                bad(&|c| c["exp"] = json!(now as i64 - 31)),
+                bad(&|c| c["exp"] = json!(now as i64 - 120)),
                 JwtError::Claims("exp"),
             ),
             (
-                bad(&|c| c["nbf"] = json!(now as i64 + 31)),
+                bad(&|c| c["nbf"] = json!(now as i64 + 120)),
                 JwtError::Claims("nbf"),
             ),
             // Signed by another key under k1's kid.
@@ -1229,11 +1231,12 @@ mod tests {
         ] {
             assert_eq!(v.verify(&tok).await.unwrap_err(), want);
         }
-        // Within the 30 s leeway.
-        assert!(v
-            .verify(&bad(&|c| c["exp"] = json!(now as i64 - 20)))
-            .await
-            .is_ok());
+        // Within the 30 s leeway, with the time taken afresh: the cases
+        // above can take seconds on a loaded runner.
+        let now = now_secs();
+        let mut c = cf_claims(now);
+        c["exp"] = json!(now as i64 - 15);
+        assert!(v.verify(&k1.sign(hdr.clone(), c)).await.is_ok());
     }
 
     /// An unknown `kid` fetches the keys again (key rotation), but at most

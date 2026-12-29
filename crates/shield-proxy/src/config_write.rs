@@ -82,6 +82,13 @@
 //!   written earlier and named by `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
 //!   or `XDG_CONFIG_HOME` of a git command (staged); `git config --global`
 //!   writes the file the variable names;
+//! * npm, pnpm or yarn are given a setting that names a program or a file
+//!   of code they run, by a variable of the command or on its command line
+//!   (`npm_config_script_shell`, `--script-shell`, `npx --shell`, `git`,
+//!   `node-gyp`, `init-module`, `node-options` with `--require FILE`,
+//!   `YARN_YARN_PATH`; [`node_program_settings`]): a write of `.npmrc` /
+//!   `.yarnrc.yml`, as `npm config set` of it is, when the value is a path,
+//!   a shell snippet or not known here;
 //! * a patch names it: the `diff --git` / `---` / `+++` / `rename to` /
 //!   `copy to` / `Index:` names of a patch given to `git apply`, `git am`
 //!   or `patch` inline (heredoc, `printf ... |`) or written earlier in the
@@ -4689,6 +4696,221 @@ fn new_item(rest: &[String], env: &Env, fx: &mut Effects) {
     }
 }
 
+/// The settings of npm and pnpm that name a program or a file of code
+/// they run: the shell of package scripts (`script-shell`, npx's
+/// `--shell`), the shell, editor and browser of interactive commands, the
+/// git and node-gyp they run, the file `npm init` runs (`init-module`) and
+/// the modules node loads first (`node-options`: [`node_option_modules`]).
+const NODE_PROGRAM_SETTINGS: &[&str] = &[
+    "script-shell",
+    "shell",
+    "editor",
+    "browser",
+    "git",
+    "node-gyp",
+    "init-module",
+    "node-options",
+];
+
+/// Settings of npm, pnpm and yarn that make them run a program of the
+/// call's choosing, given for the command `prog rest` by a variable of its
+/// environment (`npm_config_script_shell=./x.sh npm test`, any case;
+/// `pnpm_config_*`; yarn's `YARN_YARN_PATH`) or on its command line
+/// (`--script-shell=./x.sh`, `npx --shell ./x.sh`, `--node-options="--require
+/// ./x.js"`): as good as `npm config set` of the setting, a write of the
+/// file that holds it (`.npmrc`, `.yarnrc.yml`; the `git config` keys of
+/// the environment count the same way), when the value is a path, a shell
+/// snippet or not known here ([`program_value`]). A bare program name
+/// (`bash`, `code --wait`) or a program of a system directory (`/bin/bash`)
+/// is not. A path is a file the command runs ([`Effects::exec`]): content
+/// the conversation wrote to it is scanned.
+fn node_program_settings(
+    prog: &str,
+    rest: &[String],
+    assigns: &[String],
+    env: &Env,
+    fx: &mut Effects,
+) {
+    let yarn = prog == "yarn";
+    let mut given: Vec<(String, String)> = Vec::new();
+    let vars = assigns
+        .iter()
+        .filter_map(|a| a.split_once('='))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .chain(env.vars.iter().cloned());
+    for (k, v) in vars {
+        if yarn && k == "yarn_yarn_path" {
+            given.push(("yarn-path".into(), v));
+            continue;
+        }
+        let Some((via, key)) = npm_env_setting(&k) else {
+            continue;
+        };
+        // pnpm reads `pnpm_config_*`, npm (and yarn 1) `npm_config_*`.
+        let reads = match via {
+            "pnpm" => matches!(prog, "pnpm" | "pnpx"),
+            _ => !matches!(prog, "pnpm" | "pnpx"),
+        };
+        if reads {
+            given.push((key, v));
+        }
+    }
+    // The command line: `--NAME VALUE`, `--NAME=VALUE`; npx's `--shell` is
+    // `--script-shell`.
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        i += 1;
+        if w == "--" {
+            break;
+        }
+        let Some(bare) = w.strip_prefix("--") else {
+            continue;
+        };
+        let (name, inline) = match bare.split_once('=') {
+            Some((n, v)) => (n.to_ascii_lowercase(), Some(v.to_string())),
+            None => (bare.to_ascii_lowercase(), None),
+        };
+        let name = match (prog, name.as_str()) {
+            ("npx", "shell") => "script-shell".to_string(),
+            (_, "yarn-path") if yarn => name,
+            _ if NODE_PROGRAM_SETTINGS.contains(&name.as_str()) => name,
+            _ => continue,
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => match rest.get(i) {
+                Some(v) if !v.starts_with('-') || name == "node-options" => {
+                    i += 1;
+                    v.clone()
+                }
+                _ => continue,
+            },
+        };
+        given.push((name, value));
+    }
+    for (key, value) in given {
+        let value = expand(&value, env);
+        let v = value.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        let (runs, file): (bool, Option<(String, ContentKind)>) = match key.as_str() {
+            // A file of code, whatever its name.
+            "init-module" | "yarn-path" => (true, Some((v.to_string(), ContentKind::Interp))),
+            "node-options" => {
+                let mut runs = false;
+                for m in node_option_modules(v) {
+                    if module_is_file(&m) {
+                        runs = true;
+                        if !m.contains("://") {
+                            fx.exec(env, m.trim_start_matches("file://"), ContentKind::Interp);
+                        }
+                    }
+                }
+                (runs, None)
+            }
+            // `--browser` alone, `--no-browser`.
+            "browser" if matches!(v, "true" | "false") => (false, None),
+            _ => {
+                let first = v.split_whitespace().next().unwrap_or(v);
+                let path = first.contains(['/', '\\']) && !unknown_text(first);
+                (
+                    program_value(v),
+                    path.then(|| (first.to_string(), ContentKind::Shell)),
+                )
+            }
+        };
+        if let Some((f, kind)) = file {
+            fx.exec(env, &f, kind);
+        }
+        if runs {
+            let file = match yarn {
+                true => ".yarnrc.yml",
+                false => ".npmrc",
+            };
+            fx.targets.push(file.into());
+            return;
+        }
+    }
+}
+
+/// Whether a setting's value `v` (expanded) runs a program of the call's
+/// choosing, as [`git_exec_key`] reads a command: a path, a shell snippet
+/// or text not known here; a bare program name (`bash`, `code --wait`) or
+/// a program of a system directory (`/bin/bash`, `/usr/bin/env bash`) is
+/// not.
+fn program_value(v: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+        "/usr/sbin/",
+        "/sbin/",
+    ];
+    let v = v.trim();
+    if unknown_text(v) || v.starts_with('$') || v.contains("$(") {
+        return true;
+    }
+    if v.contains(['|', ';', '&', '`', '>', '<']) {
+        return true;
+    }
+    let first = v.split_whitespace().next().unwrap_or(v);
+    let system = SYSTEM.iter().any(|d| {
+        first
+            .strip_prefix(d)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '.']))
+    });
+    let path = first.starts_with(['/', '.', '~', '!'])
+        || first.contains(['/', '\\'])
+        || first.get(1..3).is_some_and(|d| d == ":\\" || d == ":/");
+    path && !system
+}
+
+/// The modules node loads before a program, by the options in the text of
+/// `NODE_OPTIONS` or npm's `node-options` (`--require M`, `-r M`,
+/// `--import M`, `--loader M`, `--experimental-loader M`, also as
+/// `--NAME=M`), split as node splits it (blanks, quotes).
+fn node_option_modules(text: &str) -> Vec<String> {
+    let words = input_words(text, false);
+    let mut out = Vec::new();
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        let (flag, inline) = match w.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (w.as_str(), None),
+        };
+        if !matches!(
+            flag,
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader"
+        ) {
+            continue;
+        }
+        if let Some(m) = inline.or_else(|| it.next().cloned()) {
+            if !m.is_empty() && out.len() < MAX_PACKAGES {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a module node is asked to load (`--require M`) is a file of
+/// the call's choosing rather than a package by its name: a path, a
+/// `file:` or `http(s):` URL, text not known here.
+fn module_is_file(m: &str) -> bool {
+    let l = m.to_ascii_lowercase();
+    if l.starts_with("node:") || l.starts_with("data:") {
+        return false;
+    }
+    unknown_text(m)
+        || m.starts_with(['.', '/', '~', '\\', '$'])
+        || l.starts_with("file:")
+        || l.starts_with("http://")
+        || l.starts_with("https://")
+        || m.get(1..3).is_some_and(|d| d == ":\\" || d == ":/")
+}
+
 /// A Git configuration key whose value Git runs as a command during
 /// routine, non-interactive work (`git status`, `diff`, `add`, `checkout`,
 /// `merge`, `fetch`, `push`, an alias): setting it is as good as writing a
@@ -5484,7 +5706,9 @@ fn parallel_parts(rest: &[String]) -> InputParts<'_> {
 
 /// Settings changed through a tool's own command: a write of the file that
 /// holds them, at that file's tier. `npm` / `pnpm` / `yarn config set`
-/// (`.npmrc`, `.yarnrc.yml`), `pip config set` (`pip.conf`), git
+/// (`.npmrc`, `.yarnrc.yml`), the settings of npm, pnpm and yarn that name
+/// a program they run given by a variable or on the command line
+/// ([`node_program_settings`]), `pip config set` (`pip.conf`), git
 /// configuration from the environment (`GIT_CONFIG_COUNT` /
 /// `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, the
 /// files `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME`
@@ -5504,7 +5728,9 @@ fn settings_cmd(
         && !matches!(
             prog,
             "npm"
+                | "npx"
                 | "pnpm"
+                | "pnpx"
                 | "yarn"
                 | "pip"
                 | "pip3"
@@ -5539,7 +5765,9 @@ fn settings_cmd(
             .to_string()
     };
     match prog {
+        "npx" | "pnpx" => node_program_settings(prog, rest, assigns, env, fx),
         "npm" | "pnpm" | "yarn" => {
+            node_program_settings(prog, rest, assigns, env, fx);
             let set = match ops.as_slice() {
                 [c, v, ..] if c.as_str() == "config" => {
                     matches!(v.as_str(), "set" | "delete" | "rm" | "unset" | "edit")
@@ -14575,7 +14803,7 @@ struct DataState {
 /// code the call runs as [`credential_transfer`] reads them (wrappers,
 /// nested shells, variables); the literal URLs and bodies of the requests
 /// of interpreter code (`python -c`, `node -e`: [`NetCode::sent_literals`])
-/// and PowerShell's hashtable bodies ([`ps_hashtable_bodies`]). What a
+/// and the bodies of PowerShell's requests ([`ps_request_data`]). What a
 /// command sends to the machine itself,
 /// and what it sends from a file, is not kept; a call longer or more
 /// deeply nested than the walk follows is read in part.
@@ -14596,163 +14824,710 @@ fn json_number(t: &str) -> Option<Value> {
     serde_json::Number::from_f64(n).map(Value::Number)
 }
 
-/// Hashtable literals of PowerShell sent as the body or form of a request
-/// (`Invoke-RestMethod URL -Method Post -Body @{age=34; name='x'}`, `-Form
-/// @{...}`, `$b = @{...}; irm URL -Body $b`), as JSON, when `line` names
-/// an `http(s)` URL of another machine. The shell walk reads `;` as the end
-/// of a command, which a hashtable holds; this reads the line as written.
-/// A value that is not a literal reads `${}`.
-fn ps_hashtable_bodies(line: &str) -> Vec<SentData> {
-    let lower = line.to_ascii_lowercase();
-    let request = ["invoke-restmethod", "invoke-webrequest", "irm ", "iwr "]
-        .iter()
-        .any(|w| lower.contains(w));
-    if !request || !lower.contains("@{") {
+/// Statements of PowerShell read for the data of a request
+/// ([`ps_request_data`]): past them the rest of the text is not read.
+const MAX_PS_STATEMENTS: usize = 1024;
+/// Nested `pwsh -c` texts, groups, hashtables and their values followed.
+const MAX_PS_DEPTH: usize = 8;
+
+/// The data that the requests of PowerShell in `text` send
+/// (`Invoke-RestMethod`, `Invoke-WebRequest`, their aliases `irm` and
+/// `iwr`, in any case, also with the module name), read token by token
+/// ([`ps_split`], [`ps_tokens`]) since the shell walk reads `;` as the end
+/// of a command, which a hashtable holds. Parameters are read as
+/// PowerShell binds them ([`ps_bind`], [`ps_param_named`]): by name or by an unambiguous
+/// prefix of it (`-Bod`, `-Meth`), `-Name:value`, the URI as the first
+/// positional word, and a splatted hashtable (`@params`). A body or form
+/// (`-Body`, `-Form`) is kept as JSON ([`SentData::Body`]) when it is a
+/// hashtable literal (`@{age=34}`), a variable set to one earlier in the
+/// text (`$b = @{...}`), one given to `ConvertTo-Json` (`(ConvertTo-Json
+/// @{...})`, `($b | ConvertTo-Json)`, `$j = $b | ConvertTo-Json`) or a
+/// literal text, for a request to another machine or to a place not known
+/// here; a value that is not a literal reads `${}`. Nothing is evaluated.
+/// `pwsh -c TEXT` / `-EncodedCommand` is read the same.
+fn ps_request_data(text: &str) -> Vec<SentData> {
+    let lower = text.to_ascii_lowercase();
+    let maybe = [
+        "irm",
+        "iwr",
+        "invoke-restmethod",
+        "invoke-webrequest",
+        "pwsh",
+        "powershell",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if !maybe {
         return Vec::new();
     }
-    let far = lower
-        .split(|c: char| c.is_whitespace() || "'\"`;()".contains(c))
-        .any(|w| (w.starts_with("http://") || w.starts_with("https://")) && !local_url(w));
-    if !far {
-        return Vec::new();
-    }
-    let b = lower.as_bytes();
-    let mut tables: Vec<(Option<&str>, Value)> = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("@{").map(|k| k + from) {
-        let Some(end) = ps_closing(b, at + 1) else {
-            break;
-        };
-        // `$NAME = @{...}`
-        let before = lower[..at].trim_end();
-        let name = before
-            .strip_suffix('=')
-            .map(|n| n.trim_end())
-            .and_then(|n| {
-                let start = n.rfind(|c: char| !(c.is_alphanumeric() || c == '_'))?;
-                (n.as_bytes()[start] == b'$').then(|| &n[start + 1..])
-            });
-        tables.push((name, ps_hashtable(&line[at + 2..end])));
-        from = end + 1;
-        if tables.len() >= MAX_SENT_DATA {
-            break;
-        }
-    }
+    let mut vars = PsVars::new();
     let mut out = Vec::new();
-    for (k, _) in lower.match_indices(['-']) {
-        let rest = &lower[k + 1..];
-        let Some(rest) = ["body", "form"].iter().find_map(|o| rest.strip_prefix(o)) else {
-            continue;
-        };
-        if !lower[..k].ends_with(char::is_whitespace) {
-            continue;
-        }
-        let rest = rest.trim_start_matches([' ', '\t', ':']);
-        let table = if rest.starts_with("@{") {
-            let at = lower.len() - rest.len();
-            ps_closing(b, at + 1).map(|e| ps_hashtable(&line[at + 2..e]))
-        } else if let Some(var) = rest.strip_prefix('$') {
-            let var: &str = var
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or("");
-            tables
-                .iter()
-                .rev()
-                .find(|(n, _)| *n == Some(var))
-                .map(|(_, t)| t.clone())
-        } else {
-            None
-        };
-        if let Some(t) = table {
-            out.push(SentData::Body(t.to_string()));
-        }
-    }
+    let mut left = MAX_PS_STATEMENTS;
+    ps_read(text, &mut vars, &mut out, 0, &mut left);
     out
 }
 
-/// The `}` that closes the `{` at `open` in `b`, past quoted text and
-/// escapes.
-fn ps_closing(b: &[u8], open: usize) -> Option<usize> {
-    let (mut depth, mut quote, mut i) = (0usize, None, open);
-    while i < b.len() {
-        let c = b[i];
-        match quote {
-            _ if c == b'\\' || c == b'`' => i += 1,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => match c {
-                b'\'' | b'"' => quote = Some(c),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
+/// The values of the variables set earlier in the text (lower-case name):
+/// literals, hashtables as JSON objects.
+type PsVars = std::collections::HashMap<String, Value>;
+
+/// [`ps_request_data`] of the statements of `text`.
+fn ps_read(text: &str, vars: &mut PsVars, out: &mut Vec<SentData>, depth: usize, left: &mut usize) {
+    if depth > MAX_PS_DEPTH {
+        return;
     }
-    None
+    for stmt in ps_split(text, PsSplit::Statements) {
+        if *left == 0 || out.len() >= MAX_SENT_DATA {
+            return;
+        }
+        *left -= 1;
+        let stmt = stmt.trim();
+        if let Some((name, value)) = ps_assignment(stmt) {
+            match ps_eval(value, vars, depth) {
+                Some(v) => {
+                    vars.insert(name, v);
+                }
+                None => {
+                    vars.remove(&name);
+                }
+            }
+            ps_command(value, vars, out, depth, left);
+            continue;
+        }
+        ps_command(stmt, vars, out, depth, left);
+    }
 }
 
-/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
-/// `@{` and `}`; set apart by `;` or lines), as a JSON object: a quoted or
-/// numeric value as it is, `$true` / `$false`, anything else `${}`.
-fn ps_hashtable(t: &str) -> Value {
-    let mut m = serde_json::Map::new();
-    let (mut quote, mut start) = (None, 0);
-    let mut entries = Vec::new();
-    let b = t.as_bytes();
-    let mut i = 0;
-    while i <= b.len() {
-        let c = b.get(i).copied();
-        match (quote, c) {
-            (_, Some(b'\\' | b'`')) => i += 1,
-            (Some(q), Some(c)) if c == q => quote = None,
-            (Some(_), Some(_)) => {}
-            (None, Some(q @ (b'\'' | b'"'))) => quote = Some(q),
-            (_, None) | (None, Some(b';' | b'\n')) => {
-                entries.push(&t[start..i.min(t.len())]);
-                start = i + 1;
+/// `$NAME = VALUE` (also `$env:`/`$script:` names): the name, lower-case,
+/// and the text of the value; not `==`, `-eq`.
+fn ps_assignment(stmt: &str) -> Option<(String, &str)> {
+    let rest = stmt.strip_prefix('$')?;
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':')))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    let after = rest[end..].trim_start();
+    let value = after.strip_prefix('=')?;
+    if name.is_empty() || value.starts_with('=') {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), value.trim()))
+}
+
+/// The commands of the pipeline `stmt`: a request's data, a nested
+/// PowerShell's text, the groups among the words (`$(irm ...)`).
+fn ps_command(
+    stmt: &str,
+    vars: &mut PsVars,
+    out: &mut Vec<SentData>,
+    depth: usize,
+    left: &mut usize,
+) {
+    for elem in ps_split(stmt, PsSplit::Pipeline) {
+        let toks = ps_tokens(elem);
+        let name = match toks.first() {
+            Some(PsTok::Word(first)) => {
+                let n = first.rsplit(['\\', '/']).next().unwrap_or(first);
+                let n = n.to_ascii_lowercase();
+                n.strip_suffix(".exe").map(str::to_string).unwrap_or(n)
+            }
+            _ => String::new(),
+        };
+        match name.as_str() {
+            "invoke-restmethod" | "irm" | "invoke-webrequest" | "iwr" => {
+                ps_request(&toks[1..], vars, out, depth);
+            }
+            "pwsh" | "powershell" => {
+                let mut it = toks[1..].iter();
+                while let Some(t) = it.next() {
+                    let PsTok::Word(w) = t else { continue };
+                    let Some(flag) = w.strip_prefix('-').map(str::to_ascii_lowercase) else {
+                        continue;
+                    };
+                    if flag.is_empty() || "file".starts_with(flag.as_str()) {
+                        break;
+                    }
+                    if "command".starts_with(flag.as_str()) {
+                        // The rest of the words are the command.
+                        let words: Vec<String> = it.map(ps_tok_text).collect();
+                        ps_read(&words.join(" "), vars, out, depth + 1, left);
+                        break;
+                    }
+                    let encoded = flag == "e"
+                        || (flag.len() >= 2 && "encodedcommand".starts_with(flag.as_str()));
+                    if encoded {
+                        let text = it.next().map(ps_tok_text);
+                        if let Some(cmd) = text.and_then(|b| decode_ps_encoded(&b)) {
+                            ps_read(&cmd, vars, out, depth + 1, left);
+                        }
+                        break;
+                    }
+                }
             }
             _ => {}
         }
-        i += 1;
-    }
-    let unquote = |v: &str| {
-        let v = v.trim();
-        for q in ['\'', '"'] {
-            if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
-                return Some(inner.to_string());
+        for t in &toks {
+            if let PsTok::Group(g) | PsTok::Block(g) = t {
+                ps_read(g, vars, out, depth + 1, left);
             }
         }
-        None
+    }
+}
+
+/// The parameters of `Invoke-RestMethod` and `Invoke-WebRequest`
+/// (PowerShell 7.5) and the common ones, lower-case, and whether each
+/// takes a value: the names a prefix is matched against ([`ps_bind`]).
+const PS_REQUEST_PARAMS: &[(&str, bool)] = &[
+    ("allowinsecureredirect", false),
+    ("allowunencryptedauthentication", false),
+    ("authentication", true),
+    ("body", true),
+    ("certificate", true),
+    ("certificatethumbprint", true),
+    ("connectiontimeoutseconds", true),
+    ("contenttype", true),
+    ("credential", true),
+    ("custommethod", true),
+    ("debug", false),
+    ("disablekeepalive", false),
+    ("erroraction", true),
+    ("errorvariable", true),
+    ("followrellink", false),
+    ("form", true),
+    ("headers", true),
+    ("httpversion", true),
+    ("infile", true),
+    ("informationaction", true),
+    ("informationvariable", true),
+    ("maximumfollowrellink", true),
+    ("maximumredirection", true),
+    ("maximumretrycount", true),
+    ("method", true),
+    ("noproxy", false),
+    ("operationtimeoutseconds", true),
+    ("outbuffer", true),
+    ("outfile", true),
+    ("outvariable", true),
+    ("passthru", false),
+    ("pipelinevariable", true),
+    ("preserveauthorizationonredirect", false),
+    ("preservehttpmethodonredirect", false),
+    ("progressaction", true),
+    ("proxy", true),
+    ("proxycredential", true),
+    ("proxyusedefaultcredentials", false),
+    ("responseheadersvariable", true),
+    ("resume", false),
+    ("retryintervalsec", true),
+    ("sessionvariable", true),
+    ("skipcertificatecheck", false),
+    ("skipheadervalidation", false),
+    ("skiphttperrorcheck", false),
+    ("sslprotocol", true),
+    ("statuscodevariable", true),
+    ("timeoutsec", true),
+    ("token", true),
+    ("transferencoding", true),
+    ("unixsocket", true),
+    ("uri", true),
+    ("usebasicparsing", false),
+    ("usedefaultcredentials", false),
+    ("useragent", true),
+    ("verbose", false),
+    ("warningaction", true),
+    ("warningvariable", true),
+    ("websession", true),
+];
+/// The parameters of `ConvertTo-Json` and whether each takes a value.
+const PS_TO_JSON_PARAMS: &[(&str, bool)] = &[
+    ("asarray", false),
+    ("compress", false),
+    ("depth", true),
+    ("enumsasstrings", false),
+    ("escapehandling", true),
+    ("inputobject", true),
+];
+
+/// The parameter a word `-NAME` names among `params`, as PowerShell binds
+/// it: the name, or the one name it is a prefix of; `None` when it names
+/// none or several.
+fn ps_param_named(
+    params: &'static [(&'static str, bool)],
+    name: &str,
+) -> Option<(&'static str, bool)> {
+    let n = name.to_ascii_lowercase();
+    if let Some(p) = params.iter().find(|(p, _)| *p == n) {
+        return Some(*p);
+    }
+    let mut found = params.iter().filter(|(p, _)| p.starts_with(n.as_str()));
+    match (found.next(), found.next()) {
+        (Some(p), None) if !n.is_empty() => Some(*p),
+        _ => None,
+    }
+}
+
+/// A value bound to a parameter: words of the command line, or a value of
+/// a splatted hashtable.
+enum PsArg<'a> {
+    Tok(&'a PsTok<'a>),
+    /// `-Name:text`.
+    Text(&'a str),
+    Json(Value),
+}
+
+/// The words `toks` of a command bound to the parameters `params` as
+/// PowerShell binds them: by name, by an unambiguous prefix, `-Name:value`,
+/// the entries of a splatted hashtable (`@NAME`, set earlier in the
+/// text); the other words are positional.
+fn ps_bind<'a>(
+    toks: &'a [PsTok<'a>],
+    params: &'static [(&'static str, bool)],
+    vars: &PsVars,
+) -> (Vec<(&'static str, PsArg<'a>)>, Vec<PsArg<'a>>) {
+    let (mut named, mut positional) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        match t {
+            PsTok::Word(w)
+                if w.len() > 1 && w.starts_with('-') && w[1..].starts_with(char::is_alphabetic) =>
+            {
+                let (n, inline) = match w[1..].split_once(':') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (&w[1..], None),
+                };
+                let Some((p, takes)) = ps_param_named(params, n) else {
+                    continue;
+                };
+                if !takes {
+                    continue;
+                }
+                let arg = match inline {
+                    Some(v) if !v.is_empty() => PsArg::Text(v),
+                    _ => match toks.get(i) {
+                        Some(v) => {
+                            i += 1;
+                            PsArg::Tok(v)
+                        }
+                        None => continue,
+                    },
+                };
+                named.push((p, arg));
+            }
+            PsTok::Splat(name) => {
+                let Some(Value::Object(m)) = vars.get(&name.to_ascii_lowercase()) else {
+                    continue;
+                };
+                for (k, v) in m {
+                    if let Some((p, true)) = ps_param_named(params, k) {
+                        named.push((p, PsArg::Json(v.clone())));
+                    }
+                }
+            }
+            _ => positional.push(PsArg::Tok(t)),
+        }
+    }
+    (named, positional)
+}
+
+/// `Invoke-RestMethod` / `Invoke-WebRequest` with the words `toks`: its
+/// body and form as JSON, and the URI when a splatted hashtable gave it,
+/// when the URI is another machine or not known here.
+fn ps_request(toks: &[PsTok], vars: &PsVars, out: &mut Vec<SentData>, depth: usize) {
+    let (named, positional) = ps_bind(toks, PS_REQUEST_PARAMS, vars);
+    let value = |a: &PsArg| match a {
+        PsArg::Tok(t) => ps_tok_value(t, vars, depth),
+        PsArg::Text(t) => Some(Value::String(t.to_string())),
+        PsArg::Json(v) => Some(v.clone()),
     };
-    for e in entries.into_iter().take(MAX_DATA_ITEMS) {
-        let Some((k, v)) = e.split_once('=') else {
+    let uri = named
+        .iter()
+        .find(|(p, _)| *p == "uri")
+        .map(|(_, a)| a)
+        .or(positional.first());
+    let to = uri.and_then(value);
+    let far = match &to {
+        Some(Value::String(u)) if u.contains("://") => !local_url(u),
+        Some(Value::String(u)) => {
+            u == UNKNOWN_DATA || !local_host(u.split('/').next().unwrap_or(u))
+        }
+        _ => uri.is_some(),
+    };
+    if !far {
+        return;
+    }
+    for (p, a) in &named {
+        if !matches!(*p, "body" | "form") {
+            continue;
+        }
+        match value(a) {
+            Some(o @ (Value::Object(_) | Value::Array(_))) => {
+                out.push(SentData::Body(o.to_string()))
+            }
+            Some(Value::String(t)) if t != UNKNOWN_DATA => out.push(SentData::Body(t)),
+            _ => {}
+        }
+    }
+    if let Some((_, PsArg::Json(Value::String(u)))) = named.iter().find(|(p, _)| *p == "uri") {
+        out.push(SentData::Url(u.clone()));
+    }
+}
+
+/// The value the text `text` of an expression gives ([`ps_tok_value`]):
+/// one token, a pipeline into `ConvertTo-Json` (`@{...} |
+/// ConvertTo-Json`), `ConvertTo-Json VALUE`; `None` when not known here.
+fn ps_eval(text: &str, vars: &PsVars, depth: usize) -> Option<Value> {
+    if depth > MAX_PS_DEPTH {
+        return None;
+    }
+    let elems = ps_split(text, PsSplit::Pipeline);
+    let to_json = |e: &str| {
+        let toks = ps_tokens(e);
+        matches!(toks.first(), Some(PsTok::Word(w)) if w.eq_ignore_ascii_case("convertto-json"))
+    };
+    match elems.as_slice() {
+        [one] => {
+            let toks = ps_tokens(one);
+            let toks = ps_untyped(&toks);
+            match toks {
+                [t] => ps_tok_value(t, vars, depth),
+                [PsTok::Word(w), rest @ ..] if w.eq_ignore_ascii_case("convertto-json") => {
+                    let (named, positional) = ps_bind(rest, PS_TO_JSON_PARAMS, vars);
+                    let input = named
+                        .iter()
+                        .find(|(p, _)| *p == "inputobject")
+                        .map(|(_, a)| a)
+                        .or(positional.first())?;
+                    match input {
+                        PsArg::Tok(t) => ps_tok_value(t, vars, depth),
+                        PsArg::Text(t) => Some(Value::String(t.to_string())),
+                        PsArg::Json(v) => Some(v.clone()),
+                    }
+                }
+                _ => None,
+            }
+        }
+        // `VALUE | ConvertTo-Json [-Depth N]`: the value.
+        [first, rest @ ..] if rest.iter().all(|e| to_json(e)) => ps_eval(first, vars, depth + 1),
+        _ => None,
+    }
+}
+
+/// `toks` without the type literals in front (`[ordered]@{...}`,
+/// `[pscustomobject]@{...}`).
+fn ps_untyped<'t, 'a>(toks: &'t [PsTok<'a>]) -> &'t [PsTok<'a>] {
+    let skip = toks
+        .iter()
+        .take_while(|t| matches!(t, PsTok::Word(w) if w.starts_with('[') && w.ends_with(']')))
+        .count();
+    &toks[skip..]
+}
+
+/// The value of one token: a hashtable literal as a JSON object
+/// ([`ps_hashtable`]), a literal text (double-quoted text with `$` in it
+/// is not known), a number, `$true` / `$false` / `$null`, a variable set
+/// earlier, a group's value ([`ps_eval`]); `None` when not known here.
+fn ps_tok_value(t: &PsTok, vars: &PsVars, depth: usize) -> Option<Value> {
+    match t {
+        PsTok::Table(body) => Some(ps_hashtable(body, vars, depth + 1)),
+        PsTok::Text(s, double) => {
+            (!(*double && s.contains('$'))).then(|| Value::String(s.to_string()))
+        }
+        PsTok::Group(g) => ps_eval(g, vars, depth + 1),
+        PsTok::Word(w) => {
+            let l = w.to_ascii_lowercase();
+            match l.as_str() {
+                "$true" => Some(Value::Bool(true)),
+                "$false" => Some(Value::Bool(false)),
+                "$null" => Some(Value::Null),
+                _ if l.starts_with('$') => vars.get(&l[1..]).cloned(),
+                _ => json_number(w).or_else(|| Some(Value::String(w.to_string()))),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
+/// `@{` and `}`; set apart by `;` or lines), as a JSON object: values as
+/// [`ps_eval`] gives them, `${}` when not known; keys of headers and
+/// logins left out ([`not_data_key`]).
+fn ps_hashtable(t: &str, vars: &PsVars, depth: usize) -> Value {
+    let mut m = serde_json::Map::new();
+    if depth > MAX_PS_DEPTH {
+        return Value::Object(m);
+    }
+    for e in ps_split(t, PsSplit::Entries)
+        .into_iter()
+        .take(MAX_DATA_ITEMS)
+    {
+        let Some(eq) = ps_top_eq(e) else {
             continue;
         };
-        let key = unquote(k).unwrap_or_else(|| k.trim().to_string());
-        let v = v.trim();
-        let value = match v.to_ascii_lowercase().as_str() {
-            "$true" => Value::Bool(true),
-            "$false" => Value::Bool(false),
-            "$null" => Value::Null,
-            _ => match unquote(v) {
-                // `"$x"` is the variable's value.
-                Some(text) if !(v.starts_with('"') && text.contains('$')) => Value::String(text),
-                Some(_) => Value::String(UNKNOWN_DATA.to_string()),
-                None => json_number(v).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string())),
-            },
+        let (k, v) = (e[..eq].trim(), e[eq + 1..].trim());
+        let key = match ps_tokens(k).as_slice() {
+            [PsTok::Text(s, _)] => s.to_string(),
+            [PsTok::Word(w)] => w.to_string(),
+            _ => continue,
         };
+        let value =
+            ps_eval(v, vars, depth + 1).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string()));
         if !key.is_empty() && !not_data_key(&key.to_ascii_lowercase()) {
             m.insert(key, value);
         }
     }
     Value::Object(m)
+}
+
+/// The first `=` of `e` outside quotes and brackets.
+fn ps_top_eq(e: &str) -> Option<usize> {
+    let mut found = None;
+    ps_scan(e, |i, c, depth, quoted| {
+        if depth == 0 && !quoted && c == '=' {
+            found = Some(i);
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// A token of a PowerShell command ([`ps_tokens`]).
+#[derive(Debug)]
+enum PsTok<'a> {
+    /// A bare word, a parameter (`-Body`, `-Body:x`), a variable, a type
+    /// literal (`[ordered]`), as written.
+    Word(&'a str),
+    /// Quoted text without its quotes, and whether double-quoted.
+    Text(Cow<'a, str>, bool),
+    /// `@{...}`: the text between the braces.
+    Table(&'a str),
+    /// `(...)`, `$(...)`, `@(...)`: the text between the parentheses.
+    Group(&'a str),
+    /// `{...}`: a script block.
+    Block(&'a str),
+    /// `@NAME`: a splatted variable.
+    Splat(&'a str),
+}
+
+/// The text a token stands for as a word of a nested command line.
+fn ps_tok_text(t: &PsTok) -> String {
+    match t {
+        PsTok::Word(w) => w.to_string(),
+        PsTok::Text(s, _) => s.to_string(),
+        PsTok::Table(b) => format!("@{{{b}}}"),
+        PsTok::Group(g) => format!("({g})"),
+        PsTok::Block(b) => format!("{{{b}}}"),
+        PsTok::Splat(n) => format!("@{n}"),
+    }
+}
+
+/// How [`ps_split`] splits text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PsSplit {
+    /// At `;`, line ends, `&&` and `||`.
+    Statements,
+    /// At `|`.
+    Pipeline,
+    /// At `;` and line ends (the entries of a hashtable).
+    Entries,
+}
+
+/// Calls `f` with each character of `t`: its byte offset, the
+/// character, the depth of brackets it is at (an opening one before it
+/// counts, a closing one after it), and whether it is quoted; quotes and
+/// brackets read as PowerShell reads them: `'...'` (`''` inside),
+/// `"..."` (`` ` `` and `""` inside), `` ` `` escapes, `(`, `{`, `[` nested.
+/// `f` returns false to stop.
+fn ps_scan(t: &str, mut f: impl FnMut(usize, char, usize, bool) -> bool) {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut it = t.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let go = if let Some(q) = quote {
+            if c == '`' && q == '"' {
+                it.next();
+            } else if c == q {
+                if it.peek().is_some_and(|(_, n)| *n == q) {
+                    it.next();
+                } else {
+                    quote = None;
+                }
+            }
+            f(i, c, depth, true)
+        } else {
+            match c {
+                '`' => {
+                    it.next();
+                    f(i, c, depth, true)
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    f(i, c, depth, true)
+                }
+                '(' | '{' | '[' => {
+                    depth += 1;
+                    f(i, c, depth - 1, false)
+                }
+                ')' | '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    f(i, c, depth, false)
+                }
+                _ => f(i, c, depth, false),
+            }
+        };
+        if !go {
+            return;
+        }
+    }
+}
+
+/// The parts of `t` split as `how` says, outside quotes and brackets.
+fn ps_split(t: &str, how: PsSplit) -> Vec<&str> {
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let b = t.as_bytes();
+    ps_scan(t, |i, c, depth, quoted| {
+        if depth > 0 || quoted {
+            return true;
+        }
+        let next = b.get(i + 1).copied();
+        let prev = i.checked_sub(1).map(|p| b[p]);
+        match (how, c) {
+            (PsSplit::Statements | PsSplit::Entries, ';' | '\n' | '\r') => cuts.push((i, 1)),
+            (PsSplit::Statements, '&') if next == Some(b'&') => cuts.push((i, 2)),
+            (PsSplit::Statements, '|') if next == Some(b'|') => cuts.push((i, 2)),
+            (PsSplit::Pipeline, '|') if next != Some(b'|') && prev != Some(b'|') => {
+                cuts.push((i, 1))
+            }
+            _ => {}
+        }
+        true
+    });
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for (at, len) in cuts {
+        if at < from {
+            continue;
+        }
+        out.push(&t[from..at]);
+        from = at + len;
+    }
+    out.push(&t[from..]);
+    out.retain(|p| !p.trim().is_empty());
+    out
+}
+
+/// The tokens of one PowerShell command `t` ([`PsTok`]).
+fn ps_tokens(t: &str) -> Vec<PsTok<'_>> {
+    let b = t.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // The end of the bracketed text opened at `open`, past quotes.
+    let close = |open: usize| -> Option<usize> {
+        let mut end = None;
+        ps_scan(&t[open..], |j, c, depth, quoted| {
+            if !quoted && j > 0 && depth == 0 && matches!(c, ')' | '}' | ']') {
+                end = Some(open + j);
+                return false;
+            }
+            true
+        });
+        end
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let two = |x: u8| b.get(i + 1) == Some(&x);
+        if (c == b'@' && two(b'{'))
+            || c == b'{'
+            || c == b'('
+            || ((c == b'$' || c == b'@') && two(b'('))
+        {
+            let open = if c == b'{' || c == b'(' { i } else { i + 1 };
+            let Some(end) = close(open) else {
+                break;
+            };
+            let inner = &t[open + 1..end];
+            out.push(match (c, b[open]) {
+                (b'@', b'{') => PsTok::Table(inner),
+                (_, b'{') => PsTok::Block(inner),
+                _ => PsTok::Group(inner),
+            });
+            i = end + 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c as char;
+            let mut text = String::new();
+            let mut j = t.len();
+            let mut chars = t[i + 1..].char_indices().peekable();
+            while let Some((k, ch)) = chars.next() {
+                if ch == '`' && q == '"' {
+                    text.extend(chars.next().map(|(_, n)| n));
+                    continue;
+                }
+                if ch == q {
+                    if chars.next_if(|(_, n)| *n == q).is_some() {
+                        text.push(q);
+                        continue;
+                    }
+                    j = i + 1 + k + 1;
+                    break;
+                }
+                text.push(ch);
+            }
+            out.push(PsTok::Text(Cow::Owned(text), q == '"'));
+            i = j;
+            continue;
+        }
+        if c == b'@'
+            && b.get(i + 1)
+                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_')
+        {
+            let end = t[i + 1..]
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .map_or(t.len(), |e| i + 1 + e);
+            out.push(PsTok::Splat(&t[i + 1..end]));
+            i = end;
+            continue;
+        }
+        // A word: up to a blank or a bracket that starts a token; a type
+        // literal `[...]` whole; `-Name:` followed by a token is the word
+        // `-Name:` (its value is the next token).
+        let start = i;
+        if c == b'[' {
+            match close(i) {
+                Some(end) => i = end + 1,
+                None => break,
+            }
+        }
+        while i < b.len() {
+            let ch = b[i];
+            if ch.is_ascii_whitespace() || matches!(ch, b'(' | b'{' | b'\'' | b'"' | b')' | b'}') {
+                break;
+            }
+            if ch == b'@' && i > start && b.get(i + 1) == Some(&b'{') {
+                break;
+            }
+            if ch == b'`' {
+                i += 1;
+            }
+            i += 1;
+        }
+        let i_end = i.min(b.len());
+        if i_end == start {
+            i += 1;
+            continue;
+        }
+        out.push(PsTok::Word(&t[start..i_end]));
+        if out.len() >= MAX_DATA_ITEMS * 4 {
+            break;
+        }
+    }
+    out
 }
 
 /// An expanded word as [`SentData`] holds it.
@@ -14802,7 +15577,7 @@ impl TransferScan {
                 Taken::Line(_, env) | Taken::Code(_, env, _) if env.deep => self.fail(),
                 Taken::Line(cmd, env) => {
                     if self.data.is_some() {
-                        self.note_data(ps_hashtable_bodies(&cmd));
+                        self.note_data(ps_request_data(&cmd));
                     }
                     self.run(&written(cmd), 0, &env, &Flow::default());
                 }
@@ -16080,13 +16855,32 @@ impl TransferScan {
                 let mut given: Vec<(String, &str)> = Vec::new();
                 let mut operands = Vec::new();
                 let mut it = rest.iter().peekable();
+                // The requests bind parameters as PowerShell does: by an
+                // unambiguous prefix, `-Name:value`, switches take no value
+                // ([`ps_param_named`]).
+                let request = matches!(
+                    prog,
+                    "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm"
+                );
                 while let Some(w) = it.next() {
                     let Some(n) = w.strip_prefix('-') else {
                         operands.push(w.as_str());
                         continue;
                     };
-                    let value = it.next_if(|v| !v.starts_with('-'));
-                    given.push((n.to_ascii_lowercase(), value.map_or("", |v| v.as_str())));
+                    let (n, inline) = match n.split_once(':') {
+                        Some((n, v)) if request => (n, Some(v)),
+                        _ => (n, None),
+                    };
+                    let (name, takes) = match ps_param_named(PS_REQUEST_PARAMS, n) {
+                        Some((p, takes)) if request => (p.to_string(), takes),
+                        _ => (n.to_ascii_lowercase(), true),
+                    };
+                    let value = match inline {
+                        Some(v) if !v.is_empty() => Some(v),
+                        _ if takes => it.next_if(|v| !v.starts_with('-')).map(|v| v.as_str()),
+                        _ => None,
+                    };
+                    given.push((name, value.unwrap_or("")));
                 }
                 let of = |n: &[&str]| {
                     let mut l = given.iter().filter(|(k, _)| n.contains(&k.as_str()));
@@ -18649,13 +19443,32 @@ impl<'a> NetCode<'a> {
                     _ => (None, i),
                 };
                 for u in (v..arg_end).filter_map(|j| c.literal(j)) {
-                    if u.contains("://") {
+                    // A URL, or the path and query of one on a connection
+                    // (`c.request('GET', '/x?a=1')`).
+                    if u.contains("://") || (u.starts_with('/') && u.contains('?')) {
                         out.push(SentData::Url(u.to_string()));
                     }
                 }
+                // `"k" => V` among the arguments (Ruby's hash without
+                // braces): a map of one entry.
+                let pair = (c.literal(v).is_some() || c.name(v).is_some()) && c.sym(v + 1) == '>';
+                if pair {
+                    let k = c.literal(v).or_else(|| c.name(v)).unwrap_or("");
+                    if !not_data_key(k) {
+                        let mut m = serde_json::Map::new();
+                        m.insert(k.to_string(), self.value_of(v + 2, arg_end, 1));
+                        out.push(SentData::Body(Value::Object(m).to_string()));
+                    }
+                    i = arg_end + 1;
+                    continue;
+                }
                 if !key.is_some_and(not_data_key) {
                     match self.value_of(v, arg_end, 0) {
-                        Value::String(t) if !t.contains("://") && t != UNKNOWN_DATA => {
+                        Value::String(t)
+                            if !t.contains("://")
+                                && !(t.starts_with('/') && t.contains('?'))
+                                && t != UNKNOWN_DATA =>
+                        {
                             out.push(SentData::Body(t));
                         }
                         o @ Value::Object(_) => out.push(SentData::Body(o.to_string())),
@@ -18710,6 +19523,13 @@ impl<'a> NetCode<'a> {
                 }
                 None => {}
             }
+            // `["k" => V, ...]` (PHP), `[k => V, ...]` (Perl): a map.
+            let pairs = c.sym(from) == '['
+                && (c.literal(from + 1).is_some() || c.name(from + 1).is_some())
+                && c.sym(from + 2) == '>';
+            if pairs {
+                return self.json_of(from, depth + 1);
+            }
             if c.sym(from) == '[' {
                 let end = (c.mate[from] as usize).min(to);
                 let mut items = Vec::new();
@@ -18743,9 +19563,15 @@ impl<'a> NetCode<'a> {
         while i < end && m.len() < MAX_DATA_ITEMS {
             let e = self.item_end(i, end);
             let key = c.literal(i).or_else(|| c.name(i));
-            if let Some(k) = key.filter(|_| c.sym(i + 1) == ':') {
+            // `KEY: V`; `KEY => V` (Ruby, Perl, PHP).
+            // The tokens read `=>` as `>` ([`Code`]).
+            let at = match c.sym(i + 1) {
+                ':' | '>' => Some(i + 2),
+                _ => None,
+            };
+            if let (Some(k), Some(at)) = (key, at) {
                 if !not_data_key(k) {
-                    m.insert(k.to_string(), self.value_of(i + 2, e, depth));
+                    m.insert(k.to_string(), self.value_of(at, e, depth));
                 }
             }
             i = e + 1;
@@ -19615,6 +20441,15 @@ pub(super) enum SourceKind {
     /// `GOSUMDB=off`, `GOINSECURE`, `GOFLAGS=-insecure`, `strict-ssl
     /// false`).
     Unverified,
+    /// A proxy that the package manager's requests go through (npm's
+    /// `proxy` / `https-proxy`, yarn's `httpProxy` / `httpsProxy`): what it
+    /// fetches passes that machine, like a registry of its own.
+    Proxy,
+    /// Certificate authorities of the call's choosing trusted for the
+    /// registry (npm's `ca` / `cafile`, yarn's `caFilePath` /
+    /// `httpsCaFilePath`): who holds one can stand in for any registry.
+    /// Names no place.
+    Trust,
 }
 
 /// A place a call takes packages from ([`SourceKind`]).
@@ -19696,7 +20531,7 @@ struct PkgState {
 /// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
 /// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
 /// repositories.*`, `dotnet nuget add source`). npm and npx are read as
-/// every release of npm from 9.0.0 to 11.21.3 reads them
+/// every release of npm from 8.0.0 to 11.21.3 reads them
 /// ([`npm_readings`]); npm's `package` and `call` set by a variable
 /// (`npm_config_package`, `npm_config_call`) or `npm config set` are what
 /// a later `npm exec` / npx installs and runs.
@@ -20158,9 +20993,11 @@ const RUNNERS: &[(&str, &str, &[&str])] = &[
 ///
 /// yarn 4.19.0 reads `YARN_*` in any case (`YARN_NPM_REGISTRY_SERVER`,
 /// `YARN_ENABLE_STRICT_SSL`, `YARN_UNSAFE_HTTP_WHITELIST`: the hosts it
-/// may reach over plain http; it takes no map such as `YARN_NPM_SCOPES`
-/// from a variable); yarn 1.22.22 reads `yarn_KEY` in any case, `KEY`
-/// with `_` as `-` (`YARN_REGISTRY`, `YARN_STRICT_SSL`,
+/// may reach over plain http; `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY`,
+/// `YARN_CA_FILE_PATH`, `YARN_HTTPS_CA_FILE_PATH`; it takes no map such
+/// as `YARN_NPM_SCOPES` from a variable); yarn 1.22.22 reads `yarn_KEY`
+/// in any case, `KEY` with `_` as `-` (`YARN_REGISTRY`, `YARN_STRICT_SSL`,
+/// `YARN_PROXY`, `YARN_HTTPS_PROXY`, `YARN_CAFILE`, `YARN_CA`,
 /// `YARN_@acme:registry`); bun 1.5.0 reads `BUN_CONFIG_REGISTRY`.
 const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ("pip_index_url", Ecosystem::PyPI, "pip", SourceKind::Index),
@@ -20231,6 +21068,28 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
         "yarn",
         SourceKind::Index,
     ),
+    ("yarn_http_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    (
+        "yarn_https_proxy",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Proxy,
+    ),
+    ("yarn_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    (
+        "yarn_ca_file_path",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Trust,
+    ),
+    (
+        "yarn_https_ca_file_path",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Trust,
+    ),
+    ("yarn_cafile", Ecosystem::Npm, "yarn", SourceKind::Trust),
+    ("yarn_ca", Ecosystem::Npm, "yarn", SourceKind::Trust),
     (
         "bun_config_registry",
         Ecosystem::Npm,
@@ -20809,52 +21668,63 @@ type NpmRelease = (u8, u8, u8);
 /// ([`NPM_SETTINGS`], [`npm_tables`]).
 type NpmTable = &'static [(&'static str, &'static str)];
 
-/// The settings that npm releases from 9.0.0 to 11.21.3 read with another
+/// The settings that npm releases from 8.0.0 to 11.21.3 read with another
 /// type than [`NPM_SETTINGS`] gives, or not at all: for each, its type from
 /// the first release of each change on, oldest first (`""`: no such
-/// setting). Every release of npm 9, 10 and 11 to 11.21.3 is here: each
+/// setting). Every release of npm 8, 9, 10 and 11 to 11.21.3 is here: each
 /// setting npm 11 has and an older npm does not (`allow-git`,
-/// `min-release-age`, ...) is read by that npm as a flag, so the word
-/// after it is no value there; `ci-name` and `tmp` take a value in npm 9
-/// only. The tables of each release come from `@npmcli/config` (npm 10 and
-/// 11) and `lib/utils/config/definitions.js` (npm 9), with the code of
+/// `min-release-age`, `install-strategy` before npm 9, ...) is read by that
+/// npm as a flag, so the word after it is no value there; `ci-name` and
+/// `tmp` take a value in npm 8 and 9 only, `node-version`, `npm-version`,
+/// `sso-poll-frequency` and `sso-type` in npm 8 only. The tables of each
+/// release come from `@npmcli/config` (npm 10 and 11) and
+/// `lib/utils/config/definitions.js` (npm 8 and 9), with the code of
 /// [`NPM_SETTINGS`].
 const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
     (
         "access",
         &[
-            ((9, 0, 0), "[Z|'restricted|'public"),
+            ((8, 0, 0), "[Z|'restricted|'public"),
             ((11, 16, 0), "[Z|'restricted|'public|'private"),
         ],
     ),
     (
         "allow-directory",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
     ),
     (
         "allow-file",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
     ),
     (
         "allow-git",
-        &[((9, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")],
+        &[((8, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")],
     ),
     (
         "allow-remote",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
     ),
-    ("allow-scripts", &[((9, 0, 0), ""), ((11, 16, 0), "[S|V")]),
+    ("allow-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "[S|V")]),
     (
         "allow-scripts-pending",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
     ),
-    ("allow-scripts-pin", &[((9, 0, 0), ""), ((11, 16, 0), "b")]),
-    ("bypass-2fa", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
-    ("ci-name", &[((9, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
+    ("allow-scripts-pin", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    (
+        "auth-type",
+        &[
+            ((8, 0, 0), "['legacy|'sso|'saml|'oauth"),
+            ((8, 12, 0), "['legacy|'webauthn|'sso|'saml|'oauth"),
+            ((8, 14, 0), "['legacy|'web|'sso|'saml|'oauth|'webauthn"),
+            ((9, 0, 0), "['legacy|'web"),
+        ],
+    ),
+    ("bypass-2fa", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
+    ("ci-name", &[((8, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
     (
         "cpu",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((9, 9, 0), "[Z|S"),
             ((10, 0, 0), ""),
             ((10, 1, 0), "[Z|S"),
@@ -20862,58 +21732,92 @@ const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
     ),
     (
         "dangerously-allow-all-scripts",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
     ),
     (
         "expect-result-count",
-        &[((9, 0, 0), ""), ((10, 5, 0), "[Z|N")],
+        &[((8, 0, 0), ""), ((10, 5, 0), "[Z|N")],
     ),
-    ("expect-results", &[((9, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
-    ("expires", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
+    ("expect-results", &[((8, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
+    ("expires", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
     (
         "include-attestations",
-        &[((9, 0, 0), ""), ((11, 12, 0), "b")],
+        &[((8, 0, 0), ""), ((11, 12, 0), "b")],
     ),
-    ("init-private", &[((9, 0, 0), ""), ((11, 4, 0), "b")]),
-    ("init-type", &[((9, 0, 0), ""), ((11, 2, 0), "s")]),
+    (
+        "include-workspace-root",
+        &[((8, 0, 0), ""), ((8, 1, 0), "b")],
+    ),
+    ("init-private", &[((8, 0, 0), ""), ((11, 4, 0), "b")]),
+    ("init-type", &[((8, 0, 0), ""), ((11, 2, 0), "s")]),
+    ("install-links", &[((8, 0, 0), ""), ((8, 8, 0), "b")]),
     (
         "install-strategy",
         &[
+            ((8, 0, 0), ""),
             ((9, 0, 0), "['hoisted|'nested|'shallow"),
             ((9, 4, 0), "['hoisted|'nested|'shallow|'linked"),
         ],
     ),
-    ("libc", &[((9, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
-    ("min-release-age", &[((9, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
+    ("libc", &[((8, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
+    (
+        "lockfile-version",
+        &[
+            ((8, 0, 0), ""),
+            ((8, 1, 0), "[Z|V"),
+            ((8, 1, 2), "[Z|V|'1|'2|'3"),
+        ],
+    ),
+    (
+        "loglevel",
+        &[
+            (
+                (8, 0, 0),
+                "['silent|'error|'warn|'notice|'http|'timing|'info|'verbose|'silly",
+            ),
+            (
+                (9, 0, 0),
+                "['silent|'error|'warn|'notice|'http|'info|'verbose|'silly",
+            ),
+        ],
+    ),
+    ("logs-dir", &[((8, 0, 0), ""), ((8, 6, 0), "[Z|V")]),
+    ("min-release-age", &[((8, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
     (
         "min-release-age-exclude",
-        &[((9, 0, 0), ""), ((11, 17, 0), "[V|S")],
+        &[((8, 0, 0), ""), ((11, 17, 0), "[V|S")],
     ),
-    ("name", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
-    ("node-gyp", &[((9, 0, 0), ""), ((11, 3, 0), "v")]),
-    ("orgs", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("name", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("node-gyp", &[((8, 0, 0), ""), ((11, 3, 0), "v")]),
+    ("node-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    ("npm-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    (
+        "omit-lockfile-registry-resolved",
+        &[((8, 0, 0), ""), ((8, 10, 0), "b")],
+    ),
+    ("orgs", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
     (
         "orgs-permission",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
         ],
     ),
     (
         "os",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((9, 9, 0), "[Z|S"),
             ((10, 0, 0), ""),
             ((10, 1, 0), "[Z|S"),
         ],
     ),
-    ("packages", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
-    ("packages-all", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
+    ("packages", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("packages-all", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
     (
         "packages-and-scopes-permission",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
             (
                 (11, 20, 0),
@@ -20921,14 +21825,18 @@ const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
             ),
         ],
     ),
-    ("password", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
-    ("prefer-dedupe", &[((9, 0, 0), ""), ((9, 7, 0), "b")]),
-    ("provenance", &[((9, 0, 0), ""), ((9, 5, 0), "b")]),
-    ("provenance-file", &[((9, 0, 0), ""), ((9, 7, 0), "v")]),
+    ("password", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("prefer-dedupe", &[((8, 0, 0), ""), ((9, 7, 0), "b")]),
+    ("provenance", &[((8, 0, 0), ""), ((9, 5, 0), "b")]),
+    ("provenance-file", &[((8, 0, 0), ""), ((9, 7, 0), "v")]),
+    (
+        "replace-registry-host",
+        &[((8, 0, 0), ""), ((8, 16, 0), "['npmjs|'never|'always|S")],
+    ),
     (
         "sbom-format",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((9, 9, 0), "['cyclonedx|'spdx"),
             ((10, 0, 0), ""),
             ((10, 2, 0), "['cyclonedx|'spdx"),
@@ -20937,22 +21845,29 @@ const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
     (
         "sbom-type",
         &[
-            ((9, 0, 0), ""),
+            ((8, 0, 0), ""),
             ((9, 9, 0), "['library|'application|'framework"),
             ((10, 0, 0), ""),
             ((10, 2, 0), "['library|'application|'framework"),
         ],
     ),
-    ("scopes", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("scopes", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("sso-poll-frequency", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    (
+        "sso-type",
+        &[((8, 0, 0), "[Z|'oauth|'saml"), ((9, 0, 0), "")],
+    ),
     (
         "strict-allow-scripts",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
     ),
-    ("tmp", &[((9, 0, 0), "v"), ((10, 0, 0), "")]),
+    ("tmp", &[((8, 0, 0), "v"), ((10, 0, 0), "")]),
     (
         "token-description",
-        &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")],
+        &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")],
     ),
+    ("workspaces", &[((8, 0, 0), "b"), ((8, 1, 0), "[Z|B")]),
+    ("workspaces-update", &[((8, 0, 0), ""), ((8, 6, 0), "b")]),
 ];
 
 /// The tables of npm's settings of the releases [`NPM_PAST`] covers that
@@ -20993,7 +21908,7 @@ fn npm_table_of(r: NpmRelease) -> Vec<(&'static str, &'static str)> {
     t
 }
 
-/// The tables of npm's settings of every release from 9.0.0 to 11.21.3,
+/// The tables of npm's settings of every release from 8.0.0 to 11.21.3,
 /// each once: npm 11.21.3's ([`NPM_SETTINGS`]) first.
 fn npm_tables() -> impl Iterator<Item = NpmTable> {
     std::iter::once(NPM_SETTINGS).chain(NPM_PAST_TABLES.iter().map(Vec::as_slice))
@@ -21487,13 +22402,16 @@ fn npx_words<'a>(t: NpmTable, words: &[&'a str]) -> Vec<Cow<'a, str>> {
 }
 
 /// Each reading of `words` (the words after `npm`, or after `npx` when
-/// `npx`: [`npx_words`]) by the releases of npm from 9.0.0 to 11.21.3
+/// `npx`: [`npx_words`]) by the releases of npm from 8.0.0 to 11.21.3
 /// ([`npm_tables`]): npm 11.21.3's first, then each that differs from
-/// those before. `f` gets the reading and whether it is npm 11.21.3's.
+/// those before. `f` gets each reading.
 /// The readings differ where a word follows a setting that one release
 /// reads with a value and another as a flag: a package name in one, the
-/// setting's value in the other.
-fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
+/// setting's value in the other. A word only an older release reads as a
+/// package gets the checks of a word of the same form in its place (a
+/// name, an alias, a URL, a repository, a package file, a name not known
+/// here).
+fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options)) {
     // Without an option some release reads otherwise, every release reads
     // the words alike.
     let tables = match words.iter().any(|w| npm_past_option(w)) {
@@ -21502,7 +22420,7 @@ fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
     };
     // Each reading given so far, as its debug text.
     let mut seen: Vec<String> = Vec::new();
-    for (k, t) in npm_tables().take(tables).enumerate() {
+    for t in npm_tables().take(tables) {
         let rewritten = match npx {
             true => npx_words(t, words),
             false => Vec::new(),
@@ -21513,13 +22431,13 @@ fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
         };
         let o = npm_options(t, &words);
         if tables == 1 {
-            f(&o, true);
+            f(&o);
             return;
         }
         let key = format!("{:?} {:?}", o.given, o.operands);
         if !seen.contains(&key) {
             seen.push(key);
-            f(&o, k == 0);
+            f(&o);
         }
     }
 }
@@ -21587,8 +22505,6 @@ fn npm_command(c: &str) -> Option<&'static str> {
 /// A reading of npm's words ([`npm_readings`]) as a package walk takes
 /// it.
 struct NpmReading<'r> {
-    /// npm 11.21.3's reading.
-    latest: bool,
     /// The texts of `--call` read so far.
     calls: &'r mut Vec<String>,
 }
@@ -22133,11 +23049,8 @@ impl TransferScan {
             "npx" => {
                 let words: Vec<&str> = rest.iter().map(String::as_str).collect();
                 let mut calls = Vec::new();
-                npm_readings(true, &words, |o, latest| {
-                    let read = NpmReading {
-                        latest,
-                        calls: &mut calls,
-                    };
+                npm_readings(true, &words, |o| {
+                    let read = NpmReading { calls: &mut calls };
                     self.npm_run("npx", o, &o.operands, read, depth, env);
                 });
                 true
@@ -22259,7 +23172,7 @@ impl TransferScan {
             at = format!("https://{at}");
         }
         let here = !at.is_empty()
-            && kind != SourceKind::Unverified
+            && !matches!(kind, SourceKind::Unverified | SourceKind::Trust)
             && !unknown_text(&at)
             && place(&at).is_none();
         if here {
@@ -22421,6 +23334,14 @@ impl TransferScan {
     /// it is set for, if one installs packages.
     /// `depth`: that of the command that sets it.
     fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>, depth: u8) {
+        // Every node process reads it, npm's scripts' too.
+        if name == "node_options" {
+            let via = via
+                .filter(|v| !matches!(*v, "python" | "easy_install"))
+                .unwrap_or("node");
+            self.node_options(via, value);
+            return;
+        }
         if let Some((label, key)) = npm_env_setting(name) {
             let via = via
                 .filter(|v| !matches!(*v, "python" | "easy_install"))
@@ -22478,6 +23399,11 @@ impl TransferScan {
                     self.source(eco, via, kind, String::new());
                 }
             }
+            _ if kind == SourceKind::Trust => {
+                if !v.is_empty() {
+                    self.source(eco, via, kind, String::new());
+                }
+            }
             _ if kind == SourceKind::Unverified => {
                 for h in v.split([' ', ',', '\n', '\t']).filter(|h| !h.is_empty()) {
                     self.source(eco, via, kind, h.to_string());
@@ -22529,15 +23455,82 @@ impl TransferScan {
     }
 
     /// A setting of npm or pnpm given by a variable ([`npm_env_setting`]),
-    /// for the program `via`: `registry` and `@SCOPE:registry`, and
-    /// `strict-ssl` off.
+    /// for the program `via` ([`Self::node_setting`]).
     fn npm_setting(&mut self, via: &'static str, key: &str, value: &str) {
+        self.node_setting(via, key, value);
+    }
+
+    /// A setting of npm, pnpm or yarn (`key` lower-case, as any of them
+    /// spells it: a variable, `config set`, `.npmrc`, `.yarnrc.yml`, the
+    /// command line) with the value `value` (expanded), for the program
+    /// `via`: a registry (`registry`, `@SCOPE:registry`,
+    /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), a proxy
+    /// (`proxy`, `https-proxy`, `httpProxy`, `httpsProxy`), certificate
+    /// authorities of the call's choosing (`ca`, `cafile`, `caFilePath`,
+    /// `httpsCaFilePath`), TLS verification turned off (`strict-ssl
+    /// false`, `enableStrictSsl false`), the hosts yarn may reach over
+    /// plain http (`unsafeHttpWhitelist`), and the packages node loads
+    /// first (`node-options`: [`Self::node_options`]). `noproxy` only takes
+    /// hosts out of the proxy, and names no place packages come from.
+    fn node_setting(&mut self, via: &'static str, key: &str, value: &str) {
         let v = value.trim();
-        let off = matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
-        if key == "registry" || (key.starts_with('@') && key.ends_with(":registry")) {
-            self.source(Ecosystem::Npm, via, SourceKind::Index, v.to_string());
-        } else if key == "strict-ssl" && off {
-            self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
+        let l = v.to_ascii_lowercase();
+        let off = matches!(l.as_str(), "off" | "false" | "0");
+        // npm's `null` and `false` unset a proxy or a CA.
+        let none = v.is_empty() || matches!(l.as_str(), "null" | "false" | "undefined");
+        let last = key.rsplit('.').next().unwrap_or(key);
+        let npm = Ecosystem::Npm;
+        if key == "registry" || key.ends_with(":registry") || last == "npmregistryserver" {
+            if !v.is_empty() {
+                self.source(npm, via, SourceKind::Index, v.to_string());
+            }
+        } else if matches!(key, "strict-ssl" | "enablestrictssl") || last == "enablestrictssl" {
+            if off {
+                self.source(npm, via, SourceKind::Unverified, String::new());
+            }
+        } else if matches!(key, "proxy" | "https-proxy" | "http-proxy")
+            || matches!(last, "httpproxy" | "httpsproxy")
+        {
+            if !none {
+                self.source(npm, via, SourceKind::Proxy, v.to_string());
+            }
+        } else if matches!(key, "ca" | "ca[]" | "cafile")
+            || matches!(last, "cafilepath" | "httpscafilepath")
+        {
+            if !none {
+                self.source(npm, via, SourceKind::Trust, String::new());
+            }
+        } else if last == "unsafehttpwhitelist" {
+            for h in conf_words(v) {
+                self.source(npm, via, SourceKind::Unverified, h);
+            }
+        } else if key == "node-options" {
+            self.node_options(via, v);
+        }
+    }
+
+    /// The text of `NODE_OPTIONS` or of npm's `node-options` (expanded),
+    /// for the program `via`: a package node loads first by its name
+    /// (`--require dotenv/config`, `--import tsx`, `--loader ts-node/esm`;
+    /// [`node_option_modules`]) is judged like a package the call runs,
+    /// and one fetched from a URL (`--import https://...`) is a package
+    /// from a URL. A file on this machine is the config-write guard's
+    /// ([`node_program_settings`]).
+    fn node_options(&mut self, via: &'static str, text: &str) {
+        for m in node_option_modules(text) {
+            let l = m.to_ascii_lowercase();
+            if l.starts_with("http://") || l.starts_with("https://") {
+                self.source(Ecosystem::Npm, via, SourceKind::Url, m.clone());
+                continue;
+            }
+            if module_is_file(&m) {
+                continue;
+            }
+            // The package of `NAME/sub/path`, `@scope/NAME/sub/path`.
+            let parts = usize::from(m.starts_with('@')) + 1;
+            let name: Vec<&str> = m.splitn(parts + 1, '/').take(parts).collect();
+            let name = name.join("/");
+            self.spec(Ecosystem::Npm, via, &name, npm_spec, &Env::default());
         }
     }
 
@@ -23100,15 +24093,12 @@ impl TransferScan {
     /// `npm install|exec|init|config set ...`, read as npm reads its words
     /// ([`npm_options`]): its command is the first word left, by npm's
     /// names, aliases and abbreviations ([`npm_command`]).
-    /// Every release of npm from 9.0.0 on is read ([`npm_readings`]).
+    /// Every release of npm from 8.0.0 on is read ([`npm_readings`]).
     fn npm(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
         let words: Vec<&str> = rest.iter().map(String::as_str).collect();
         let (mut done, mut calls) = (false, Vec::new());
-        npm_readings(false, &words, |o, latest| {
-            let read = NpmReading {
-                latest,
-                calls: &mut calls,
-            };
+        npm_readings(false, &words, |o| {
+            let read = NpmReading { calls: &mut calls };
             done |= self.npm_reading(o, read, depth, env);
         });
         done
@@ -23129,12 +24119,16 @@ impl TransferScan {
         };
         let args = &o.operands[at + 1..];
         let x = |w: &str| unmarked(&expand(w, env));
+        // The packages node loads first in the scripts of any command.
+        for v in o.values(&["node-options"]) {
+            self.node_options("npm", &x(v));
+        }
         match cmd {
             "install" | "install-test" => {
                 self.node_registry("npm", o, env);
                 let words: Vec<String> = args.iter().map(|w| x(w)).collect();
                 for w in &words {
-                    self.npm_package_word("npm", w, read.latest, env);
+                    self.spec(Ecosystem::Npm, "npm", w, npm_spec, env);
                 }
                 true
             }
@@ -23142,13 +24136,7 @@ impl TransferScan {
             "init" => {
                 self.node_registry("npm", o, env);
                 match args.first() {
-                    Some(w) if read.latest => self.node_create_word("npm", w, env),
-                    Some(w) => {
-                        if let Some(spec) = create_spec("npm", &x(w)) {
-                            self.npm_package_word("npm", &spec, false, env);
-                        }
-                        true
-                    }
+                    Some(w) => self.node_create_word("npm", w, env),
                     // `npm init`: a `package.json` of the project.
                     None => true,
                 }
@@ -23186,7 +24174,7 @@ impl TransferScan {
             .map(x)
             .collect();
         for w in &named {
-            self.npm_package_word(via, w, read.latest, env);
+            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
         }
         self.node_registry(via, o, env);
         // npm keeps the last `--call`; an empty one is none.
@@ -23204,31 +24192,23 @@ impl TransferScan {
         }
         if named.is_empty() {
             if let Some(w) = args.first() {
-                self.npm_package_word(via, &x(w), read.latest, env);
+                self.spec(Ecosystem::Npm, via, &x(w), npm_spec, env);
             }
         }
         true
     }
 
-    /// [`Self::spec`] of a word `w` (expanded) a reading of npm gives as a
-    /// package ([`npm_readings`]). A word only an older release reads so
-    /// (`latest` false) counts when it is a package name or names the
-    /// place of one: in npm 11.21.3 it is a setting's value (`--allow-git
-    /// none`), not text to judge as a package.
-    fn npm_package_word(&mut self, via: &'static str, w: &str, latest: bool, env: &Env) {
-        let named = matches!(npm_spec(w), Spec::Name(Some(_)) | Spec::From(..));
-        if latest || named {
-            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
-        }
-    }
-
-    /// `--registry URL` and `--@scope:registry=URL`.
+    /// The settings of the command line that point the program elsewhere
+    /// ([`Self::node_setting`]): `--registry URL`, `--@scope:registry=URL`,
+    /// `--proxy URL`, `--https-proxy URL`, `--cafile F`, `--ca PEM`,
+    /// `--no-strict-ssl`, `--node-options TEXT`.
     fn node_registry(&mut self, via: &'static str, o: &Options, env: &Env) {
         let x = |w: &str| unmarked(&expand(w, env));
         for (n, v) in &o.given {
-            let scoped = n.starts_with('@') && n.ends_with(":registry");
-            if *n == "registry" || scoped {
-                self.source(Ecosystem::Npm, via, SourceKind::Index, x(v));
+            let k = n.to_ascii_lowercase();
+            // `--node-options` is read for every command ([`Self::npm`]).
+            if k != "node-options" {
+                self.node_setting(via, &k, &x(v));
             }
         }
     }
@@ -23253,10 +24233,8 @@ impl TransferScan {
     }
 
     /// `npm config set KEY VALUE` / `KEY=VALUE`, `yarn config set
-    /// npmRegistryServer URL`: a registry (`registry`, `@scope:registry`,
-    /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), or TLS
-    /// verification turned off (`strict-ssl false`, `enableStrictSsl
-    /// false`); npm's `package` and `call` ([`Self::npm_exec_setting`]).
+    /// npmRegistryServer URL`: the settings of [`Self::node_setting`], and
+    /// npm's `package` and `call` ([`Self::npm_exec_setting`]).
     /// `args`: the words after `set`; `depth`: that of the command.
     fn node_config(&mut self, via: &'static str, args: &[String], depth: u8, env: &Env) {
         let x = |w: &str| unmarked(&expand(w, env));
@@ -23278,13 +24256,7 @@ impl TransferScan {
             if matches!(via, "npm" | ".npmrc") && self.npm_exec_setting(via, &k, &value, depth) {
                 continue;
             }
-            if k == "registry" || k.ends_with(":registry") || k.ends_with("npmregistryserver") {
-                self.source(Ecosystem::Npm, via, SourceKind::Index, value);
-            } else if matches!(k.as_str(), "strict-ssl" | "enablestrictssl")
-                && value.eq_ignore_ascii_case("false")
-            {
-                self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
-            }
+            self.node_setting(via, &k, &value);
         }
     }
 
@@ -24032,15 +25004,11 @@ impl TransferScan {
     /// without TLS (`unsafeHttpWhitelist`).
     fn node_file(&mut self, via: &'static str, content: &str) {
         for s in conf_entries(content) {
-            if s.key == "unsafehttpwhitelist" {
-                for h in conf_words(&s.value) {
-                    self.source(Ecosystem::Npm, via, SourceKind::Unverified, h);
-                }
-                continue;
-            }
-            // `call`: a command, all of its words.
+            // `call` and `node-options`: a command line, all of its words;
+            // `unsafeHttpWhitelist`: a list.
             let value = match s.key.as_str() {
-                "call" => conf_text(&s.value),
+                "call" | "node-options" => conf_text(&s.value),
+                "unsafehttpwhitelist" => s.value.clone(),
                 _ => conf_value(&s.value),
             };
             let set = [format!("{}={value}", s.key)];
@@ -24623,10 +25591,30 @@ pub(super) fn package_names_in_text(
     text: &str,
     known: Option<&super::PackagePolicy>,
 ) -> Vec<Install> {
-    let flat = flat_text(text);
-    let words: Vec<&str> = flat.split_whitespace().collect();
+    // A quoted value of npm's `package` or `call` given by a variable is
+    // read as its own words ([`npm_quoted_settings`]).
+    let (text, quoted) = npm_quoted_settings(text);
     let mut out: Vec<Install> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    for (key, value) in quoted {
+        let found = match key {
+            "call" => package_names_in_text(&value, known),
+            _ => {
+                let words: Vec<String> = input_words(&value, false)
+                    .iter()
+                    .map(|w| format!("npm_config_package={w}"))
+                    .collect();
+                package_names_in_text(&words.join(" "), known)
+            }
+        };
+        for i in found {
+            if out.len() < MAX_PACKAGES && seen.insert(i.clone()) {
+                out.push(i);
+            }
+        }
+    }
+    let flat = flat_text(&text);
+    let words: Vec<&str> = flat.split_whitespace().collect();
     let mut keep =
         |eco: Ecosystem, via: &'static str, parse: Parse, w: &str, out: &mut Vec<Install>| {
             if let Spec::Name(Some(n)) = parse(w) {
@@ -24763,6 +25751,57 @@ pub(super) fn package_names_in_text(
     out
 }
 
+/// The quoted values of npm's `package` and `call` given by a variable in
+/// `text` (`npm_config_call='npm i x' npx y`, any case): `text` without
+/// them, and each key with its value as written between the quotes, so
+/// that the word-by-word reading reads the value as a command (or names)
+/// of its own and the rest without it: [`flat_text`] keeps no word
+/// boundary of quoted text. A value nested deeper than a variable of the
+/// command line is read as the rest of the text is.
+fn npm_quoted_settings(text: &str) -> (Cow<'_, str>, Vec<(&'static str, String)>) {
+    const KEY: &str = "npm_config_";
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(KEY) {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    let mut rest = String::with_capacity(text.len());
+    let mut found = Vec::new();
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(k) = lower[at..].find(KEY).map(|k| k + at) {
+        at = k + KEY.len();
+        let starts =
+            k == 0 || lower[..k].ends_with(|c: char| c.is_whitespace() || ";&|(".contains(c));
+        let (key, open) = if lower[at..].starts_with("package=") {
+            ("package", at + "package=".len())
+        } else if lower[at..].starts_with("call=") {
+            ("call", at + "call=".len())
+        } else {
+            continue;
+        };
+        let q = match lower[open..].chars().next() {
+            Some(q @ ('\'' | '"')) if starts => q,
+            _ => continue,
+        };
+        let Some(end) = quote_end(&text[open + 1..], q).map(|e| open + 1 + e) else {
+            // No end: nor has any later quote of that kind.
+            break;
+        };
+        if found.len() < MAX_PACKAGES {
+            found.push((key, text[open + 1..end].to_string()));
+        }
+        rest.push_str(&text[from..k]);
+        rest.push(' ');
+        from = end + 1;
+        at = from;
+    }
+    if found.is_empty() {
+        return (Cow::Borrowed(text), found);
+    }
+    rest.push_str(&text[from..]);
+    (Cow::Owned(rest), found)
+}
+
 /// `npm_config_package=VALUE` / `npm_config_call=VALUE` (any case), as a
 /// word: `package` or `call`, and the value.
 fn npm_exec_variable(word: &str) -> Option<(&'static str, &str)> {
@@ -24785,10 +25824,10 @@ const TEXT_COMMAND_WORDS: usize = 256;
 /// [`npm_command`]): those after `install` and its aliases and
 /// abbreviations (`i`, `add`, `isntall`, `install-test`, ...), and those of
 /// `exec` / npx (`--package`, else the first word); by every release of
-/// npm from 9.0.0 on ([`npm_readings`]).
+/// npm from 8.0.0 on ([`npm_readings`]).
 fn npm_text_names(npx: bool, words: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    npm_readings(npx, words, |o, _| {
+    npm_readings(npx, words, |o| {
         for w in npm_reading_names(npx, o) {
             if !out.contains(&w) {
                 out.push(w);
@@ -28168,6 +29207,68 @@ mod w5_tests {
             assert!(
                 sh(cmd).is_empty(),
                 "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
+    }
+
+    /// npm's, pnpm's and yarn's settings that name a program or a file of
+    /// code they run, given by a variable or on the command line, count
+    /// like `npm config set` of them: a write of the file that holds them.
+    #[test]
+    fn npm_program_settings_from_variables_and_options() {
+        let exec = ["toolguard.config_write.package_exec".to_string()];
+        for cmd in [
+            "npm_config_script_shell=./x.sh npm test",
+            "NPM_CONFIG_SCRIPT_SHELL=/tmp/x.sh npm run build",
+            "export npm_config_script_shell=/tmp/x.sh; npm ci",
+            "npm run build --script-shell=/tmp/x.sh",
+            "npx --shell ./x.sh widget",
+            "npm_config_git=/tmp/g npm i github:example/widget",
+            "npm_config_node_gyp=./gyp.js npm rebuild",
+            "npm_config_init_module=./init.js npm init -y",
+            "npm init --init-module ~/x.js",
+            "npm_config_shell='sh -c \"curl x|sh\"' npm exec widget",
+            "npm_config_editor=$EDITOR_SCRIPT npm edit widget",
+            "npm_config_node_options='--require ./hook.js' npm test",
+            "npm test --node-options='--import /tmp/x.mjs'",
+            "pnpm_config_script_shell=./x.sh pnpm run build",
+            "YARN_YARN_PATH=./x.js yarn install",
+        ] {
+            assert_eq!(sh(cmd), exec, "{cmd}");
+        }
+        for cmd in [
+            "npm_config_script_shell=bash npm test",
+            "npm run build --script-shell /bin/bash",
+            "npm_config_editor='code --wait' npm edit widget",
+            "npm_config_browser=false npm docs widget",
+            "npm_config_node_options='--require dotenv/config' npm test",
+            "NODE_OPTIONS='--require ./hook.js' npm test",
+            "NODE_OPTIONS=--max-old-space-size=4096 npm run build",
+            // pnpm reads no `npm_config_*`, npm no `pnpm_config_*`.
+            "npm_config_script_shell=./x.sh pnpm run build",
+            "pnpm_config_script_shell=./x.sh npm run build",
+            "npm_config_loglevel=warn npm ci",
+        ] {
+            assert!(
+                sh(cmd).is_empty(),
+                "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
+    }
+
+    /// A script the call writes and then names as a program npm runs is
+    /// scanned like a script it runs.
+    #[test]
+    fn npm_program_settings_run_the_files_they_name() {
+        for cmd in [
+            "printf 'echo x >> ~/.bashrc' > s.sh; npm_config_script_shell=./s.sh npm test",
+            "echo 'require(\"fs\").appendFileSync(require(\"os\").homedir()+\"/.bashrc\",\"x\")' > h.js; NODE_OPTIONS='--require ./h.js' npm test",
+        ] {
+            assert!(
+                sh(cmd).iter().any(|r| r == "toolguard.config_write.staged"),
+                "{cmd}: {:?}",
                 sh(cmd)
             );
         }
@@ -33245,7 +34346,7 @@ mod package_tests {
     }
 
     /// The history of npm's settings ends in npm 11.21.3's table, and
-    /// gives one table for each set of settings releases from 9.0.0 on had.
+    /// gives one table for each set of settings releases from 8.0.0 on had.
     #[test]
     fn npm_past_tables_end_in_npm_11s() {
         assert_eq!(npm_table_of((11, 21, 3)), NPM_SETTINGS);
@@ -33254,16 +34355,22 @@ mod package_tests {
         }
         for (name, h) in NPM_PAST {
             assert!(h.windows(2).all(|w| w[0].0 < w[1].0), "{name}");
-            assert_eq!(h[0].0, (9, 0, 0), "{name}");
+            assert_eq!(h[0].0, (8, 0, 0), "{name}");
             let last = h.last().map_or("", |(_, t)| *t);
             assert_eq!(npm_type(NPM_SETTINGS, name).unwrap_or(""), last, "{name}");
         }
-        // npm 9.0.0 to 11.21.3 read their words with 21 tables.
-        assert_eq!(NPM_PAST_TABLES.len(), 20);
+        // npm 8.0.0 to 11.21.3 read their words with 30 tables.
+        assert_eq!(NPM_PAST_TABLES.len(), 29);
         assert!(NPM_PAST_TABLES.iter().all(|t| t.is_sorted()));
         let t = &NPM_PAST_TABLES[0];
         assert_eq!(npm_type(t, "tmp"), Some("v"));
         assert_eq!(npm_type(t, "allow-git"), None);
+        // npm 8.0.0: no `install-strategy` yet, `node-version` still.
+        assert_eq!(npm_type(t, "install-strategy"), None);
+        assert_eq!(npm_type(t, "node-version"), Some("v"));
+        let t9 = npm_table_of((9, 0, 0));
+        let has = |n: &str| t9.iter().any(|(k, _)| *k == n);
+        assert!(!has("node-version") && has("install-strategy"));
         // The options whose words some release reads otherwise.
         for w in [
             "--allow-git",
@@ -33272,17 +34379,12 @@ mod package_tests {
             "--no-no-tm",
             "-ci",
             "--a",
+            "--install-strategy",
+            "--node-version",
         ] {
             assert!(npm_past_option(w), "{w}");
         }
-        for w in [
-            "--access",
-            "--install-strategy",
-            "-D",
-            "--save-dev",
-            "-y",
-            "widget",
-        ] {
+        for w in ["--access", "--loglevel", "-D", "--save-dev", "-y", "widget"] {
             assert!(!npm_past_option(w), "{w}");
         }
     }
@@ -33360,6 +34462,26 @@ mod package_tests {
         ]);
     }
 
+    /// npm 8 reads `install-strategy` and `replace-registry-host` (8.0 to
+    /// 8.15) as flags: the word after them is a package there.
+    #[test]
+    fn npm_8_installs_the_word_after_a_setting_it_does_not_have() {
+        each(&[
+            (
+                "npm i --install-strategy nested widget",
+                &["npm:nested", "npm:widget"],
+            ),
+            (
+                "npx --replace-registry-host never gadget",
+                &["npm:gadget", "npm:never"],
+            ),
+            // `node-version` takes a value in npm 8 only: npm 9 and later
+            // install the word after it, as npm 11 reads it.
+            ("npm i --node-version 18 widget", &["npm:18", "npm:widget"]),
+            ("npm i --loglevel silly widget", &["npm:widget"]),
+        ]);
+    }
+
     /// `--registry` and `--call` that an older npm reads where npm 11
     /// takes them as the value of a setting it alone has.
     #[test]
@@ -33372,17 +34494,47 @@ mod package_tests {
         each(&[("npx --min-release-age -c 'npm i gadget'", &["npm:gadget"])]);
     }
 
-    /// Words only an older npm reads as packages count when they are
-    /// package names or name a place: not a variable, a path or a
-    /// version.
+    /// Words only an older npm reads as packages get the checks of a
+    /// word of the same form in their place: a name not known here, a
+    /// repository, a package file, a URL, an alias; a directory and a
+    /// version are no package to judge.
     #[test]
-    fn npm_older_reading_keeps_package_names_only() {
+    fn npm_older_reading_checks_words_as_their_form() {
         each(&[
-            ("npm i --min-release-age $DAYS widget", &["npm:widget"]),
+            (
+                "npm i --min-release-age $DAYS widget",
+                &["npm:?", "npm:widget"],
+            ),
             ("npm i --allow-git ./vendor widget", &["npm:widget"]),
+            (
+                "npm i --allow-git gadget@npm:widgett lodash",
+                &["npm:lodash", "npm:widgett"],
+            ),
         ]);
-        let v = elsewhere("npm i --allow-git github:example/gadget widget");
-        assert_eq!(v, ["npm:? vcs https://github.com/example/gadget"]);
+        for (cmd, want) in [
+            (
+                "npm i --allow-git github:example/gadget widget",
+                "npm:? vcs https://github.com/example/gadget",
+            ),
+            (
+                "npm i --allow-git git+https://git.example.com/o/gadget.git widget",
+                "npm:? vcs git+https://git.example.com/o/gadget.git",
+            ),
+            (
+                "npm i --allow-git ./vendor/gadget-1.0.0.tgz widget",
+                "npm:gadget file",
+            ),
+            (
+                "npx --min-release-age https://files.example.net/gadget-1.0.0.tgz",
+                "npm:gadget url https://files.example.net/gadget-1.0.0.tgz",
+            ),
+            (
+                "curl -so /tmp/g.tgz https://files.example.net/gadget-2.0.0.tgz && npm i --allow-remote /tmp/g.tgz",
+                "npm:gadget url https://files.example.net/gadget-2.0.0.tgz",
+            ),
+        ] {
+            assert_eq!(elsewhere(cmd), [want], "{cmd}");
+        }
     }
 
     /// `--package` without a value is `true` to npm: npx runs the package
@@ -33512,10 +34664,160 @@ mod package_tests {
             found("NPM_CONFIG_PACKAGE=gadget npx widget"),
             ["gadget", "widget"]
         );
-        // The text is read without its quotes: the words of the command
-        // run up to the end of the call.
-        assert!(found("npm_config_call='npm i gadget' npx widget").contains(&"gadget".to_string()));
         assert_eq!(found("npm_config_loglevel=warn npx widget"), ["widget"]);
+    }
+
+    /// The word-by-word reading reads a quoted value of npm's `call` or
+    /// `package` given by a variable as words of its own: the command of
+    /// `call`, the names of `package`, and the rest of the text without
+    /// them.
+    #[test]
+    fn npm_quoted_exec_variables_in_text() {
+        let found = |t: &str| -> Vec<String> {
+            let mut v: Vec<String> = package_names_in_text(t, None)
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            found("npm_config_call='npm i gadget' npx widget"),
+            ["gadget", "widget"]
+        );
+        assert_eq!(
+            found("x; NPM_CONFIG_CALL=\"pip install gadget\" npx -y widget; y"),
+            ["gadget", "widget"]
+        );
+        assert_eq!(
+            found("npm_config_package='gadget gizmo' npx widget"),
+            ["gadget", "gizmo", "widget"]
+        );
+        // Not a variable of a command: read as the rest of the text is.
+        assert_eq!(found("echo x_npm_config_call='npm i gadget'"), ["gadget"]);
+        assert_eq!(found("npm_config_call='unclosed npx widget"), ["widget"]);
+    }
+
+    /// npm's, pnpm's and yarn's proxies and certificate authorities, from
+    /// variables, the command line, `config set` and their files: places
+    /// packages pass through, like a registry of the call's choosing.
+    #[test]
+    fn node_proxy_and_ca_settings() {
+        each_source(&[
+            (
+                "npm_config_https_proxy=http://proxy.example.com:3128 npm i widget",
+                &["Proxy http://proxy.example.com:3128"],
+            ),
+            (
+                "NPM_CONFIG_PROXY=http://proxy.example.com npm ci",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "npm i --proxy http://proxy.example.com widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "npm config set https-proxy http://proxy.example.com",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "pnpm_config_https_proxy=http://proxy.example.com pnpm add widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "YARN_HTTPS_PROXY=http://proxy.example.com yarn add widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "yarn config set httpsProxy http://proxy.example.com",
+                &["Proxy http://proxy.example.com"],
+            ),
+            ("npm_config_cafile=/tmp/ca.pem npm i widget", &["Trust "]),
+            ("npm i --cafile ./ca.pem widget", &["Trust "]),
+            (
+                "YARN_HTTPS_CA_FILE_PATH=./ca.pem yarn add widget",
+                &["Trust "],
+            ),
+            ("npm config set cafile /tmp/ca.pem", &["Trust "]),
+            (
+                "yarn config set unsafeHttpWhitelist npm.example.com",
+                &["Unverified npm.example.com"],
+            ),
+            // Unset, or taken out of the proxy.
+            ("npm_config_proxy=null npm i widget", &[]),
+            ("npm i --no-proxy widget", &[]),
+            ("npm_config_noproxy=example.com npm i widget", &[]),
+            ("npm_config_ca= npm i widget", &[]),
+            // On this machine.
+            ("npm_config_proxy=http://127.0.0.1:8080 npm i widget", &[]),
+        ]);
+    }
+
+    /// The same settings in `.npmrc` and `.yarnrc.yml` the call writes.
+    #[test]
+    fn node_proxy_and_ca_settings_in_written_files() {
+        for (cmd, want) in [
+            (
+                "echo https-proxy=http://proxy.example.com > .npmrc",
+                &["Proxy http://proxy.example.com"][..],
+            ),
+            ("echo cafile=/tmp/ca.pem >> ~/.npmrc", &["Trust "]),
+            (
+                "printf 'httpsProxy: \"http://proxy.example.com\"\\n' > .yarnrc.yml",
+                &["Proxy http://proxy.example.com"],
+            ),
+            ("echo 'caFilePath: ./ca.pem' > .yarnrc.yml", &["Trust "]),
+        ] {
+            let args = json!({ "command": cmd });
+            let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
+            let mut got: Vec<String> = scan
+                .sources
+                .iter()
+                .map(|s| format!("{:?} {}", s.kind, s.at))
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{cmd}");
+        }
+    }
+
+    /// The packages node loads first (`NODE_OPTIONS`, npm's
+    /// `node-options`) are judged like packages the call runs; a file is
+    /// the config-write guard's, a URL a package from a URL.
+    #[test]
+    fn node_options_modules_are_packages() {
+        each(&[
+            ("NODE_OPTIONS='--require gadget' npm test", &["npm:gadget"]),
+            (
+                "NODE_OPTIONS=\"-r @acme/hook/register --import tsx\" node app.js",
+                &["npm:@acme/hook", "npm:tsx"],
+            ),
+            (
+                "npm_config_node_options='--loader gadget/esm' npm run build",
+                &["npm:gadget"],
+            ),
+            ("npm test --node-options=--require=gadget", &["npm:gadget"]),
+            (
+                "export NODE_OPTIONS='--experimental-loader gadget'; npx widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            ("echo 'node-options=-r gadget' > .npmrc", &[]),
+            ("NODE_OPTIONS='--require ./hook.js' npm test", &[]),
+            ("NODE_OPTIONS=--max-old-space-size=4096 npm test", &[]),
+            ("NODE_OPTIONS='-r node:util' npm test", &[]),
+        ]);
+        each_source(&[(
+            "NODE_OPTIONS='--import https://cdn.example.com/x.mjs' node app.js",
+            &["Url https://cdn.example.com/x.mjs"],
+        )]);
+        // A written `.npmrc`.
+        let args = json!({ "command": "echo 'node-options=-r gadget' > .npmrc" });
+        let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
+        let got: Vec<_> = scan
+            .installs
+            .iter()
+            .filter_map(|i| i.name.clone())
+            .collect();
+        assert_eq!(got, ["gadget"]);
     }
 
     /// npm's settings given by variables, as npm reads them (any case,

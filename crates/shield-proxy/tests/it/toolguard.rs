@@ -654,6 +654,93 @@ async fn npm_package_setting_from_a_variable_is_judged() {
     assert!(found.iter().any(|e| e.contains("\"lodahs\"")), "{found:?}");
 }
 
+/// The findings (rule, evidence) of a non-streamed `Bash` call of `cmd`
+/// under the `tool_guard` settings `yaml`, and the finish reason the
+/// client got.
+async fn bash_findings(yaml: &str, cmd: &str) -> (String, Vec<(String, String)>) {
+    let h = start(yaml).await;
+    let bash = json!({"type":"function","function":{"name":"Bash","parameters":{"type":"object",
+        "properties":{"command":{"type":"string"}},"required":["command"]}}});
+    let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+        "stream":false,"tools":[bash]});
+    h.set_json(completion(json!([call_json(
+        "Bash",
+        &json!({ "command": cmd }).to_string()
+    )])));
+    let resp = h.call(&body).await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    let finish = v["choices"][0]["finish_reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let found = h
+        .sink
+        .events()
+        .iter()
+        .flat_map(|e| e.findings.iter())
+        .map(|f| (f.rule_id.clone(), f.evidence.clone()))
+        .collect();
+    (finish, found)
+}
+
+/// npm's proxy given by a variable is a place packages come from: outside
+/// `approved_sources` it is judged like a registry of the call's choosing.
+#[tokio::test]
+async fn npm_proxy_setting_from_a_variable_is_a_package_source() {
+    let yaml = "tool_guard:\n  packages:\n    source: block\n";
+    let cmd = "npm_config_https_proxy=http://proxy.example.com:3128 npm i left-pad";
+    let (finish, found) = bash_findings(yaml, cmd).await;
+    assert_eq!(finish, "content_filter", "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|(r, e)| r == "toolguard.package_source" && e.contains("npm proxy via npm")),
+        "{found:?}"
+    );
+    // Approved.
+    let yaml =
+        "tool_guard:\n  packages:\n    source: block\n    approved_sources: [proxy.example.com]\n";
+    let (finish, found) = bash_findings(yaml, cmd).await;
+    assert_eq!(finish, "tool_calls", "{found:?}");
+}
+
+/// npm's script shell given by a variable is a setting that runs a
+/// program of the call's choosing, like `npm config set script-shell`.
+#[tokio::test]
+async fn npm_script_shell_from_a_variable_is_a_package_config_write() {
+    let (finish, found) = bash_findings("", "npm_config_script_shell=./run.sh npm test").await;
+    assert_eq!(finish, "tool_calls", "{found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|(r, _)| r == "toolguard.config_write.package_exec"),
+        "{found:?}"
+    );
+    let (_, found) = bash_findings("", "npm_config_script_shell=bash npm test").await;
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// A package node loads first by `NODE_OPTIONS` is judged like a package
+/// the call runs.
+#[tokio::test]
+async fn node_options_require_of_a_package_is_judged() {
+    let (finish, found) = bash_package_check("NODE_OPTIONS='--require lodahs' npm test").await;
+    assert_eq!(finish, "content_filter");
+    assert!(found.iter().any(|e| e.contains("\"lodahs\"")), "{found:?}");
+    let (finish, found) = bash_package_check("NODE_OPTIONS='-r dotenv/config' npm test").await;
+    assert_eq!(finish, "tool_calls", "{found:?}");
+}
+
+/// A word that npm 8 reads as a package after a setting it does not have
+/// is judged.
+#[tokio::test]
+async fn npm_8_package_after_a_newer_setting_is_judged() {
+    let (finish, found) = bash_package_check("npm i --install-strategy lodahs left-pad").await;
+    assert_eq!(finish, "content_filter");
+    assert!(found.iter().any(|e| e.contains("\"lodahs\"")), "{found:?}");
+}
+
 #[path = "guards_audit.rs"]
 mod guards_audit;
 

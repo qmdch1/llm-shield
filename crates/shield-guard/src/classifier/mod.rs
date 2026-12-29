@@ -8,11 +8,15 @@
 //! judged in windows of 512 tokens that overlap by a tenth (51 tokens), so
 //! text at a window's end is also read with what follows it; the text's
 //! score is the highest window probability. Every window of a text is
-//! judged: a text that needs more than `max_windows` windows is not judged
-//! at all and fails the classifier ([`ScoreError::TooLong`]; the proxy
-//! applies `failure_policy`), never judged in part. Window results are
-//! cached by their token ids and text results by the text, so text a
-//! conversation re-sends is not judged again.
+//! judged: a text that needs more than `max_windows` windows is over the
+//! limit ([`ScoreError::TooLong`]; the proxy applies `over_limit`, not
+//! `failure_policy`). With `over_limit: rules_only` such a text is judged
+//! on a sample of `max_windows` of its windows ([`Engine::score_sample`]:
+//! the first half, the last, the rest spread evenly between) and still
+//! reported as over the limit when the sample finds nothing. Window results
+//! are cached by their token ids and text results by the text (whole
+//! texts only, never a sample), so text a conversation re-sends is not
+//! judged again.
 //!
 //! Work is charged before it is done: [`Engine::score`] charges the
 //! windows it has to compute for a text (those not in the cache) to the
@@ -109,6 +113,17 @@ pub struct Score {
     pub windows: usize,
 }
 
+/// Highest window probability of a sample of a text's windows
+/// ([`Engine::score_sample`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampled {
+    pub probability: f32,
+    /// Windows judged.
+    pub judged: usize,
+    /// Windows the text takes.
+    pub windows: usize,
+}
+
 /// Why a text was not scored.
 #[derive(Debug, PartialEq)]
 pub enum ScoreError {
@@ -127,8 +142,9 @@ impl std::fmt::Display for ScoreError {
         match self {
             ScoreError::TooLong { needed, cap } => write!(
                 f,
-                "classifier: a text needs {needed} windows, more than \
-                 inbound.detectors.classifier.max_windows ({cap}); it was not judged"
+                "{}: a text needs {needed} windows, more than \
+                 inbound.detectors.classifier.max_windows ({cap}); it was not judged",
+                shield_config::CLASSIFIER_OVER_LIMIT
             ),
             ScoreError::Exhausted { .. } => f.write_str("classifier: detection budget exhausted"),
             ScoreError::Failed(m) => write!(f, "classifier: {m}"),
@@ -239,15 +255,55 @@ impl Engine {
         if needed > cap {
             return Err(ScoreError::TooLong { needed, cap });
         }
+        let bounds = window_bounds(ids.len(), self.body());
+        let best = self.judge_windows(&ids, &bounds)?;
+        let score = Score {
+            probability: best.unwrap_or(0.0),
+            windows: needed,
+        };
+        self.texts.put(text_key, score);
+        Ok(score)
+    }
+
+    /// Scores a sample of `cap` windows of `text`, for a text over the cap
+    /// that is judged anyway (`over_limit: rules_only`): the first half of
+    /// the cap, the last window, and the rest spread evenly between (see
+    /// [`sample`]). A text within the cap is judged whole, as by
+    /// [`Engine::score`]. Charged and checked like [`Engine::score`]; the
+    /// result of a sample is not cached as the text's score (its windows
+    /// are, each one judged whole).
+    pub fn score_sample(&self, text: &str, cap: usize) -> Result<Sampled, ScoreError> {
+        let cap = cap.max(1);
+        let ids = self.tokenizer.encode(text);
+        let bounds = window_bounds(ids.len(), self.body());
+        let picked: Vec<std::ops::Range<usize>> = sample(bounds.len(), cap)
+            .into_iter()
+            .map(|i| bounds[i].clone())
+            .collect();
+        let best = self.judge_windows(&ids, &picked)?;
+        Ok(Sampled {
+            probability: best.unwrap_or(0.0),
+            judged: picked.len(),
+            windows: bounds.len(),
+        })
+    }
+
+    /// Highest probability of the windows `bounds` of `ids` (`None`: no
+    /// window). Windows already judged come from the cache; each other
+    /// distinct window is computed once, all of them charged to the
+    /// detection budget before any is computed.
+    fn judge_windows(
+        &self,
+        ids: &[u32],
+        bounds: &[std::ops::Range<usize>],
+    ) -> Result<Option<f32>, ScoreError> {
         let mut best: Option<f32> = None;
-        // Windows already judged come from the cache; each other distinct
-        // window is computed once.
         let mut todo: Vec<(cache::Key, Vec<u32>)> = Vec::new();
         let mut queued = std::collections::HashSet::new();
-        for w in window_bounds(ids.len(), self.body()) {
+        for w in bounds {
             let mut window = Vec::with_capacity(w.len() + 2);
             window.push(self.bos);
-            window.extend_from_slice(&ids[w]);
+            window.extend_from_slice(&ids[w.clone()]);
             window.push(self.eos);
             let key = self.window_key(&window);
             match self.windows.get(&key) {
@@ -269,12 +325,7 @@ impl Engine {
             self.windows.put(key, p);
             best = highest(best, p);
         }
-        let score = Score {
-            probability: best.unwrap_or(0.0),
-            windows: needed,
-        };
-        self.texts.put(text_key, score);
-        Ok(score)
+        Ok(best)
     }
 
     fn window_key(&self, window: &[u32]) -> cache::Key {
@@ -307,6 +358,29 @@ fn windows_needed(tokens: usize, body: usize) -> usize {
     }
     let step = (body - body / 10).max(1);
     1 + (tokens - body).div_ceil(step)
+}
+
+/// Indices of the windows judged when a text of `windows` windows is
+/// judged on `cap` of them: all of them within the cap; else the first
+/// half of the cap, the last window, and the rest spread evenly over the
+/// windows between (an instruction at the start or the end of a long text
+/// is in the sample; one in the middle may not be). Ascending, distinct.
+fn sample(windows: usize, cap: usize) -> Vec<usize> {
+    if windows <= cap {
+        return (0..windows).collect();
+    }
+    if cap <= 1 {
+        return vec![0];
+    }
+    let head = cap / 2;
+    let spread = cap - head - 1;
+    // Windows strictly between the head and the last one (more than
+    // `spread`, since `cap < windows`).
+    let span = windows - 1 - head;
+    let mut out: Vec<usize> = (0..head).collect();
+    out.extend((0..spread).map(|i| head + (2 * i + 1) * span / (2 * spread)));
+    out.push(windows - 1);
+    out
 }
 
 /// Token ranges of the windows over `tokens` (see [`windows_needed`]).
@@ -440,6 +514,30 @@ mod tests {
         );
     }
 
+    /// The sample of an over-long text: the first half of the cap, the
+    /// last window, the rest spread between; never more than the cap,
+    /// never a window twice.
+    #[test]
+    fn samples_hold_the_start_the_end_and_a_spread() {
+        assert_eq!(sample(5, 8), vec![0, 1, 2, 3, 4]);
+        assert_eq!(sample(5, 5), vec![0, 1, 2, 3, 4]);
+        assert_eq!(sample(10, 1), vec![0]);
+        assert_eq!(sample(10, 2), vec![0, 9]);
+        assert_eq!(sample(10, 4), vec![0, 1, 5, 9]);
+        assert_eq!(sample(140, 8), vec![0, 1, 2, 3, 26, 71, 116, 139]);
+        for windows in [2, 3, 17, 129, 140, 1000] {
+            for cap in 1..windows.min(130) {
+                let s = sample(windows, cap);
+                assert_eq!(s.len(), cap, "{windows} {cap}");
+                assert!(s.windows(2).all(|p| p[0] < p[1]), "{windows} {cap}: {s:?}");
+                assert_eq!(s[0], 0);
+                if cap > 1 {
+                    assert_eq!(*s.last().unwrap(), windows - 1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn score_errors_name_the_setting() {
         let e = DetectorError::from(ScoreError::TooLong {
@@ -448,6 +546,12 @@ mod tests {
         });
         assert!(
             matches!(&e, DetectorError::Failed(m) if m.contains("140 windows") && m.contains("max_windows (128)")),
+            "{e:?}"
+        );
+        // Told apart from other failures: over_limit applies, not
+        // failure_policy.
+        assert!(
+            matches!(&e, DetectorError::Failed(m) if shield_config::is_classifier_over_limit(m)),
             "{e:?}"
         );
         assert!(matches!(

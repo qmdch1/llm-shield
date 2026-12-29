@@ -258,11 +258,12 @@ shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --no
   - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
   - 검사를 기다리던 요청은 거부됩니다.
   - 진행 중인 응답은 1초 안에 끝납니다. 스트림은 오류 이벤트를 보낸 뒤 종료되고, 일반 응답은 정지 오류로 바뀝니다. 모델 서버와의 연결도 끊어 생성을 멈춥니다.
-  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다. 대상별 정지(`key:`, `user:`, `ip:`)는 요청의 egress 토큰을 낸 연결(`egress.binding: token`)에서 확실히 적용됩니다. `binding: any_active` 나 `require_request_context: false` 에서 토큰 없이 들어온 연결은 어느 클라이언트의 것인지 알 수 없으므로, 대상별 정지 중에 그런 연결을 모두 막으려면 `halt.egress_without_token: refuse`(재시작 후 적용)를 설정합니다. 해당 구성에서는 `shield doctor` 의 `halt.egress` 항목과 관리 API 정지 응답의 `warnings` 가 이를 알려 줍니다.
+  - egress 프록시는 해당 대상(전체 정지이면 모든 대상)의 새 연결을 거부하고 열려 있는 터널을 닫습니다. 대상별 정지(`key:`, `user:`, `ip:`)는 요청의 egress 토큰을 낸 연결(`egress.binding: token`)에서 확실히 적용됩니다. `binding: any_active` 나 `require_request_context: false` 에서 토큰 없이 들어온 연결은 어느 클라이언트의 것인지 알 수 없으므로, 대상별 정지 중에 그런 연결을 모두 막으려면 `halt.egress_without_token: refuse`(재시작 후 적용)를 설정합니다. 이때 기본(`halt.egress_without_token_halts: any`)으로는 자동 정지(4.6.7)를 포함한 모든 대상별 정지가 적용되므로, 서킷 브레이커가 한 클라이언트를 정지한 동안에도 모든 클라이언트의 토큰 없는 egress 연결이 거부됩니다. 운영자가 건 정지(이 인스턴스나 다른 인스턴스)에만 적용하려면 `halt.egress_without_token_halts: operator`(재시작 후 적용)를 설정합니다. 해당 구성에서는 `shield doctor` 의 `halt.egress` 항목과 관리 API 정지 응답의 `warnings` 가 이를 알려 줍니다.
 - 사용자에게 보이는 문구는 `messages.halted`, `messages.agents_halted` 로 바꿀 수 있습니다. `messages.language: ko` 이면 한국어 기본 문구를 씁니다.
 - 웹 콘솔을 쓰는 경우 차단 화면의 "긴급 정지"에서 같은 작업을 할 수 있으며, 실행 전에 확인 단계를 거칩니다.
 - 클라이언트는 403 응답을 자동으로 재시도하지 않습니다. 사용자에게 정지 사실과 예상 해제 시각을 따로 공지하십시오.
 - 감사 DB 장애 중에도 정지는 실행됩니다. 단, 그 대상에 이미 걸린 정지보다 범위가 좁거나 일찍 끝나는 정지는 503 으로 거부되고, 실행된 정지의 응답에는 `"audit_logged": false` 가 붙으며 관리자 감사 기록은 SIEM 으로 전달됩니다. 해제는 감사 기록을 남길 수 있을 때만 됩니다.
+- 운영자의 정지·해제는 이력 DB 에 정지 기록 사본(4.6.6)이 저장된 뒤에 완료로 응답합니다(최대 5초). 이력 DB 에 쓸 수 없거나 그 안에 저장되지 않으면 정지·해제는 적용된 상태로 응답하되 `persistence` 가 `copy_pending`(정지 기록 파일에는 저장됨, 사본은 쓸 수 있게 되면 저장) 이고 `shield halt` 출력에 안내가 붙습니다. 그동안은 파일을 이전 세대로 되돌려도 다음 시작 때 알아채지 못하므로 이력 DB 를 복구하십시오(`halt_record.copy_lagging`). 정지 기록을 PostgreSQL 이력 DB 에만 두는 경우(4.6.6)에는 `failed` 로 응답합니다(재시작 전에 저장되지 않으면 사라집니다). 자동 정지와 기간 만료는 기다리지 않으며, 정상 종료할 때 최신 사본을 저장합니다(최대 2초).
 - 정지 변경(운영자의 정지·해제, 자동 정지, 기간 만료)마다 관리자 감사 로그에 엔드포인트가 `[halt] engaged <대상>`, `[halt] released <대상>`, `[halt] expired <대상>` 인 기록이 따로 남습니다(실행자, 범위, 사유, 정지를 건 사람·인스턴스, 정지 기록 세대). 감사 DB 에 쓸 수 없는 동안에는 이 기록을 메모리와 정지 기록 파일에 보관했다가(최대 1,000건) 쓸 수 있게 되면 원래 시각과 실행자로 기록합니다. 보관을 시작하면 High, 보관한 기록을 모두 쓰면 Medium, 1,000건을 넘어 버린 기록이 있으면 Critical `system.degraded` 이벤트가 남습니다(감사 DB 가 쓰이지 않는 동안에는 SIEM·알림으로 전달됩니다). 그사이 재시작해도 정지 기록 파일에 남은 기록은 다음 시작 뒤 한 번만 기록됩니다.
 
 #### 4.6.3 확인 [읽기]
@@ -274,10 +275,11 @@ shield doctor               # halt 항목: 정지 상태, 정지 기록 파일 �
 shield events --since 1h --type system.halted
 ```
 
-- 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다. `halt_record` 항목에는 정지 기록 비교 여부(`rollback_check`, 하지 않으면 그 이유 `rollback_check_off`), 이번 시작 때 발견한 문제(`startup_problem`), 이력 DB 에 마지막으로 쓴 사본의 세대(`copy_generation`), 감사 로그를 기다리는 정지 변경 기록 수(`audit.queued`, `audit.written_late`, `audit.dropped`)가 있습니다.
+- 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다. `halt_record` 항목에는 정지 기록을 두는 곳(`store`: `file`, `database`, `memory`), 정지 기록 비교 여부(`rollback_check`, 하지 않으면 그 이유 `rollback_check_off`), 이번 시작 때 발견한 문제(`startup_problem`), 이번 시작이 이력 DB 를 새로 만들었는지(`history_created`)와 그때 데이터 디렉터리에 남아 있던 이전 실행의 파일(`earlier_use`), 현재 정지 기록 세대(`record_generation`), 이력 DB 에 마지막으로 쓴 사본의 세대(`copy_generation`)와 사본이 뒤처졌는지(`copy_lagging`), 마지막 체크포인트 행의 세대(`checkpoint_generation`), 감사 로그를 기다리는 정지 변경 기록 수(`audit.queued`, `audit.written_late`, `audit.dropped`)가 있습니다.
 - Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지), `shield_halt_record_write_failures_total`(정지 기록 파일 쓰기 실패. 정지는 적용되지만 쓰기에 성공할 때까지 재시작하면 사라집니다), 클러스터에서는 `shield_cluster_halts_received_total{peer}`, `shield_cluster_halt_failed_total{peer}` 입니다. `unreadable` 은 다른 인스턴스가 보낸 정지 중 읽을 수 없거나 이 서버 시계보다 너무 앞선 것입니다.
 - 롤링 업그레이드 중 정지 교환을 지원하지 않는 이전 버전 인스턴스는 404 로 답하므로 그 인스턴스와는 정지가 주고받아지지 않습니다(`shield_cluster_halt_failed_total` 증가, 로그 경고). 모든 인스턴스를 업그레이드한 뒤 정지가 전달되는지 확인하십시오.
-- 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
+- 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다. 이 이벤트의 사유는 변경 뒤의 정지 기록 세대로 시작합니다(`[halt_record generation=<N> change=<engaged|released|expired>] ...`).
+- 정지 기록을 저장하는 인스턴스는 시작할 때마다 정지 기록 상태를 이벤트로 남깁니다. 문제가 있으면 그 문제의 이벤트(4.6.5, 4.6.6)이고, 문제가 없으면 Info 이벤트(정지 중이면 `system.halted`, 아니면 `system.resumed`, 사유 `kill switch at start: ...`) 하나입니다. Info 이벤트는 SIEM 과 프로세스 로그에만 전달되며 이력 DB(`shield events`)와 알림에는 남지 않습니다. 어느 쪽이든 사유는 `[halt_record_start generation=<N> record=<empty|restored|recovered|failsafe> store=<file|database> anchor=<compared|not_compared> history=<existing|created|unavailable> halts=<수> failsafe=<true|false>]` 로 시작합니다.
 - 클러스터에서는 정지·해제를 실행한 인스턴스가 이벤트를 남깁니다. 다른 인스턴스에서 전달받은 해제와 전체 정지의 변경은 전달받은 인스턴스도 이벤트로 남기며, 사유에 `taken from cluster peer <인스턴스>` 와 정지를 건 사람·인스턴스가 표시됩니다. 기간이 끝난 정지는 정지를 건 인스턴스가, 전체 정지는 모든 인스턴스가 `system.resumed` 로 남깁니다.
 - 해제 기록은 30일(최대 20,000건) 동안 보관됩니다. 그보다 오래 꺼져 있던 인스턴스가 다시 연결되면 그사이 해제된 정지를 다시 퍼뜨릴 수 있습니다. 이때 30일보다 오래전에 걸린 정지를 받은 인스턴스는 사유에 `engaged more than 30 days ago` 가 붙은 `system.halted` 이벤트를 남기므로, 해제된 정지였다면 다시 해제합니다. 30일 넘게 꺼져 있던 인스턴스는 정지 기록 파일(`halt-state.json`)을 옮겨 둔 뒤 시작하면 다른 인스턴스의 현재 정지만 받습니다.
 - 인스턴스 사이의 정지·해제는 변경한 인스턴스의 시계로 순서를 정합니다(나중 시각이 이깁니다). 서로 다른 인스턴스에서 같은 대상을 두 시계의 차이(클러스터가 허용하는 최대 30초)보다 짧은 간격으로 바꾸고 그 변경이 서로 전달되기 전이었다면(예: 네트워크 단절 중), 먼저 한 변경이 남을 수 있습니다. 모든 인스턴스의 시계를 NTP 로 맞추고, 같은 대상을 여러 인스턴스에서 잇달아 바꾼 뒤에는 각 인스턴스에서 `shield halt` 로 결과를 확인하십시오.
@@ -294,7 +296,7 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 
 #### 4.6.5 정지 기록 파일이 손상된 경우
 
-- 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다.
+- 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다. PostgreSQL 이력 DB(`history.url: postgres://...`)에는 상태 파일 디렉터리가 없으므로 정지 기록을 파일 없이 이력 DB 의 `meta` 테이블(`halt_record`)에만 저장하고, `history.raw_encryption_key_file` 에서 만든 키로 검증합니다(4.6.6). 이 경우 아래의 "파일" 은 이력 DB 의 정지 기록을 뜻하며, 시작할 때 이력 DB 를 읽지 못해도 정지 기록을 읽지 못한 것이므로 fail-safe 로 시작합니다. 검증하지 못한 기록은 `meta` 의 `halt_record_rejected` 에 보관됩니다. 현재 배포 빌드는 PostgreSQL 이력 DB 를 지원하지 않습니다(`postgres` 기능을 켜서 빌드한 경우에만 해당).
 - 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
 - 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
 - 이 명령은 이 인스턴스의 fail-safe 정지만 해제합니다. 운영자가 건 전체 정지(이 인스턴스나 다른 인스턴스에서 건 것)가 함께 걸려 있으면 유지되며 `shield halt` 목록에 남습니다(관리 API 응답의 `still_halted`, `warnings`). 그 정지도 풀려면 같은 명령을 한 번 더 실행합니다.
@@ -307,9 +309,27 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 - 정지 기록에는 변경할 때마다 커지는 세대 번호가 있습니다. Shield 는 변경할 때마다 최신 정지 기록의 사본(파일과 같은 위변조 검증 정보 포함)을 이력 DB 의 `meta` 테이블(`halt_record`)에, 변경 내역과 그 세대를 관리자 감사 로그(해시 체인, 4.6.2)에 남깁니다.
 - 시작할 때 파일이 없거나 이력 DB 의 사본보다 오래된 세대이면, 사본의 정지(운영자 정지, 남은 기간이 있는 자동 정지, 해제 기록)를 복구하고 파일을 다시 쓴 뒤 Critical `system.halted` 이벤트를 남깁니다. 파일 쓰기에 실패했던 경우(`shield_halt_record_write_failures_total`)가 아니라면 파일이 지워졌거나 이전 사본으로 바뀐 것이므로 데이터 디렉터리와 접근 기록을 점검합니다. `GET /admin/status` 의 `halt_record.startup_problem` 에도 표시됩니다.
 - 사본도 검증할 수 없거나 감사 로그에 남은 세대가 파일과 사본보다 새로워 현재 정지를 확정할 수 없으면, 가장 새로운 기록의 정지에 더해 fail-safe 정지로 시작합니다. 확인한 뒤 4.6.5 와 같이 `shield resume global --note "<확인 결과>"` 로 해제합니다.
-- `shield doctor` 의 `halt.record` 항목은 Shield 가 실행 중이 아니어도 파일과 사본을 비교하고(이력 DB 를 읽기 전용으로 엽니다) 다음 시작 때 복구하거나 fail-safe 로 시작할 상황이면 FAIL 로 알려 줍니다.
-- 비교할 사본이 없으면 처음 시작과 구별할 수 없으므로 경보 없이 시작합니다. 이력 DB 를 메모리에 두는 경우(정지 자체가 재시작 때 사라집니다), 시작할 때 이력 DB 를 열지 못해 메모리로 운영하는 경우, 이력 DB 를 새로 만든 경우가 해당합니다. 이때 시작 로그에 경고가 남고 `halt_record.rollback_check` 가 `false` 입니다. 처음 시작이나 이력 DB 가 있는 상태에서 처음 정지하기 전에는 아무 경보도 남지 않습니다.
-- 데이터 디렉터리 전체를 백업에서 복구한 경우처럼 파일과 이력 DB 가 함께 이전 시점으로 돌아간 경우는 정지 기록만으로는 구별되지 않습니다. 복구 뒤에는 `shield halt` 로 확인하고, 데이터 디렉터리의 쓰기 권한을 서비스 계정으로 제한하며 `halt-state.json` 과 이력 DB 를 파일 무결성 감시 대상에 넣으십시오. 클러스터에서는 다른 인스턴스가 현재 정지와 30일 안의 해제를 다시 전달합니다.
+- 사본에는 시작할 때와 실행 중 6시간마다 체크포인트 행이 관리자 감사 로그에 따라 붙습니다(엔드포인트 `[halt] record`, 실행자 `shield`, 사본의 세대와 SHA-256 `record_sha256`). 정지 변경 행이 보관 기간(`history.retention.events_days`)이 지나 지워져도 가장 최근 행이 최신 세대를 알려 주므로, 이력 DB 의 사본과 파일을 함께 이전 세대로 되돌리면 시작할 때 감사 로그보다 오래된 기록으로 보고 fail-safe 로 시작합니다. 체크포인트가 가리키는 세대의 사본이 다른 내용으로 바뀌어 있으면 그 사본은 믿지 않습니다(파일이 있으면 파일을 쓰고 사본을 다시 저장, PostgreSQL 이력 DB 이면 fail-safe). Shield 가 보관 기간보다 오래 꺼져 있었다면 남은 행이 없을 수 있습니다.
+- `shield doctor` 의 `halt.record` 항목은 Shield 가 실행 중이 아니어도 파일과 사본을 비교하고(이력 DB 를 읽기 전용으로 엽니다) 다음 시작 때 복구하거나 fail-safe 로 시작할 상황이면 FAIL 로 알려 줍니다. 이력 DB 파일이 없는데 데이터 디렉터리에 이전 실행의 파일이 있으면(아래) 그것도 FAIL 로 알려 줍니다.
+- **이력 DB 를 새로 만든 경우.** 시작할 때 이력 DB 파일이 없었는데 같은 디렉터리에 이전 실행이 남긴 파일(이력 DB 의 `-wal`·`-shm`·`.chain.key`·`.chain.key.checkpoint`, `halt-state.json`, `responses-state.key`, `responses-state.json`, `quota-state.json`, `risk-state.json`, `integrity-baseline.json`)이 있으면, 이력 DB 가 지워졌거나 데이터 디렉터리가 이력 DB 없이 되돌려진 것으로 보고 Critical `system.degraded` 이벤트를 남깁니다(`halt_record.startup_problem`, `history_created`, `earlier_use`). 정지 기록 파일까지 함께 지워졌다면 그 전에 걸려 있던 정지는 알 수 없으므로 데이터 디렉터리와 백업, SIEM 의 정지 이벤트를 확인하고 필요하면 다시 겁니다. 이력 DB 를 일부러 새로 만들었거나 `history.url` 의 경로를 바꾼 경우에도 한 번 남습니다. 처음 시작(파일 없음)과 이력 DB 가 있는 상태의 업그레이드에는 남지 않습니다.
+- **이력 DB 를 열지 못한 경우.** 시작할 때 이력 DB 를 열지 못해 메모리로 운영하거나 사본을 읽지 못하면 그 실행에서는 비교하지 않고 사본도 저장하지 않습니다. 이때 시작 로그 경고, `halt_record.rollback_check: false` 와 함께 High `system.degraded` 이벤트가 남습니다. 이력 DB 를 복구한 뒤 재시작하십시오. 이력 DB 를 메모리에 두는 경우(정지 자체가 재시작 때 사라집니다)에는 비교할 것이 없으므로 이벤트가 없습니다. 처음 시작이나 이력 DB 가 있는 상태에서 처음 정지하기 전에는 아무 경보도 남지 않습니다.
+- **PostgreSQL 이력 DB.** 정지 기록을 이력 DB 에만 두므로 Shield 호스트의 데이터 디렉터리를 지우거나 되돌려도 정지는 사라지지 않습니다. 보통 PostgreSQL 서버는 Shield 와 다른 호스트이므로 이력 DB 가 호스트 밖의 기준점이 됩니다. 반대로 PostgreSQL 데이터베이스를 백업에서 되돌리면 정지 기록도 함께 되돌아가므로 아래 SIEM 규칙으로 감시합니다.
+- 데이터 디렉터리 전체를 백업에서 복구한 경우처럼 파일과 이력 DB 가 함께 이전 시점으로 돌아간 경우는 이 인스턴스만으로는 구별되지 않습니다. 이 경우는 SIEM 에서 잡습니다(아래). 복구 뒤에는 `shield halt` 로 확인하고, 데이터 디렉터리의 쓰기 권한을 서비스 계정으로 제한하며 `halt-state.json` 과 이력 DB 를 파일 무결성 감시 대상에 넣으십시오. 클러스터에서는 다른 인스턴스가 현재 정지와 30일 안의 해제를 다시 전달합니다.
+- **SIEM 규칙 예.** 정지 기록 세대는 줄어들지 않습니다(재시작하면 이어서 늘어납니다). 인스턴스(`node`)별로 사유가 `[halt_record ` 또는 `[halt_record_start ` 로 시작하는 이벤트(JSON 형식의 `reason`, CEF 형식의 `msg`)에서 `generation` 을 뽑아 직전 값과 비교합니다. 사유의 맨 앞만 보십시오(운영자가 쓴 사유 문구는 그 뒤에 옵니다). 의사 규칙은 다음과 같습니다.
+
+  ```text
+  rule "shield halt record rolled back"
+    when  event.type in ("system.halted", "system.resumed", "system.degraded")
+      and event.reason matches "^\[halt_record(_start)? generation=(\d+)"
+    let   gen   = int(capture(2))
+          prev  = last_value(gen, by=event.node)
+          halts = last_value(int(capture(event.reason, "^\[halt_record_start [^]]* halts=(\d+)")), by=event.node)
+    alert critical if gen < prev
+    alert critical if event.reason contains " history=created " and halts > 0
+    alert high     if event.reason contains " anchor=not_compared "
+  ```
+
+  `halts` 는 같은 인스턴스가 직전 시작 때 알린 정지 수입니다. 시작 이벤트가 오지 않는 인스턴스(로그 전달 중단, 정지 기록을 저장하지 않는 설정)도 따로 감시하십시오.
 
 #### 4.6.7 자동 정지
 
@@ -668,6 +688,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 상황 | 동작 | 조치 |
 |---|---|---|
 | 검사기 실패·시간 초과 | `failure_policy: closed`(기본)이면 503 `inspection_unavailable`. 위반 횟수에 포함하지 않음 | 로그와 부하 확인 |
+| 프롬프트 인젝션 분류기 크기 한도 초과(한 텍스트가 `max_windows`, 한 요청이 `max_request_windows` 를 넘음) | `failure_policy` 와 관계없이 `inbound.detectors.classifier.over_limit` 에 따름. `refuse`(기본)이면 413 `classifier_limit_exceeded`(메시지에 한도에 걸린 설정 이름)와 한도를 규칙 이름(`over_limit.max_windows` 등)으로 밝힌 `inbound.blocked` 이벤트, 가드 모델은 호출하지 않음. `rules_only` 이면 규칙 검사기와 한도 안에서 판정한 결과로 전달하고 `system.degraded`. 위반 횟수에 포함하지 않음 | 정상 요청이 막히면 한도를 올리거나 `over_limit: rules_only` 를 검토 |
 | 텍스트 검사 요청이 몰림 | 동시에 CPU 수만큼만 검사하고 나머지는 순서를 기다립니다. `inbound.inspect_queue_wait_ms`(기본 2초) 안에 순서가 오지 않으면 503 `inspection_busy` 와 `Retry-After: 1`. `failure_policy: open` 이어도 검사하지 않은 요청은 전달하지 않음. 위반 횟수에 포함하지 않음 | `shield_inspect_waiting`, `shield_inspect_busy_total` 확인. 계속되면 코어 또는 인스턴스 증설 |
 | 모델 서버 중단 | 502 `upstream_error` 등. `/healthz` 는 200 | 모델 서버 확인, `shield status` |
 | 검사 모델 없음·손상 | 텍스트는 처리, 해당 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` | `shield models verify`, 재설치 후 재시작 |

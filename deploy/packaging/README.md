@@ -79,7 +79,8 @@ for both architectures, the way the release workflow does.
 ### Release workflow
 
 `.github/workflows/release.yml` signs the packages of a published release when
-these repository secrets exist (Settings, Secrets and variables, Actions):
+these secrets exist in the repository's `release` environment (Settings,
+Environments, `release`, Environment secrets):
 
 | Secret | Content |
 |---|---|
@@ -95,8 +96,12 @@ Build-only dry runs are never signed.
 The same workflow, with no secret, attests every file of a published release
 (build provenance) and the binary archives with their SBOM (next section).
 
-Anyone who can change the workflow can reach repository secrets: protect `v*`
-tags and the default branch.
+The `release` environment admits only the default branch and `v*` tags
+(deployment branches and tags), so a workflow run from any other branch
+cannot read its secrets. Keep the signing secrets there, not as repository
+secrets: repository secrets reach a workflow run from any branch. Anyone who
+can change the workflow on the default branch or push a `v*` tag can still
+reach them: protect both.
 
 ### Reproducibility
 

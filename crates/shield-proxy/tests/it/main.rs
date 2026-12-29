@@ -54,6 +54,7 @@ mod responses_history;
 mod responses_stream;
 mod risk;
 mod risk_fresh;
+mod route_privacy;
 mod sensitive_attributes;
 mod stream_loop;
 mod stream_perf;
