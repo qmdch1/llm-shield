@@ -19,7 +19,7 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 ### Changed
 
-- **`auth.cloudflare_access` is checked before the route.** Without a valid assertion every path but `/healthz` gets the same 401, so a client that did not pass Access cannot tell which paths exist; probe events for unserved paths are still recorded (an unauthenticated admin-path probe now also counts as an authentication failure).
+- **`auth.cloudflare_access` is checked before the route.** Without a valid assertion every path but `/healthz` gets the same 401, so a client that did not pass Access cannot tell which paths exist; probe events for unserved paths are still recorded, and a probe earns one strike, as without Access.
 - **Classifier size limits no longer follow `failure_policy`.** Under `failure_policy: open` a request over `max_windows` / `max_request_windows` used to be forwarded judged by the rules only; it is now refused (413 `classifier_limit_exceeded`) unless `over_limit: rules_only` is set, and `shield --check` notes it until `over_limit` is set. Under `closed` the same request gets 413 instead of 503 `inspection_unavailable` with `Retry-After` (retrying cannot help). A classifier count that runs out of time after more windows than `max_request_windows`, and a timeout once the deadline has reached its 300 s cap, count as over the limit.
 - **CORS preflights get the same answer for every path**, served or not, so they do not tell routes apart; a preflight to an unserved path raises its event without a strike.
 - **The guard model client no longer reads `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`** (like the upstream client): it goes directly or through `guard.proxy`; a startup warning names the variable when one would have applied.
@@ -29,7 +29,6 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 ### Fixed
 
-- Under `auth.cloudflare_access`, a request to a probe path without an assertion earns one block-list strike (the probe) instead of a probe strike and an authentication failure.
 - Errors of the key-fetch clients and of model downloads are logged without the user info of any URL in them (removed by URL structure, whatever characters the credentials contain).
 - CI: the new `unnecessary_box_pin` clippy lint of Rust 1.101, and three tests that could fail on a loaded runner (two pipeline tests checked an error kind or a slot count that depends on timing; a Cloudflare Access token test left one second of margin around the 30 s leeway; what they verify is unchanged).
 
