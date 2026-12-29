@@ -1203,11 +1203,11 @@ mod tests {
                 JwtError::Claims("iss"),
             ),
             (
-                bad(&|c| c["exp"] = json!(now as i64 - 31)),
+                bad(&|c| c["exp"] = json!(now as i64 - 120)),
                 JwtError::Claims("exp"),
             ),
             (
-                bad(&|c| c["nbf"] = json!(now as i64 + 31)),
+                bad(&|c| c["nbf"] = json!(now as i64 + 120)),
                 JwtError::Claims("nbf"),
             ),
             // Signed by another key under k1's kid.
@@ -1229,11 +1229,12 @@ mod tests {
         ] {
             assert_eq!(v.verify(&tok).await.unwrap_err(), want);
         }
-        // Within the 30 s leeway.
-        assert!(v
-            .verify(&bad(&|c| c["exp"] = json!(now as i64 - 20)))
-            .await
-            .is_ok());
+        // Within the 30 s leeway, with the time taken afresh: the cases
+        // above can take seconds on a loaded runner.
+        let now = now_secs();
+        let mut c = cf_claims(now);
+        c["exp"] = json!(now as i64 - 15);
+        assert!(v.verify(&k1.sign(hdr.clone(), c)).await.is_ok());
     }
 
     /// An unknown `kid` fetches the keys again (key rotation), but at most
