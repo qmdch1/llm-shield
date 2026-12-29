@@ -24835,10 +24835,30 @@ pub(super) fn package_names_in_text(
     text: &str,
     known: Option<&super::PackagePolicy>,
 ) -> Vec<Install> {
-    let flat = flat_text(text);
-    let words: Vec<&str> = flat.split_whitespace().collect();
+    // A quoted value of npm's `package` or `call` given by a variable is
+    // read as its own words ([`npm_quoted_settings`]).
+    let (text, quoted) = npm_quoted_settings(text);
     let mut out: Vec<Install> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    for (key, value) in quoted {
+        let found = match key {
+            "call" => package_names_in_text(&value, known),
+            _ => {
+                let words: Vec<String> = input_words(&value, false)
+                    .iter()
+                    .map(|w| format!("npm_config_package={w}"))
+                    .collect();
+                package_names_in_text(&words.join(" "), known)
+            }
+        };
+        for i in found {
+            if out.len() < MAX_PACKAGES && seen.insert(i.clone()) {
+                out.push(i);
+            }
+        }
+    }
+    let flat = flat_text(&text);
+    let words: Vec<&str> = flat.split_whitespace().collect();
     let mut keep =
         |eco: Ecosystem, via: &'static str, parse: Parse, w: &str, out: &mut Vec<Install>| {
             if let Spec::Name(Some(n)) = parse(w) {
@@ -24973,6 +24993,56 @@ pub(super) fn package_names_in_text(
         i = j.max(i + 1);
     }
     out
+}
+
+/// The quoted values of npm's `package` and `call` given by a variable in
+/// `text` (`npm_config_call='npm i x' npx y`, any case): `text` without
+/// them, and each key with its value as written between the quotes, so
+/// that the word-by-word reading reads the value as a command (or names)
+/// of its own and the rest without it: [`flat_text`] keeps no word
+/// boundary of quoted text. A value nested deeper than a variable of the
+/// command line is read as the rest of the text is.
+fn npm_quoted_settings(text: &str) -> (Cow<'_, str>, Vec<(&'static str, String)>) {
+    const KEY: &str = "npm_config_";
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(KEY) {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    let mut rest = String::with_capacity(text.len());
+    let mut found = Vec::new();
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(k) = lower[at..].find(KEY).map(|k| k + at) {
+        at = k + KEY.len();
+        let starts = k == 0 || lower[..k].ends_with(|c: char| c.is_whitespace() || ";&|(".contains(c));
+        let (key, open) = if lower[at..].starts_with("package=") {
+            ("package", at + "package=".len())
+        } else if lower[at..].starts_with("call=") {
+            ("call", at + "call=".len())
+        } else {
+            continue;
+        };
+        let q = match lower[open..].chars().next() {
+            Some(q @ ('\'' | '"')) if starts => q,
+            _ => continue,
+        };
+        let Some(end) = quote_end(&text[open + 1..], q).map(|e| open + 1 + e) else {
+            // No end: nor has any later quote of that kind.
+            break;
+        };
+        if found.len() < MAX_PACKAGES {
+            found.push((key, text[open + 1..end].to_string()));
+        }
+        rest.push_str(&text[from..k]);
+        rest.push(' ');
+        from = end + 1;
+        at = from;
+    }
+    if found.is_empty() {
+        return (Cow::Borrowed(text), found);
+    }
+    rest.push_str(&text[from..]);
+    (Cow::Owned(rest), found)
 }
 
 /// `npm_config_package=VALUE` / `npm_config_call=VALUE` (any case), as a
@@ -33837,10 +33907,38 @@ mod package_tests {
             found("NPM_CONFIG_PACKAGE=gadget npx widget"),
             ["gadget", "widget"]
         );
-        // The text is read without its quotes: the words of the command
-        // run up to the end of the call.
-        assert!(found("npm_config_call='npm i gadget' npx widget").contains(&"gadget".to_string()));
         assert_eq!(found("npm_config_loglevel=warn npx widget"), ["widget"]);
+    }
+
+    /// The word-by-word reading reads a quoted value of npm's `call` or
+    /// `package` given by a variable as words of its own: the command of
+    /// `call`, the names of `package`, and the rest of the text without
+    /// them.
+    #[test]
+    fn npm_quoted_exec_variables_in_text() {
+        let found = |t: &str| -> Vec<String> {
+            let mut v: Vec<String> = package_names_in_text(t, None)
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            found("npm_config_call='npm i gadget' npx widget"),
+            ["gadget", "widget"]
+        );
+        assert_eq!(
+            found("x; NPM_CONFIG_CALL=\"pip install gadget\" npx -y widget; y"),
+            ["gadget", "widget"]
+        );
+        assert_eq!(
+            found("npm_config_package='gadget gizmo' npx widget"),
+            ["gadget", "gizmo", "widget"]
+        );
+        // Not a variable of a command: read as the rest of the text is.
+        assert_eq!(found("echo x_npm_config_call='npm i gadget'"), ["gadget"]);
+        assert_eq!(found("npm_config_call='unclosed npx widget"), ["widget"]);
     }
 
     /// npm's, pnpm's and yarn's proxies and certificate authorities, from
