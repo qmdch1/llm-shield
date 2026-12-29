@@ -5419,11 +5419,18 @@ impl PackagePolicy {
     }
 
     /// Whether packages may come from the place `s`: an approved one, and
-    /// for verification turned off a host of `approved_sources` (never
-    /// verification off as a whole).
+    /// for verification turned off or a proxy a host of `approved_sources`
+    /// (never verification off as a whole, nor certificate authorities of
+    /// the call's choosing).
     fn approves(&self, s: &Source) -> bool {
-        if s.kind != SourceKind::Unverified {
-            return self.approved.approves(&s.at);
+        match s.kind {
+            // Names no place to approve.
+            SourceKind::Trust => return false,
+            // A proxy of `approved_sources` only: the registries
+            // themselves are no proxy.
+            SourceKind::Proxy => return self.operator.approves(&s.at),
+            SourceKind::Unverified => {}
+            _ => return self.approved.approves(&s.at),
         }
         if s.at.is_empty() {
             return false;
@@ -5449,6 +5456,8 @@ fn source_label(s: &Source) -> String {
         SourceKind::Url => "package from a URL".to_string(),
         SourceKind::Vcs => "package from a repository".to_string(),
         SourceKind::Unverified => "verification off".to_string(),
+        SourceKind::Proxy => "proxy".to_string(),
+        SourceKind::Trust => "certificate authority of the call's choosing".to_string(),
     };
     format!("{} {what} via {}", s.eco.key(), s.via)
 }

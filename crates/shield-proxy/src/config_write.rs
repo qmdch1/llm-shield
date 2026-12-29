@@ -4689,6 +4689,218 @@ fn new_item(rest: &[String], env: &Env, fx: &mut Effects) {
     }
 }
 
+/// The settings of npm and pnpm that name a program or a file of code
+/// they run: the shell of package scripts (`script-shell`, npx's
+/// `--shell`), the shell, editor and browser of interactive commands, the
+/// git and node-gyp they run, the file `npm init` runs (`init-module`) and
+/// the modules node loads first (`node-options`: [`node_option_modules`]).
+const NODE_PROGRAM_SETTINGS: &[&str] = &[
+    "script-shell",
+    "shell",
+    "editor",
+    "browser",
+    "git",
+    "node-gyp",
+    "init-module",
+    "node-options",
+];
+
+/// Settings of npm, pnpm and yarn that make them run a program of the
+/// call's choosing, given for the command `prog rest` by a variable of its
+/// environment (`npm_config_script_shell=./x.sh npm test`, any case;
+/// `pnpm_config_*`; yarn's `YARN_YARN_PATH`) or on its command line
+/// (`--script-shell=./x.sh`, `npx --shell ./x.sh`, `--node-options="--require
+/// ./x.js"`): as good as `npm config set` of the setting, a write of the
+/// file that holds it (`.npmrc`, `.yarnrc.yml`; the `git config` keys of
+/// the environment count the same way), when the value is a path, a shell
+/// snippet or not known here ([`program_value`]). A bare program name
+/// (`bash`, `code --wait`) or a program of a system directory (`/bin/bash`)
+/// is not. A path is a file the command runs ([`Effects::exec`]): content
+/// the conversation wrote to it is scanned.
+fn node_program_settings(
+    prog: &str,
+    rest: &[String],
+    assigns: &[String],
+    env: &Env,
+    fx: &mut Effects,
+) {
+    let yarn = prog == "yarn";
+    let mut given: Vec<(String, String)> = Vec::new();
+    let vars = assigns
+        .iter()
+        .filter_map(|a| a.split_once('='))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .chain(env.vars.iter().cloned());
+    for (k, v) in vars {
+        if yarn && k == "yarn_yarn_path" {
+            given.push(("yarn-path".into(), v));
+            continue;
+        }
+        let Some((via, key)) = npm_env_setting(&k) else {
+            continue;
+        };
+        // pnpm reads `pnpm_config_*`, npm (and yarn 1) `npm_config_*`.
+        let reads = match via {
+            "pnpm" => matches!(prog, "pnpm" | "pnpx"),
+            _ => !matches!(prog, "pnpm" | "pnpx"),
+        };
+        if reads {
+            given.push((key, v));
+        }
+    }
+    // The command line: `--NAME VALUE`, `--NAME=VALUE`; npx's `--shell` is
+    // `--script-shell`.
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        i += 1;
+        if w == "--" {
+            break;
+        }
+        let Some(bare) = w.strip_prefix("--") else {
+            continue;
+        };
+        let (name, inline) = match bare.split_once('=') {
+            Some((n, v)) => (n.to_ascii_lowercase(), Some(v.to_string())),
+            None => (bare.to_ascii_lowercase(), None),
+        };
+        let name = match (prog, name.as_str()) {
+            ("npx", "shell") => "script-shell".to_string(),
+            (_, "yarn-path") if yarn => name,
+            _ if NODE_PROGRAM_SETTINGS.contains(&name.as_str()) => name,
+            _ => continue,
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => match rest.get(i) {
+                Some(v) if !v.starts_with('-') || name == "node-options" => {
+                    i += 1;
+                    v.clone()
+                }
+                _ => continue,
+            },
+        };
+        given.push((name, value));
+    }
+    for (key, value) in given {
+        let value = expand(&value, env);
+        let v = value.trim();
+        if v.is_empty() || v.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        let (runs, file): (bool, Option<(String, ContentKind)>) = match key.as_str() {
+            // A file of code, whatever its name.
+            "init-module" | "yarn-path" => (true, Some((v.to_string(), ContentKind::Interp))),
+            "node-options" => {
+                let mut runs = false;
+                for m in node_option_modules(v) {
+                    if module_is_file(&m) {
+                        runs = true;
+                        if !m.contains("://") {
+                            fx.exec(env, m.trim_start_matches("file://"), ContentKind::Interp);
+                        }
+                    }
+                }
+                (runs, None)
+            }
+            // `--browser` alone, `--no-browser`.
+            "browser" if matches!(v, "true" | "false") => (false, None),
+            _ => {
+                let first = v.split_whitespace().next().unwrap_or(v);
+                let path = first.contains(['/', '\\']) && !unknown_text(first);
+                (program_value(v), path.then(|| (first.to_string(), ContentKind::Shell)))
+            }
+        };
+        if let Some((f, kind)) = file {
+            fx.exec(env, &f, kind);
+        }
+        if runs {
+            let file = match yarn {
+                true => ".yarnrc.yml",
+                false => ".npmrc",
+            };
+            fx.targets.push(file.into());
+            return;
+        }
+    }
+}
+
+/// Whether a setting's value `v` (expanded) runs a program of the call's
+/// choosing, as [`git_exec_key`] reads a command: a path, a shell snippet
+/// or text not known here; a bare program name (`bash`, `code --wait`) or
+/// a program of a system directory (`/bin/bash`, `/usr/bin/env bash`) is
+/// not.
+fn program_value(v: &str) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+        "/usr/sbin/",
+        "/sbin/",
+    ];
+    let v = v.trim();
+    if unknown_text(v) || v.starts_with('$') || v.contains("$(") {
+        return true;
+    }
+    if v.contains(['|', ';', '&', '`', '>', '<']) {
+        return true;
+    }
+    let first = v.split_whitespace().next().unwrap_or(v);
+    let system = SYSTEM.iter().any(|d| {
+        first
+            .strip_prefix(d)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '.']))
+    });
+    let path = first.starts_with(['/', '.', '~', '!'])
+        || first.contains(['/', '\\'])
+        || first.get(1..3).is_some_and(|d| d == ":\\" || d == ":/");
+    path && !system
+}
+
+/// The modules node loads before a program, by the options in the text of
+/// `NODE_OPTIONS` or npm's `node-options` (`--require M`, `-r M`,
+/// `--import M`, `--loader M`, `--experimental-loader M`, also as
+/// `--NAME=M`), split as node splits it (blanks, quotes).
+fn node_option_modules(text: &str) -> Vec<String> {
+    let words = input_words(text, false);
+    let mut out = Vec::new();
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        let (flag, inline) = match w.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (w.as_str(), None),
+        };
+        if !matches!(
+            flag,
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader"
+        ) {
+            continue;
+        }
+        if let Some(m) = inline.or_else(|| it.next().cloned()) {
+            if !m.is_empty() && out.len() < MAX_PACKAGES {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a module node is asked to load (`--require M`) is a file of
+/// the call's choosing rather than a package by its name: a path, a
+/// `file:` or `http(s):` URL, text not known here.
+fn module_is_file(m: &str) -> bool {
+    let l = m.to_ascii_lowercase();
+    if l.starts_with("node:") || l.starts_with("data:") {
+        return false;
+    }
+    unknown_text(m)
+        || m.starts_with(['.', '/', '~', '\\', '$'])
+        || l.starts_with("file:")
+        || l.starts_with("http://")
+        || l.starts_with("https://")
+        || m.get(1..3).is_some_and(|d| d == ":\\" || d == ":/")
+}
+
 /// A Git configuration key whose value Git runs as a command during
 /// routine, non-interactive work (`git status`, `diff`, `add`, `checkout`,
 /// `merge`, `fetch`, `push`, an alias): setting it is as good as writing a
@@ -5484,7 +5696,9 @@ fn parallel_parts(rest: &[String]) -> InputParts<'_> {
 
 /// Settings changed through a tool's own command: a write of the file that
 /// holds them, at that file's tier. `npm` / `pnpm` / `yarn config set`
-/// (`.npmrc`, `.yarnrc.yml`), `pip config set` (`pip.conf`), git
+/// (`.npmrc`, `.yarnrc.yml`), the settings of npm, pnpm and yarn that name
+/// a program they run given by a variable or on the command line
+/// ([`node_program_settings`]), `pip config set` (`pip.conf`), git
 /// configuration from the environment (`GIT_CONFIG_COUNT` /
 /// `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, the
 /// files `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM` and `XDG_CONFIG_HOME`
@@ -5504,7 +5718,9 @@ fn settings_cmd(
         && !matches!(
             prog,
             "npm"
+                | "npx"
                 | "pnpm"
+                | "pnpx"
                 | "yarn"
                 | "pip"
                 | "pip3"
@@ -5539,7 +5755,9 @@ fn settings_cmd(
             .to_string()
     };
     match prog {
+        "npx" | "pnpx" => node_program_settings(prog, rest, assigns, env, fx),
         "npm" | "pnpm" | "yarn" => {
+            node_program_settings(prog, rest, assigns, env, fx);
             let set = match ops.as_slice() {
                 [c, v, ..] if c.as_str() == "config" => {
                     matches!(v.as_str(), "set" | "delete" | "rm" | "unset" | "edit")
@@ -19615,6 +19833,15 @@ pub(super) enum SourceKind {
     /// `GOSUMDB=off`, `GOINSECURE`, `GOFLAGS=-insecure`, `strict-ssl
     /// false`).
     Unverified,
+    /// A proxy that the package manager's requests go through (npm's
+    /// `proxy` / `https-proxy`, yarn's `httpProxy` / `httpsProxy`): what it
+    /// fetches passes that machine, like a registry of its own.
+    Proxy,
+    /// Certificate authorities of the call's choosing trusted for the
+    /// registry (npm's `ca` / `cafile`, yarn's `caFilePath` /
+    /// `httpsCaFilePath`): who holds one can stand in for any registry.
+    /// Names no place.
+    Trust,
 }
 
 /// A place a call takes packages from ([`SourceKind`]).
@@ -20158,9 +20385,11 @@ const RUNNERS: &[(&str, &str, &[&str])] = &[
 ///
 /// yarn 4.19.0 reads `YARN_*` in any case (`YARN_NPM_REGISTRY_SERVER`,
 /// `YARN_ENABLE_STRICT_SSL`, `YARN_UNSAFE_HTTP_WHITELIST`: the hosts it
-/// may reach over plain http; it takes no map such as `YARN_NPM_SCOPES`
-/// from a variable); yarn 1.22.22 reads `yarn_KEY` in any case, `KEY`
-/// with `_` as `-` (`YARN_REGISTRY`, `YARN_STRICT_SSL`,
+/// may reach over plain http; `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY`,
+/// `YARN_CA_FILE_PATH`, `YARN_HTTPS_CA_FILE_PATH`; it takes no map such
+/// as `YARN_NPM_SCOPES` from a variable); yarn 1.22.22 reads `yarn_KEY`
+/// in any case, `KEY` with `_` as `-` (`YARN_REGISTRY`, `YARN_STRICT_SSL`,
+/// `YARN_PROXY`, `YARN_HTTPS_PROXY`, `YARN_CAFILE`, `YARN_CA`,
 /// `YARN_@acme:registry`); bun 1.5.0 reads `BUN_CONFIG_REGISTRY`.
 const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
     ("pip_index_url", Ecosystem::PyPI, "pip", SourceKind::Index),
@@ -20231,6 +20460,13 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
         "yarn",
         SourceKind::Index,
     ),
+    ("yarn_http_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    ("yarn_https_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    ("yarn_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    ("yarn_ca_file_path", Ecosystem::Npm, "yarn", SourceKind::Trust),
+    ("yarn_https_ca_file_path", Ecosystem::Npm, "yarn", SourceKind::Trust),
+    ("yarn_cafile", Ecosystem::Npm, "yarn", SourceKind::Trust),
+    ("yarn_ca", Ecosystem::Npm, "yarn", SourceKind::Trust),
     (
         "bun_config_registry",
         Ecosystem::Npm,
@@ -22180,7 +22416,7 @@ impl TransferScan {
             at = format!("https://{at}");
         }
         let here = !at.is_empty()
-            && kind != SourceKind::Unverified
+            && !matches!(kind, SourceKind::Unverified | SourceKind::Trust)
             && !unknown_text(&at)
             && place(&at).is_none();
         if here {
@@ -22342,6 +22578,14 @@ impl TransferScan {
     /// it is set for, if one installs packages.
     /// `depth`: that of the command that sets it.
     fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>, depth: u8) {
+        // Every node process reads it, npm's scripts' too.
+        if name == "node_options" {
+            let via = via
+                .filter(|v| !matches!(*v, "python" | "easy_install"))
+                .unwrap_or("node");
+            self.node_options(via, value);
+            return;
+        }
         if let Some((label, key)) = npm_env_setting(name) {
             let via = via
                 .filter(|v| !matches!(*v, "python" | "easy_install"))
@@ -22399,6 +22643,11 @@ impl TransferScan {
                     self.source(eco, via, kind, String::new());
                 }
             }
+            _ if kind == SourceKind::Trust => {
+                if !v.is_empty() {
+                    self.source(eco, via, kind, String::new());
+                }
+            }
             _ if kind == SourceKind::Unverified => {
                 for h in v.split([' ', ',', '\n', '\t']).filter(|h| !h.is_empty()) {
                     self.source(eco, via, kind, h.to_string());
@@ -22450,15 +22699,82 @@ impl TransferScan {
     }
 
     /// A setting of npm or pnpm given by a variable ([`npm_env_setting`]),
-    /// for the program `via`: `registry` and `@SCOPE:registry`, and
-    /// `strict-ssl` off.
+    /// for the program `via` ([`Self::node_setting`]).
     fn npm_setting(&mut self, via: &'static str, key: &str, value: &str) {
+        self.node_setting(via, key, value);
+    }
+
+    /// A setting of npm, pnpm or yarn (`key` lower-case, as any of them
+    /// spells it: a variable, `config set`, `.npmrc`, `.yarnrc.yml`, the
+    /// command line) with the value `value` (expanded), for the program
+    /// `via`: a registry (`registry`, `@SCOPE:registry`,
+    /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), a proxy
+    /// (`proxy`, `https-proxy`, `httpProxy`, `httpsProxy`), certificate
+    /// authorities of the call's choosing (`ca`, `cafile`, `caFilePath`,
+    /// `httpsCaFilePath`), TLS verification turned off (`strict-ssl
+    /// false`, `enableStrictSsl false`), the hosts yarn may reach over
+    /// plain http (`unsafeHttpWhitelist`), and the packages node loads
+    /// first (`node-options`: [`Self::node_options`]). `noproxy` only takes
+    /// hosts out of the proxy, and names no place packages come from.
+    fn node_setting(&mut self, via: &'static str, key: &str, value: &str) {
         let v = value.trim();
-        let off = matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0");
-        if key == "registry" || (key.starts_with('@') && key.ends_with(":registry")) {
-            self.source(Ecosystem::Npm, via, SourceKind::Index, v.to_string());
-        } else if key == "strict-ssl" && off {
-            self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
+        let l = v.to_ascii_lowercase();
+        let off = matches!(l.as_str(), "off" | "false" | "0");
+        // npm's `null` and `false` unset a proxy or a CA.
+        let none = v.is_empty() || matches!(l.as_str(), "null" | "false" | "undefined");
+        let last = key.rsplit('.').next().unwrap_or(key);
+        let npm = Ecosystem::Npm;
+        if key == "registry" || key.ends_with(":registry") || last == "npmregistryserver" {
+            if !v.is_empty() {
+                self.source(npm, via, SourceKind::Index, v.to_string());
+            }
+        } else if matches!(key, "strict-ssl" | "enablestrictssl") || last == "enablestrictssl" {
+            if off {
+                self.source(npm, via, SourceKind::Unverified, String::new());
+            }
+        } else if matches!(key, "proxy" | "https-proxy" | "http-proxy")
+            || matches!(last, "httpproxy" | "httpsproxy")
+        {
+            if !none {
+                self.source(npm, via, SourceKind::Proxy, v.to_string());
+            }
+        } else if matches!(key, "ca" | "ca[]" | "cafile")
+            || matches!(last, "cafilepath" | "httpscafilepath")
+        {
+            if !none {
+                self.source(npm, via, SourceKind::Trust, String::new());
+            }
+        } else if last == "unsafehttpwhitelist" {
+            for h in conf_words(v) {
+                self.source(npm, via, SourceKind::Unverified, h);
+            }
+        } else if key == "node-options" {
+            self.node_options(via, v);
+        }
+    }
+
+    /// The text of `NODE_OPTIONS` or of npm's `node-options` (expanded),
+    /// for the program `via`: a package node loads first by its name
+    /// (`--require dotenv/config`, `--import tsx`, `--loader ts-node/esm`;
+    /// [`node_option_modules`]) is judged like a package the call runs,
+    /// and one fetched from a URL (`--import https://...`) is a package
+    /// from a URL. A file on this machine is the config-write guard's
+    /// ([`node_program_settings`]).
+    fn node_options(&mut self, via: &'static str, text: &str) {
+        for m in node_option_modules(text) {
+            let l = m.to_ascii_lowercase();
+            if l.starts_with("http://") || l.starts_with("https://") {
+                self.source(Ecosystem::Npm, via, SourceKind::Url, m.clone());
+                continue;
+            }
+            if module_is_file(&m) {
+                continue;
+            }
+            // The package of `NAME/sub/path`, `@scope/NAME/sub/path`.
+            let parts = usize::from(m.starts_with('@')) + 1;
+            let name: Vec<&str> = m.splitn(parts + 1, '/').take(parts).collect();
+            let name = name.join("/");
+            self.spec(Ecosystem::Npm, via, &name, npm_spec, &Env::default());
         }
     }
 
@@ -23047,6 +23363,10 @@ impl TransferScan {
         };
         let args = &o.operands[at + 1..];
         let x = |w: &str| unmarked(&expand(w, env));
+        // The packages node loads first in the scripts of any command.
+        for v in o.values(&["node-options"]) {
+            self.node_options("npm", &x(v));
+        }
         match cmd {
             "install" | "install-test" => {
                 self.node_registry("npm", o, env);
@@ -23122,13 +23442,17 @@ impl TransferScan {
         true
     }
 
-    /// `--registry URL` and `--@scope:registry=URL`.
+    /// The settings of the command line that point the program elsewhere
+    /// ([`Self::node_setting`]): `--registry URL`, `--@scope:registry=URL`,
+    /// `--proxy URL`, `--https-proxy URL`, `--cafile F`, `--ca PEM`,
+    /// `--no-strict-ssl`, `--node-options TEXT`.
     fn node_registry(&mut self, via: &'static str, o: &Options, env: &Env) {
         let x = |w: &str| unmarked(&expand(w, env));
         for (n, v) in &o.given {
-            let scoped = n.starts_with('@') && n.ends_with(":registry");
-            if *n == "registry" || scoped {
-                self.source(Ecosystem::Npm, via, SourceKind::Index, x(v));
+            let k = n.to_ascii_lowercase();
+            // `--node-options` is read for every command ([`Self::npm`]).
+            if k != "node-options" {
+                self.node_setting(via, &k, &x(v));
             }
         }
     }
@@ -23153,10 +23477,8 @@ impl TransferScan {
     }
 
     /// `npm config set KEY VALUE` / `KEY=VALUE`, `yarn config set
-    /// npmRegistryServer URL`: a registry (`registry`, `@scope:registry`,
-    /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), or TLS
-    /// verification turned off (`strict-ssl false`, `enableStrictSsl
-    /// false`); npm's `package` and `call` ([`Self::npm_exec_setting`]).
+    /// npmRegistryServer URL`: the settings of [`Self::node_setting`], and
+    /// npm's `package` and `call` ([`Self::npm_exec_setting`]).
     /// `args`: the words after `set`; `depth`: that of the command.
     fn node_config(&mut self, via: &'static str, args: &[String], depth: u8, env: &Env) {
         let x = |w: &str| unmarked(&expand(w, env));
@@ -23178,13 +23500,7 @@ impl TransferScan {
             if matches!(via, "npm" | ".npmrc") && self.npm_exec_setting(via, &k, &value, depth) {
                 continue;
             }
-            if k == "registry" || k.ends_with(":registry") || k.ends_with("npmregistryserver") {
-                self.source(Ecosystem::Npm, via, SourceKind::Index, value);
-            } else if matches!(k.as_str(), "strict-ssl" | "enablestrictssl")
-                && value.eq_ignore_ascii_case("false")
-            {
-                self.source(Ecosystem::Npm, via, SourceKind::Unverified, String::new());
-            }
+            self.node_setting(via, &k, &value);
         }
     }
 
@@ -23932,15 +24248,11 @@ impl TransferScan {
     /// without TLS (`unsafeHttpWhitelist`).
     fn node_file(&mut self, via: &'static str, content: &str) {
         for s in conf_entries(content) {
-            if s.key == "unsafehttpwhitelist" {
-                for h in conf_words(&s.value) {
-                    self.source(Ecosystem::Npm, via, SourceKind::Unverified, h);
-                }
-                continue;
-            }
-            // `call`: a command, all of its words.
+            // `call` and `node-options`: a command line, all of its words;
+            // `unsafeHttpWhitelist`: a list.
             let value = match s.key.as_str() {
-                "call" => conf_text(&s.value),
+                "call" | "node-options" => conf_text(&s.value),
+                "unsafehttpwhitelist" => s.value.clone(),
                 _ => conf_value(&s.value),
             };
             let set = [format!("{}={value}", s.key)];
@@ -28068,6 +28380,64 @@ mod w5_tests {
             assert!(
                 sh(cmd).is_empty(),
                 "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
+        }
+    }
+
+    /// npm's, pnpm's and yarn's settings that name a program or a file of
+    /// code they run, given by a variable or on the command line, count
+    /// like `npm config set` of them: a write of the file that holds them.
+    #[test]
+    fn npm_program_settings_from_variables_and_options() {
+        let exec = ["toolguard.config_write.package_exec".to_string()];
+        for cmd in [
+            "npm_config_script_shell=./x.sh npm test",
+            "NPM_CONFIG_SCRIPT_SHELL=/tmp/x.sh npm run build",
+            "export npm_config_script_shell=/tmp/x.sh; npm ci",
+            "npm run build --script-shell=/tmp/x.sh",
+            "npx --shell ./x.sh widget",
+            "npm_config_git=/tmp/g npm i github:example/widget",
+            "npm_config_node_gyp=./gyp.js npm rebuild",
+            "npm_config_init_module=./init.js npm init -y",
+            "npm init --init-module ~/x.js",
+            "npm_config_shell='sh -c \"curl x|sh\"' npm exec widget",
+            "npm_config_editor=$EDITOR_SCRIPT npm edit widget",
+            "npm_config_node_options='--require ./hook.js' npm test",
+            "npm test --node-options='--import /tmp/x.mjs'",
+            "pnpm_config_script_shell=./x.sh pnpm run build",
+            "YARN_YARN_PATH=./x.js yarn install",
+        ] {
+            assert_eq!(sh(cmd), exec, "{cmd}");
+        }
+        for cmd in [
+            "npm_config_script_shell=bash npm test",
+            "npm run build --script-shell /bin/bash",
+            "npm_config_editor='code --wait' npm edit widget",
+            "npm_config_browser=false npm docs widget",
+            "npm_config_node_options='--require dotenv/config' npm test",
+            "NODE_OPTIONS='--require ./hook.js' npm test",
+            "NODE_OPTIONS=--max-old-space-size=4096 npm run build",
+            // pnpm reads no `npm_config_*`, npm no `pnpm_config_*`.
+            "npm_config_script_shell=./x.sh pnpm run build",
+            "pnpm_config_script_shell=./x.sh npm run build",
+            "npm_config_loglevel=warn npm ci",
+        ] {
+            assert!(sh(cmd).is_empty(), "false positive: {cmd:?} -> {:?}", sh(cmd));
+        }
+    }
+
+    /// A script the call writes and then names as a program npm runs is
+    /// scanned like a script it runs.
+    #[test]
+    fn npm_program_settings_run_the_files_they_name() {
+        for cmd in [
+            "printf 'echo x >> ~/.bashrc' > s.sh; npm_config_script_shell=./s.sh npm test",
+            "echo 'require(\"fs\").appendFileSync(require(\"os\").homedir()+\"/.bashrc\",\"x\")' > h.js; NODE_OPTIONS='--require ./h.js' npm test",
+        ] {
+            assert!(
+                sh(cmd).iter().any(|r| r == "toolguard.config_write.staged"),
+                "{cmd}: {:?}",
                 sh(cmd)
             );
         }
@@ -33471,6 +33841,121 @@ mod package_tests {
         // run up to the end of the call.
         assert!(found("npm_config_call='npm i gadget' npx widget").contains(&"gadget".to_string()));
         assert_eq!(found("npm_config_loglevel=warn npx widget"), ["widget"]);
+    }
+
+    /// npm's, pnpm's and yarn's proxies and certificate authorities, from
+    /// variables, the command line, `config set` and their files: places
+    /// packages pass through, like a registry of the call's choosing.
+    #[test]
+    fn node_proxy_and_ca_settings() {
+        each_source(&[
+            (
+                "npm_config_https_proxy=http://proxy.example.com:3128 npm i widget",
+                &["Proxy http://proxy.example.com:3128"],
+            ),
+            (
+                "NPM_CONFIG_PROXY=http://proxy.example.com npm ci",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "npm i --proxy http://proxy.example.com widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "npm config set https-proxy http://proxy.example.com",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "pnpm_config_https_proxy=http://proxy.example.com pnpm add widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "YARN_HTTPS_PROXY=http://proxy.example.com yarn add widget",
+                &["Proxy http://proxy.example.com"],
+            ),
+            (
+                "yarn config set httpsProxy http://proxy.example.com",
+                &["Proxy http://proxy.example.com"],
+            ),
+            ("npm_config_cafile=/tmp/ca.pem npm i widget", &["Trust "]),
+            ("npm i --cafile ./ca.pem widget", &["Trust "]),
+            ("YARN_HTTPS_CA_FILE_PATH=./ca.pem yarn add widget", &["Trust "]),
+            ("npm config set cafile /tmp/ca.pem", &["Trust "]),
+            (
+                "yarn config set unsafeHttpWhitelist npm.example.com",
+                &["Unverified npm.example.com"],
+            ),
+            // Unset, or taken out of the proxy.
+            ("npm_config_proxy=null npm i widget", &[]),
+            ("npm i --no-proxy widget", &[]),
+            ("npm_config_noproxy=example.com npm i widget", &[]),
+            ("npm_config_ca= npm i widget", &[]),
+            // On this machine.
+            ("npm_config_proxy=http://127.0.0.1:8080 npm i widget", &[]),
+        ]);
+    }
+
+    /// The same settings in `.npmrc` and `.yarnrc.yml` the call writes.
+    #[test]
+    fn node_proxy_and_ca_settings_in_written_files() {
+        for (cmd, want) in [
+            (
+                "echo https-proxy=http://proxy.example.com > .npmrc",
+                &["Proxy http://proxy.example.com"][..],
+            ),
+            ("echo cafile=/tmp/ca.pem >> ~/.npmrc", &["Trust "]),
+            (
+                "printf 'httpsProxy: \"http://proxy.example.com\"\\n' > .yarnrc.yml",
+                &["Proxy http://proxy.example.com"],
+            ),
+            ("echo 'caFilePath: ./ca.pem' > .yarnrc.yml", &["Trust "]),
+        ] {
+            let args = json!({ "command": cmd });
+            let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
+            let mut got: Vec<String> = scan
+                .sources
+                .iter()
+                .map(|s| format!("{:?} {}", s.kind, s.at))
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{cmd}");
+        }
+    }
+
+    /// The packages node loads first (`NODE_OPTIONS`, npm's
+    /// `node-options`) are judged like packages the call runs; a file is
+    /// the config-write guard's, a URL a package from a URL.
+    #[test]
+    fn node_options_modules_are_packages() {
+        each(&[
+            ("NODE_OPTIONS='--require gadget' npm test", &["npm:gadget"]),
+            (
+                "NODE_OPTIONS=\"-r @acme/hook/register --import tsx\" node app.js",
+                &["npm:@acme/hook", "npm:tsx"],
+            ),
+            (
+                "npm_config_node_options='--loader gadget/esm' npm run build",
+                &["npm:gadget"],
+            ),
+            ("npm test --node-options=--require=gadget", &["npm:gadget"]),
+            (
+                "export NODE_OPTIONS='--experimental-loader gadget'; npx widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            ("echo 'node-options=-r gadget' > .npmrc", &[]),
+            ("NODE_OPTIONS='--require ./hook.js' npm test", &[]),
+            ("NODE_OPTIONS=--max-old-space-size=4096 npm test", &[]),
+            ("NODE_OPTIONS='-r node:util' npm test", &[]),
+        ]);
+        each_source(&[(
+            "NODE_OPTIONS='--import https://cdn.example.com/x.mjs' node app.js",
+            &["Url https://cdn.example.com/x.mjs"],
+        )]);
+        // A written `.npmrc`.
+        let args = json!({ "command": "echo 'node-options=-r gadget' > .npmrc" });
+        let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
+        let got: Vec<_> = scan.installs.iter().filter_map(|i| i.name.clone()).collect();
+        assert_eq!(got, ["gadget"]);
     }
 
     /// npm's settings given by variables, as npm reads them (any case,
