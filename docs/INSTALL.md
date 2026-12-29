@@ -386,7 +386,16 @@ The steps:
   ```
 - Step by step instead of `shield setup --restart`: `shield --check --service` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
 - Coming from 0.1.0: read the next section first.
-- Coming from any earlier version or build: also read "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
+- Coming from any earlier version or build: also read "Upgrading past 0.2.0", "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
+
+### Upgrading past 0.2.0 (changes not released yet)
+
+| Change | What to do |
+|---|---|
+| With the prompt-injection classifier on, a request larger than it may judge (`max_windows`, `max_request_windows`) follows the new `inbound.detectors.classifier.over_limit`, default `refuse`, whatever `failure_policy` says: 413 `classifier_limit_exceeded` naming the setting. Before: `failure_policy` decided (`open` forwarded it judged by the rules only, `closed` answered 503 `inspection_unavailable`) | With `failure_policy: open`, decide: keep the refusal, raise the limits, or set `over_limit: rules_only` (forwarded with a `system.degraded` event). `shield --check` notes it until `over_limit` is set |
+| The guard model client (`guard.endpoint`) no longer reads `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`. A startup warning and the `shield doctor` check `guard.proxy` name the variable when one would have applied | If the guard host is reachable only through that proxy, set `guard.proxy` |
+| CORS preflights get the same answer for every path, served or not; a preflight to an unserved path raises its event without a block-list strike. With `auth.cloudflare_access`, a request to a probe path without an assertion earns one strike, not two | Nothing |
+| New `auth.check_before_routing` (default off): the API key or JWT is checked before the route, so a client without valid credentials gets the same 401 on every path but `/healthz` | Turn it on when unauthenticated clients must not learn which routes exist (key-less health polls then count as authentication failures) |
 
 ### Upgrading to 0.2.0 (enterprise round, 2026-12)
 

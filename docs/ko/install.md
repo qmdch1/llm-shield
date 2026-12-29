@@ -247,7 +247,7 @@ shield models fetch --dir /var/lib/shield/models --classifier --from /media/usb/
 shield models verify --dir /var/lib/shield/models --classifier
 ```
 
-분류기를 켠 상태에서 파일이 없거나 변경되었거나 읽을 수 없으면 Shield 가 기동하지 않습니다(종료 코드 78, `shield --check` 와 `shield doctor` 가 파일과 조치를 알려 줍니다). 모델 디렉터리를 바꾸는 설정 리로드도 새 디렉터리의 분류기 파일을 검증하여, 없거나 손상되었으면 리로드를 거부합니다(새 파일은 다음 기동 때 읽습니다). 메모리는 약 1 GB 더 필요하고(긴 텍스트 여러 건을 동시에 판정하면 프로세스 전체 약 1.4 GB), 판정하는 메시지마다 512 토큰 창 하나에 CPU 코어 1개로 약 110 ms 가 걸립니다. 긴 텍스트도 모든 창을 판정하며, 한 텍스트가 `max_windows`(기본 128 창, 약 58,800 토큰)를 넘거나 한 요청에서 새로 계산할 창이 `max_request_windows`(기본 256)를 넘으면 판정하지 않고 분류기 실패로 처리합니다(기본 `failure_policy: closed` 에서는 503 `inspection_unavailable`). 분류기에 의존한다면 `failure_policy: closed`(기본값)를 유지하십시오. 임베딩 입력과 시스템·개발자 메시지는 기본적으로 판정하지 않습니다(`embeddings: true`, `system_messages: true` 로 켭니다). 공격처럼 보이는 정상 문장을 자주 탐지하므로 처음에는 `action: alert` 로 확인하십시오. 자세한 내용은 [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)을 참조하십시오.
+분류기를 켠 상태에서 파일이 없거나 변경되었거나 읽을 수 없으면 Shield 가 기동하지 않습니다(종료 코드 78, `shield --check` 와 `shield doctor` 가 파일과 조치를 알려 줍니다). 모델 디렉터리를 바꾸는 설정 리로드도 새 디렉터리의 분류기 파일을 검증하여, 없거나 손상되었으면 리로드를 거부합니다(새 파일은 다음 기동 때 읽습니다). 메모리는 약 1 GB 더 필요하고(긴 텍스트 여러 건을 동시에 판정하면 프로세스 전체 약 1.4 GB), 판정하는 메시지마다 512 토큰 창 하나에 CPU 코어 1개로 약 110 ms 가 걸립니다. 긴 텍스트도 모든 창을 판정하며, 한 텍스트가 `max_windows`(기본 128 창, 약 58,800 토큰)를 넘거나 한 요청에서 새로 계산할 창이 `max_request_windows`(기본 256)를 넘으면 크기 한도 초과로 보고 `failure_policy` 와 관계없이 `over_limit` 에 따릅니다. 기본값 `refuse` 는 413 `classifier_limit_exceeded`(메시지에 한도에 걸린 설정 이름)로 거부하고, `rules_only` 는 규칙 검사기와 한도 안에서 판정한 결과(긴 텍스트는 일부 창 표본)로 전달하며 `system.degraded` 를 남깁니다. 검사기 장애·시간 초과는 계속 `failure_policy` 를 따르므로, 분류기에 의존한다면 `failure_policy: closed`(기본값)를 유지하십시오. 임베딩 입력과 시스템·개발자 메시지는 기본적으로 판정하지 않습니다(`embeddings: true`, `system_messages: true` 로 켭니다). 공격처럼 보이는 정상 문장을 자주 탐지하므로 처음에는 `action: alert` 로 확인하십시오. 자세한 내용은 [docs/10 7장](../10-guard-model.md#7-in-process-classifier-inbounddetectorsclassifier)을 참조하십시오.
 
 ### 5.6 TLS 인증서 배치 [root · 변경]
 
@@ -539,7 +539,7 @@ curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
 
 ### 9.1 업그레이드 [root · 변경]
 
-1. 새 번들을 5.1, 5.2 와 같이 확인합니다.
+1. 새 번들을 5.1, 5.2 와 같이 확인합니다. 버전마다 달라지는 동작과 조치는 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)의 버전별 표(예: "Upgrading past 0.2.0")와 [CHANGELOG.md](../../CHANGELOG.md)에 있습니다. 업그레이드 전에 읽으십시오.
 2. 백업합니다. 백업에는 비밀 값이 포함됩니다. 이력 DB 를 일관되게 백업하려면 서비스를 먼저 정지합니다.
 
 ```sh
