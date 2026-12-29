@@ -508,6 +508,17 @@ pub struct UpstreamConfig {
     /// and the headers Shield sets itself are refused at load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, crate::UpstreamHeader>,
+    /// `true`: `url` is an OpenAI-compatible base that already stands for
+    /// the client's `/v1` (it carries its own path prefix, like a gateway
+    /// endpoint `https://gateway.example.com/v1/<account>/<gateway>/compat`),
+    /// so the client path's leading `/v1` is replaced by it instead of
+    /// appended: `POST /v1/chat/completions` goes to
+    /// `<url>/chat/completions`. Default `false`: the whole client path is
+    /// appended (`<url>/v1/chat/completions`). Needs `flavor: openai` and a
+    /// `url` with a path; not with `integrity_probe.enabled`. Restart
+    /// required, like `url`.
+    #[serde(default)]
+    pub url_replaces_v1: bool,
 }
 
 /// API dialect of the upstream (`upstream.flavor`).
@@ -556,12 +567,51 @@ fn d_max_buffered_response_mb() -> u64 {
     512
 }
 
+/// The path part of an `http(s)://host[:port]/path?query` URL (`""` when
+/// it has none; query and fragment not included).
+fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    rest.find('/').map_or("", |i| &rest[i..])
+}
+
 impl UpstreamConfig {
+    /// The path sent upstream (appended to `url`) for the client path
+    /// `path` (such as `/v1/chat/completions`, with its query if any):
+    /// `path` itself, or with `url_replaces_v1` the rest after a leading
+    /// `/v1` segment (`/chat/completions`). Other paths are unchanged.
+    pub fn upstream_path<'a>(&self, path: &'a str) -> &'a str {
+        if self.url_replaces_v1 {
+            if let Some(rest) = path.strip_prefix("/v1") {
+                if rest.is_empty() || rest.starts_with(['/', '?']) {
+                    return rest;
+                }
+            }
+        }
+        path
+    }
+
     /// Fatal configuration errors of the timeout and size settings
     /// (`url`, `timeout_s` and `cache_salt_secret` are checked by the
     /// config-wide validation).
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
+        if self.url_replaces_v1 {
+            if self.flavor != UpstreamFlavor::Openai {
+                e.push(
+                    "upstream.url_replaces_v1 needs upstream.flavor: openai (the native Ollama \
+                     routes have no /v1 prefix to replace)"
+                        .into(),
+                );
+            }
+            if url_path(&self.url).trim_matches('/').is_empty() {
+                e.push(
+                    "upstream.url_replaces_v1 needs an upstream.url with a path (the base that \
+                     stands for /v1, such as https://gateway.example.com/v1/<account>/<gateway>/compat)"
+                        .into(),
+                );
+            }
+        }
         if self.max_response_mb == 0 || self.max_response_mb > 4096 {
             e.push("upstream.max_response_mb must be in 1..=4096".into());
         }
@@ -597,7 +647,16 @@ impl UpstreamConfig {
             && !crate::upstream_headers::local_url(&self.url)
         {
             w.push(
-                "upstream.headers has secret values and upstream.url is plain http:// to a                  non-local host: they cross the network unencrypted"
+                "upstream.headers has secret values and upstream.url is plain http:// to a \
+                 non-local host: they cross the network unencrypted"
+                    .into(),
+            );
+        }
+        if !self.url_replaces_v1 && url_path(&self.url).trim_end_matches('/').ends_with("/v1") {
+            w.push(
+                "upstream.url ends in /v1 and the client path (/v1/...) is appended to it: \
+                 requests go to .../v1/v1/...; remove /v1 from upstream.url, or set \
+                 upstream.url_replaces_v1: true"
                     .into(),
             );
         }
@@ -651,6 +710,17 @@ pub struct AuthConfig {
     /// [`crate::CloudflareAccessConfig`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_access: Option<crate::CloudflareAccessConfig>,
+    /// Outbound HTTP proxy for fetching signing keys (`auth.jwt.jwks_url`
+    /// and the `auth.cloudflare_access` certs), for hosts that reach the
+    /// internet only through one: `http://host:port` or
+    /// `https://host:port`, optionally with `user:password@` (sent to the
+    /// proxy as `Proxy-Authorization: Basic`, and nowhere else). HTTPS key
+    /// URLs are tunnelled (`CONNECT`) and their certificates verified as
+    /// without a proxy. Unset (default): the keys are fetched directly;
+    /// `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are never read. The value
+    /// is not repeated in errors; admin previews show only scheme and host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fetch_proxy: Option<String>,
 }
 
 impl Default for AuthConfig {
@@ -662,6 +732,7 @@ impl Default for AuthConfig {
             legacy_user_signature: false,
             jwt: None,
             cloudflare_access: None,
+            key_fetch_proxy: None,
         }
     }
 }

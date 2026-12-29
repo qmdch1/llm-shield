@@ -872,6 +872,8 @@ pub async fn check_upstream_with(cfg: &Config, withheld: &Withheld) -> Vec<Check
     let mut last_err = String::new();
     let mut reached = false;
     for p in ["/v1/models", "/api/version", "/health", "/props", "/info"] {
+        // `upstream.url_replaces_v1`: `/v1/models` is `<url>/models`.
+        let p = cfg.upstream.upstream_path(p);
         let mut req = client.get(format!("{base}{p}"));
         if let Some(k) = cfg.upstream.api_key.as_ref().filter(|_| !withheld.api_key) {
             req = req.bearer_auth(k);
@@ -1668,6 +1670,41 @@ mod tests {
         for v in ["gw-1", "gw-secret-77", "env-"] {
             assert!(!text.contains(v), "{text}");
         }
+    }
+
+    /// `upstream.url_replaces_v1`: the reachability probe asks for
+    /// `<url>/models`, as the proxy would.
+    #[test]
+    fn upstream_probe_follows_url_replaces_v1() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap();
+            let _ = c.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\
+                  connection: close\r\n\r\n{}",
+            );
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let cfg = Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://{addr}/gw/compat', url_replaces_v1: true }}\n\
+                 auth: {{ required: false }}\n"
+            ),
+            |_| None,
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let checks = rt.block_on(check_upstream_with(&cfg, &Withheld::default()));
+        let req = got.join().unwrap();
+        assert!(req.starts_with("GET /gw/compat/models HTTP/1.1"), "{req}");
+        assert!(format!("{checks:?}").contains("GET /models"), "{checks:?}");
     }
 
     #[test]

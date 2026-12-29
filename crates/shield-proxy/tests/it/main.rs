@@ -62,6 +62,7 @@ mod tool_hygiene;
 mod toolguard;
 mod transport;
 mod trifecta;
+mod upstream_base_path;
 mod upstream_headers;
 mod upstream_robustness;
 mod user_limits;

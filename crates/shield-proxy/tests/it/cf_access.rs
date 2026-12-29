@@ -317,3 +317,107 @@ async fn unknown_kid_refetch_is_rate_limited() {
     );
     assert_eq!(send(&s, None, &[&t1], "m").await, 200);
 }
+
+/// Every path but `/healthz` needs the assertion before the route is
+/// looked up: without one, a path Shield does not serve gets the same 401
+/// as a served one (so a client without an assertion cannot tell which
+/// paths exist), and a probe path still raises `admin_endpoint_probe`
+/// with its strike. With a valid assertion the usual 404 / 405 answers
+/// and events apply. `/healthz` is unchanged.
+#[tokio::test]
+async fn assertion_checked_before_the_route() {
+    let k1 = Rsa::load(RSA_K1);
+    let c = certs(vec![k1.jwk("k1")]).await;
+    let bl = Arc::new(TestBlockList::default());
+    let b = bl.clone();
+    let s = start(cf_yaml(c.addr, "    key: test-key\n"), move |r| {
+        r.with_blocklist(b)
+    })
+    .await;
+    let good = k1.token("k1", claims("alice@example.com"));
+    let call = |method: reqwest::Method, path: &str, assertion: Option<&str>| {
+        let mut rb = s.client.request(method, format!("{}{path}", s.url));
+        if let Some(a) = assertion {
+            rb = rb.header("cf-access-jwt-assertion", a);
+        }
+        async move {
+            let r = rb.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let probes = |bl: &TestBlockList| bl.violations.lock().unwrap().len();
+
+    // Without an assertion: one answer for a served path, a wrong method
+    // on it, an unknown path and a probe path.
+    let (status, served) = call(reqwest::Method::GET, "/v1/models", None).await;
+    assert_eq!(status, 401);
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/chat/completions"),
+        (reqwest::Method::GET, "/v1/no-such-route"),
+        (reqwest::Method::POST, "/v2/anything"),
+        (reqwest::Method::GET, "/metrics"),
+        (reqwest::Method::GET, "/v1/responses/resp_abc"),
+    ] {
+        assert_eq!(
+            call(method.clone(), path, None).await,
+            (401, served.clone()),
+            "{method} {path}"
+        );
+    }
+    let (status, body) = call(reqwest::Method::GET, "/admin/config", Some("not-a-token")).await;
+    assert_eq!((status, body), (401, served.clone()));
+    assert_eq!(probes(&bl), 1, "the probe path keeps its strike");
+    let probe_events = s
+        .events_where(|e| {
+            e.findings
+                .iter()
+                .any(|f| f.rule_id == "admin_endpoint_probe")
+        })
+        .await;
+    assert_eq!(probe_events.len(), 1);
+    assert!(
+        s.sink
+            .events()
+            .iter()
+            .any(|e| e.findings.iter().any(|f| f.rule_id == "auth_failure")),
+        "the refusals are auth failures"
+    );
+    assert_eq!(s.mock.hits(), 0);
+
+    // `/healthz` needs no assertion (GET / HEAD answered, others 404).
+    assert_eq!(
+        call(reqwest::Method::GET, "/healthz", None).await,
+        (200, "ok\n".to_string())
+    );
+    assert_eq!(call(reqwest::Method::HEAD, "/healthz", None).await.0, 200);
+    assert_eq!(call(reqwest::Method::POST, "/healthz", None).await.0, 404);
+
+    // With a valid assertion: the route answers as without the section.
+    assert_eq!(
+        call(reqwest::Method::GET, "/v1/no-such-route", Some(&good))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        call(reqwest::Method::GET, "/v1/chat/completions", Some(&good))
+            .await
+            .0,
+        405
+    );
+    assert_eq!(
+        call(reqwest::Method::GET, "/v1/models", Some(&good))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(reqwest::Method::GET, "/.env", Some(&good)).await.0,
+        404
+    );
+    assert_eq!(
+        probes(&bl),
+        2,
+        "an authenticated probe keeps its strike too"
+    );
+}
