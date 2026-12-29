@@ -19696,7 +19696,7 @@ struct PkgState {
 /// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
 /// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
 /// repositories.*`, `dotnet nuget add source`). npm and npx are read as
-/// every release of npm from 9.0.0 to 11.21.3 reads them
+/// every release of npm from 8.0.0 to 11.21.3 reads them
 /// ([`npm_readings`]); npm's `package` and `call` set by a variable
 /// (`npm_config_package`, `npm_config_call`) or `npm config set` are what
 /// a later `npm exec` / npx installs and runs.
@@ -20809,150 +20809,73 @@ type NpmRelease = (u8, u8, u8);
 /// ([`NPM_SETTINGS`], [`npm_tables`]).
 type NpmTable = &'static [(&'static str, &'static str)];
 
-/// The settings that npm releases from 9.0.0 to 11.21.3 read with another
+/// The settings that npm releases from 8.0.0 to 11.21.3 read with another
 /// type than [`NPM_SETTINGS`] gives, or not at all: for each, its type from
 /// the first release of each change on, oldest first (`""`: no such
-/// setting). Every release of npm 9, 10 and 11 to 11.21.3 is here: each
+/// setting). Every release of npm 8, 9, 10 and 11 to 11.21.3 is here: each
 /// setting npm 11 has and an older npm does not (`allow-git`,
-/// `min-release-age`, ...) is read by that npm as a flag, so the word
-/// after it is no value there; `ci-name` and `tmp` take a value in npm 9
-/// only. The tables of each release come from `@npmcli/config` (npm 10 and
-/// 11) and `lib/utils/config/definitions.js` (npm 9), with the code of
+/// `min-release-age`, `install-strategy` before npm 9, ...) is read by that
+/// npm as a flag, so the word after it is no value there; `ci-name` and
+/// `tmp` take a value in npm 8 and 9 only, `node-version`, `npm-version`,
+/// `sso-poll-frequency` and `sso-type` in npm 8 only. The tables of each
+/// release come from `@npmcli/config` (npm 10 and 11) and
+/// `lib/utils/config/definitions.js` (npm 8 and 9), with the code of
 /// [`NPM_SETTINGS`].
 const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
-    (
-        "access",
-        &[
-            ((9, 0, 0), "[Z|'restricted|'public"),
-            ((11, 16, 0), "[Z|'restricted|'public|'private"),
-        ],
-    ),
-    (
-        "allow-directory",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
-    ),
-    (
-        "allow-file",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
-    ),
-    (
-        "allow-git",
-        &[((9, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")],
-    ),
-    (
-        "allow-remote",
-        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
-    ),
-    ("allow-scripts", &[((9, 0, 0), ""), ((11, 16, 0), "[S|V")]),
-    (
-        "allow-scripts-pending",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
-    ),
-    ("allow-scripts-pin", &[((9, 0, 0), ""), ((11, 16, 0), "b")]),
-    ("bypass-2fa", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
-    ("ci-name", &[((9, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
-    (
-        "cpu",
-        &[
-            ((9, 0, 0), ""),
-            ((9, 9, 0), "[Z|S"),
-            ((10, 0, 0), ""),
-            ((10, 1, 0), "[Z|S"),
-        ],
-    ),
-    (
-        "dangerously-allow-all-scripts",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
-    ),
-    (
-        "expect-result-count",
-        &[((9, 0, 0), ""), ((10, 5, 0), "[Z|N")],
-    ),
-    ("expect-results", &[((9, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
-    ("expires", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
-    (
-        "include-attestations",
-        &[((9, 0, 0), ""), ((11, 12, 0), "b")],
-    ),
-    ("init-private", &[((9, 0, 0), ""), ((11, 4, 0), "b")]),
-    ("init-type", &[((9, 0, 0), ""), ((11, 2, 0), "s")]),
-    (
-        "install-strategy",
-        &[
-            ((9, 0, 0), "['hoisted|'nested|'shallow"),
-            ((9, 4, 0), "['hoisted|'nested|'shallow|'linked"),
-        ],
-    ),
-    ("libc", &[((9, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
-    ("min-release-age", &[((9, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
-    (
-        "min-release-age-exclude",
-        &[((9, 0, 0), ""), ((11, 17, 0), "[V|S")],
-    ),
-    ("name", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
-    ("node-gyp", &[((9, 0, 0), ""), ((11, 3, 0), "v")]),
-    ("orgs", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
-    (
-        "orgs-permission",
-        &[
-            ((9, 0, 0), ""),
-            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
-        ],
-    ),
-    (
-        "os",
-        &[
-            ((9, 0, 0), ""),
-            ((9, 9, 0), "[Z|S"),
-            ((10, 0, 0), ""),
-            ((10, 1, 0), "[Z|S"),
-        ],
-    ),
-    ("packages", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
-    ("packages-all", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
-    (
-        "packages-and-scopes-permission",
-        &[
-            ((9, 0, 0), ""),
-            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
-            (
-                (11, 20, 0),
-                "[Z|'read-only|'read-write|'read-write-stage-only|'no-access",
-            ),
-        ],
-    ),
-    ("password", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
-    ("prefer-dedupe", &[((9, 0, 0), ""), ((9, 7, 0), "b")]),
-    ("provenance", &[((9, 0, 0), ""), ((9, 5, 0), "b")]),
-    ("provenance-file", &[((9, 0, 0), ""), ((9, 7, 0), "v")]),
-    (
-        "sbom-format",
-        &[
-            ((9, 0, 0), ""),
-            ((9, 9, 0), "['cyclonedx|'spdx"),
-            ((10, 0, 0), ""),
-            ((10, 2, 0), "['cyclonedx|'spdx"),
-        ],
-    ),
-    (
-        "sbom-type",
-        &[
-            ((9, 0, 0), ""),
-            ((9, 9, 0), "['library|'application|'framework"),
-            ((10, 0, 0), ""),
-            ((10, 2, 0), "['library|'application|'framework"),
-        ],
-    ),
-    ("scopes", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
-    (
-        "strict-allow-scripts",
-        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
-    ),
-    ("tmp", &[((9, 0, 0), "v"), ((10, 0, 0), "")]),
-    (
-        "token-description",
-        &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")],
-    ),
+    ("access", &[((8, 0, 0), "[Z|'restricted|'public"), ((11, 16, 0), "[Z|'restricted|'public|'private")]),
+    ("allow-directory", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
+    ("allow-file", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
+    ("allow-git", &[((8, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")]),
+    ("allow-remote", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
+    ("allow-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "[S|V")]),
+    ("allow-scripts-pending", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    ("allow-scripts-pin", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    ("auth-type", &[((8, 0, 0), "['legacy|'sso|'saml|'oauth"), ((8, 12, 0), "['legacy|'webauthn|'sso|'saml|'oauth"), ((8, 14, 0), "['legacy|'web|'sso|'saml|'oauth|'webauthn"), ((9, 0, 0), "['legacy|'web")]),
+    ("bypass-2fa", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
+    ("ci-name", &[((8, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
+    ("cpu", &[((8, 0, 0), ""), ((9, 9, 0), "[Z|S"), ((10, 0, 0), ""), ((10, 1, 0), "[Z|S")]),
+    ("dangerously-allow-all-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    ("expect-result-count", &[((8, 0, 0), ""), ((10, 5, 0), "[Z|N")]),
+    ("expect-results", &[((8, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
+    ("expires", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
+    ("include-attestations", &[((8, 0, 0), ""), ((11, 12, 0), "b")]),
+    ("include-workspace-root", &[((8, 0, 0), ""), ((8, 1, 0), "b")]),
+    ("init-private", &[((8, 0, 0), ""), ((11, 4, 0), "b")]),
+    ("init-type", &[((8, 0, 0), ""), ((11, 2, 0), "s")]),
+    ("install-links", &[((8, 0, 0), ""), ((8, 8, 0), "b")]),
+    ("install-strategy", &[((8, 0, 0), ""), ((9, 0, 0), "['hoisted|'nested|'shallow"), ((9, 4, 0), "['hoisted|'nested|'shallow|'linked")]),
+    ("libc", &[((8, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
+    ("lockfile-version", &[((8, 0, 0), ""), ((8, 1, 0), "[Z|V"), ((8, 1, 2), "[Z|V|'1|'2|'3")]),
+    ("loglevel", &[((8, 0, 0), "['silent|'error|'warn|'notice|'http|'timing|'info|'verbose|'silly"), ((9, 0, 0), "['silent|'error|'warn|'notice|'http|'info|'verbose|'silly")]),
+    ("logs-dir", &[((8, 0, 0), ""), ((8, 6, 0), "[Z|V")]),
+    ("min-release-age", &[((8, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
+    ("min-release-age-exclude", &[((8, 0, 0), ""), ((11, 17, 0), "[V|S")]),
+    ("name", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("node-gyp", &[((8, 0, 0), ""), ((11, 3, 0), "v")]),
+    ("node-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    ("npm-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    ("omit-lockfile-registry-resolved", &[((8, 0, 0), ""), ((8, 10, 0), "b")]),
+    ("orgs", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("orgs-permission", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|'read-only|'read-write|'no-access")]),
+    ("os", &[((8, 0, 0), ""), ((9, 9, 0), "[Z|S"), ((10, 0, 0), ""), ((10, 1, 0), "[Z|S")]),
+    ("packages", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("packages-all", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
+    ("packages-and-scopes-permission", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"), ((11, 20, 0), "[Z|'read-only|'read-write|'read-write-stage-only|'no-access")]),
+    ("password", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("prefer-dedupe", &[((8, 0, 0), ""), ((9, 7, 0), "b")]),
+    ("provenance", &[((8, 0, 0), ""), ((9, 5, 0), "b")]),
+    ("provenance-file", &[((8, 0, 0), ""), ((9, 7, 0), "v")]),
+    ("replace-registry-host", &[((8, 0, 0), ""), ((8, 16, 0), "['npmjs|'never|'always|S")]),
+    ("sbom-format", &[((8, 0, 0), ""), ((9, 9, 0), "['cyclonedx|'spdx"), ((10, 0, 0), ""), ((10, 2, 0), "['cyclonedx|'spdx")]),
+    ("sbom-type", &[((8, 0, 0), ""), ((9, 9, 0), "['library|'application|'framework"), ((10, 0, 0), ""), ((10, 2, 0), "['library|'application|'framework")]),
+    ("scopes", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("sso-poll-frequency", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
+    ("sso-type", &[((8, 0, 0), "[Z|'oauth|'saml"), ((9, 0, 0), "")]),
+    ("strict-allow-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    ("tmp", &[((8, 0, 0), "v"), ((10, 0, 0), "")]),
+    ("token-description", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("workspaces", &[((8, 0, 0), "b"), ((8, 1, 0), "[Z|B")]),
+    ("workspaces-update", &[((8, 0, 0), ""), ((8, 6, 0), "b")]),
 ];
 
 /// The tables of npm's settings of the releases [`NPM_PAST`] covers that
@@ -20993,7 +20916,7 @@ fn npm_table_of(r: NpmRelease) -> Vec<(&'static str, &'static str)> {
     t
 }
 
-/// The tables of npm's settings of every release from 9.0.0 to 11.21.3,
+/// The tables of npm's settings of every release from 8.0.0 to 11.21.3,
 /// each once: npm 11.21.3's ([`NPM_SETTINGS`]) first.
 fn npm_tables() -> impl Iterator<Item = NpmTable> {
     std::iter::once(NPM_SETTINGS).chain(NPM_PAST_TABLES.iter().map(Vec::as_slice))
@@ -21487,13 +21410,16 @@ fn npx_words<'a>(t: NpmTable, words: &[&'a str]) -> Vec<Cow<'a, str>> {
 }
 
 /// Each reading of `words` (the words after `npm`, or after `npx` when
-/// `npx`: [`npx_words`]) by the releases of npm from 9.0.0 to 11.21.3
+/// `npx`: [`npx_words`]) by the releases of npm from 8.0.0 to 11.21.3
 /// ([`npm_tables`]): npm 11.21.3's first, then each that differs from
-/// those before. `f` gets the reading and whether it is npm 11.21.3's.
+/// those before. `f` gets each reading.
 /// The readings differ where a word follows a setting that one release
 /// reads with a value and another as a flag: a package name in one, the
-/// setting's value in the other.
-fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
+/// setting's value in the other. A word only an older release reads as a
+/// package gets the checks of a word of the same form in its place (a
+/// name, an alias, a URL, a repository, a package file, a name not known
+/// here).
+fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options)) {
     // Without an option some release reads otherwise, every release reads
     // the words alike.
     let tables = match words.iter().any(|w| npm_past_option(w)) {
@@ -21502,7 +21428,7 @@ fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
     };
     // Each reading given so far, as its debug text.
     let mut seen: Vec<String> = Vec::new();
-    for (k, t) in npm_tables().take(tables).enumerate() {
+    for t in npm_tables().take(tables) {
         let rewritten = match npx {
             true => npx_words(t, words),
             false => Vec::new(),
@@ -21513,13 +21439,13 @@ fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
         };
         let o = npm_options(t, &words);
         if tables == 1 {
-            f(&o, true);
+            f(&o);
             return;
         }
         let key = format!("{:?} {:?}", o.given, o.operands);
         if !seen.contains(&key) {
             seen.push(key);
-            f(&o, k == 0);
+            f(&o);
         }
     }
 }
@@ -21587,8 +21513,6 @@ fn npm_command(c: &str) -> Option<&'static str> {
 /// A reading of npm's words ([`npm_readings`]) as a package walk takes
 /// it.
 struct NpmReading<'r> {
-    /// npm 11.21.3's reading.
-    latest: bool,
     /// The texts of `--call` read so far.
     calls: &'r mut Vec<String>,
 }
@@ -22133,11 +22057,8 @@ impl TransferScan {
             "npx" => {
                 let words: Vec<&str> = rest.iter().map(String::as_str).collect();
                 let mut calls = Vec::new();
-                npm_readings(true, &words, |o, latest| {
-                    let read = NpmReading {
-                        latest,
-                        calls: &mut calls,
-                    };
+                npm_readings(true, &words, |o| {
+                    let read = NpmReading { calls: &mut calls };
                     self.npm_run("npx", o, &o.operands, read, depth, env);
                 });
                 true
@@ -23100,15 +23021,12 @@ impl TransferScan {
     /// `npm install|exec|init|config set ...`, read as npm reads its words
     /// ([`npm_options`]): its command is the first word left, by npm's
     /// names, aliases and abbreviations ([`npm_command`]).
-    /// Every release of npm from 9.0.0 on is read ([`npm_readings`]).
+    /// Every release of npm from 8.0.0 on is read ([`npm_readings`]).
     fn npm(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
         let words: Vec<&str> = rest.iter().map(String::as_str).collect();
         let (mut done, mut calls) = (false, Vec::new());
-        npm_readings(false, &words, |o, latest| {
-            let read = NpmReading {
-                latest,
-                calls: &mut calls,
-            };
+        npm_readings(false, &words, |o| {
+            let read = NpmReading { calls: &mut calls };
             done |= self.npm_reading(o, read, depth, env);
         });
         done
@@ -23134,7 +23052,7 @@ impl TransferScan {
                 self.node_registry("npm", o, env);
                 let words: Vec<String> = args.iter().map(|w| x(w)).collect();
                 for w in &words {
-                    self.npm_package_word("npm", w, read.latest, env);
+                    self.spec(Ecosystem::Npm, "npm", w, npm_spec, env);
                 }
                 true
             }
@@ -23142,13 +23060,7 @@ impl TransferScan {
             "init" => {
                 self.node_registry("npm", o, env);
                 match args.first() {
-                    Some(w) if read.latest => self.node_create_word("npm", w, env),
-                    Some(w) => {
-                        if let Some(spec) = create_spec("npm", &x(w)) {
-                            self.npm_package_word("npm", &spec, false, env);
-                        }
-                        true
-                    }
+                    Some(w) => self.node_create_word("npm", w, env),
                     // `npm init`: a `package.json` of the project.
                     None => true,
                 }
@@ -23186,7 +23098,7 @@ impl TransferScan {
             .map(x)
             .collect();
         for w in &named {
-            self.npm_package_word(via, w, read.latest, env);
+            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
         }
         self.node_registry(via, o, env);
         // npm keeps the last `--call`; an empty one is none.
@@ -23204,22 +23116,10 @@ impl TransferScan {
         }
         if named.is_empty() {
             if let Some(w) = args.first() {
-                self.npm_package_word(via, &x(w), read.latest, env);
+                self.spec(Ecosystem::Npm, via, &x(w), npm_spec, env);
             }
         }
         true
-    }
-
-    /// [`Self::spec`] of a word `w` (expanded) a reading of npm gives as a
-    /// package ([`npm_readings`]). A word only an older release reads so
-    /// (`latest` false) counts when it is a package name or names the
-    /// place of one: in npm 11.21.3 it is a setting's value (`--allow-git
-    /// none`), not text to judge as a package.
-    fn npm_package_word(&mut self, via: &'static str, w: &str, latest: bool, env: &Env) {
-        let named = matches!(npm_spec(w), Spec::Name(Some(_)) | Spec::From(..));
-        if latest || named {
-            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
-        }
     }
 
     /// `--registry URL` and `--@scope:registry=URL`.
@@ -24785,10 +24685,10 @@ const TEXT_COMMAND_WORDS: usize = 256;
 /// [`npm_command`]): those after `install` and its aliases and
 /// abbreviations (`i`, `add`, `isntall`, `install-test`, ...), and those of
 /// `exec` / npx (`--package`, else the first word); by every release of
-/// npm from 9.0.0 on ([`npm_readings`]).
+/// npm from 8.0.0 on ([`npm_readings`]).
 fn npm_text_names(npx: bool, words: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    npm_readings(npx, words, |o, _| {
+    npm_readings(npx, words, |o| {
         for w in npm_reading_names(npx, o) {
             if !out.contains(&w) {
                 out.push(w);
@@ -33245,7 +33145,7 @@ mod package_tests {
     }
 
     /// The history of npm's settings ends in npm 11.21.3's table, and
-    /// gives one table for each set of settings releases from 9.0.0 on had.
+    /// gives one table for each set of settings releases from 8.0.0 on had.
     #[test]
     fn npm_past_tables_end_in_npm_11s() {
         assert_eq!(npm_table_of((11, 21, 3)), NPM_SETTINGS);
@@ -33254,16 +33154,22 @@ mod package_tests {
         }
         for (name, h) in NPM_PAST {
             assert!(h.windows(2).all(|w| w[0].0 < w[1].0), "{name}");
-            assert_eq!(h[0].0, (9, 0, 0), "{name}");
+            assert_eq!(h[0].0, (8, 0, 0), "{name}");
             let last = h.last().map_or("", |(_, t)| *t);
             assert_eq!(npm_type(NPM_SETTINGS, name).unwrap_or(""), last, "{name}");
         }
-        // npm 9.0.0 to 11.21.3 read their words with 21 tables.
-        assert_eq!(NPM_PAST_TABLES.len(), 20);
+        // npm 8.0.0 to 11.21.3 read their words with 30 tables.
+        assert_eq!(NPM_PAST_TABLES.len(), 29);
         assert!(NPM_PAST_TABLES.iter().all(|t| t.is_sorted()));
         let t = &NPM_PAST_TABLES[0];
         assert_eq!(npm_type(t, "tmp"), Some("v"));
         assert_eq!(npm_type(t, "allow-git"), None);
+        // npm 8.0.0: no `install-strategy` yet, `node-version` still.
+        assert_eq!(npm_type(t, "install-strategy"), None);
+        assert_eq!(npm_type(t, "node-version"), Some("v"));
+        let t9 = npm_table_of((9, 0, 0));
+        let has = |n: &str| t9.iter().any(|(k, _)| *k == n);
+        assert!(!has("node-version") && has("install-strategy"));
         // The options whose words some release reads otherwise.
         for w in [
             "--allow-git",
@@ -33272,12 +33178,14 @@ mod package_tests {
             "--no-no-tm",
             "-ci",
             "--a",
+            "--install-strategy",
+            "--node-version",
         ] {
             assert!(npm_past_option(w), "{w}");
         }
         for w in [
             "--access",
-            "--install-strategy",
+            "--loglevel",
             "-D",
             "--save-dev",
             "-y",
@@ -33360,6 +33268,26 @@ mod package_tests {
         ]);
     }
 
+    /// npm 8 reads `install-strategy` and `replace-registry-host` (8.0 to
+    /// 8.15) as flags: the word after them is a package there.
+    #[test]
+    fn npm_8_installs_the_word_after_a_setting_it_does_not_have() {
+        each(&[
+            (
+                "npm i --install-strategy nested widget",
+                &["npm:nested", "npm:widget"],
+            ),
+            (
+                "npx --replace-registry-host never gadget",
+                &["npm:gadget", "npm:never"],
+            ),
+            // `node-version` takes a value in npm 8 only: npm 9 and later
+            // install the word after it, as npm 11 reads it.
+            ("npm i --node-version 18 widget", &["npm:18", "npm:widget"]),
+            ("npm i --loglevel silly widget", &["npm:widget"]),
+        ]);
+    }
+
     /// `--registry` and `--call` that an older npm reads where npm 11
     /// takes them as the value of a setting it alone has.
     #[test]
@@ -33372,17 +33300,44 @@ mod package_tests {
         each(&[("npx --min-release-age -c 'npm i gadget'", &["npm:gadget"])]);
     }
 
-    /// Words only an older npm reads as packages count when they are
-    /// package names or name a place: not a variable, a path or a
-    /// version.
+    /// Words only an older npm reads as packages get the checks of a
+    /// word of the same form in their place: a name not known here, a
+    /// repository, a package file, a URL, an alias; a directory and a
+    /// version are no package to judge.
     #[test]
-    fn npm_older_reading_keeps_package_names_only() {
+    fn npm_older_reading_checks_words_as_their_form() {
         each(&[
-            ("npm i --min-release-age $DAYS widget", &["npm:widget"]),
+            ("npm i --min-release-age $DAYS widget", &["npm:?", "npm:widget"]),
             ("npm i --allow-git ./vendor widget", &["npm:widget"]),
+            (
+                "npm i --allow-git gadget@npm:widgett lodash",
+                &["npm:lodash", "npm:widgett"],
+            ),
         ]);
-        let v = elsewhere("npm i --allow-git github:example/gadget widget");
-        assert_eq!(v, ["npm:? vcs https://github.com/example/gadget"]);
+        for (cmd, want) in [
+            (
+                "npm i --allow-git github:example/gadget widget",
+                "npm:? vcs https://github.com/example/gadget",
+            ),
+            (
+                "npm i --allow-git git+https://git.example.com/o/gadget.git widget",
+                "npm:? vcs git+https://git.example.com/o/gadget.git",
+            ),
+            (
+                "npm i --allow-git ./vendor/gadget-1.0.0.tgz widget",
+                "npm:gadget file",
+            ),
+            (
+                "npx --min-release-age https://files.example.net/gadget-1.0.0.tgz",
+                "npm:gadget url https://files.example.net/gadget-1.0.0.tgz",
+            ),
+            (
+                "curl -so /tmp/g.tgz https://files.example.net/gadget-2.0.0.tgz && npm i --allow-remote /tmp/g.tgz",
+                "npm:gadget url https://files.example.net/gadget-2.0.0.tgz",
+            ),
+        ] {
+            assert_eq!(elsewhere(cmd), [want], "{cmd}");
+        }
     }
 
     /// `--package` without a value is `true` to npm: npx runs the package
