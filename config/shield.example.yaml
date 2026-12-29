@@ -474,9 +474,17 @@ notify:
 history:
   driver: sqlite                 # sqlite | postgres
   url: "sqlite:///var/lib/shield/history.db"
+  # PostgreSQL (docs/ko/operations.md 7.3): one database (or schema) per instance; a database
+  # in use by another instance, or written with another key, is not opened (history then runs
+  # in memory, system.degraded). Needs raw_encryption_key_file (the audit chain key is derived
+  # from it). sslmode: disable | allow | prefer (default) | require | verify-ca | verify-full;
+  # use verify-full with sslrootcert for a server on another host. Restart to apply.
+  # driver: postgres
+  # url: "postgres://shield@db.example.com:5432/shield?sslmode=verify-full&sslrootcert=/etc/shield/pg-ca.crt"
+  # password_file: /etc/shield/secrets/history-db-password   # first line, mode 0600; or in the URL (percent-encoded), or PGPASSWORD / ~/.pgpass. Never shown
   retention: { events_days: 365, request_log_days: 90 }   # clamped to 1..36500 days (0 becomes 1)
-  # max_db_mb: 0                 # cap on the database size: the oldest events are removed early (signed retention anchor); 0 = off
-  min_free_disk_mb: 1024         # below this free space (or min_free_disk_pct) non-critical inserts pause + system.degraded; 0 = off
+  # max_db_mb: 0                 # cap on the database size: the oldest events are removed early (signed retention anchor); 0 = off. SQLite only
+  min_free_disk_mb: 1024         # below this free space (or min_free_disk_pct) non-critical inserts pause + system.degraded; 0 = off. SQLite only
   min_free_disk_pct: 2
   store_raw: false
   raw_encryption_key_file: /etc/shield/raw.key   # stored raw bodies; the Responses state file key is derived from it too

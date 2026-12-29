@@ -535,6 +535,8 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
         );
     }
 
+    validate_history_url(&cfg.history, &mut e);
+
     // integrity_probe
     let ip = &cfg.integrity_probe;
     let rate_ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
@@ -1070,9 +1072,7 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
             cfg.auto_block.kernel_drop.after_level
         ));
     }
-    if cfg.history.driver == HistoryDriver::Postgres {
-        w.push("history.driver postgres is not implemented yet".into());
-    }
+    w.extend(history_url_warnings(&cfg.history));
     if !matches!(&cfg.tls, Some(t) if t.enabled) {
         w.push("TLS is disabled; API keys and prompts travel in plaintext".into());
     }
@@ -1279,6 +1279,96 @@ fn valid_principal_id(s: &str) -> bool {
         && !s.chars().any(|c| c == ':' || c == '|' || c.is_control())
 }
 
+/// `history.driver`, `history.url`, `history.password_file`: the URL
+/// matches the driver, a PostgreSQL URL parses and carries no password in
+/// its query, and a PostgreSQL history has the key its audit chain and
+/// kill switch record are derived from. Messages never quote the URL.
+fn validate_history_url(h: &HistoryConfig, e: &mut Vec<String>) {
+    let pg = PostgresUrl::is_postgres(&h.url);
+    match (h.driver, pg) {
+        (HistoryDriver::Sqlite, true) => e.push(
+            "history.url is a PostgreSQL URL but history.driver is sqlite (the default): set \
+             history.driver: postgres"
+                .into(),
+        ),
+        (HistoryDriver::Postgres, false) => {
+            e.push("history.driver is postgres but history.url is not a postgres:// URL".into())
+        }
+        _ => {}
+    }
+    if h.url.starts_with("postgres:") && !pg {
+        e.push(
+            "history.url: write a PostgreSQL URL as postgres://[user@]host[:port]/dbname".into(),
+        );
+    }
+    match PostgresUrl::parse(&h.url) {
+        Some(Err(why)) => e.push(why),
+        Some(Ok(u)) => {
+            if h.password_file.is_some() && u.has_password() {
+                e.push(
+                    "history.password_file is set and history.url holds a password too: keep \
+                     one (the file)"
+                        .into(),
+                );
+            }
+            if h.raw_encryption_key_file.is_none() {
+                e.push(
+                    "a PostgreSQL history needs history.raw_encryption_key_file (32 random \
+                     bytes, e.g. `openssl rand -hex 32 > /etc/shield/secrets/raw.key`, mode \
+                     0600): the audit chain key and the kill switch record key are derived \
+                     from it (there is no data directory next to the database to keep them in)"
+                        .into(),
+                );
+            }
+        }
+        None => {
+            if h.password_file.is_some() {
+                e.push("history.password_file is only used with a PostgreSQL history.url".into());
+            }
+        }
+    }
+}
+
+/// Warnings about a PostgreSQL history: TLS that is not required (or
+/// does not verify the server) to a server on another machine, and the
+/// settings that apply to a SQLite history only.
+pub(crate) fn history_url_warnings(h: &HistoryConfig) -> Vec<String> {
+    let mut w = Vec::new();
+    let Some(Ok(u)) = PostgresUrl::parse(&h.url) else {
+        return w;
+    };
+    let env = |k: &str| std::env::var(k).ok();
+    if !u.host_is_local(env) {
+        match u.sslmode(env).as_str() {
+            "verify-full" => {}
+            "verify-ca" => w.push(
+                "history.url: sslmode=verify-ca checks the PostgreSQL server's certificate \
+                 chain but not its name; use sslmode=verify-full"
+                    .into(),
+            ),
+            "require" => w.push(
+                "history.url: sslmode=require encrypts the PostgreSQL connection but does not \
+                 verify the server's certificate (anyone on the path can stand in for it); use \
+                 sslmode=verify-full with sslrootcert=<CA file>"
+                    .into(),
+            ),
+            mode => w.push(format!(
+                "history.url: the PostgreSQL server is on another machine and sslmode={mode} \
+                 does not require TLS: the audit history and the database password can travel \
+                 in plaintext; set sslmode=verify-full with sslrootcert=<CA file>"
+            )),
+        }
+    }
+    if h.max_db_mb > 0 {
+        w.push(
+            "history.max_db_mb applies to a SQLite history only; size a PostgreSQL history \
+             with history.retention and the database's own quotas"
+                .into(),
+        );
+    }
+    w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,6 +1483,156 @@ mod tests {
         load("history: { store_raw: false, raw_encryption_key_file: /etc/shield/raw.key }\n")
             .unwrap();
         load("history: { store_raw: false }\n").unwrap();
+    }
+
+    /// A PostgreSQL history: the driver matches the URL, the URL parses,
+    /// has no password query parameter or unknown parameter, the raw key
+    /// is set, the password is in the URL or the file (not both). No
+    /// message quotes the URL or a value of it.
+    #[test]
+    fn postgres_history_settings_are_checked() {
+        let pw = ["s3", "cr3t", "-pw"].concat();
+        let pg = |url: &str, more: &str| {
+            format!(
+                "history: {{ driver: postgres, url: \"{url}\", \
+                 raw_encryption_key_file: /etc/shield/raw.key{more} }}\n"
+            )
+        };
+        load(&pg(
+            "postgres://shield@db.example.com:5432/shield?sslmode=verify-full&sslrootcert=/etc/shield/pg-ca.pem",
+            ", password_file: /etc/shield/secrets/pg-password",
+        ))
+        .unwrap();
+        load(&pg(
+            &format!("postgresql://shield:{pw}@127.0.0.1/shield"),
+            "",
+        ))
+        .unwrap();
+        let refused = |yaml: String, want: &str| {
+            let err = load(&yaml).unwrap_err().to_string();
+            assert!(err.contains(want), "{want:?} not in {err}");
+            assert!(!err.contains(&pw), "the password is shown: {err}");
+        };
+        refused(
+            format!(
+                "history: {{ url: \"postgres://shield:{pw}@db.example.com/shield\", \
+                 raw_encryption_key_file: /k }}\n"
+            ),
+            "set history.driver: postgres",
+        );
+        refused(
+            "history: { driver: postgres, url: \"sqlite:///var/lib/shield/h.db\" }\n".into(),
+            "not a postgres:// URL",
+        );
+        refused(
+            pg(
+                &format!("postgres://shield@db.example.com/shield?password={pw}"),
+                "",
+            ),
+            "password= query parameter",
+        );
+        refused(
+            pg(
+                &format!("postgres://shield@db.example.com/shield?pasword={pw}"),
+                "",
+            ),
+            "\"pasword\"",
+        );
+        refused(
+            pg("postgres://shield@db.example.com/shield?sslmode=on", ""),
+            "sslmode must be one of",
+        );
+        refused(
+            pg(
+                &format!("postgres://shield:{pw}@db.example.com/shield"),
+                ", password_file: /p",
+            ),
+            "keep one",
+        );
+        refused(
+            format!(
+                "history: {{ driver: postgres, url: \"postgres://shield:{pw}@db.example.com/s\" }}\n"
+            ),
+            "needs history.raw_encryption_key_file",
+        );
+        refused(
+            "history: { url: \"sqlite:///var/lib/shield/h.db\", password_file: /p }\n".into(),
+            "only used with a PostgreSQL",
+        );
+        refused(
+            pg(
+                "postgres://shield@db1.example.com,db2.example.com/shield",
+                "",
+            ),
+            "several hosts",
+        );
+    }
+
+    /// TLS to a PostgreSQL server on another machine: required and
+    /// verified, or warned about; a local server needs none.
+    #[test]
+    fn postgres_history_tls_is_warned_about() {
+        let warnings = |url: &str| {
+            load(&format!(
+                "history: {{ driver: postgres, url: \"{url}\", \
+                 raw_encryption_key_file: /etc/shield/raw.key }}\n"
+            ))
+            .unwrap()
+            .warnings()
+            .into_iter()
+            .filter(|w| w.starts_with("history.url"))
+            .collect::<Vec<_>>()
+        };
+        assert!(warnings("postgres://s@db.example.com/s?sslmode=verify-full").is_empty());
+        for local in [
+            "postgres://s@127.0.0.1/s",
+            "postgres://s@localhost:5433/s?sslmode=disable",
+            "postgres://s@[::1]/s",
+            "postgres:///s?host=/var/run/postgresql",
+        ] {
+            assert!(warnings(local).is_empty(), "{local}");
+        }
+        for (url, want) in [
+            (
+                "postgres://s@db.example.com/s?sslmode=require",
+                "does not verify",
+            ),
+            (
+                "postgres://s@db.example.com/s?sslmode=verify-ca",
+                "not its name",
+            ),
+            ("postgres://s@10.0.0.5/s?sslmode=disable", "plaintext"),
+        ] {
+            let w = warnings(url);
+            assert!(w.iter().any(|w| w.contains(want)), "{url}: {w:?}");
+        }
+    }
+
+    /// The URL as shown: the password is never part of it.
+    #[test]
+    fn postgres_history_url_is_shown_without_the_password() {
+        let pw = ["p%40ss", "word"].concat();
+        let h = crate::HistoryConfig {
+            url: format!("postgres://shield:{pw}@db.example.com:5432/shield?sslmode=verify-full"),
+            ..Default::default()
+        };
+        assert_eq!(
+            h.url_for_display(),
+            "postgres://shield:<redacted>@db.example.com:5432/shield?sslmode=verify-full"
+        );
+        let bad = crate::HistoryConfig {
+            url: format!("postgres://shield:{pw}@db.example.com/s?x=1"),
+            ..Default::default()
+        };
+        assert_eq!(bad.url_for_display(), "postgres://<not shown>");
+        let u = PostgresUrl::parse("postgres://shield@db.example.com/shield")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            u.connect_string(Some("a b@c/d")),
+            "postgres://shield:a%20b%40c%2Fd@db.example.com/shield?application_name=llm-shield"
+        );
+        assert!(!format!("{u:?}").contains("a%20b"));
     }
 
     /// `admin.manage.enabled` without a second factor anyone can pass

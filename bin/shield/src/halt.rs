@@ -1072,9 +1072,12 @@ pub(crate) fn wake_on_block(board: &Arc<HaltBoard>) -> shield_block::ApplyHook {
 
 /// `shield doctor`: what the halt record holds, read without changing it
 /// (the running Shield may hold newer changes; `shield halt` asks it).
-pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
-    let mut out = vec![doctor_check(cfg)];
-    out.extend(doctor_anchor_check(cfg));
+/// `db_trusted`: the history database may be contacted with this
+/// account's credentials (see `doctor::run`); else a record kept in a
+/// PostgreSQL history is not read.
+pub(crate) fn doctor_checks(cfg: &Config, db_trusted: bool) -> Vec<crate::doctor::Check> {
+    let mut out = vec![doctor_check(cfg, db_trusted)];
+    out.extend(doctor_anchor_check(cfg, db_trusted));
     if let Some(warning) = egress_warning(cfg) {
         let automatic = cfg.halt.auto.enabled
             || (cfg.halt.budget.enabled()
@@ -1195,7 +1198,7 @@ pub(crate) fn status_source(
     })
 }
 
-fn doctor_check(cfg: &Config) -> crate::doctor::Check {
+fn doctor_check(cfg: &Config, db_trusted: bool) -> crate::doctor::Check {
     use crate::doctor::{Check, Status};
     let checked = |status, message: String| Check {
         name: "halt".into(),
@@ -1213,7 +1216,15 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
             )
         }
         None => match database_record_key(cfg) {
-            Some(key) => match read_anchor_now(&cfg.history.url) {
+            Some(_) if !db_trusted => {
+                return checked(
+                    Status::Info,
+                    "the halt record is kept in the history database, which was not read (see \
+                     the history check)"
+                        .into(),
+                )
+            }
+            Some(key) => match read_anchor_now(cfg) {
                 Ok(row) => (
                     shield_block::halt::read_record_data(
                         row.and_then(|r| r.record).as_deref().map(str::as_bytes),
@@ -1286,8 +1297,9 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
 /// The halt record's anchor in the history database at `url`, read
 /// without changing anything (on its own runtime and thread: the caller
 /// may run in one).
-fn read_anchor_now(url: &str) -> Result<Option<shield_history::HaltAnchorRow>, String> {
-    let url = url.to_string();
+fn read_anchor_now(cfg: &Config) -> Result<Option<shield_history::HaltAnchorRow>, String> {
+    // With the password of history.password_file (never shown).
+    let url = shield_history::pg::connect_url(&cfg.history).map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1308,7 +1320,7 @@ fn read_anchor_now(url: &str) -> Result<Option<shield_history::HaltAnchorRow>, S
 /// refuses). A history database that is missing while its directory
 /// shows an earlier start is said too (the next start raises a critical
 /// event).
-fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
+fn doctor_anchor_check(cfg: &Config, db_trusted: bool) -> Option<crate::doctor::Check> {
     use crate::doctor::{Check, Status};
     let checked = |status, message: String| Check {
         name: "halt.record".into(),
@@ -1318,8 +1330,8 @@ fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
     let now = datetime::unix_millis(datetime::UtcDateTime::now());
     let Some(dir) = shield_proxy::halt_state_dir(cfg) else {
         // The record is in the history database (PostgreSQL).
-        let key = database_record_key(cfg)?;
-        let row = read_anchor_now(&cfg.history.url).ok()??;
+        let key = database_record_key(cfg).filter(|_| db_trusted)?;
+        let row = read_anchor_now(cfg).ok()??;
         let verdict = shield_block::halt::check_database_record(
             row.record.as_deref().map(str::as_bytes),
             &key,
@@ -1378,7 +1390,7 @@ fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
              trail (written once Shield runs with its history database)"
         )
     });
-    let row = match read_anchor_now(&cfg.history.url) {
+    let row = match read_anchor_now(cfg) {
         Ok(Some(row)) => row,
         Ok(None) => return None,
         Err(e) => {
@@ -1768,7 +1780,7 @@ mod tests {
     #[test]
     fn egress_connections_without_a_token_are_reported() {
         let check = |yaml: &str| {
-            doctor_checks(&config(yaml))
+            doctor_checks(&config(yaml), true)
                 .into_iter()
                 .find(|c| c.name == "halt.egress")
         };
@@ -1881,13 +1893,13 @@ mod tests {
             again.get(&HaltTarget::Global).map(|r| r.origin),
             Some(HaltOrigin::Failsafe)
         );
-        let c = doctor_check(&cfg);
+        let c = doctor_check(&cfg, true);
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         assert!(c.message.contains("fail-safe"), "{}", c.message);
 
         // Released: doctor sees no halt; a damaged file is reported.
         again.release(&HaltTarget::Global, "alice", None).unwrap();
-        let c = doctor_check(&cfg);
+        let c = doctor_check(&cfg, true);
         assert_eq!(c.status, crate::doctor::Status::Ok, "{}", c.message);
         again
             .engage(Engage {
@@ -1899,11 +1911,11 @@ mod tests {
                 note: None,
             })
             .unwrap();
-        let c = doctor_check(&cfg);
+        let c = doctor_check(&cfg, true);
         assert_eq!(c.status, crate::doctor::Status::Warn, "{}", c.message);
         assert!(c.message.contains("key:team-a (agents)"), "{}", c.message);
         std::fs::write(dir.path().join(HALT_FILE), "garbage").unwrap();
-        let c = doctor_check(&cfg);
+        let c = doctor_check(&cfg, true);
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         assert!(c.message.contains("at the next start"), "{}", c.message);
     }
@@ -2070,7 +2082,7 @@ mod tests {
         assert_eq!(s["rollback_check"], true, "{s}");
         assert!(s["startup_problem"].is_null(), "{s}");
         assert_eq!(s["store"], "file", "{s}");
-        let c = doctor_anchor_check(&cfg).expect("compared");
+        let c = doctor_anchor_check(&cfg, true).expect("compared");
         assert_eq!(c.status, crate::doctor::Status::Ok, "{}", c.message);
     }
 
@@ -2105,12 +2117,12 @@ mod tests {
             && r.query
                 .as_deref()
                 .is_some_and(|q| q.contains("\"generation\":"))));
-        let c = doctor_anchor_check(&cfg).unwrap();
+        let c = doctor_anchor_check(&cfg, true).unwrap();
         assert_eq!(c.status, crate::doctor::Status::Ok, "{}", c.message);
         drop(b);
 
         std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
-        let c = doctor_anchor_check(&cfg).unwrap();
+        let c = doctor_anchor_check(&cfg, true).unwrap();
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         assert!(c.message.contains("is missing"), "{}", c.message);
 
@@ -2163,7 +2175,7 @@ mod tests {
         drop(b);
 
         std::fs::write(dir.path().join(HALT_FILE), &old).unwrap();
-        let c = doctor_anchor_check(&cfg).unwrap();
+        let c = doctor_anchor_check(&cfg, true).unwrap();
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         assert!(
             c.message.contains("is older than its copy"),
@@ -2323,7 +2335,7 @@ mod tests {
             }
         }
         std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
-        let c = doctor_anchor_check(&cfg).expect("said");
+        let c = doctor_anchor_check(&cfg, true).expect("said");
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         assert!(c.message.contains("h.db.chain.key"), "{}", c.message);
         let before = history_before_start(&cfg);
@@ -2392,7 +2404,7 @@ mod tests {
         // Record and copy put back to an older generation together.
         std::fs::write(dir.path().join(HALT_FILE), &old_file).unwrap();
         store.set_halt_record(&old_copy).await.unwrap();
-        let c = doctor_anchor_check(&cfg).unwrap();
+        let c = doctor_anchor_check(&cfg, true).unwrap();
         assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
         let (b, ev, ..) = started(&cfg, Some(&store)).await;
         let ev = ev.expect("a critical event");
@@ -2577,7 +2589,7 @@ mod tests {
         b.engage(manual("key:team-b", HaltScope::Agents)).unwrap();
         step(&mut core, &b, &seen).await;
         drop(b);
-        let c = doctor_anchor_check(&cfg).unwrap();
+        let c = doctor_anchor_check(&cfg, true).unwrap();
         assert!(c.message.contains("1 audit record(s)"), "{}", c.message);
         outage(false).await;
         let (b, ev, mut core, seen, _) = started(&cfg, Some(&store)).await;

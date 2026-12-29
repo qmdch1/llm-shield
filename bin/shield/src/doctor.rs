@@ -323,6 +323,9 @@ fn secret_files(cfg: &Config, config_path: &Path) -> Vec<PathBuf> {
     if let Some(k) = &cfg.history.raw_encryption_key_file {
         files.push(k.clone());
     }
+    if let Some(k) = &cfg.history.password_file {
+        files.push(k.clone());
+    }
     if let Some(t) = cfg.tls.as_ref().filter(|t| t.enabled) {
         files.push(t.key.clone());
     }
@@ -420,7 +423,7 @@ pub fn file_findings(cfg: &Config, config_path: &Path, probe_write: bool) -> Vec
                 Status::Warn,
                 format!(
                     "cannot derive a directory from history.url {:?}",
-                    cfg.history.url
+                    cfg.history.url_for_display()
                 ),
                 Path::new(""),
                 FileIssue::DirUnknown,
@@ -1355,7 +1358,29 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
             cfg,
             shield_proxy::auth::outbound::env_proxy_for,
         ));
-        checks.extend(crate::halt::doctor_checks(cfg));
+        // A PostgreSQL history is probed (read-only) with the password of
+        // history.password_file, PGPASSWORD / PGPASSFILE or `${VAR}` in its
+        // URL, all from this account: not for a file another account (or
+        // anyone) can change, which could point history.url anywhere.
+        let db_trusted = untrusted.is_none() && crate::fsafe::foreign_owner(&path).is_none();
+        checks.extend(crate::halt::doctor_checks(cfg, db_trusted));
+        if shield_config::PostgresUrl::is_postgres(&cfg.history.url) {
+            if db_trusted {
+                checks.extend(rt.block_on(check_history_postgres(cfg)));
+            } else {
+                checks.push(check(
+                    "history",
+                    Status::Info,
+                    format!(
+                        "the PostgreSQL history database was not probed: {} belongs to another \
+                         account or was picked up from the current directory, and the probe \
+                         would send this account's database credentials to the server it names. \
+                         Run doctor as the service account (runuser -u <account> -- shield doctor)",
+                        path.display()
+                    ),
+                ));
+            }
+        }
         checks.extend(rt.block_on(check_kernel_drop(cfg)));
         // The service account's configuration checked by root: its
         // upstream.url could point anywhere, and `${VAR}` in
@@ -1403,6 +1428,168 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<i32> {
     } else {
         1
     })
+}
+
+/// `history` with a PostgreSQL database: reachable (with the password
+/// Shield would use), TLS, schema version, and whether this instance may
+/// use it (no other instance owns it or holds it). Reads only: the session
+/// is read-only and the instance lock is taken and released at once.
+pub(crate) async fn check_history_postgres(cfg: &Config) -> Vec<Check> {
+    let h = &cfg.history;
+    let shown = h.url_for_display();
+    let name = "history";
+    let url = match shield_history::pg::connect_url(h) {
+        Ok(u) => u,
+        Err(e) => {
+            return vec![check(
+                name,
+                Status::Fail,
+                format!("{e}; history would run degraded (events kept in memory only)"),
+            )]
+        }
+    };
+    let key_id = h
+        .raw_encryption_key_file
+        .as_deref()
+        .and_then(|p| shield_history::crypto::load_key_file(p).ok())
+        .map(|k| shield_history::pg::key_id_of_raw_key(&k));
+    let probe = match tokio::time::timeout(
+        Duration::from_secs(15),
+        shield_history::pg::probe(&url, key_id.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            return vec![check(
+                name,
+                Status::Fail,
+                format!(
+                    "cannot reach the PostgreSQL history database {shown}: {e}; history would \
+                     run degraded (events kept in memory only)"
+                ),
+            )]
+        }
+        Err(_) => {
+            return vec![check(
+                name,
+                Status::Fail,
+                format!(
+                    "the PostgreSQL history database {shown} did not answer within 15 s; history \
+                     would run degraded (events kept in memory only)"
+                ),
+            )]
+        }
+    };
+    let mut out = Vec::new();
+    let pg = shield_config::PostgresUrl::parse(&h.url).and_then(Result::ok);
+    let env = |k: &str| std::env::var(k).ok();
+    let local = pg.as_ref().is_some_and(|u| u.host_is_local(env));
+    let sslmode = pg.as_ref().map(|u| u.sslmode(env)).unwrap_or_default();
+    out.push(match (probe.tls, local) {
+        (true, _) => check(
+            name,
+            Status::Ok,
+            format!(
+                "{shown}: PostgreSQL {} reached over TLS (sslmode={sslmode})",
+                probe.server_version
+            ),
+        ),
+        (false, true) => check(
+            name,
+            Status::Ok,
+            format!(
+                "{shown}: PostgreSQL {} reached on this machine (no TLS)",
+                probe.server_version
+            ),
+        ),
+        (false, false) => check(
+            name,
+            Status::Warn,
+            format!(
+                "{shown}: PostgreSQL {} on another machine reached WITHOUT TLS: the audit \
+                 history and the password travel in plaintext; set sslmode=verify-full and \
+                 sslrootcert=<CA file> in history.url",
+                probe.server_version
+            ),
+        ),
+    });
+    out.push(match probe.schema_version {
+        None => check(
+            name,
+            Status::Info,
+            format!(
+                "no history tables yet: the first start creates them (schema version {})",
+                probe.schema_known
+            ),
+        ),
+        Some(v) if v > probe.schema_known => check(
+            name,
+            Status::Fail,
+            format!(
+                "the history database was written by a newer release (schema version {v}; this \
+                 release knows up to {}): it is not opened, history would run degraded",
+                probe.schema_known
+            ),
+        ),
+        Some(v) if v < probe.schema_known => check(
+            name,
+            Status::Info,
+            format!(
+                "schema version {v}: the next start migrates it to {}",
+                probe.schema_known
+            ),
+        ),
+        Some(v) => check(name, Status::Ok, format!("schema version {v} (current)")),
+    });
+    let owner = probe
+        .owner
+        .as_ref()
+        .map(|o| format!("node {:?}, process {}, since {}", o.node, o.pid, o.since));
+    out.push(match (&owner, probe.owner_is_this_key, probe.in_use) {
+        (Some(o), Some(false), _) => check(
+            name,
+            Status::Fail,
+            format!(
+                "the history database belongs to another Shield instance ({o}), written with \
+                 another audit chain key: this instance would refuse it (history degraded). \
+                 Give each instance a database (or schema) of its own"
+            ),
+        ),
+        (o, _, true) => check(
+            name,
+            if probe.owner_is_this_key == Some(true) {
+                Status::Info
+            } else {
+                Status::Warn
+            },
+            format!(
+                "the history database is in use by a running Shield{}: a second instance \
+                 started with it would run with its history degraded (this is expected when \
+                 this configuration's service is running)",
+                o.as_ref().map(|o| format!(" ({o})")).unwrap_or_default()
+            ),
+        ),
+        (Some(o), Some(true), false) => check(
+            name,
+            Status::Ok,
+            format!("owned by this configuration's instance ({o}); not in use now"),
+        ),
+        (Some(o), None, false) => check(
+            name,
+            Status::Info,
+            format!(
+                "owned by {o}; not compared with this configuration's key \
+                 (history.raw_encryption_key_file not readable here)"
+            ),
+        ),
+        (None, _, false) => check(
+            name,
+            Status::Ok,
+            "no Shield instance has taken the database yet; the next start takes it",
+        ),
+    });
+    out
 }
 
 #[cfg(test)]

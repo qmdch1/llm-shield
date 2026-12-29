@@ -748,7 +748,7 @@ impl Writer {
             rule_id: None,
             category: None,
             reason_text: None,
-            summary: Some(summary),
+            summary: Some(crate::record::db_text(&summary)),
             block_target: None,
             block_level: None,
             block_until: None,
