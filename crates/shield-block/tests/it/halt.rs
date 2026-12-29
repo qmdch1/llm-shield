@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shield_block::halt::{
-    read_record, Engage, HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin, HaltRecord,
-    HaltSnapshot, Persistence, RestoreOutcome, EVICTION_ACTOR, HALT_FILE, MAX_HALTS,
+    read_record, Anchor, Engage, HaltAudit, HaltBoard, HaltChange, HaltChangeKind, HaltError,
+    HaltOrigin, HaltRecord, HaltSnapshot, Persistence, RestoreOutcome, EVICTION_ACTOR, HALT_FILE,
+    MAX_HALTS,
 };
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{AutoHalt, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
@@ -1162,4 +1163,225 @@ fn a_record_sealed_with_the_previous_key_is_sealed_again() {
     };
     assert!(reason.contains("sealed with another key"), "{reason}");
     assert!(d.stats().failsafe);
+}
+
+/// What the binary keeps of `b`'s record in the history database.
+fn anchor_of(b: &HaltBoard, audit_generation: u64) -> Anchor {
+    Anchor::Known {
+        record: b.sealed_copy().map(|(_, d)| d.to_vec()),
+        audit_generation,
+    }
+}
+
+/// Every change names the record generation it led to; the generation
+/// goes on across a restart.
+#[test]
+fn changes_name_the_generation_they_lead_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    assert_eq!(b.restore(), RestoreOutcome::Empty);
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let s = seen.clone();
+    b.add_hook(Arc::new(move |c: &HaltChange| {
+        s.lock().unwrap().push(c.generation)
+    }));
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    b.release(&target("key:a"), "ops", None).unwrap();
+    let g = seen.lock().unwrap().clone();
+    assert!(g.windows(2).all(|w| w[0] < w[1]), "{g:?}");
+    assert_eq!(*g.last().unwrap(), b.record_generation());
+    assert_eq!(b.sealed_copy().unwrap().0, b.record_generation());
+    let last = b.record_generation();
+    drop(b);
+    let b = stored(dir.path());
+    b.restore();
+    assert_eq!(b.sealed_copy().unwrap().0, last, "the record read");
+    b.engage(engage(HaltScope::All, "key:b")).unwrap();
+    assert!(b.record_generation() > last);
+}
+
+/// A record deleted, or replaced by an older validly sealed copy, is not
+/// trusted when the history database holds a newer copy: the halts of
+/// the copy are restored and the record written again.
+#[test]
+fn a_record_missing_or_older_than_its_copy_is_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    let first = Anchor::Known {
+        record: None,
+        audit_generation: 0,
+    };
+    assert_eq!(
+        b.restore_anchored(&first),
+        RestoreOutcome::Empty,
+        "first start"
+    );
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    let old = std::fs::read(dir.path().join(HALT_FILE)).unwrap();
+    b.engage(engage(HaltScope::All, "global")).unwrap();
+    b.release(&target("key:a"), "ops", None).unwrap();
+    let anchor = anchor_of(&b, b.record_generation());
+    drop(b);
+
+    std::fs::write(dir.path().join(HALT_FILE), &old).unwrap();
+    let b = stored(dir.path());
+    let RestoreOutcome::Recovered {
+        halts,
+        failsafe,
+        reason,
+    } = b.restore_anchored(&anchor)
+    else {
+        panic!("expected the copy to be restored");
+    };
+    assert_eq!((halts, failsafe), (1, false));
+    assert!(reason.contains("older than its copy"), "{reason}");
+    assert!(b.get(&HaltTarget::Global).is_some());
+    assert!(b.get(&target("key:a")).is_none(), "the release is kept");
+    drop(b);
+    // Written again: the same copy finds the record as new.
+    let b = stored(dir.path());
+    assert_eq!(
+        b.restore_anchored(&anchor),
+        RestoreOutcome::Restored {
+            halts: 1,
+            failsafe: false
+        }
+    );
+    drop(b);
+
+    std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
+    let b = stored(dir.path());
+    let RestoreOutcome::Recovered { halts, reason, .. } = b.restore_anchored(&anchor) else {
+        panic!("expected the copy to be restored");
+    };
+    assert_eq!(halts, 1);
+    assert!(reason.contains("is missing"), "{reason}");
+    assert!(b.check(&HaltSubject::default(), false).is_some());
+}
+
+/// When the halts in effect cannot be established (the audit trail names
+/// a newer generation than any record, or the record is missing and its
+/// copy does not verify), the fail-safe halt is engaged on top of what
+/// the newest record holds.
+#[test]
+fn halts_that_cannot_be_established_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::Agents, "key:a")).unwrap();
+    let g = b.record_generation();
+    drop(b);
+    let b = stored(dir.path());
+    let RestoreOutcome::Failsafe { reason, .. } = b.restore_anchored(&Anchor::Known {
+        record: None,
+        audit_generation: g + 3,
+    }) else {
+        panic!("expected the fail-safe halt");
+    };
+    assert!(reason.contains("older than its audit trail"), "{reason}");
+    assert!(b.stats().failsafe);
+    assert!(b.get(&target("key:a")).is_some(), "the record's halts too");
+
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::Agents, "key:a")).unwrap();
+    drop(b);
+    std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
+    let b = stored(dir.path());
+    let garbage = Anchor::Known {
+        record: Some(b"garbage".to_vec()),
+        audit_generation: 0,
+    };
+    assert!(matches!(
+        b.restore_anchored(&garbage),
+        RestoreOutcome::Failsafe { .. }
+    ));
+    assert_eq!(
+        b.check(&HaltSubject::default(), false).unwrap().scope,
+        HaltScope::All
+    );
+    // Released, the record is as new as anything the database names: a
+    // copy that does not verify is replaced by it.
+    b.release(&HaltTarget::Global, "ops", None).unwrap();
+    drop(b);
+    let b = stored(dir.path());
+    assert_eq!(
+        b.restore_anchored(&garbage),
+        RestoreOutcome::Restored {
+            halts: 0,
+            failsafe: false
+        }
+    );
+}
+
+/// Without the history database nothing is compared (the documented
+/// limit); a new database next to an existing record raises nothing.
+#[test]
+fn nothing_is_compared_without_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    drop(b);
+    let b = stored(dir.path());
+    let fresh = Anchor::Known {
+        record: None,
+        audit_generation: 0,
+    };
+    assert_eq!(
+        b.restore_anchored(&fresh),
+        RestoreOutcome::Restored {
+            halts: 1,
+            failsafe: false
+        }
+    );
+    assert!(b.sealed_copy().is_some(), "for the binary to store");
+    drop(b);
+    std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
+    let b = stored(dir.path());
+    assert_eq!(
+        b.restore_anchored(&Anchor::Unavailable),
+        RestoreOutcome::Empty
+    );
+}
+
+/// Audit records waiting for the audit trail are kept in the record and
+/// restored with it.
+#[test]
+fn audit_records_are_kept_in_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::All, "global")).unwrap();
+    let a = HaltAudit::new(
+        T0,
+        "ops".into(),
+        "[halt] engaged global".into(),
+        "{\"generation\":1}".into(),
+    );
+    assert_eq!(b.set_pending_audit(vec![a.clone()]), Persistence::Saved);
+    let path = dir.path().join(HALT_FILE);
+    let key = dir.path().join("responses-state.key");
+    assert_eq!(
+        read_record(&path, &key, true, T0)
+            .unwrap()
+            .unwrap()
+            .pending_audit,
+        1
+    );
+    drop(b);
+    let b = stored(dir.path());
+    b.restore();
+    assert_eq!(b.pending_audit(), vec![a]);
+    b.set_pending_audit(Vec::new());
+    assert_eq!(
+        read_record(&path, &key, true, T0)
+            .unwrap()
+            .unwrap()
+            .pending_audit,
+        0
+    );
+    assert!(b.get(&HaltTarget::Global).is_some());
 }

@@ -2,15 +2,16 @@
 //! every instance at once (not through the periodic comparison), are
 //! passed on but never sent back, an instance that starts later takes the
 //! halts in effect, a release missed while an instance was down is not
-//! undone by it, and halts a peer must not send (stamped far ahead, a
-//! fail-safe halt, an unknown target) are refused.
+//! undone by it (also when its record was restored from the copy in the
+//! history database), and halts a peer must not send (stamped far ahead,
+//! a fail-safe halt, an unknown target) are refused.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use shield_block::halt::{Engage, HaltBoard, HaltOrigin, RestoreOutcome};
+use shield_block::halt::{Anchor, Engage, HaltBoard, HaltOrigin, RestoreOutcome};
 use shield_block::AutoBlock;
 use shield_cluster::protocol::{
     self, write_signed, HaltsRequest, HaltsResponse, Secret, Signer, WireHalt, HALTS_PATH,
@@ -252,8 +253,10 @@ async fn a_later_instance_takes_the_halts_and_a_missed_release_stays_released() 
     let nb = net
         .start(1, lb, b.clone(), Some(Duration::from_millis(50)))
         .await;
-    eventually("b took a's halts", || {
-        b.get(&HaltTarget::Global).is_some() && b.get(&target("key:team-a")).is_some()
+    eventually("b took a's halts and wrote its record", || {
+        b.get(&HaltTarget::Global).is_some()
+            && b.get(&target("key:team-a")).is_some()
+            && b.sealed_copy().map(|c| c.0) == Some(b.record_generation())
     })
     .await;
     nb.shutdown(BUDGET).await;
@@ -291,6 +294,87 @@ async fn a_later_instance_takes_the_halts_and_a_missed_release_stays_released() 
     // ... and b did not bring the key halt back to a.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(a.get(&target("key:team-a")).is_none());
+    nb.shutdown(BUDGET).await;
+    na.shutdown(BUDGET).await;
+}
+
+/// An instance whose record was missing at its start, restored from the
+/// copy in the history database, converges like one restored from its
+/// record: a release made on a peer while it was down stays released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_restored_from_its_copy_takes_a_missed_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = reserve(2).await;
+    let net = Net {
+        addrs: ports.iter().map(|p| p.1).collect(),
+        secret: secret_file(dir.path()),
+    };
+    let data = |i: usize| {
+        let d = dir.path().join(format!("node-{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        HaltBoard::new()
+            .with_store(
+                d.join("halt-state.json"),
+                d.join("responses-state.key"),
+                true,
+            )
+            .with_node(Some(Net::name(i)))
+    };
+    let mut it = ports.into_iter();
+    let (la, _) = it.next().unwrap();
+    let (lb, addr_b) = it.next().unwrap();
+    let a = Arc::new(data(0));
+    let b = Arc::new(data(1));
+    assert_eq!(b.restore(), RestoreOutcome::Empty);
+    let na = net.start(0, la, a.clone(), None).await;
+    let nb = net.start(1, lb, b.clone(), None).await;
+    engage(&a, HaltScope::All, "global", "alice");
+    engage(&a, HaltScope::Agents, "key:team-a", "alice");
+    eventually("b took a's halts and wrote its record", || {
+        b.get(&HaltTarget::Global).is_some()
+            && b.get(&target("key:team-a")).is_some()
+            && b.sealed_copy().map(|c| c.0) == Some(b.record_generation())
+    })
+    .await;
+    // What the binary keeps of b's record in its history database.
+    let copy = Anchor::Known {
+        record: b.sealed_copy().map(|(_, d)| d.to_vec()),
+        audit_generation: 0,
+    };
+    nb.shutdown(BUDGET).await;
+    drop(nb);
+    drop(b);
+
+    a.release(
+        &target("key:team-a"),
+        "alice",
+        Some("false positive".into()),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.path().join("node-1").join("halt-state.json")).unwrap();
+    let b = Arc::new(data(1));
+    assert!(matches!(
+        b.restore_anchored(&copy),
+        RestoreOutcome::Recovered {
+            halts: 2,
+            failsafe: false,
+            ..
+        }
+    ));
+    let lb = TcpListener::bind(addr_b).await.unwrap();
+    let nb = net
+        .start(1, lb, b.clone(), Some(Duration::from_millis(50)))
+        .await;
+    eventually("the missed release reached b", || {
+        b.get(&target("key:team-a")).is_none()
+    })
+    .await;
+    assert!(
+        b.get(&HaltTarget::Global).is_some(),
+        "the global halt stays"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(a.get(&target("key:team-a")).is_none(), "not brought back");
     nb.shutdown(BUDGET).await;
     na.shutdown(BUDGET).await;
 }

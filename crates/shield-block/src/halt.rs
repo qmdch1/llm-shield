@@ -49,6 +49,24 @@
 //! `history.raw_encryption_key_file` was set) is restored and sealed again
 //! with the configured key.
 //!
+//! # Rollback of the record
+//!
+//! The record carries a generation, one more with every change of the
+//! halts. The binary keeps the latest sealed record and the generation
+//! of every change outside the file, in the history database
+//! ([`shield_history::halt_anchor`]), and hands them to
+//! [`HaltBoard::restore_anchored`] at startup ([`Anchor`]). A record that
+//! is missing or older than that copy is not trusted: the halts are
+//! restored from the copy ([`RestoreOutcome::Recovered`]). When the copy
+//! cannot be used either (it does not verify, or the audit trail names a
+//! newer generation than any record at hand), the fail-safe halt is
+//! engaged on top of what the newest record holds. Without the database
+//! (history in memory or unavailable at the start) nothing is compared.
+//!
+//! The record also keeps the audit records of halt changes that could not
+//! be written to the audit trail yet ([`HaltBoard::set_pending_audit`]),
+//! so they survive a restart until the trail takes them.
+//!
 //! # Replication
 //!
 //! Halts and releases are versioned like blocks: a halt carries the time
@@ -107,6 +125,7 @@ const MAX_TOMBSTONE_BYTES: usize = 640;
 /// that would exceed it is refused (and retried) instead.
 const MAX_FILE_BYTES: u64 = ((MAX_HALTS + 2) * (MAX_RECORD_BYTES + 1)
     + MAX_TOMBSTONES * (MAX_TOMBSTONE_BYTES + 1)
+    + MAX_PENDING_AUDIT * (MAX_AUDIT_BYTES + 1)
     + 64 * 1024) as u64;
 /// Bytes of a halt's JSON besides its strings (keys, scope, times, origin).
 const RECORD_FIXED_BYTES: usize = 160;
@@ -114,6 +133,12 @@ const RECORD_FIXED_BYTES: usize = 160;
 pub const TOMBSTONE_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Longest note kept with a halt (characters).
 pub const MAX_NOTE_CHARS: usize = 500;
+/// Audit records of halt changes kept in the record at most while the
+/// audit trail cannot be written ([`HaltBoard::set_pending_audit`]).
+pub const MAX_PENDING_AUDIT: usize = 1000;
+/// Largest audit record kept in the record (its JSON form, bytes); a
+/// larger one stays in memory only.
+const MAX_AUDIT_BYTES: usize = 8192;
 /// After a failed write, how long until the binary's periodic call
 /// ([`HaltBoard::expire`]) tries again.
 const PERSIST_RETRY: Duration = Duration::from_secs(30);
@@ -213,12 +238,75 @@ pub struct HaltSnapshot {
 /// The persisted record.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct FileBody {
+    /// One more with every change of the halts (0: written by a release
+    /// without it).
+    #[serde(default)]
+    generation: u64,
     #[serde(default)]
     halts: Vec<HaltRecord>,
     #[serde(default)]
     tombstones: Vec<HaltTombstone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failsafe: Option<HaltRecord>,
+    /// Audit records not written to the audit trail yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_audit: Vec<HaltAudit>,
+}
+
+/// The audit record of one halt change, kept until the audit trail takes
+/// it ([`HaltBoard::set_pending_audit`]). Its content is the binary's;
+/// the board only keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaltAudit {
+    /// Unique: the audit row's id, so a record written twice (a crash
+    /// after it was written, before it was forgotten) is stored once.
+    pub id: String,
+    /// When the change was made (Unix milliseconds).
+    pub ts_ms: i64,
+    /// Who made it.
+    pub actor: String,
+    pub endpoint: String,
+    pub detail: String,
+}
+
+impl HaltAudit {
+    /// A new record with a fresh id.
+    pub fn new(ts_ms: i64, actor: String, endpoint: String, detail: String) -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            ts_ms,
+            actor,
+            endpoint,
+            detail,
+        }
+    }
+
+    /// The most bytes it takes in the record.
+    fn len(&self) -> usize {
+        RECORD_FIXED_BYTES
+            + json_len(&self.id)
+            + json_len(&self.actor)
+            + json_len(&self.endpoint)
+            + json_len(&self.detail)
+    }
+}
+
+/// What the history database holds of the record, compared with it at
+/// startup ([`HaltBoard::restore_anchored`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Anchor {
+    /// Nothing to compare with (the history database is in memory, or
+    /// could not be opened): a record that was deleted or replaced by an
+    /// older copy cannot be told from a first start.
+    #[default]
+    Unavailable,
+    /// The database is open.
+    Known {
+        /// The latest sealed record stored there (the file's bytes).
+        record: Option<Vec<u8>>,
+        /// The highest record generation its audit trail names (0: none).
+        audit_generation: u64,
+    },
 }
 
 /// A request to engage a halt.
@@ -391,6 +479,8 @@ pub struct HaltChange {
     pub note: Option<String>,
     /// The peer it was taken from (`merge_remote`); none when made here.
     pub remote: Option<String>,
+    /// The record generation the change led to.
+    pub generation: u64,
 }
 
 /// Called after every change, outside the board's locks; must not block.
@@ -409,7 +499,20 @@ pub enum RestoreOutcome {
     /// ([`HaltBoard::with_previous_key`]): halts restored as with
     /// `Restored`, and the record sealed again with the configured key.
     Rekeyed { halts: usize, failsafe: bool },
-    /// The record was refused: the fail-safe halt is engaged.
+    /// The record was missing or older than the copy in the history
+    /// database ([`Anchor`]): the halts were restored from that copy and
+    /// the record written again. `failsafe`: the fail-safe halt is in
+    /// effect too (it was in the copy, or the audit trail names a newer
+    /// generation than the copy).
+    Recovered {
+        halts: usize,
+        failsafe: bool,
+        /// What was found, for the operator.
+        reason: String,
+    },
+    /// The record was refused, or the halts in effect could not be
+    /// established: the fail-safe halt is engaged (with the halts of the
+    /// newest record at hand).
     Failsafe {
         reason: String,
         /// Where the refused file is kept, when it could be kept.
@@ -494,6 +597,10 @@ pub struct RecordSummary {
     pub halts: Vec<HaltRecord>,
     /// The fail-safe halt, when an earlier start found the record damaged.
     pub failsafe: Option<HaltRecord>,
+    /// The record's generation (0: written by a release without it).
+    pub generation: u64,
+    /// Audit records kept until the audit trail takes them.
+    pub pending_audit: usize,
 }
 
 /// Reads the record at `path` without changing anything (for `shield
@@ -538,14 +645,111 @@ pub fn read_record_with(
         Ok(b) => b,
         Err(reason) => open_with_any(&data, previous_keys).ok_or(reason)?,
     };
-    Ok(Some(RecordSummary {
+    Ok(Some(summary(body, now_ms)))
+}
+
+fn summary(body: FileBody, now_ms: i64) -> RecordSummary {
+    RecordSummary {
         halts: body
             .halts
             .into_iter()
             .filter(|r| r.live(now_ms) && r.origin != HaltOrigin::Failsafe)
             .collect(),
         failsafe: body.failsafe,
-    }))
+        generation: body.generation,
+        pending_audit: body.pending_audit.len(),
+    }
+}
+
+/// How a halt record compares with the copy in the history database
+/// ([`check_anchor`]), for `shield doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorCheck {
+    /// The record is at least as new as everything the database names.
+    Consistent,
+    /// Neither the record nor the database holds anything.
+    Empty,
+    /// The record is missing or older than the copy: the next start
+    /// restores the halts of the copy (`halts` in effect there) and
+    /// raises a critical event.
+    Behind {
+        record: Option<u64>,
+        copy: u64,
+        halts: usize,
+    },
+    /// The halts in effect cannot be established (the copy does not
+    /// verify, or the audit trail names a newer generation than any
+    /// record): the next start engages the fail-safe halt.
+    Unrecoverable(String),
+}
+
+/// Compares the record at `path` (as [`read_record_with`]) with the
+/// copy in the history database. `Err`: the record itself would be
+/// refused (see [`read_record_with`]).
+pub fn check_anchor(
+    path: &std::path::Path,
+    key_file: &std::path::Path,
+    create_key: bool,
+    previous_keys: &[PathBuf],
+    copy: Option<&[u8]>,
+    audit_generation: u64,
+    now_ms: i64,
+) -> Result<AnchorCheck, String> {
+    let file = read_record_with(path, key_file, create_key, previous_keys, now_ms)?;
+    let copy = match copy {
+        None => None,
+        Some(data) => {
+            let opened = load_key(key_file, create_key)
+                .and_then(|k| k.ok_or_else(|| "its key file is missing".to_string()))
+                .and_then(|k| sealed::open::<FileBody>(data, &k));
+            match opened {
+                Ok(b) => Some(Ok(b)),
+                Err(reason) => match open_with_any(data, previous_keys) {
+                    Some(b) => Some(Ok(b)),
+                    None => Some(Err(reason)),
+                },
+            }
+        }
+    };
+    let file_gen = file.as_ref().map(|s| s.generation);
+    let copy_gen = copy
+        .as_ref()
+        .and_then(|c| c.as_ref().ok())
+        .map_or(0, |b| b.generation);
+    let newest = file_gen.unwrap_or(0).max(copy_gen);
+    if let Some(Err(reason)) = &copy {
+        if file.is_none() || audit_generation > newest {
+            return Ok(AnchorCheck::Unrecoverable(format!(
+                "the copy of the halt record in the history database {reason}"
+            )));
+        }
+    }
+    if audit_generation > newest {
+        return Ok(AnchorCheck::Unrecoverable(format!(
+            "the audit trail names halt record generation {audit_generation}, newer than any \
+             record at hand ({newest})"
+        )));
+    }
+    match copy {
+        Some(Ok(b)) if file_gen.is_none_or(|g| b.generation > g) => Ok(AnchorCheck::Behind {
+            record: file_gen,
+            copy: b.generation,
+            halts: summary(b, now_ms).halts.len(),
+        }),
+        _ if file.is_none() && audit_generation == 0 => Ok(AnchorCheck::Empty),
+        _ => Ok(AnchorCheck::Consistent),
+    }
+}
+
+/// The record's key derived from `key_file` (`None`: it may be created
+/// and does not exist yet).
+fn load_key(key_file: &std::path::Path, create_key: bool) -> Result<Option<SealKey>, String> {
+    if create_key && std::fs::symlink_metadata(key_file).is_err() {
+        return Ok(None);
+    }
+    let base = shield_history::crypto::load_key_file(key_file)
+        .map_err(|e| format!("its key file cannot be used ({e})"))?;
+    Ok(Some(SealKey::derive(&base, SEAL_LABEL)))
 }
 
 /// Counts for `/admin/status`, the metrics and `shield doctor`.
@@ -626,6 +830,15 @@ pub struct HaltBoard {
     full_warned_ms: AtomicU64,
     /// Unix milliseconds now (tests set a manual clock).
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The record's generation: one more with every change of the halts
+    /// (continued from the restored record).
+    record_gen: AtomicU64,
+    /// The latest record sealed (its generation and bytes), also when its
+    /// write failed: the copy the binary keeps in the history database.
+    sealed_copy: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
+    /// Audit records not written to the audit trail yet (kept in the
+    /// record).
+    pending_audit: Mutex<Vec<HaltAudit>>,
 }
 
 impl std::fmt::Debug for HaltBoard {
@@ -682,6 +895,9 @@ impl HaltBoard {
             evicted: AtomicU64::new(0),
             full_warned_ms: AtomicU64::new(0),
             clock: Arc::new(system_now_ms),
+            record_gen: AtomicU64::new(0),
+            sealed_copy: Mutex::new(None),
+            pending_audit: Mutex::new(Vec::new()),
         }
     }
 
@@ -798,12 +1014,16 @@ impl HaltBoard {
         lock(&self.hooks).push(hook);
     }
 
-    fn report(&self, changes: &[HaltChange]) {
+    /// Reports `changes`, which led to record generation `generation`.
+    fn report(&self, mut changes: Vec<HaltChange>, generation: u64) {
         if changes.is_empty() {
             return;
         }
+        for c in &mut changes {
+            c.generation = generation;
+        }
         let hooks: Vec<HaltHook> = lock(&self.hooks).clone();
-        for c in changes {
+        for c in &changes {
             for h in &hooks {
                 h(c);
             }
@@ -826,9 +1046,10 @@ impl HaltBoard {
     // ------------------------------------------------------------ view
 
     /// Rebuilds the read view from `e` and publishes it (`e` locked: a
-    /// change).
-    fn publish(&self, e: &Entries) {
+    /// change). Returns the record generation it leads to.
+    fn publish(&self, e: &Entries) -> u64 {
         self.changes.fetch_add(1, Ordering::AcqRel);
+        let generation = self.record_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let mut v = View::default();
         let strictest = |a: Option<Slot>, b: &HaltRecord| -> Option<Slot> {
             let s = Slot::of(b);
@@ -870,6 +1091,7 @@ impl HaltBoard {
             v.global.is_some() || !v.keys.is_empty() || !v.users.is_empty() || !v.ips.is_empty();
         self.view.store(Arc::new(v));
         self.engaged.store(any, Ordering::Release);
+        generation
     }
 
     // ------------------------------------------------------------ read
@@ -1013,6 +1235,7 @@ impl HaltBoard {
                  halts)"
             )),
             remote: None,
+            generation: 0,
         })
     }
 
@@ -1059,7 +1282,7 @@ impl HaltBoard {
         if !target_ok(&target) {
             return Err(HaltError::InvalidTarget);
         }
-        let (record, replaced, evicted) = {
+        let (record, replaced, evicted, generation) = {
             let mut e = lock(&self.entries);
             let current = match &target {
                 HaltTarget::Global => e.global.clone(),
@@ -1144,8 +1367,8 @@ impl HaltBoard {
                     e.principals.insert(p.clone(), record.clone());
                 }
             }
-            self.publish(&e);
-            (record, current, evicted)
+            let generation = self.publish(&e);
+            (record, current, evicted, generation)
         };
         self.kick();
         let persistence = self.persist();
@@ -1156,8 +1379,9 @@ impl HaltBoard {
             actor: record.actor.clone(),
             note: record.note.clone(),
             remote: None,
+            generation: 0,
         };
-        self.report(&evicted.into_iter().chain([engaged]).collect::<Vec<_>>());
+        self.report(evicted.into_iter().chain([engaged]).collect(), generation);
         Ok(Engaged {
             record,
             replaced,
@@ -1181,7 +1405,7 @@ impl HaltBoard {
     ) -> Option<Released> {
         let now = self.now_ms();
         let target = self.canonical(target);
-        let records = {
+        let (records, generation) = {
             let mut e = lock(&self.entries);
             let mut records = Vec::new();
             match &target {
@@ -1204,13 +1428,13 @@ impl HaltBoard {
             if records.iter().any(|r| r.origin != HaltOrigin::Failsafe) {
                 Self::remember_tombstone(&mut e, target.clone(), at, now);
             }
-            self.publish(&e);
+            let generation = self.publish(&e);
             if live.is_empty() {
                 drop(e);
                 self.persist();
                 return None;
             }
-            live
+            (live, generation)
         };
         self.kick();
         let persistence = self.persist();
@@ -1223,9 +1447,10 @@ impl HaltBoard {
                 actor: actor.to_string(),
                 note: note.clone(),
                 remote: None,
+                generation: 0,
             })
             .collect();
-        self.report(&changes);
+        self.report(changes, generation);
         Some(Released {
             records,
             persistence,
@@ -1237,7 +1462,7 @@ impl HaltBoard {
     /// number of halts that expired.
     pub fn expire(&self) -> usize {
         let now = self.now_ms();
-        let expired = {
+        let (expired, generation) = {
             let mut e = lock(&self.entries);
             let mut expired = Vec::new();
             if e.global.as_ref().is_some_and(|r| !r.live(now)) {
@@ -1254,10 +1479,12 @@ impl HaltBoard {
             }
             let horizon = now.saturating_sub(TOMBSTONE_RETENTION.as_millis() as i64);
             e.tombstones.retain(|_, t| *t >= horizon);
-            if !expired.is_empty() {
-                self.publish(&e);
-            }
-            expired
+            let generation = if expired.is_empty() {
+                0
+            } else {
+                self.publish(&e)
+            };
+            (expired, generation)
         };
         if !expired.is_empty() {
             self.kick();
@@ -1271,9 +1498,10 @@ impl HaltBoard {
                     actor: "expiry".into(),
                     note: None,
                     remote: None,
+                    generation: 0,
                 })
                 .collect();
-            self.report(&changes);
+            self.report(changes, generation);
         } else if self.dirty.load(Ordering::Acquire) {
             let last = self.last_retry_ms.load(Ordering::Relaxed) as i64;
             if now.saturating_sub(last) >= PERSIST_RETRY.as_millis() as i64 {
@@ -1346,6 +1574,7 @@ impl HaltBoard {
         let mut changes = Vec::new();
         let mut skipped = 0usize;
         let mut full = Vec::new();
+        let mut generation = 0;
         {
             let mut e = lock(&self.entries);
             for t in &snap.tombstones {
@@ -1376,6 +1605,7 @@ impl HaltBoard {
                             actor: format!("peer:{from}"),
                             note: None,
                             remote: Some(from.to_string()),
+                            generation: 0,
                         });
                     }
                 }
@@ -1428,10 +1658,11 @@ impl HaltBoard {
                     actor: rec.actor.clone(),
                     note: rec.note.clone(),
                     remote: Some(from.to_string()),
+                    generation: 0,
                 });
             }
             if !changes.is_empty() {
-                self.publish(&e);
+                generation = self.publish(&e);
             }
         }
         if skipped > 0 {
@@ -1447,12 +1678,13 @@ impl HaltBoard {
         for t in &full {
             self.full(t, Some(from));
         }
-        if !changes.is_empty() {
+        let n = changes.len();
+        if n > 0 {
             self.kick();
             self.persist();
-            self.report(&changes);
+            self.report(changes, generation);
         }
-        changes.len()
+        n
     }
 
     // ------------------------------------------------------------ persistence
@@ -1498,11 +1730,19 @@ impl HaltBoard {
             })
             .collect();
         tombstones.sort_by_key(|t| t.target.to_string());
+        let pending_audit: Vec<HaltAudit> = lock(&self.pending_audit)
+            .iter()
+            .filter(|a| a.len() <= MAX_AUDIT_BYTES)
+            .take(MAX_PENDING_AUDIT)
+            .cloned()
+            .collect();
         (
             FileBody {
+                generation: self.record_gen.load(Ordering::Acquire),
                 halts,
                 tombstones,
                 failsafe: e.failsafe.clone(),
+                pending_audit,
             },
             changes,
         )
@@ -1533,6 +1773,10 @@ impl HaltBoard {
                         "the record would be larger than {MAX_FILE_BYTES} bytes"
                     ));
                 }
+                // The copy for the history database, also when the file
+                // cannot be written.
+                let data = Arc::new(data);
+                self.keep_copy(body.generation, data.clone());
                 sealed::write_atomic(&store.path, &data).map_err(|e| e.to_string())
             });
         self.writes.fetch_add(1, Ordering::Relaxed);
@@ -1554,9 +1798,148 @@ impl HaltBoard {
         }
     }
 
-    /// Reads the record at startup (see the module docs). Call once,
+    /// Keeps `data`, the record sealed at `generation`, as the copy for
+    /// the history database, unless a newer one is kept.
+    fn keep_copy(&self, generation: u64, data: Arc<Vec<u8>>) {
+        let mut c = lock(&self.sealed_copy);
+        if c.as_ref().is_none_or(|(g, _)| *g <= generation) {
+            *c = Some((generation, data));
+        }
+    }
+
+    /// The latest record sealed and its generation (also when its write
+    /// failed; at startup, the record read): the copy the binary keeps in
+    /// the history database ([`Anchor`]). `None` before anything was read
+    /// or written, or without persistence.
+    pub fn sealed_copy(&self) -> Option<(u64, Arc<Vec<u8>>)> {
+        lock(&self.sealed_copy).clone()
+    }
+
+    /// The record's generation now (one more with every change).
+    pub fn record_generation(&self) -> u64 {
+        self.record_gen.load(Ordering::Acquire)
+    }
+
+    /// Replaces the audit records of halt changes kept in the record until
+    /// the audit trail takes them, and writes the record (the first
+    /// [`MAX_PENDING_AUDIT`] are kept there; one larger than a record
+    /// keeps stays in memory only). Called by the binary while its audit
+    /// trail cannot be written, and with what is left once it can.
+    pub fn set_pending_audit(&self, pending: Vec<HaltAudit>) -> Persistence {
+        {
+            let mut p = lock(&self.pending_audit);
+            if *p == pending {
+                return self.persistence_now();
+            }
+            *p = pending;
+        }
+        if self.store.is_none() {
+            return Persistence::MemoryOnly;
+        }
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.persist()
+    }
+
+    /// The audit records kept in the record: restored with it at startup
+    /// (for the binary to write to the audit trail), or set since.
+    pub fn pending_audit(&self) -> Vec<HaltAudit> {
+        lock(&self.pending_audit).clone()
+    }
+
+    /// Opens sealed record bytes with the configured key, else with an
+    /// earlier one (`true`: to be sealed again).
+    fn open_body(&self, store: &Store, data: &[u8]) -> Result<(FileBody, bool), String> {
+        let opened = self
+            .key(store, false)
+            .map_err(|e| format!("its key file cannot be used ({e})"))
+            .and_then(|k| match k {
+                Some(k) => sealed::open::<FileBody>(data, &k),
+                None => Err("cannot be verified: its key file is missing".into()),
+            });
+        match opened {
+            Ok(body) => Ok((body, false)),
+            Err(reason) => open_with_any(data, &store.previous_keys)
+                .map(|b| (b, true))
+                .ok_or(reason),
+        }
+    }
+
+    /// Takes the halts, tombstones and fail-safe halt of `body` (expired
+    /// halts left out) into `e`. Returns the number of halts taken.
+    fn take_body(&self, e: &mut Entries, body: FileBody, now: i64) -> usize {
+        let mut halts = 0;
+        for r in body.halts {
+            if !r.live(now) || r.origin == HaltOrigin::Failsafe {
+                continue;
+            }
+            let target = self.canonical(&r.target);
+            match &target {
+                HaltTarget::Global => e.global = Some(r),
+                HaltTarget::Principal(p) => {
+                    if e.principals.len() >= MAX_HALTS {
+                        continue;
+                    }
+                    e.principals.insert(p.clone(), r);
+                }
+            }
+            halts += 1;
+        }
+        for t in body.tombstones {
+            Self::remember_tombstone(e, self.canonical(&t.target), t.at_ms, now);
+        }
+        e.failsafe = body.failsafe;
+        halts
+    }
+
+    /// The fail-safe halt engaged now for `reason`.
+    fn failsafe_record(&self, reason: &str, now: i64) -> HaltRecord {
+        HaltRecord {
+            target: HaltTarget::Global,
+            scope: HaltScope::All,
+            since_ms: now,
+            until_ms: None,
+            origin: HaltOrigin::Failsafe,
+            actor: "shield".into(),
+            note: Some(truncate(reason, MAX_NOTE_CHARS)),
+            node: self.node.clone(),
+        }
+    }
+
+    /// Engages the fail-safe halt for `reason` at startup, over the halts
+    /// of `base` (the newest record at hand, if any), keeps `pending` and
+    /// writes the record, so a restart stays halted.
+    fn engage_failsafe(
+        &self,
+        reason: &str,
+        base: Option<FileBody>,
+        pending: Vec<HaltAudit>,
+        now: i64,
+    ) -> usize {
+        let record = self.failsafe_record(reason, now);
+        let halts = {
+            let mut e = lock(&self.entries);
+            let halts = base.map_or(0, |b| self.take_body(&mut e, b, now));
+            e.failsafe = Some(record);
+            self.publish(&e);
+            halts
+        };
+        *lock(&self.pending_audit) = pending;
+        self.kick();
+        self.persist();
+        halts
+    }
+
+    /// Reads the record at startup (see the module docs), without
+    /// comparing it with anything ([`Anchor::Unavailable`]). Call once,
     /// before traffic is served.
     pub fn restore(&self) -> RestoreOutcome {
+        self.restore_anchored(&Anchor::Unavailable)
+    }
+
+    /// Reads the record at startup and compares it with what the history
+    /// database holds of it (see the module docs). Call once, before
+    /// traffic is served.
+    pub fn restore_anchored(&self, anchor: &Anchor) -> RestoreOutcome {
         let Some(store) = &self.store else {
             return RestoreOutcome::NoStore;
         };
@@ -1564,95 +1947,199 @@ impl HaltBoard {
         if swept > 0 {
             tracing::info!(target: "shield::halt", removed = swept, "removed stale halt record temp files");
         }
-        let loaded = sealed::read(&store.path, MAX_FILE_BYTES).and_then(|data| {
-            let Some(data) = data else {
-                return Ok(None);
-            };
-            let opened = self
-                .key(store, false)
-                .map_err(|e| format!("its key file cannot be used ({e})"))
-                .and_then(|k| match k {
-                    Some(k) => sealed::open::<FileBody>(&data, &k),
-                    None => Err("cannot be verified: its key file is missing".into()),
-                });
-            match opened {
-                Ok(body) => Ok(Some((body, false))),
-                Err(reason) => match open_with_any(&data, &store.previous_keys) {
-                    Some(body) => Ok(Some((body, true))),
-                    None => Err(reason),
-                },
-            }
+        let loaded = sealed::read(&store.path, MAX_FILE_BYTES).and_then(|data| match data {
+            None => Ok(None),
+            Some(data) => self
+                .open_body(store, &data)
+                .map(|(body, rekeyed)| Some((body, rekeyed, data))),
         });
+        let (checked, mut copy, audit_generation, copy_problem) = match anchor {
+            Anchor::Unavailable => (false, None, 0, None),
+            Anchor::Known {
+                record,
+                audit_generation,
+            } => match record.as_deref().map(|d| self.open_body(store, d)) {
+                None => (true, None, *audit_generation, None),
+                Some(Ok((b, _))) => (true, Some(b), *audit_generation, None),
+                Some(Err(reason)) => (true, None, *audit_generation, Some(reason)),
+            },
+        };
         let now = self.now_ms();
+        // The generation continues from the newest one known.
+        let file_gen = loaded
+            .as_ref()
+            .ok()
+            .and_then(|l| l.as_ref())
+            .map(|(b, _, _)| b.generation);
+        let known = [
+            file_gen,
+            copy.as_ref().map(|b| b.generation),
+            Some(audit_generation),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+        self.record_gen.fetch_max(known, Ordering::AcqRel);
+        let path = store.path.display();
         match loaded {
-            Ok(None) => RestoreOutcome::Empty,
-            Ok(Some((body, rekeyed))) => {
-                let mut e = lock(&self.entries);
-                let mut halts = 0;
-                for r in body.halts {
-                    if !r.live(now) || r.origin == HaltOrigin::Failsafe {
-                        continue;
-                    }
-                    let target = self.canonical(&r.target);
-                    match &target {
-                        HaltTarget::Global => e.global = Some(r),
-                        HaltTarget::Principal(p) => {
-                            if e.principals.len() >= MAX_HALTS {
-                                continue;
-                            }
-                            e.principals.insert(p.clone(), r);
-                        }
-                    }
-                    halts += 1;
+            Err(reason) => {
+                let reason = format!("the halt record {reason}");
+                // Keep a copy for inspection, then replace the file by one
+                // that records the fail-safe halt (and the halts of the
+                // copy in the history database, when there is one), so a
+                // restart stays halted. When the new file cannot be
+                // written the refused one stays in place, with the same
+                // effect.
+                let kept = sealed::copy_aside(&store.path).ok();
+                let pending = copy
+                    .as_mut()
+                    .map(|c| std::mem::take(&mut c.pending_audit))
+                    .unwrap_or_default();
+                self.engage_failsafe(&reason, copy, pending, now);
+                tracing::error!(target: "shield::halt", path = %path, reason = %reason, "halt record refused: the service is halted (fail-safe) until an operator releases the global halt");
+                RestoreOutcome::Failsafe { reason, kept }
+            }
+            Ok(None) if copy.is_none() && copy_problem.is_none() && audit_generation == 0 => {
+                RestoreOutcome::Empty
+            }
+            Ok(None) => match copy {
+                Some(c) => self.recover(store, None, c, audit_generation, Vec::new(), now),
+                None => {
+                    let reason = match copy_problem {
+                        Some(p) => format!(
+                            "the halt record {path} is missing and its copy in the history \
+                             database {p}"
+                        ),
+                        None => format!(
+                            "the halt record {path} is missing although the audit trail names \
+                             its generation {audit_generation}"
+                        ),
+                    };
+                    self.engage_failsafe(&reason, None, Vec::new(), now);
+                    tracing::error!(target: "shield::halt", path = %path, reason = %reason, "halt record missing: the service is halted (fail-safe) until an operator releases the global halt");
+                    RestoreOutcome::Failsafe { reason, kept: None }
                 }
-                for t in body.tombstones {
-                    Self::remember_tombstone(&mut e, self.canonical(&t.target), t.at_ms, now);
+            },
+            Ok(Some((mut body, rekeyed, data))) => {
+                let g = body.generation;
+                let pending = std::mem::take(&mut body.pending_audit);
+                if let Some(c) = copy.take().filter(|c| c.generation > g) {
+                    return self.recover(store, Some(g), c, audit_generation, pending, now);
                 }
-                let failsafe = body.failsafe.is_some();
-                e.failsafe = body.failsafe;
-                self.publish(&e);
-                drop(e);
+                if checked && audit_generation > g {
+                    let mut reason = format!(
+                        "the halt record {path} (generation {g}) is older than its audit trail \
+                         (generation {audit_generation})"
+                    );
+                    if let Some(p) = &copy_problem {
+                        reason.push_str(&format!(" and its copy in the history database {p}"));
+                    }
+                    let kept = sealed::copy_aside(&store.path).ok();
+                    self.engage_failsafe(&reason, Some(body), pending, now);
+                    tracing::error!(target: "shield::halt", path = %path, reason = %reason, "halt record older than its audit trail: the service is halted (fail-safe) until an operator releases the global halt");
+                    return RestoreOutcome::Failsafe { reason, kept };
+                }
+                if let Some(p) = &copy_problem {
+                    tracing::warn!(
+                        target: "shield::halt",
+                        path = %path,
+                        problem = %p,
+                        "the copy of the halt record in the history database cannot be used; \
+                         it is replaced by the record"
+                    );
+                }
+                let (halts, failsafe) = {
+                    let mut e = lock(&self.entries);
+                    let halts = self.take_body(&mut e, body, now);
+                    let failsafe = e.failsafe.is_some();
+                    self.publish(&e);
+                    (halts, failsafe)
+                };
+                *lock(&self.pending_audit) = pending;
                 self.kick();
                 if rekeyed {
                     let persistence = self.persist();
                     tracing::warn!(
                         target: "shield::halt",
-                        path = %store.path.display(),
+                        path = %path,
                         ?persistence,
                         "the halt record was sealed with the previous key; restored and sealed \
                          again with the configured key"
                     );
                     return RestoreOutcome::Rekeyed { halts, failsafe };
                 }
+                self.keep_copy(g, Arc::new(data));
                 RestoreOutcome::Restored { halts, failsafe }
             }
-            Err(reason) => {
-                let reason = format!("the halt record {reason}");
-                // Keep a copy for inspection, then replace the file by one
-                // that records the fail-safe halt, so a restart stays
-                // halted. When the new file cannot be written the refused
-                // one stays in place, with the same effect.
-                let kept = sealed::copy_aside(&store.path).ok();
-                let record = HaltRecord {
-                    target: HaltTarget::Global,
-                    scope: HaltScope::All,
-                    since_ms: now,
-                    until_ms: None,
-                    origin: HaltOrigin::Failsafe,
-                    actor: "shield".into(),
-                    note: Some(truncate(&reason, MAX_NOTE_CHARS)),
-                    node: self.node.clone(),
-                };
-                {
-                    let mut e = lock(&self.entries);
-                    e.failsafe = Some(record);
-                    self.publish(&e);
-                }
-                self.kick();
-                self.persist();
-                tracing::error!(target: "shield::halt", path = %store.path.display(), reason = %reason, "halt record refused: the service is halted (fail-safe) until an operator releases the global halt");
-                RestoreOutcome::Failsafe { reason, kept }
+        }
+    }
+
+    /// Restores the halts of `copy` (the record in the history database),
+    /// newer than the record file (generation `file_gen`, `None`: missing),
+    /// and writes the record again.
+    fn recover(
+        &self,
+        store: &Store,
+        file_gen: Option<u64>,
+        mut copy: FileBody,
+        audit_generation: u64,
+        mut pending: Vec<HaltAudit>,
+        now: i64,
+    ) -> RestoreOutcome {
+        let path = store.path.display();
+        let copy_gen = copy.generation;
+        let mut reason = match file_gen {
+            None => format!(
+                "the halt record {path} is missing, but the history database holds its copy \
+                 (generation {copy_gen})"
+            ),
+            Some(g) => format!(
+                "the halt record {path} (generation {g}) is older than its copy in the history \
+                 database (generation {copy_gen})"
+            ),
+        };
+        reason.push_str(
+            ": it was deleted or replaced by an older copy, unless a write of it failed; the \
+             halts in effect were restored from the copy",
+        );
+        let behind = audit_generation > copy_gen;
+        if behind {
+            reason.push_str(&format!(
+                "; the audit trail names a newer generation still ({audit_generation}): every \
+                 request is refused until an operator releases the halt of global"
+            ));
+        }
+        for a in std::mem::take(&mut copy.pending_audit) {
+            if !pending.iter().any(|p| p.id == a.id) {
+                pending.push(a);
             }
+        }
+        let (halts, failsafe) = {
+            let mut e = lock(&self.entries);
+            let halts = self.take_body(&mut e, copy, now);
+            if behind {
+                e.failsafe = Some(self.failsafe_record(&reason, now));
+            }
+            let failsafe = e.failsafe.is_some();
+            self.publish(&e);
+            (halts, failsafe)
+        };
+        *lock(&self.pending_audit) = pending;
+        self.kick();
+        let persistence = self.persist();
+        tracing::error!(
+            target: "shield::halt",
+            path = %path,
+            halts,
+            failsafe,
+            ?persistence,
+            "{reason}"
+        );
+        RestoreOutcome::Recovered {
+            halts,
+            failsafe,
+            reason,
         }
     }
 }

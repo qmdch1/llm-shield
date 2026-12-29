@@ -1425,18 +1425,60 @@ impl HistoryStore {
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<(), HistoryError> {
         let client_ip = client_ip.map(|ip| ip.to_canonical().to_string());
+        let id = Uuid::now_v7().to_string();
+        let ts = to_ms(self.now());
+        self.insert_admin_access(&id, ts, admin_id, endpoint, query, status, client_ip)
+            .await
+    }
+
+    /// Appends one row to the admin audit trail like
+    /// [`Self::log_admin_access_from`], with its id and time given: a
+    /// record kept while the trail could not be written keeps the time of
+    /// what it records. Chained in the order written (its `seq`), so its
+    /// time may be older than the row before it. A row whose id is already
+    /// stored is refused (a constraint error, see [`Self::is_duplicate`]):
+    /// a record handed over twice is written once.
+    pub async fn log_admin_record(&self, r: &crate::AdminRecord<'_>) -> Result<(), HistoryError> {
+        self.insert_admin_access(
+            r.id,
+            r.ts_ms,
+            r.admin_id,
+            r.endpoint,
+            r.query,
+            r.status,
+            r.client_ip.map(|ip| ip.to_canonical().to_string()),
+        )
+        .await
+    }
+
+    /// Whether `e` is the refusal of a row that is stored already (or
+    /// otherwise cannot be stored), as opposed to the database being
+    /// unavailable: retrying it changes nothing.
+    pub fn is_duplicate(e: &HistoryError) -> bool {
+        db::is_row_error(e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_admin_access(
+        &self,
+        id: &str,
+        ts: i64,
+        admin_id: &str,
+        endpoint: &str,
+        query: Option<&str>,
+        status: Option<u16>,
+        client_ip: Option<String>,
+    ) -> Result<(), HistoryError> {
         // Holding the head lock across the insert keeps the chain ordered.
         let mut heads = self.inner.aux_heads.lock().await;
         let (prev_seq, prev_hash) = heads
             .get(ADMIN_ACCESS_CHAIN)
             .cloned()
             .unwrap_or((0, GENESIS_HASH.to_string()));
-        let id = Uuid::now_v7().to_string();
-        let ts = to_ms(self.now());
         let seq = prev_seq + 1;
         let status = status.map(i64::from);
         let content = admin_access_content(
-            &id,
+            id,
             ts,
             admin_id,
             endpoint,
@@ -1455,7 +1497,7 @@ impl HistoryStore {
             "INSERT INTO admin_access_log (id, ts, admin_id, endpoint, query, status, seq, prev_hash, hash, client_ip) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
-        .bind(id)
+        .bind(id.to_string())
         .bind(ts)
         .bind(admin_id.to_string())
         .bind(endpoint.to_string())
