@@ -21,7 +21,7 @@
 # SOURCE_DATE_EPOCH sets the file times (default: the time of the last commit).
 set -eu
 
-NFPM_TESTED=2.49.1
+NFPM_TESTED=2.49.2
 GLIBC_FLOOR=2.35
 PUBKEY_NAME=RPM-GPG-KEY-llm-shield
 

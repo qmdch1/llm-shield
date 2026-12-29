@@ -269,8 +269,8 @@ jobs:
     permissions:
       contents: read
     env:
-      NFPM_VERSION: "2.49.1"
-      NFPM_SHA256: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6  # Linux_x86_64.tar.gz
+      NFPM_VERSION: "2.49.2"
+      NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  # Linux_x86_64.tar.gz
       SYFT_VERSION: "1.58.0"
       SYFT_SHA256: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  # linux_amd64.tar.gz
     steps:

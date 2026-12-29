@@ -251,8 +251,8 @@ jobs:
   package-signing:
     runs-on: ubuntu-latest
     env:
-      NFPM_VERSION: "2.49.1"
-      NFPM_SHA256: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6  # Linux_x86_64.tar.gz
+      NFPM_VERSION: "2.49.2"
+      NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  # Linux_x86_64.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
