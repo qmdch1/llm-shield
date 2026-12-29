@@ -160,30 +160,100 @@ fn failure_evidence(s: &Shield) -> String {
         .unwrap_or_default()
 }
 
+/// The finding of the classifier with rule `rule` in the events of `kind`.
+fn classifier_finding(s: &Shield, kind: EventKind, rule: &str) -> Option<(Finding, bool)> {
+    s.sink
+        .events()
+        .iter()
+        .filter(|e| e.kind == kind)
+        .find_map(|e| {
+            e.findings
+                .iter()
+                .find(|f| f.detector == shield_config::CLASSIFIER_KEY && f.rule_id == rule)
+                .map(|f| (f.clone(), e.block.is_some()))
+        })
+}
+
 /// A request that needs more windows than `max_request_windows` is
-/// refused before any window is computed (`failure_policy: closed`).
+/// refused before any window is computed, under `failure_policy: closed`
+/// and `open` alike (`over_limit: refuse`, the default): 403
+/// `request_blocked`, an `inbound.blocked` event whose finding names the
+/// limit, no strike.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_over_its_window_allowance_is_refused_before_inference() {
+    for policy in ["closed", "open"] {
+        let model = Model::new();
+        let det = model.clone();
+        let s = start(
+            |y| {
+                classifier(y, ", max_request_windows: 4").replace(
+                    "failure_policy: closed",
+                    &format!("failure_policy: {policy}"),
+                )
+            },
+            move |r| r.with_detector(det),
+        )
+        .await;
+        // Six windows in one message.
+        let resp = s.chat(chat_body(&"a".repeat(600), false)).await;
+        assert_eq!(resp.status(), 403, "{policy}");
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "request_blocked", "{policy}: {v}");
+        assert_eq!(model.computed(), 0);
+        assert_eq!(s.mock.hits(), 0, "{policy}");
+        let (f, strike) = classifier_finding(
+            &s,
+            EventKind::InboundBlocked,
+            "over_limit.max_request_windows",
+        )
+        .expect("the refusal names the limit");
+        assert!(
+            f.evidence.contains("needs 6 windows")
+                && f.evidence.contains("max_request_windows (4)"),
+            "{}",
+            f.evidence
+        );
+        assert!(!strike, "{policy}: never a strike");
+        // Three: judged.
+        let resp = s.chat(chat_body(&"b".repeat(300), false)).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(model.computed(), 3);
+    }
+}
+
+/// `over_limit: rules_only`: a request over its window allowance is
+/// forwarded (under `failure_policy: closed` too), judged by the rule
+/// detectors, with a `system.degraded` event that names the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_limit_rules_only_forwards_with_a_degraded_event() {
     let model = Model::new();
     let det = model.clone();
     let s = start(
-        |y| classifier(y, ", max_request_windows: 4"),
+        |y| classifier(y, ", max_request_windows: 4, over_limit: rules_only"),
         move |r| r.with_detector(det),
     )
     .await;
-    // Six windows in one message.
-    assert_unavailable(s.chat(chat_body(&"a".repeat(600), false)).await).await;
-    assert_eq!(model.computed(), 0);
-    assert_eq!(s.mock.hits(), 0);
-    let evidence = failure_evidence(&s);
-    assert!(
-        evidence.contains("needs 6 windows") && evidence.contains("max_request_windows (4)"),
-        "{evidence}"
-    );
-    // Three: judged.
-    let resp = s.chat(chat_body(&"b".repeat(300), false)).await;
+    let resp = s.chat(chat_body(&"a".repeat(600), false)).await;
     assert_eq!(resp.status(), 200);
-    assert_eq!(model.computed(), 3);
+    assert_eq!(s.mock.hits(), 1);
+    assert_eq!(model.computed(), 0, "the one text does not fit");
+    let (f, _) = classifier_finding(
+        &s,
+        EventKind::SystemDegraded,
+        "over_limit.max_request_windows",
+    )
+    .expect("a degraded event names the limit");
+    assert!(
+        f.evidence.starts_with("over_limit: rules_only; ") && f.evidence.contains("0 of its 1"),
+        "{}",
+        f.evidence
+    );
+    assert!(classifier_finding(
+        &s,
+        EventKind::InboundBlocked,
+        "over_limit.max_request_windows"
+    )
+    .is_none());
 }
 
 /// Classifier work runs in at most `concurrency` requests at once, below

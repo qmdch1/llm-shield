@@ -275,6 +275,44 @@ pub const CLASSIFIER_MAX_PER_WINDOW_MS: u64 = 10_000;
 /// longer).
 pub const CLASSIFIER_MAX_DEADLINE: Duration = Duration::from_secs(300);
 
+/// Start of the error message of a classifier failure caused by the size
+/// of the request (a text over `max_windows`, a request over
+/// `max_request_windows`, a deadline that stopped growing with the
+/// windows): `over_limit` decides what such a request gets, not
+/// `failure_policy`. See [`is_classifier_over_limit`].
+pub const CLASSIFIER_OVER_LIMIT: &str = "classifier: over the size limit";
+
+/// True when a classifier error message reports a request over the
+/// classifier's size limits ([`CLASSIFIER_OVER_LIMIT`]).
+pub fn is_classifier_over_limit(message: &str) -> bool {
+    message.starts_with(CLASSIFIER_OVER_LIMIT)
+}
+
+/// What a request over the classifier's size limits gets
+/// (`inbound.detectors.classifier.over_limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierOverLimit {
+    /// Refused (403 `request_blocked`, an `inbound.blocked` event whose
+    /// finding names the limit), whatever `failure_policy` says. No strike.
+    #[default]
+    Refuse,
+    /// Forwarded, judged by the rule detectors and by the classifier on
+    /// what fits the limits (a sample of the windows of a text over
+    /// `max_windows`, the texts that fit `max_request_windows`), with a
+    /// `system.degraded` event.
+    RulesOnly,
+}
+
+impl ClassifierOverLimit {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClassifierOverLimit::Refuse => "refuse",
+            ClassifierOverLimit::RulesOnly => "rules_only",
+        }
+    }
+}
+
 /// What a positive verdict of the in-process classifier does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,19 +352,27 @@ pub struct ClassifierConfig {
     pub threshold: f32,
     /// Most 512-token windows one text may take, 1 to
     /// [`CLASSIFIER_MAX_WINDOWS`] (the default). Every window of a text is
-    /// judged; a longer text is not judged at all and fails the classifier
-    /// (the global `failure_policy` applies to the request). A value below
-    /// the default loads with a warning: it refuses shorter texts (16
-    /// windows hold about 7,400 tokens).
+    /// judged; a longer text is over the limit (`over_limit` applies to the
+    /// request). A value below the default loads with a warning: it refuses
+    /// shorter texts (16 windows hold about 7,400 tokens).
     #[serde(default = "d_classifier_windows")]
     pub max_windows: usize,
     /// Most windows the classifier computes for one request: every text of
     /// it, windows already in the cache not counted, 1 to
     /// [`CLASSIFIER_MAX_REQUEST_WINDOWS`]. They are counted before any is
-    /// computed: a request that needs more is not judged and fails the
-    /// classifier (`failure_policy`) without using the CPU for it.
+    /// computed: a request that needs more is over the limit (`over_limit`
+    /// applies) before the CPU is used for it.
     #[serde(default = "d_classifier_request_windows")]
     pub max_request_windows: usize,
+    /// What a request over `max_windows` or `max_request_windows` gets:
+    /// `refuse` (unset: the default) or `rules_only`; see
+    /// [`ClassifierOverLimit`]. Independent of `failure_policy`, which
+    /// governs outages, timeouts and slot waits: the size of a request is
+    /// the client's choice, so `failure_policy: open` does not forward
+    /// oversized requests unless this says so. Unset under
+    /// `failure_policy: open`, the configuration check notes the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_limit: Option<ClassifierOverLimit>,
     #[serde(default)]
     pub action: ClassifierAction,
     /// Base deadline of the classifier for one request (all its texts), at
@@ -377,6 +423,7 @@ impl Default for ClassifierConfig {
             threshold: d_threshold(),
             max_windows: d_classifier_windows(),
             max_request_windows: d_classifier_request_windows(),
+            over_limit: None,
             action: ClassifierAction::default(),
             timeout: d_classifier_timeout(),
             timeout_per_window_ms: d_classifier_per_window_ms(),
@@ -403,16 +450,26 @@ impl ClassifierConfig {
         }
     }
 
+    /// What a request over the size limits gets (`over_limit`; unset:
+    /// [`ClassifierOverLimit::Refuse`]).
+    pub fn over_limit(&self) -> ClassifierOverLimit {
+        self.over_limit.unwrap_or_default()
+    }
+
     /// Non-fatal warnings of enabled settings.
     pub fn warnings(&self) -> Vec<String> {
         let p = format!("inbound.detectors.{CLASSIFIER_KEY}");
         let mut w = Vec::new();
         if (1..CLASSIFIER_MAX_WINDOWS).contains(&self.max_windows) {
+            let what = match self.over_limit() {
+                ClassifierOverLimit::Refuse => "is refused (over_limit: refuse)",
+                ClassifierOverLimit::RulesOnly => {
+                    "is judged on a sample of its windows only (over_limit: rules_only)"
+                }
+            };
             w.push(format!(
-                "{p}.max_windows {}: a text longer than about {} tokens is not judged and fails \
-                 the classifier, so failure_policy applies to its request (closed: 503 \
-                 inspection_unavailable); the default, {CLASSIFIER_MAX_WINDOWS}, takes texts of \
-                 about {} tokens",
+                "{p}.max_windows {}: a text longer than about {} tokens {what}; the default, \
+                 {CLASSIFIER_MAX_WINDOWS}, takes texts of about {} tokens",
                 self.max_windows,
                 CLASSIFIER_WINDOW_BODY + (self.max_windows - 1) * CLASSIFIER_WINDOW_STEP,
                 CLASSIFIER_WINDOW_BODY + (CLASSIFIER_MAX_WINDOWS - 1) * CLASSIFIER_WINDOW_STEP
@@ -422,7 +479,7 @@ impl ClassifierConfig {
             w.push(format!(
                 "{p}.max_request_windows {} is below max_windows {}: a request with one text \
                  that max_windows allows can still need more windows than the request may \
-                 compute, and then fails the classifier",
+                 compute, and is then over the limit (over_limit)",
                 self.max_request_windows, self.max_windows
             ));
         }
@@ -437,7 +494,7 @@ impl ClassifierConfig {
             w.push(format!(
                 "{p}: timeout + timeout_per_window_ms x max_request_windows is more than {} s; \
                  the deadline of a request stops there, so a request near max_request_windows \
-                 may time out",
+                 may run out of time, which counts as over the limit (over_limit)",
                 CLASSIFIER_MAX_DEADLINE.as_secs()
             ));
         }
@@ -528,6 +585,14 @@ pub fn classifier_deadline(timeout: Duration, per_window: Duration, windows: usi
     timeout
         .saturating_add(per)
         .min(CLASSIFIER_MAX_DEADLINE.max(timeout))
+}
+
+/// True when [`classifier_deadline`] stopped growing for `windows`: the
+/// windows would get more time than [`CLASSIFIER_MAX_DEADLINE`] gives. A
+/// request that runs out of time then ran out because of its size.
+pub fn classifier_deadline_capped(timeout: Duration, per_window: Duration, windows: usize) -> bool {
+    let per = per_window.saturating_mul(u32::try_from(windows).unwrap_or(u32::MAX));
+    timeout.saturating_add(per) > classifier_deadline(timeout, per_window, windows)
 }
 
 fn is_code(s: &str) -> bool {
@@ -759,6 +824,57 @@ mod tests {
             CLASSIFIER_MAX_DEADLINE
         );
         assert!(long.warnings().iter().any(|w| w.contains("300 s")));
+    }
+
+    /// `over_limit` is unset by default and then refuses; `rules_only`
+    /// parses; anything else is an error. The size-limit messages are told
+    /// apart from other failures by their start.
+    #[test]
+    fn classifier_over_limit_refuses_by_default() {
+        let c = ClassifierConfig::default();
+        assert_eq!(c.over_limit, None);
+        assert_eq!(c.over_limit(), ClassifierOverLimit::Refuse);
+        for (yaml, want) in [
+            ("refuse", ClassifierOverLimit::Refuse),
+            ("rules_only", ClassifierOverLimit::RulesOnly),
+        ] {
+            let c = ClassifierConfig::from_detectors(&detectors(&format!(
+                "classifier: {{ enabled: true, over_limit: {yaml} }}"
+            )))
+            .unwrap()
+            .unwrap();
+            assert_eq!(c.over_limit, Some(want));
+            assert_eq!(c.over_limit().as_str(), yaml);
+            assert!(c.validate().is_empty() && c.warnings().is_empty());
+        }
+        let e = ClassifierConfig::from_detectors(&detectors(
+            "classifier: { enabled: true, over_limit: open }",
+        ))
+        .unwrap_err();
+        assert!(e.contains("over_limit") || e.contains("refuse"), "{e}");
+        // A lower max_windows: the warning says what such a text gets.
+        let low = ClassifierConfig {
+            max_windows: 4,
+            max_request_windows: 4,
+            ..Default::default()
+        };
+        assert!(low.warnings()[0].contains("refused (over_limit: refuse)"));
+        let low = ClassifierConfig {
+            over_limit: Some(ClassifierOverLimit::RulesOnly),
+            ..low
+        };
+        assert!(low.warnings()[0].contains("sample"), "{:?}", low.warnings());
+        assert!(is_classifier_over_limit(&format!(
+            "{CLASSIFIER_OVER_LIMIT}: a text needs 3 windows"
+        )));
+        assert!(!is_classifier_over_limit("classifier: model failed"));
+        // The deadline stops growing at 300 s: past it, running out of time
+        // is the request's size.
+        let (t, w) = (Duration::from_secs(10), Duration::from_millis(250));
+        assert!(!classifier_deadline_capped(t, w, 256));
+        assert!(!classifier_deadline_capped(t, w, 1160));
+        assert!(classifier_deadline_capped(t, w, 1161));
+        assert!(!classifier_deadline_capped(t, Duration::ZERO, usize::MAX));
     }
 
     #[test]
