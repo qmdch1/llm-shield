@@ -270,8 +270,9 @@ async fn over_limit_rules_only_forwards_with_a_degraded_event() {
 /// the inspection slots; a request waits for a classifier slot until its
 /// deadline, without holding an inspection slot, then fails the classifier
 /// (503 `inspection_unavailable` under `failure_policy: closed`). The
-/// deadline grows with the windows: the first request (21 windows, 22 s)
-/// outlasts the second (1 window, 2 s).
+/// deadline grows with the windows: the first request (21 windows, 27 s)
+/// outlasts the second (1 window, 7 s). The second's wait is long enough
+/// to be seen on a loaded runner before it ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn classifier_work_waits_for_a_classifier_slot() {
     let model = Model::new();
@@ -280,7 +281,7 @@ async fn classifier_work_waits_for_a_classifier_slot() {
         |y| {
             classifier(
                 y,
-                ", concurrency: 1, timeout: 1s, timeout_per_window_ms: 1000",
+                ", concurrency: 1, timeout: 6s, timeout_per_window_ms: 1000",
             )
             .replace("inbound:\n", "inbound:\n  inspect_concurrency: 4\n")
         },
