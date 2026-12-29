@@ -340,6 +340,7 @@ async fn an_instance_restored_from_its_copy_takes_a_missed_release() {
     let copy = Anchor::Known {
         record: b.sealed_copy().map(|(_, d)| d.to_vec()),
         audit_generation: 0,
+        audit_digest: None,
     };
     nb.shutdown(BUDGET).await;
     drop(nb);

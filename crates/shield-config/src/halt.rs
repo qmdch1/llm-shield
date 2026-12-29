@@ -82,6 +82,14 @@ pub struct HaltConfig {
     /// open ones are closed. Takes effect at a restart.
     #[serde(default)]
     pub egress_without_token: EgressWithoutToken,
+    /// With `egress_without_token: refuse`, which principal halts refuse
+    /// egress connections without a token: `any` (default: every principal
+    /// halt in effect, also the circuit breaker's and the autonomy
+    /// budget's) or `operator` (only halts an operator engaged, here or on
+    /// a peer: an automatic halt of one client then leaves the tokenless
+    /// egress of the others alone). Takes effect at a restart.
+    #[serde(default)]
+    pub egress_without_token_halts: EgressWithoutTokenHalts,
     /// Clients whose every request counts as agent traffic for halts of
     /// scope `agents` (`key:<id>`, `user:<id>`, `ip:<address or CIDR>`),
     /// for agents whose requests do not show it: an `agents` halt that
@@ -206,6 +214,24 @@ impl EgressWithoutToken {
         match self {
             Self::Allow => "allow",
             Self::Refuse => "refuse",
+        }
+    }
+}
+
+/// `halt.egress_without_token_halts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressWithoutTokenHalts {
+    #[default]
+    Any,
+    Operator,
+}
+
+impl EgressWithoutTokenHalts {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Operator => "operator",
         }
     }
 }
@@ -510,6 +536,19 @@ mod tests {
         assert_eq!(c.egress_without_token, EgressWithoutToken::Refuse);
         assert_eq!(c.egress_without_token.as_str(), "refuse");
         assert!(serde_yaml::from_str::<HaltConfig>("egress_without_token: maybe").is_err());
+    }
+
+    #[test]
+    fn tokenless_egress_counts_every_halt_by_default() {
+        let c = HaltConfig::default();
+        assert_eq!(c.egress_without_token_halts, EgressWithoutTokenHalts::Any);
+        let c = parse("egress_without_token: refuse\negress_without_token_halts: operator");
+        assert_eq!(
+            c.egress_without_token_halts,
+            EgressWithoutTokenHalts::Operator
+        );
+        assert_eq!(c.egress_without_token_halts.as_str(), "operator");
+        assert!(serde_yaml::from_str::<HaltConfig>("egress_without_token_halts: auto").is_err());
     }
 
     #[test]

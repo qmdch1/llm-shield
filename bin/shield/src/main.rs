@@ -163,6 +163,8 @@ struct Services {
     /// The live proxy state once it exists, for the usage counters in the
     /// `cluster` status (`cluster.share`).
     share_live: Arc<std::sync::OnceLock<shield_proxy::LiveState>>,
+    /// Writes the copy of the latest halt record at shutdown.
+    halt_flush: halt::HaltFlush,
 }
 
 /// Optional components that are not running, `(component, reason)`;
@@ -189,6 +191,9 @@ async fn build_registry(
         trusted_proxies: cfg.auto_block.trusted_proxies.clone(),
         ..Default::default()
     };
+    // Before the history database is opened: whether this start creates
+    // it although its directory shows an earlier one (kill switch).
+    let history_before = halt::history_before_start(cfg);
     let (history_sink, history) = shield_history::start_with(&cfg.history, history_opts)
         .await
         .context("starting history store")?;
@@ -280,9 +285,9 @@ async fn build_registry(
         .map(|c| c.stats().node)
         .or_else(|| cfg.notify.node.clone());
     let halts = halt::board(cfg, node.clone());
-    let halt_ledger = halt::ledger(&halts, &history_sink).await;
+    let halt_ledger = halt::ledger(&halts, &history_sink, history_before).await;
     let halt_startup = halt::restore(&halts, &halt_ledger);
-    let halt_record_status = halt_ledger.status_source();
+    let halt_record_status = halt_ledger.status_source(&halts);
     auto_block.add_apply_hook(halt::wake_on_block(&halts));
     if let Some(c) = &cluster {
         c.share_halts(halts.clone()).await;
@@ -350,7 +355,7 @@ async fn build_registry(
         .with_sink(Arc::new(TracingSink))
         .with_sink(breaker.clone())
         .with_halts(halts.clone());
-    halt::start(
+    let halt_flush = halt::start(
         &halts,
         registry.sinks.clone(),
         node,
@@ -505,6 +510,7 @@ async fn build_registry(
             siem,
             cluster,
             share_live,
+            halt_flush,
         },
     ))
 }
@@ -1078,6 +1084,8 @@ const NOTIFY_STOP: Duration = Duration::from_secs(2);
 const SIEM_STOP: Duration = Duration::from_secs(2);
 /// Longest wait for the peers to take the queued block changes.
 const CLUSTER_STOP: Duration = Duration::from_secs(2);
+/// Budget for writing the copy of the latest halt record at shutdown.
+const HALT_STOP: Duration = Duration::from_secs(2);
 /// Minimum stop budget for the notifier and the history store, even when
 /// the drain used the whole grace period.
 const MIN_STOP: Duration = Duration::from_millis(500);
@@ -1110,6 +1118,7 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
         siem,
         cluster,
         share_live,
+        halt_flush,
     } = services;
     // Optional components that are not running or run degraded, for
     // `/admin/status` (`components`, and `ok: false`) and the
@@ -1391,6 +1400,9 @@ async fn run(path: &Path, config: Config, pf: Preflight) -> anyhow::Result<()> {
     summaries.abort();
     TracingSink::flush_all_suppressed();
     let left = || deadline.saturating_duration_since(Instant::now());
+    // Kill switch: the copy of the latest halt record (automatic halts and
+    // expiries do not wait for it) before the history store stops.
+    halt_flush.flush(left().min(HALT_STOP).max(MIN_STOP)).await;
     // Peers: send the block changes still queued; what cannot be sent in
     // time is repaired by the peers' next comparison (blocks, releases).
     if let Some(cluster) = cluster {

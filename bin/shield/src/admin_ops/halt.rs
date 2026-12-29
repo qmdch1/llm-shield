@@ -215,11 +215,19 @@ fn released_text(v: &Value, target: &str, note: &str) -> String {
         ),
         Some("memory_only") => out
             .push_str("Note: the history is in memory, so halts are not kept across a restart.\n"),
+        Some("copy_pending") => out.push_str(COPY_PENDING),
         _ => {}
     }
     out.push_str(&warning_lines(v));
     out
 }
+
+/// Said when the copy of the halt record in the history database was not
+/// confirmed in time (`persistence: copy_pending`).
+const COPY_PENDING: &str = "Note: the halt record is written, but its copy in the history \
+                            database is not yet (the database is slow or cannot be written; see \
+                            `shield doctor` and the Shield log); it is written once it can be, \
+                            and until then a rollback of the record file is not detected.\n";
 
 /// The text answer of `shield halt <TARGET>`.
 fn engaged_text(v: &Value, now: UtcDateTime) -> String {
@@ -256,6 +264,7 @@ fn engaged_text(v: &Value, now: UtcDateTime) -> String {
         Some("memory_only") => {
             out.push_str("Note: the history is in memory, so this halt ends at a restart.\n")
         }
+        Some("copy_pending") => out.push_str(COPY_PENDING),
         _ => {}
     }
     if v["audit_logged"].as_bool() == Some(false) {
