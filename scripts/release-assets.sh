@@ -6,7 +6,7 @@
 # (also in its dry run) and runnable by hand:
 #
 #   sh scripts/release-assets.sh --artifacts DIR --models DIR --version X.Y.Z \
-#       --out DIR [--arches "amd64 arm64"] [--sign-key FILE]
+#       --out DIR [--arches "amd64 arm64"] [--sign-key FILE] [--extra DIR]
 #
 #   --artifacts  shield-<target>.tar.gz and .sha256 of every build; the
 #                static builds shield-x86_64-unknown-linux-musl (amd64) and
@@ -17,6 +17,10 @@
 #   --arches     the Linux architectures to package (default: amd64 arm64)
 #   --sign-key   sign the packages, the bundles and SHA256SUMS with this
 #                ASCII-armored private key (passphrase: SHIELD_SIGN_PASSPHRASE)
+#   --extra      a directory of further files (the SBOMs of
+#                scripts/make-sboms.sh): each is copied unchanged into DIR and
+#                listed in SHA256SUMS, so the signature covers it; a name
+#                that DIR holds already is refused
 #
 # Writes to DIR (which must not exist): the archives and their .sha256, the
 # packages and the bundles with a .sha256 each, RPM-GPG-KEY-llm-shield (when
@@ -42,9 +46,10 @@ VERSION=""
 OUT=""
 ARCHES="amd64 arm64"
 SIGN_KEY=""
+EXTRA=""
 while [ $# -gt 0 ]; do
     case "$1" in
-    --artifacts | --models | --version | --out | --arches | --sign-key)
+    --artifacts | --models | --version | --out | --arches | --sign-key | --extra)
         [ $# -ge 2 ] || die "$1 needs a value"
         case "$1" in
         --artifacts) ART=$2 ;;
@@ -56,6 +61,7 @@ while [ $# -gt 0 ]; do
             [ -n "$2" ] || die "--sign-key needs a file name"
             SIGN_KEY=$2
             ;;
+        --extra) EXTRA=$2 ;;
         esac
         shift 2
         ;;
@@ -74,6 +80,7 @@ case "$VERSION" in
 *[!A-Za-z0-9.+-]* | '') die "--version contains unexpected characters: $VERSION" ;;
 esac
 [ -z "$SIGN_KEY" ] || [ -f "$SIGN_KEY" ] || die "no such key file: $SIGN_KEY"
+[ -z "$EXTRA" ] || [ -d "$EXTRA" ] || die "no such directory: $EXTRA"
 
 SRC=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 ART=$(CDPATH='' cd -- "$ART" && pwd)
@@ -111,8 +118,25 @@ done
 [ "$found" -gt 0 ] || die "no shield-*.tar.gz in $ART"
 log "$found binary archives checked"
 
-# ---- 2. per architecture: packages and the offline bundle, static binary
 KEY_NAME=RPM-GPG-KEY-llm-shield
+
+# ---- 1b. further files (the SBOMs), unchanged
+if [ -n "$EXTRA" ]; then
+    extras=0
+    for f in "$EXTRA"/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || die "$f is not a regular file (--extra)"
+        name=$(basename -- "$f")
+        case "$name" in
+        SHA256SUMS | SHA256SUMS.asc | "$KEY_NAME") die "--extra: $name is written by this script" ;;
+        esac
+        [ ! -e "$OUT/$name" ] || die "--extra: $name exists already"
+        cp "$f" "$OUT/$name"
+        extras=$((extras + 1))
+    done
+    log "$extras further files from $EXTRA"
+fi
+
+# ---- 2. per architecture: packages and the offline bundle, static binary
 for arch in $ARCHES; do
     case "$arch" in
     amd64) target=x86_64-unknown-linux-musl ;;

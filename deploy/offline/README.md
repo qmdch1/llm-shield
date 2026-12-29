@@ -18,6 +18,10 @@ For servers without internet access: RHEL / Rocky Linux 8 and 9, Ubuntu LTS.
 | `install-offline.sh` | installer (POSIX sh, no network access) |
 | `SHA256SUMS` (`SHA256SUMS.asc`) | checksum of every file, and its GPG signature if signed |
 
+The release page also has, next to the bundle, `shield-<target>.cdx.json`: the
+SBOM (CycloneDX) of the `shield` binary of the bundle's architecture. It is not
+inside the bundle; see "Provenance and SBOM" below.
+
 ## Build (on a connected machine)
 
 ```sh
@@ -62,6 +66,55 @@ tar -xzf shield-offline-X.Y.Z-<target>.tar.gz     # not under /tmp if it is moun
 cd shield-offline-X.Y.Z-<target>
 gpg --import /path/to/supplier-key.asc            # signed bundles only
 ```
+
+## Provenance and SBOM (optional, recommended)
+
+A checksum or a GPG signature shows that the file is the one the supplier
+meant to send. The GitHub release of the bundle adds a check of **where it was
+built**: a build-provenance attestation (Sigstore, no key to manage) that the
+file was made by the release workflow of `qmdch1/llm-shield` at the release
+tag. It can be checked on the connected machine before the bundle is carried
+over, or, with files fetched there, on the server without any network.
+
+On the connected machine (the GitHub CLI `gh`; the commands were run with 2.106):
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS      # the file you downloaded: OK
+gh attestation verify shield-offline-X.Y.Z-<target>.tar.gz --repo qmdch1/llm-shield \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+# for an air-gapped server, keep what the check used:
+gh attestation download shield-offline-X.Y.Z-<target>.tar.gz --repo qmdch1/llm-shield
+gh attestation trusted-root > trusted_root.jsonl
+```
+
+Carry `sha256:<digest>.jsonl` (the attestation bundle that `download` wrote) and
+`trusted_root.jsonl` on the same medium as the bundle. On the server, with `gh`
+installed (no login, no network):
+
+```sh
+gh attestation verify shield-offline-X.Y.Z-<target>.tar.gz --repo qmdch1/llm-shield \
+    --bundle 'sha256:<digest>.jsonl' --custom-trusted-root trusted_root.jsonl \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml
+```
+
+The trust root is what the check rests on: it must come from a machine you
+trust, and a new one should be fetched from time to time (Sigstore rotates its
+keys; a stale one fails on newer attestations).
+
+The SBOM (`shield-<target>.cdx.json` on the release page) lists the crates the
+bundle's binary was compiled from. It is attested against the binary archive
+`shield-<target>.tar.gz` (the static build that the bundle, the rpm and the deb
+contain), with the predicate type `https://cyclonedx.org/bom`:
+
+```sh
+gh attestation verify shield-<target>.tar.gz --repo qmdch1/llm-shield \
+    --predicate-type https://cyclonedx.org/bom \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml
+```
+
+Full description, including how to check that an SBOM belongs to the binary you
+run: `PACKAGES.md` in this bundle (`deploy/packaging/README.md` in the
+repository), section "Provenance and SBOM of a release".
 
 ## Install
 
