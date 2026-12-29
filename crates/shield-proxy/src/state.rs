@@ -652,6 +652,7 @@ impl AppState {
             shadow: self.shadow(),
             client: self.inner.client.clone(),
             upstream_base: self.inner.upstream_base.clone(),
+            url_replaces_v1: cfg.upstream.url_replaces_v1,
             api_key: cfg.upstream.api_key.clone(),
             headers: self.inner.upstream_headers.clone(),
             registry: self.inner.registry.clone(),

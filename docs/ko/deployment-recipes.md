@@ -580,7 +580,8 @@ auth:
 | HTTPS 키 URL | `CONNECT` 로 터널링하며, 키 서버 인증서는 프록시가 없을 때와 똑같이 검증합니다 |
 | `user:password@` | 프록시에만 `Proxy-Authorization: Basic` 으로 보냅니다. 관리 API 의 설정 미리보기에는 프록시의 scheme 과 호스트만 나옵니다. 인증 정보는 환경 변수(`${VAR}`)로 두십시오 |
 | 환경 변수 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` 는 읽지 않습니다. `key_fetch_proxy` 가 없으면 키를 직접 가져옵니다 |
-| 변경 | `shield reload` 로 적용되며 키 캐시를 새로 시작합니다 |
+| 가져오는 키 | `auth.jwt.jwks_url`, `auth.cloudflare_access` 인증서, `admin.jwt.jwks_url`(관리자 SSO) |
+| 변경 | `shield reload` 로 적용되며 키 캐시를 새로 시작합니다. `admin.jwt` 는 재시작해야 적용됩니다 |
 
 ### AI Gateway 를 Shield 의 upstream 으로
 
@@ -612,9 +613,8 @@ upstream:
 
 | | |
 |---|---|
-| 경로 | 맨 앞의 `/v1` 구간만 바꿉니다(`/v1/models` -> `<url>/models`). Shield 가 upstream 으로 보내는 모든 요청과 `shield doctor` 의 upstream 확인이 이를 따릅니다 |
+| 경로 | 맨 앞의 `/v1` 구간만 바꿉니다(`/v1/models` -> `<url>/models`). Shield 가 upstream 으로 보내는 모든 요청, 무결성 점검(`integrity_probe`), `shield doctor` 의 upstream 확인이 이를 따릅니다 |
 | 조건 | `upstream.flavor: openai`(기본값)와 경로가 있는 `upstream.url`. 아니면 설정을 읽을 때 거부합니다 |
-| 함께 쓸 수 없음 | `integrity_probe.enabled`(현재는 읽을 때 거부) |
 | 변경 | `upstream.url` 처럼 재시작해야 적용됩니다 |
 | 기본값 `false` | 기존 설정은 그대로입니다. 이 옵션 없이 `upstream.url` 이 `/v1` 로 끝나면 경고합니다(요청이 `.../v1/v1/...` 로 감) |
 

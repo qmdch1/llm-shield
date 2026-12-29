@@ -44,7 +44,7 @@ upstream:
   #   cf-aig-gateway-id: { value: "my-gateway" }                   # value: not a secret
   #   # refused at load: hop-by-hop headers, Host, Content-Length, Transfer-Encoding, and headers Shield sets itself
   #   # (Authorization = api_key, Accept, Accept-Encoding, Content-Type, Content-Encoding, Expect, X-Request-Id, X-Shield-*)
-  # url_replaces_v1: false       # true: url stands for the client's /v1 (an OpenAI-compatible base with its own prefix, e.g. a gateway's .../compat): /v1/chat/completions goes to <url>/chat/completions. Needs flavor: openai and a url with a path; not with integrity_probe.enabled. Restart to apply
+  # url_replaces_v1: false       # true: url stands for the client's /v1 (an OpenAI-compatible base with its own prefix, e.g. a gateway's .../compat): /v1/chat/completions goes to <url>/chat/completions. Needs flavor: openai and a url with a path. Restart to apply
 
 mode: enforce                    # enforce | shadow (detect and log only, never block)
 failure_policy: closed           # closed | open (on detector error or timeout)
@@ -86,7 +86,7 @@ auth:
   #   key: team-a-prod           # optional: requests with a valid token and no Authorization header get this key's policy.
   #                              # Unset (default): the token is required in addition to an API key / JWT. The token's
   #                              # email (service token: common_name) is the request's user
-  # key_fetch_proxy: "http://proxy.example.com:3128"   # HTTP(S) proxy for fetching signing keys (jwt.jwks_url, cloudflare_access certs) on a host without direct internet access; user:password@ goes to the proxy only. HTTP_PROXY / HTTPS_PROXY are never read
+  # key_fetch_proxy: "http://proxy.example.com:3128"   # HTTP(S) proxy for fetching signing keys (jwt.jwks_url, cloudflare_access certs, admin.jwt.jwks_url) on a host without direct internet access; user:password@ goes to the proxy only. HTTP_PROXY / HTTPS_PROXY are never read
 
 inbound:
   action: block                  # block | alert (detect + notify, never block) | off (skip detectors)

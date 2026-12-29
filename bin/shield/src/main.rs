@@ -409,7 +409,8 @@ async fn build_registry(
                     // its keys cannot be loaded the admin API runs with
                     // admin.tokens only.
                     if let Some(jwt) = &cfg.admin.jwt {
-                        match admin_sso::build(jwt) {
+                        match admin_sso::build_with_proxy(jwt, cfg.auth.key_fetch_proxy.as_deref())
+                        {
                             Ok(sso) => {
                                 state = state.with_sso(sso.clone());
                                 admin_sso = Some(sso);

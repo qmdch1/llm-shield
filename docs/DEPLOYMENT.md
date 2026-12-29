@@ -573,7 +573,8 @@ auth:
 | HTTPS key URLs | Tunnelled with `CONNECT`; the key server's certificate is verified as without a proxy |
 | `user:password@` | Sent to the proxy only, as `Proxy-Authorization: Basic`. Admin API configuration previews show the proxy's scheme and host only; keep the credentials in the environment (`${VAR}`) |
 | Environment | `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are not read; without `key_fetch_proxy` the keys are fetched directly |
-| Change | Reloads (`shield reload`); the key caches start over |
+| Keys it fetches | `auth.jwt.jwks_url`, the `auth.cloudflare_access` certs and `admin.jwt.jwks_url` (administrator single sign-on) |
+| Change | Reloads (`shield reload`); the key caches start over. For `admin.jwt` the change applies at restart |
 
 ### AI Gateway as Shield's upstream
 
@@ -605,9 +606,8 @@ upstream:
 
 | | |
 |---|---|
-| Paths | Only a leading `/v1` segment is replaced (`/v1/models` -> `<url>/models`); every request Shield sends upstream and the upstream probe of `shield doctor` follow it |
+| Paths | Only a leading `/v1` segment is replaced (`/v1/models` -> `<url>/models`); every request Shield sends upstream, the integrity probe (`integrity_probe`) and the upstream probe of `shield doctor` follow it |
 | Needs | `upstream.flavor: openai` (the default) and an `upstream.url` with a path; refused at load otherwise |
-| Not with | `integrity_probe.enabled` (refused at load for now) |
 | Change | Restart, like `upstream.url` |
 | Default `false` | Existing configurations are unchanged. Shield warns when `upstream.url` ends in `/v1` without it (requests would go to `.../v1/v1/...`) |
 

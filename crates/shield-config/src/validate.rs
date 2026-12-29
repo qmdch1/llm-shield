@@ -193,13 +193,6 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
             ));
         }
     }
-    if cfg.upstream.url_replaces_v1 && cfg.integrity_probe.enabled {
-        e.push(
-            "upstream.url_replaces_v1 cannot be combined with integrity_probe.enabled yet (the \
-             probe sends the /v1 paths unchanged)"
-                .into(),
-        );
-    }
 
     // admin
     let mut admin_ids = HashSet::new();
@@ -761,10 +754,11 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     if cfg.auth.key_fetch_proxy.is_some()
         && cfg.auth.cloudflare_access.is_none()
         && cfg.auth.jwt.as_ref().is_none_or(|j| j.jwks_url.is_none())
+        && cfg.admin.jwt.as_ref().is_none_or(|j| j.jwks_url.is_none())
     {
         w.push(
             "auth.key_fetch_proxy is set but no keys are fetched (no auth.jwt.jwks_url, no \
-             auth.cloudflare_access): it is not used"
+             auth.cloudflare_access, no admin.jwt.jwks_url): it is not used"
                 .into(),
         );
     }
@@ -1733,14 +1727,13 @@ mod tests {
             let err = upstream(fields).unwrap_err().to_string();
             assert!(err.contains(want), "{fields}: {err}");
         }
-        let err = crate::Config::from_yaml_str_with(
+        // The integrity probe maps its paths the same way.
+        crate::Config::from_yaml_str_with(
             "upstream: { url: 'https://gw.example.com/x', url_replaces_v1: true }\n\
              auth: { required: false }\nintegrity_probe: { enabled: true }\n",
             |_| None,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("integrity_probe.enabled"), "{err}");
+        .unwrap();
 
         // A base that ends in /v1 without the option: a warning.
         let c = upstream("url: 'https://gw.example.com/openai/v1/'").unwrap();

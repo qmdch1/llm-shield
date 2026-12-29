@@ -99,8 +99,17 @@ impl Policy {
 /// the JWKS cache; keys are fetched on first use). The error names the
 /// file or URL problem.
 pub fn build(cfg: &AdminJwtConfig) -> Result<Arc<JwtAdminSso>, String> {
-    let verifier =
-        JwtVerifier::new(&cfg.verifier_config()).map_err(|e| format!("admin.jwt: {e}"))?;
+    build_with_proxy(cfg, None)
+}
+
+/// [`build`] with the JWKS fetched through `proxy` (`auth.key_fetch_proxy`,
+/// like the keys of `auth.jwt` and `auth.cloudflare_access`).
+pub fn build_with_proxy(
+    cfg: &AdminJwtConfig,
+    proxy: Option<&str>,
+) -> Result<Arc<JwtAdminSso>, String> {
+    let verifier = JwtVerifier::with_proxy(&cfg.verifier_config(), proxy)
+        .map_err(|e| format!("admin.jwt: {e}"))?;
     Ok(Arc::new(JwtAdminSso {
         cfg: cfg.clone(),
         verifier,

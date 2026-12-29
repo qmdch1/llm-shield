@@ -515,7 +515,7 @@ pub struct UpstreamConfig {
     /// appended: `POST /v1/chat/completions` goes to
     /// `<url>/chat/completions`. Default `false`: the whole client path is
     /// appended (`<url>/v1/chat/completions`). Needs `flavor: openai` and a
-    /// `url` with a path; not with `integrity_probe.enabled`. Restart
+    /// `url` with a path (the integrity probe maps its paths the same way). Restart
     /// required, like `url`.
     #[serde(default)]
     pub url_replaces_v1: bool,
@@ -581,7 +581,13 @@ impl UpstreamConfig {
     /// `path` itself, or with `url_replaces_v1` the rest after a leading
     /// `/v1` segment (`/chat/completions`). Other paths are unchanged.
     pub fn upstream_path<'a>(&self, path: &'a str) -> &'a str {
-        if self.url_replaces_v1 {
+        Self::map_path(self.url_replaces_v1, path)
+    }
+
+    /// [`Self::upstream_path`] for a copied `url_replaces_v1` value (the
+    /// integrity probe keeps the flag, not the whole configuration).
+    pub fn map_path(url_replaces_v1: bool, path: &str) -> &str {
+        if url_replaces_v1 {
             if let Some(rest) = path.strip_prefix("/v1") {
                 if rest.is_empty() || rest.starts_with(['/', '?']) {
                     return rest;
@@ -710,8 +716,9 @@ pub struct AuthConfig {
     /// [`crate::CloudflareAccessConfig`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_access: Option<crate::CloudflareAccessConfig>,
-    /// Outbound HTTP proxy for fetching signing keys (`auth.jwt.jwks_url`
-    /// and the `auth.cloudflare_access` certs), for hosts that reach the
+    /// Outbound HTTP proxy for fetching signing keys (`auth.jwt.jwks_url`,
+    /// the `auth.cloudflare_access` certs and `admin.jwt.jwks_url`; for
+    /// `admin.jwt` a change applies at restart), for hosts that reach the
     /// internet only through one: `http://host:port` or
     /// `https://host:port`, optionally with `user:password@` (sent to the
     /// proxy as `Proxy-Authorization: Basic`, and nowhere else). HTTPS key
