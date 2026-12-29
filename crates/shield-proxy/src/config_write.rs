@@ -14573,7 +14573,10 @@ struct DataState {
 /// `http` / `xh`, `Invoke-WebRequest` / `Invoke-RestMethod` and of the
 /// programs that open a URL ([`FETCHERS`]), read in the command lines and
 /// code the call runs as [`credential_transfer`] reads them (wrappers,
-/// nested shells, variables). What a command sends to the machine itself,
+/// nested shells, variables); the literal URLs and bodies of the requests
+/// of interpreter code (`python -c`, `node -e`: [`NetCode::sent_literals`])
+/// and PowerShell's hashtable bodies ([`ps_hashtable_bodies`]). What a
+/// command sends to the machine itself,
 /// and what it sends from a file, is not kept; a call longer or more
 /// deeply nested than the walk follows is read in part.
 pub(super) fn sent_data(tool: &str, args: &Value) -> Vec<SentData> {
@@ -14581,6 +14584,175 @@ pub(super) fn sent_data(tool: &str, args: &Value) -> Vec<SentData> {
     s.data = Some(Box::default());
     s.walk(taken(tool, args));
     s.data.map(|d| d.sent).unwrap_or_default()
+}
+
+/// A number as JSON gives it, of `t`.
+fn json_number(t: &str) -> Option<Value> {
+    let t = t.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(Value::from(n));
+    }
+    let n = t.parse::<f64>().ok()?;
+    serde_json::Number::from_f64(n).map(Value::Number)
+}
+
+/// Hashtable literals of PowerShell sent as the body or form of a request
+/// (`Invoke-RestMethod URL -Method Post -Body @{age=34; name='x'}`, `-Form
+/// @{...}`, `$b = @{...}; irm URL -Body $b`), as JSON, when `line` names
+/// an `http(s)` URL of another machine. The shell walk reads `;` as the end
+/// of a command, which a hashtable holds; this reads the line as written.
+/// A value that is not a literal reads `${}`.
+fn ps_hashtable_bodies(line: &str) -> Vec<SentData> {
+    let lower = line.to_ascii_lowercase();
+    let request = ["invoke-restmethod", "invoke-webrequest", "irm ", "iwr "]
+        .iter()
+        .any(|w| lower.contains(w));
+    if !request || !lower.contains("@{") {
+        return Vec::new();
+    }
+    let far = lower
+        .split(|c: char| c.is_whitespace() || "'\"`;()".contains(c))
+        .any(|w| (w.starts_with("http://") || w.starts_with("https://")) && !local_url(w));
+    if !far {
+        return Vec::new();
+    }
+    let b = lower.as_bytes();
+    let mut tables: Vec<(Option<&str>, Value)> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("@{").map(|k| k + from) {
+        let Some(end) = ps_closing(b, at + 1) else {
+            break;
+        };
+        // `$NAME = @{...}`
+        let before = lower[..at].trim_end();
+        let name = before
+            .strip_suffix('=')
+            .map(|n| n.trim_end())
+            .and_then(|n| {
+                let start = n.rfind(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+                (n.as_bytes()[start] == b'$').then(|| &n[start + 1..])
+            });
+        tables.push((name, ps_hashtable(&line[at + 2..end])));
+        from = end + 1;
+        if tables.len() >= MAX_SENT_DATA {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, _) in lower.match_indices(['-']) {
+        let rest = &lower[k + 1..];
+        let Some(rest) = ["body", "form"].iter().find_map(|o| rest.strip_prefix(o)) else {
+            continue;
+        };
+        if !lower[..k].ends_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t', ':']);
+        let table = if rest.starts_with("@{") {
+            let at = lower.len() - rest.len();
+            ps_closing(b, at + 1).map(|e| ps_hashtable(&line[at + 2..e]))
+        } else if let Some(var) = rest.strip_prefix('$') {
+            let var: &str = var
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            tables
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == Some(var))
+                .map(|(_, t)| t.clone())
+        } else {
+            None
+        };
+        if let Some(t) = table {
+            out.push(SentData::Body(t.to_string()));
+        }
+    }
+    out
+}
+
+/// The `}` that closes the `{` at `open` in `b`, past quoted text and
+/// escapes.
+fn ps_closing(b: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut quote, mut i) = (0usize, None, open);
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            _ if c == b'\\' || c == b'`' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
+/// `@{` and `}`; set apart by `;` or lines), as a JSON object: a quoted or
+/// numeric value as it is, `$true` / `$false`, anything else `${}`.
+fn ps_hashtable(t: &str) -> Value {
+    let mut m = serde_json::Map::new();
+    let (mut quote, mut start) = (None, 0);
+    let mut entries = Vec::new();
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i <= b.len() {
+        let c = b.get(i).copied();
+        match (quote, c) {
+            (_, Some(b'\\' | b'`')) => i += 1,
+            (Some(q), Some(c)) if c == q => quote = None,
+            (Some(_), Some(_)) => {}
+            (None, Some(q @ (b'\'' | b'"'))) => quote = Some(q),
+            (_, None) | (None, Some(b';' | b'\n')) => {
+                entries.push(&t[start..i.min(t.len())]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let unquote = |v: &str| {
+        let v = v.trim();
+        for q in ['\'', '"'] {
+            if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+                return Some(inner.to_string());
+            }
+        }
+        None
+    };
+    for e in entries.into_iter().take(MAX_DATA_ITEMS) {
+        let Some((k, v)) = e.split_once('=') else {
+            continue;
+        };
+        let key = unquote(k).unwrap_or_else(|| k.trim().to_string());
+        let v = v.trim();
+        let value = match v.to_ascii_lowercase().as_str() {
+            "$true" => Value::Bool(true),
+            "$false" => Value::Bool(false),
+            "$null" => Value::Null,
+            _ => match unquote(v) {
+                // `"$x"` is the variable's value.
+                Some(text) if !(v.starts_with('"') && text.contains('$')) => Value::String(text),
+                Some(_) => Value::String(UNKNOWN_DATA.to_string()),
+                None => json_number(v).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string())),
+            },
+        };
+        if !key.is_empty() && !not_data_key(&key.to_ascii_lowercase()) {
+            m.insert(key, value);
+        }
+    }
+    Value::Object(m)
 }
 
 /// An expanded word as [`SentData`] holds it.
@@ -14629,6 +14801,9 @@ impl TransferScan {
             match t {
                 Taken::Line(_, env) | Taken::Code(_, env, _) if env.deep => self.fail(),
                 Taken::Line(cmd, env) => {
+                    if self.data.is_some() {
+                        self.note_data(ps_hashtable_bodies(&cmd));
+                    }
                     self.run(&written(cmd), 0, &env, &Flow::default());
                 }
                 Taken::Code(code, env, shown) => {
@@ -15255,7 +15430,7 @@ impl TransferScan {
             // `export PIP_INDEX_URL=URL`: for the commands after it.
             if self.pkgs.is_some() {
                 for (k, v) in assignments(words, env) {
-                    self.variable(&k, &v, None);
+                    self.variable(&k, &v, None, depth);
                 }
             }
             // A value set anew takes the place of an array of that name.
@@ -18096,6 +18271,34 @@ const CODE_CARRIERS: &[&str] = &[
     "min",
     "chunk",
 ];
+/// A value of code that is not a literal, as [`SentData`] holds it
+/// ([`NetCode::sent_literals`]).
+const UNKNOWN_DATA: &str = "${}";
+/// Dicts within dicts read as data ([`NetCode::value_of`]).
+const MAX_DATA_NESTING: usize = 4;
+/// Entries of one dict or list read as data.
+const MAX_DATA_ITEMS: usize = 256;
+
+/// A key of a request whose value is no data it sends: headers, a login,
+/// how it connects.
+fn not_data_key(k: &str) -> bool {
+    matches!(
+        k,
+        "headers"
+            | "header"
+            | "auth"
+            | "cookies"
+            | "cookie"
+            | "cert"
+            | "proxies"
+            | "proxy"
+            | "timeout"
+            | "verify"
+            | "agent"
+            | "method"
+    )
+}
+
 /// Words one of which is in code that uses the network.
 const NET_WORDS: &[&str] = &[
     "request",
@@ -18397,6 +18600,159 @@ impl<'a> NetCode<'a> {
         }
     }
 
+    /// The object of the call whose `(` is at `p`: `requests` of
+    /// `requests.post(...)`, `https.request` of `https.request(...).end(V)`.
+    fn callee_of(&self, p: usize) -> Option<&'a str> {
+        let c = &self.e.c;
+        p.checked_sub(3)
+            .filter(|_| c.sym(p - 2) == '.')
+            .and_then(|q| match c.sym(q) {
+                ')' => (c.mate[q] as usize).checked_sub(1).and_then(|f| c.name(f)),
+                _ => c.name(q),
+            })
+    }
+
+    /// What the calls of the code that send to another machine
+    /// ([`Self::sends`], [`Self::external`]) send as written in the code
+    /// (the data walk, [`sent_data`]): the URLs among their arguments, and
+    /// each argument that is literal text, or a dict or object literal
+    /// (`json={...}`, `data='a=1'`, `params={...}`, `{body:
+    /// JSON.stringify({...})}`), as JSON ([`Self::json_of`]). Nothing is
+    /// evaluated: a value that is not a literal reads `${}`. Headers and
+    /// logins are not data.
+    fn sent_literals(&self) -> Vec<SentData> {
+        let c = &self.e.c;
+        let mut out = Vec::new();
+        if !self.net {
+            return out;
+        }
+        for p in 1..c.t.len() {
+            if c.sym(p) != '(' || out.len() >= MAX_SENT_DATA {
+                continue;
+            }
+            let Some(f) = c.name(p - 1) else {
+                continue;
+            };
+            let Some(stream) = self.sends(f, self.callee_of(p)) else {
+                continue;
+            };
+            if !self.external(p, stream) {
+                continue;
+            }
+            let end = (c.mate[p] as usize).min(c.t.len());
+            let mut i = p + 1;
+            while i < end {
+                let arg_end = self.item_end(i, end);
+                // `json=V` (Python), `json: V` is an object's.
+                let (key, v) = match (c.name(i), c.sym(i + 1)) {
+                    (Some(k), '=') => (Some(k), i + 2),
+                    _ => (None, i),
+                };
+                for u in (v..arg_end).filter_map(|j| c.literal(j)) {
+                    if u.contains("://") {
+                        out.push(SentData::Url(u.to_string()));
+                    }
+                }
+                if !key.is_some_and(not_data_key) {
+                    match self.value_of(v, arg_end, 0) {
+                        Value::String(t) if !t.contains("://") && t != UNKNOWN_DATA => {
+                            out.push(SentData::Body(t));
+                        }
+                        o @ Value::Object(_) => out.push(SentData::Body(o.to_string())),
+                        _ => {}
+                    }
+                }
+                i = arg_end + 1;
+            }
+        }
+        out
+    }
+
+    /// Where the item of a list (arguments, entries) that starts at `i`
+    /// ends: the next `,` before `end` outside brackets, or `end`.
+    fn item_end(&self, mut i: usize, end: usize) -> usize {
+        let c = &self.e.c;
+        while i < end && c.sym(i) != ',' {
+            i = c.after(i);
+        }
+        i.min(end)
+    }
+
+    /// The value the tokens `from..to` write, as JSON: a literal, a number,
+    /// `true` / `false` / `null` / `None`, a dict or object literal
+    /// ([`Self::json_of`]), a list, a name set once to a dict literal; an
+    /// expression that holds a dict (`
+    /// JSON.stringify({...})`, `json.dumps({...})`, `urlencode({...})`) is
+    /// that dict. Anything else is not known here ([`UNKNOWN_DATA`]).
+    fn value_of(&self, from: usize, to: usize, depth: usize) -> Value {
+        let c = &self.e.c;
+        let unknown = || Value::String(UNKNOWN_DATA.to_string());
+        if from >= to || depth > MAX_DATA_NESTING {
+            return unknown();
+        }
+        let whole = c.after(from) == to;
+        if whole {
+            if let Some(l) = c.literal(from) {
+                return Value::String(l.to_string());
+            }
+            match c.name(from) {
+                Some("true") => return Value::Bool(true),
+                Some("false") => return Value::Bool(false),
+                Some("null" | "none" | "nil" | "undefined") => return Value::Null,
+                // `d = {...}` before: the dict, when that is all it was set to.
+                Some(n) => {
+                    let set = c.binds.get(bare(n)).map_or(&[][..], Vec::as_slice);
+                    if let [(Bind::Set, (at, end))] = set {
+                        if c.sym(*at) == '{' && c.after(*at) == *end {
+                            return self.json_of(*at, depth + 1);
+                        }
+                    }
+                }
+                None => {}
+            }
+            if c.sym(from) == '[' {
+                let end = (c.mate[from] as usize).min(to);
+                let mut items = Vec::new();
+                let mut i = from + 1;
+                while i < end && items.len() < MAX_DATA_ITEMS {
+                    let e = self.item_end(i, end);
+                    items.push(self.value_of(i, e, depth + 1));
+                    i = e + 1;
+                }
+                return Value::Array(items);
+            }
+        }
+        let (at, last) = (c.t[from].at as usize, c.t[to - 1].end as usize);
+        if let Some(n) = json_number(&c.s[at..last]) {
+            return n;
+        }
+        match (from..to).find(|&j| c.sym(j) == '{') {
+            Some(j) => self.json_of(j, depth + 1),
+            None => unknown(),
+        }
+    }
+
+    /// The dict or object literal whose `{` is at `open`, as JSON: its
+    /// entries `KEY: VALUE` ([`Self::value_of`]) with a literal or a name as
+    /// key, but headers and logins.
+    fn json_of(&self, open: usize, depth: usize) -> Value {
+        let c = &self.e.c;
+        let end = (c.mate[open] as usize).min(c.t.len());
+        let mut m = serde_json::Map::new();
+        let mut i = open + 1;
+        while i < end && m.len() < MAX_DATA_ITEMS {
+            let e = self.item_end(i, end);
+            let key = c.literal(i).or_else(|| c.name(i));
+            if let Some(k) = key.filter(|_| c.sym(i + 1) == ':') {
+                if !not_data_key(k) {
+                    m.insert(k.to_string(), self.value_of(i + 2, e, depth));
+                }
+            }
+            i = e + 1;
+        }
+        Value::Object(m)
+    }
+
     /// The text of the literals in `from..to`, an expression that ends in a
     /// value marked `m`.
     fn text_before(&self, from: usize, to: usize, m: char) -> Option<String> {
@@ -18660,14 +19016,7 @@ impl<'a> NetCode<'a> {
             let callee = p.checked_sub(1).and_then(|f| c.name(f));
             match (c.sym(p), callee) {
                 ('(', Some(f)) => {
-                    let of = p
-                        .checked_sub(3)
-                        .filter(|_| c.sym(p - 2) == '.')
-                        .and_then(|q| match c.sym(q) {
-                            // `https.request(...).end(V)`
-                            ')' => (c.mate[q] as usize).checked_sub(1).and_then(|f| c.name(f)),
-                            _ => c.name(q),
-                        });
+                    let of = self.callee_of(p);
                     if let Some(stream) = self.sends(f, of) {
                         let named =
                             matches!(f, "upload_file" | "upload_from_filename" | "uploadfile")
@@ -18990,6 +19339,14 @@ impl TransferScan {
         }
         let lower = code.to_ascii_lowercase();
         let mut n = NetCode::new(&lower, code, own, stdin.held);
+        // The data walk: what its requests send as written.
+        if self.data.is_some() {
+            let items = n.sent_literals();
+            self.note_data(items);
+            if self.sent.is_some() {
+                return None;
+            }
+        }
         // Paths the code joins on a line: the last part stands for them.
         let mut joined: std::collections::HashSet<u32> = Default::default();
         let mut start = 0;
@@ -19338,7 +19695,11 @@ struct PkgState {
 /// their configuration commands (`npm config set registry`, `pip config set
 /// global.index-url`, `poetry source add`, `pdm config pypi.url`, `gem
 /// sources --add`, `bundle config mirror.*`, `go env -w`, `composer config
-/// repositories.*`, `dotnet nuget add source`).
+/// repositories.*`, `dotnet nuget add source`). npm and npx are read as
+/// every release of npm from 9.0.0 to 11.21.3 reads them
+/// ([`npm_readings`]); npm's `package` and `call` set by a variable
+/// (`npm_config_package`, `npm_config_call`) or `npm config set` are what
+/// a later `npm exec` / npx installs and runs.
 ///
 /// `known`: the names that are not kept ([`KnownNames`]); without it every
 /// name is.
@@ -20441,6 +20802,203 @@ const NPM_SETTINGS: &[(&str, &str)] = &[
     ("workspaces-update", "b"),
     ("yes", "[Z|B"),
 ];
+/// A release of npm: (major, minor, patch).
+type NpmRelease = (u8, u8, u8);
+
+/// A table of npm's settings and the type of each, sorted by name
+/// ([`NPM_SETTINGS`], [`npm_tables`]).
+type NpmTable = &'static [(&'static str, &'static str)];
+
+/// The settings that npm releases from 9.0.0 to 11.21.3 read with another
+/// type than [`NPM_SETTINGS`] gives, or not at all: for each, its type from
+/// the first release of each change on, oldest first (`""`: no such
+/// setting). Every release of npm 9, 10 and 11 to 11.21.3 is here: each
+/// setting npm 11 has and an older npm does not (`allow-git`,
+/// `min-release-age`, ...) is read by that npm as a flag, so the word
+/// after it is no value there; `ci-name` and `tmp` take a value in npm 9
+/// only. The tables of each release come from `@npmcli/config` (npm 10 and
+/// 11) and `lib/utils/config/definitions.js` (npm 9), with the code of
+/// [`NPM_SETTINGS`].
+const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
+    (
+        "access",
+        &[
+            ((9, 0, 0), "[Z|'restricted|'public"),
+            ((11, 16, 0), "[Z|'restricted|'public|'private"),
+        ],
+    ),
+    (
+        "allow-directory",
+        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-file",
+        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-git",
+        &[((9, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-remote",
+        &[((9, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
+    ("allow-scripts", &[((9, 0, 0), ""), ((11, 16, 0), "[S|V")]),
+    (
+        "allow-scripts-pending",
+        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
+    ("allow-scripts-pin", &[((9, 0, 0), ""), ((11, 16, 0), "b")]),
+    ("bypass-2fa", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
+    ("ci-name", &[((9, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
+    (
+        "cpu",
+        &[
+            ((9, 0, 0), ""),
+            ((9, 9, 0), "[Z|S"),
+            ((10, 0, 0), ""),
+            ((10, 1, 0), "[Z|S"),
+        ],
+    ),
+    (
+        "dangerously-allow-all-scripts",
+        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
+    (
+        "expect-result-count",
+        &[((9, 0, 0), ""), ((10, 5, 0), "[Z|N")],
+    ),
+    ("expect-results", &[((9, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
+    ("expires", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
+    (
+        "include-attestations",
+        &[((9, 0, 0), ""), ((11, 12, 0), "b")],
+    ),
+    ("init-private", &[((9, 0, 0), ""), ((11, 4, 0), "b")]),
+    ("init-type", &[((9, 0, 0), ""), ((11, 2, 0), "s")]),
+    (
+        "install-strategy",
+        &[
+            ((9, 0, 0), "['hoisted|'nested|'shallow"),
+            ((9, 4, 0), "['hoisted|'nested|'shallow|'linked"),
+        ],
+    ),
+    ("libc", &[((9, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
+    ("min-release-age", &[((9, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
+    (
+        "min-release-age-exclude",
+        &[((9, 0, 0), ""), ((11, 17, 0), "[V|S")],
+    ),
+    ("name", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("node-gyp", &[((9, 0, 0), ""), ((11, 3, 0), "v")]),
+    ("orgs", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    (
+        "orgs-permission",
+        &[
+            ((9, 0, 0), ""),
+            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
+        ],
+    ),
+    (
+        "os",
+        &[
+            ((9, 0, 0), ""),
+            ((9, 9, 0), "[Z|S"),
+            ((10, 0, 0), ""),
+            ((10, 1, 0), "[Z|S"),
+        ],
+    ),
+    ("packages", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    ("packages-all", &[((9, 0, 0), ""), ((11, 6, 3), "b")]),
+    (
+        "packages-and-scopes-permission",
+        &[
+            ((9, 0, 0), ""),
+            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
+            (
+                (11, 20, 0),
+                "[Z|'read-only|'read-write|'read-write-stage-only|'no-access",
+            ),
+        ],
+    ),
+    ("password", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    ("prefer-dedupe", &[((9, 0, 0), ""), ((9, 7, 0), "b")]),
+    ("provenance", &[((9, 0, 0), ""), ((9, 5, 0), "b")]),
+    ("provenance-file", &[((9, 0, 0), ""), ((9, 7, 0), "v")]),
+    (
+        "sbom-format",
+        &[
+            ((9, 0, 0), ""),
+            ((9, 9, 0), "['cyclonedx|'spdx"),
+            ((10, 0, 0), ""),
+            ((10, 2, 0), "['cyclonedx|'spdx"),
+        ],
+    ),
+    (
+        "sbom-type",
+        &[
+            ((9, 0, 0), ""),
+            ((9, 9, 0), "['library|'application|'framework"),
+            ((10, 0, 0), ""),
+            ((10, 2, 0), "['library|'application|'framework"),
+        ],
+    ),
+    ("scopes", &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
+    (
+        "strict-allow-scripts",
+        &[((9, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
+    ("tmp", &[((9, 0, 0), "v"), ((10, 0, 0), "")]),
+    (
+        "token-description",
+        &[((9, 0, 0), ""), ((11, 6, 3), "[Z|S")],
+    ),
+];
+
+/// The tables of npm's settings of the releases [`NPM_PAST`] covers that
+/// differ from npm 11.21.3's ([`NPM_SETTINGS`]), each once, oldest first.
+static NPM_PAST_TABLES: std::sync::LazyLock<Vec<Vec<(&'static str, &'static str)>>> =
+    std::sync::LazyLock::new(|| {
+        let mut starts: Vec<NpmRelease> = NPM_PAST
+            .iter()
+            .flat_map(|(_, h)| h.iter().map(|&(r, _)| r))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut out: Vec<Vec<(&str, &str)>> = Vec::new();
+        for r in starts {
+            let t = npm_table_of(r);
+            if t != NPM_SETTINGS && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    });
+
+/// The table of npm's settings of the release `r` ([`NPM_PAST`]).
+fn npm_table_of(r: NpmRelease) -> Vec<(&'static str, &'static str)> {
+    let past = |n: &str| NPM_PAST.iter().any(|(p, _)| *p == n);
+    let mut t: Vec<(&str, &str)> = NPM_SETTINGS
+        .iter()
+        .filter(|(n, _)| !past(n))
+        .copied()
+        .collect();
+    for (n, h) in NPM_PAST {
+        let ty = h.iter().rev().find(|(from, _)| *from <= r).map(|(_, t)| *t);
+        if let Some(ty) = ty.filter(|t| !t.is_empty()) {
+            t.push((n, ty));
+        }
+    }
+    t.sort_unstable();
+    t
+}
+
+/// The tables of npm's settings of every release from 9.0.0 to 11.21.3,
+/// each once: npm 11.21.3's ([`NPM_SETTINGS`]) first.
+fn npm_tables() -> impl Iterator<Item = NpmTable> {
+    std::iter::once(NPM_SETTINGS).chain(NPM_PAST_TABLES.iter().map(Vec::as_slice))
+}
+
 /// npm's shorthands: a word, and the words it stands for.
 const NPM_SHORTHANDS: &[(&str, &[&str])] = &[
     ("?", &["--usage"]),
@@ -20636,12 +21194,10 @@ fn npm_abbrev<T>(
     }
 }
 
-/// The type of the setting `name` ([`NPM_SETTINGS`]).
-fn npm_type(name: &str) -> Option<&'static str> {
-    let at = NPM_SETTINGS
-        .binary_search_by(|(n, _)| (*n).cmp(name))
-        .ok()?;
-    Some(NPM_SETTINGS[at].1)
+/// The type of the setting `name` in the table `t` ([`NPM_SETTINGS`]).
+fn npm_type(t: NpmTable, name: &str) -> Option<&'static str> {
+    let at = t.binary_search_by(|(n, _)| (*n).cmp(name)).ok()?;
+    Some(t[at].1)
 }
 
 /// Whether the type `t` has the member `m` ([`NPM_SETTINGS`]).
@@ -20672,10 +21228,11 @@ fn npm_shorthand(key: &str) -> Option<&'static [&'static str]> {
 
 /// The words an option `arg` stands for by npm's shorthands (nopt's
 /// `resolveShort`): none for a setting, or for a prefix of one setting
-/// only; `-fg` stands for the one-letter shorthands it is made of.
-fn npm_short<'a>(arg: &str) -> Option<Vec<&'a str>> {
+/// only; `-fg` stands for the one-letter shorthands it is made of. `t`:
+/// the settings ([`npm_tables`]).
+fn npm_short<'a>(t: NpmTable, arg: &str) -> Option<Vec<&'a str>> {
     let arg = arg.trim_start_matches('-');
-    if npm_type(arg).is_some() {
+    if npm_type(t, arg).is_some() {
         return None;
     }
     if let Some(words) = npm_shorthand(arg) {
@@ -20688,7 +21245,7 @@ fn npm_short<'a>(arg: &str) -> Option<Vec<&'a str>> {
     if let Some(singles) = singles {
         return Some(singles.concat());
     }
-    if npm_abbrev(NPM_SETTINGS, arg).is_some() {
+    if npm_abbrev(t, arg).is_some() {
         return None;
     }
     let key = npm_abbrev(NPM_SHORTHANDS, arg).map_or(arg, |(k, _)| *k);
@@ -20751,8 +21308,9 @@ fn npm_end(w: &str) -> bool {
 /// shorthands of npm 11.21.3): the settings given, by their names, with
 /// the word each took as its value (a setting of another type than
 /// Boolean read as a flag without one is not kept), and the words npm
-/// keeps, its command first. Options count anywhere before `--`.
-fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
+/// keeps, its command first. Options count anywhere before `--`. `t`: the
+/// settings of the npm that reads them ([`npm_tables`]).
+fn npm_options<'a>(t: NpmTable, words: &[&'a str]) -> Options<'a> {
     let mut o = Options::default();
     // The words still to read: those nopt puts in (a shorthand's, the two
     // halves of `--x=v`), then the rest.
@@ -20772,7 +21330,7 @@ fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
             put.push_front(v);
             (arg, had_eq) = (k, true);
         }
-        if let Some(words) = npm_short(arg) {
+        if let Some(words) = npm_short(t, arg) {
             let again = words.first() != Some(&arg);
             for w in words.into_iter().skip(usize::from(!again)).rev() {
                 put.push_front(w);
@@ -20791,7 +21349,7 @@ fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
             no = Some(no != Some(true));
             name = after;
         }
-        let (name, ty) = match npm_abbrev(NPM_SETTINGS, name) {
+        let (name, ty) = match npm_abbrev(t, name) {
             Some(&(n, t)) => (n, Some(t)),
             None => (name, None),
         };
@@ -20821,9 +21379,16 @@ fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
                 Some("null") => ty.is_some_and(|t| npm_member(t, "Z")),
                 _ => false,
             };
+        // A setting of another type than Boolean that takes no word is
+        // `true`, which a String among its types makes `"true"` (`npx
+        // --package` runs the package `true`); a String alone is empty.
+        let bare = match ty {
+            Some(t) if !flag && t != "s" && npm_member(t, "S") => "true",
+            _ => "",
+        };
         match next {
             Some(w) if take && !plain => o.given.push((name, w)),
-            _ if !flag || ty.is_none_or(npm_flag) => o.given.push((name, "")),
+            _ if !flag || ty.is_none_or(npm_flag) => o.given.push((name, bare)),
             _ => {}
         }
         if take {
@@ -20839,8 +21404,9 @@ fn npm_options<'a>(words: &[&'a str]) -> Options<'a> {
 /// `--yes=false`, a shorthand the words it stands for; npx's removed
 /// options go, with their value; and `--` goes before the first word that
 /// is not an option's value by npx's own reading, so that it and the words
-/// after it are the tool's.
-fn npx_words<'a>(words: &[&'a str]) -> Vec<Cow<'a, str>> {
+/// after it are the tool's. `t`: the settings of that npm, of which npx
+/// reads the flags ([`npm_tables`]).
+fn npx_words<'a>(t: NpmTable, words: &[&'a str]) -> Vec<Cow<'a, str>> {
     const GONE_FLAGS: &[&str] = &["always-spawn", "ignore-existing", "shell-auto-fallback"];
     const GONE: &[&str] = &["npm", "node-arg", "n"];
     const VALUED: &[&str] = &[
@@ -20858,7 +21424,7 @@ fn npx_words<'a>(words: &[&'a str]) -> Vec<Cow<'a, str>> {
     const FLAGS: &[&str] = &["no-install", "quiet", "q", "version", "v", "help", "h"];
     let gone = |k: &str| GONE_FLAGS.contains(&k) || GONE.contains(&k);
     let flag = |k: &str| {
-        GONE_FLAGS.contains(&k) || FLAGS.contains(&k) || npm_type(k).is_some_and(npm_flag)
+        GONE_FLAGS.contains(&k) || FLAGS.contains(&k) || npm_type(t, k).is_some_and(npm_flag)
     };
     let mut out: Vec<Cow<'a, str>> = Vec::with_capacity(words.len() + 1);
     // The words still to read: those of a shorthand npx puts in, then the
@@ -20920,6 +21486,81 @@ fn npx_words<'a>(words: &[&'a str]) -> Vec<Cow<'a, str>> {
     out
 }
 
+/// Each reading of `words` (the words after `npm`, or after `npx` when
+/// `npx`: [`npx_words`]) by the releases of npm from 9.0.0 to 11.21.3
+/// ([`npm_tables`]): npm 11.21.3's first, then each that differs from
+/// those before. `f` gets the reading and whether it is npm 11.21.3's.
+/// The readings differ where a word follows a setting that one release
+/// reads with a value and another as a flag: a package name in one, the
+/// setting's value in the other.
+fn npm_readings(npx: bool, words: &[&str], mut f: impl FnMut(&Options, bool)) {
+    // Without an option some release reads otherwise, every release reads
+    // the words alike.
+    let tables = match words.iter().any(|w| npm_past_option(w)) {
+        true => NPM_PAST_TABLES.len() + 1,
+        false => 1,
+    };
+    // Each reading given so far, as its debug text.
+    let mut seen: Vec<String> = Vec::new();
+    for (k, t) in npm_tables().take(tables).enumerate() {
+        let rewritten = match npx {
+            true => npx_words(t, words),
+            false => Vec::new(),
+        };
+        let words: Vec<&str> = match npx {
+            true => rewritten.iter().map(|w| w.as_ref()).collect(),
+            false => words.to_vec(),
+        };
+        let o = npm_options(t, &words);
+        if tables == 1 {
+            f(&o, true);
+            return;
+        }
+        let key = format!("{:?} {:?}", o.given, o.operands);
+        if !seen.contains(&key) {
+            seen.push(key);
+            f(&o, k == 0);
+        }
+    }
+}
+
+/// Whether every release reads the words after a setting of the history
+/// `h` ([`NPM_PAST`]) alike: one every release has, with a value it takes
+/// whatever the word ([`npm_options`]: no flag, no String alone, `null`
+/// in all or none), whose types differ only in the words they name
+/// (`access`, `install-strategy`).
+fn npm_past_alike(h: &[(NpmRelease, &str)]) -> bool {
+    let null = |t: &str| npm_member(t, "Z");
+    h.iter()
+        .all(|(_, t)| !t.is_empty() && *t != "s" && !npm_flag(t) && null(t) == null(h[0].1))
+}
+
+/// Whether a release of npm may read the option `w` otherwise than npm
+/// 11.21.3 does: its name, with or without `no-`, starts the name of a
+/// setting of [`NPM_PAST`] that not every release reads alike
+/// ([`npm_past_alike`]; npm reads a name as the setting it starts, and
+/// npx and npm's shorthands go by the name as written). The words of
+/// other options are read alike by every release.
+fn npm_past_option(w: &str) -> bool {
+    let Some(bare) = w.strip_prefix('-') else {
+        return false;
+    };
+    let bare = bare.trim_start_matches('-');
+    let mut key = bare.split('=').next().unwrap_or(bare);
+    loop {
+        let past = NPM_PAST
+            .iter()
+            .any(|(n, h)| n.starts_with(key) && !npm_past_alike(h));
+        if past {
+            return true;
+        }
+        match key.get(..3).filter(|p| p.eq_ignore_ascii_case("no-")) {
+            Some(_) => key = &key[3..],
+            None => return false,
+        }
+    }
+}
+
 /// The command npm runs for the word `c` (npm's `deref`): a command, an
 /// alias, or the one command or alias `c` starts; `installTest` is
 /// `install-test`.
@@ -20941,6 +21582,43 @@ fn npm_command(c: &str) -> Option<&'static str> {
         return None;
     }
     npm_abbrev(NPM_COMMANDS, c).map(|&(_, to)| to)
+}
+
+/// A reading of npm's words ([`npm_readings`]) as a package walk takes
+/// it.
+struct NpmReading<'r> {
+    /// npm 11.21.3's reading.
+    latest: bool,
+    /// The texts of `--call` read so far.
+    calls: &'r mut Vec<String>,
+}
+
+/// The package `npm init WORD` / `npm create WORD` (`w`: expanded) runs
+/// ([`TransferScan::node_create`]): `create-NAME` (`@scope/create-NAME`,
+/// `@scope/create`); with `bun create` also `user/repo` (GitHub), and
+/// none for a template on this machine.
+fn create_spec(via: &str, w: &str) -> Option<String> {
+    let from = usize::from(w.starts_with('@'));
+    let (name, version) = match w[from..].find('@') {
+        Some(at) => w.split_at(from + at),
+        None => (w, ""),
+    };
+    Some(if from == 1 {
+        match name.split_once('/') {
+            Some((scope, n)) => format!("{scope}/create-{n}{version}"),
+            None => format!("{name}/create{version}"),
+        }
+    } else if via == "bun" && (w.contains('/') || w.starts_with(['.', '~'])) {
+        if w.starts_with(['.', '/', '~']) {
+            // A template on this machine.
+            return None;
+        }
+        format!("github:{w}")
+    } else if w.contains(['/', ':', '\\']) || all_unknown(w) {
+        w.to_string()
+    } else {
+        format!("create-{name}{version}")
+    })
 }
 
 /// One-letter options with a value of `uv tool run` (`uvx`) and `uv run`,
@@ -21429,7 +22107,7 @@ impl TransferScan {
         // a Python whose path is not known here.
         if prog.starts_with('$') && rest.first().is_some_and(|w| w == "-m") {
             for (k, v) in &assigns {
-                self.variable(k, v, None);
+                self.variable(k, v, None, depth);
             }
             return self.python_module("-m", &rest[1..], depth, env);
         }
@@ -21439,7 +22117,7 @@ impl TransferScan {
             .unwrap_or(prog);
         let label = package_program(prog);
         for (k, v) in &assigns {
-            self.variable(k, v, label);
+            self.variable(k, v, label, depth);
         }
         let Some(label) = label else {
             return self.not_installer(prog, rest, depth, env);
@@ -21454,10 +22132,15 @@ impl TransferScan {
             "npm" | "pnpm" | "yarn" | "bun" => self.node(label, rest, depth, env),
             "npx" => {
                 let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-                let words = npx_words(&words);
-                let words: Vec<&str> = words.iter().map(|w| w.as_ref()).collect();
-                let o = npm_options(&words);
-                self.npm_run("npx", &o, &o.operands, depth, env)
+                let mut calls = Vec::new();
+                npm_readings(true, &words, |o, latest| {
+                    let read = NpmReading {
+                        latest,
+                        calls: &mut calls,
+                    };
+                    self.npm_run("npx", o, &o.operands, read, depth, env);
+                });
+                true
             }
             "pnpx" | "bunx" => self.tool_run(Ecosystem::Npm, label, rest, depth, env),
             "deno" => self.deno(rest, env),
@@ -21484,7 +22167,7 @@ impl TransferScan {
                 if let [k, v, ..] = rest {
                     if let Some(k) = var_key(k) {
                         let v = unmarked(&expand(v, env));
-                        self.variable(&k, &v, None);
+                        self.variable(&k, &v, None, depth);
                     }
                 }
             }
@@ -21736,13 +22419,16 @@ impl TransferScan {
     /// command or the commands after it: a place it points a package
     /// manager at ([`PACKAGE_VARIABLES`]). `via`: the label of the program
     /// it is set for, if one installs packages.
-    fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>) {
+    /// `depth`: that of the command that sets it.
+    fn variable(&mut self, name: &str, value: &str, via: Option<&'static str>, depth: u8) {
         if let Some((label, key)) = npm_env_setting(name) {
             let via = via
                 .filter(|v| !matches!(*v, "python" | "easy_install"))
                 .unwrap_or(label);
             // npm takes no empty value.
-            if !value.is_empty() {
+            if !value.is_empty()
+                && !(label == "npm" && self.npm_exec_setting(via, &key, value, depth))
+            {
                 self.npm_setting(via, &key, value);
             }
             return;
@@ -21814,6 +22500,32 @@ impl TransferScan {
                 }
             }
         }
+    }
+
+    /// npm's `package` and `call` set for the commands after them
+    /// (`npm_config_package=x`, `npm config set call ...`, a `.npmrc` the
+    /// call writes), for the program `via`: `npm exec` and `npx` install
+    /// the packages of `package`, and run the text of `call` in place of
+    /// their own words. `depth`: that of the command that sets it. True
+    /// when `key` is one of them.
+    fn npm_exec_setting(&mut self, via: &'static str, key: &str, value: &str, depth: u8) -> bool {
+        match key {
+            // npm splits a list given by a variable at empty lines; `[]`
+            // marks one item of a list in `.npmrc`.
+            "package" | "package[]" => {
+                for w in value.split_whitespace() {
+                    self.spec(Ecosystem::Npm, via, w, npm_spec, &Env::default());
+                }
+            }
+            "call" => {
+                let text = value.trim();
+                if !text.is_empty() {
+                    self.run(text, depth + 1, &Env::default(), &Flow::default());
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A setting of npm or pnpm given by a variable ([`npm_env_setting`]),
@@ -22292,7 +23004,7 @@ impl TransferScan {
                         _ => return false,
                     },
                 };
-                self.node_config(via, args, env);
+                self.node_config(via, args, depth, env);
                 true
             }
             _ => false,
@@ -22334,7 +23046,7 @@ impl TransferScan {
             },
             "config" => match args.split_first() {
                 Some((s, more)) if s == "set" => {
-                    self.node_config("yarn", more, env);
+                    self.node_config("yarn", more, 0, env);
                     true
                 }
                 _ => false,
@@ -22370,7 +23082,7 @@ impl TransferScan {
             }
             ["config", "set", ..] => {
                 let at = rest.iter().position(|w| w == "set").unwrap_or(0);
-                self.node_config("yarn", &rest[at + 1..], env);
+                self.node_config("yarn", &rest[at + 1..], 0, env);
                 return true;
             }
             _ => return false,
@@ -22388,9 +23100,22 @@ impl TransferScan {
     /// `npm install|exec|init|config set ...`, read as npm reads its words
     /// ([`npm_options`]): its command is the first word left, by npm's
     /// names, aliases and abbreviations ([`npm_command`]).
+    /// Every release of npm from 9.0.0 on is read ([`npm_readings`]).
     fn npm(&mut self, rest: &[String], depth: u8, env: &Env) -> bool {
         let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-        let o = npm_options(&words);
+        let (mut done, mut calls) = (false, Vec::new());
+        npm_readings(false, &words, |o, latest| {
+            let read = NpmReading {
+                latest,
+                calls: &mut calls,
+            };
+            done |= self.npm_reading(o, read, depth, env);
+        });
+        done
+    }
+
+    /// [`Self::npm`] of one reading `o` of its words.
+    fn npm_reading(&mut self, o: &Options, read: NpmReading, depth: u8, env: &Env) -> bool {
         // npm 11 stops at a first word that is not a command; an older npm
         // may take that word as the value of a setting npm 11 does not
         // have, so the first command counts.
@@ -22406,18 +23131,24 @@ impl TransferScan {
         let x = |w: &str| unmarked(&expand(w, env));
         match cmd {
             "install" | "install-test" => {
-                self.node_registry("npm", &o, env);
+                self.node_registry("npm", o, env);
                 let words: Vec<String> = args.iter().map(|w| x(w)).collect();
                 for w in &words {
-                    self.spec(Ecosystem::Npm, "npm", w, npm_spec, env);
+                    self.npm_package_word("npm", w, read.latest, env);
                 }
                 true
             }
-            "exec" => self.npm_run("npm", &o, args, depth, env),
+            "exec" => self.npm_run("npm", o, args, read, depth, env),
             "init" => {
-                self.node_registry("npm", &o, env);
+                self.node_registry("npm", o, env);
                 match args.first() {
-                    Some(w) => self.node_create_word("npm", w, env),
+                    Some(w) if read.latest => self.node_create_word("npm", w, env),
+                    Some(w) => {
+                        if let Some(spec) = create_spec("npm", &x(w)) {
+                            self.npm_package_word("npm", &spec, false, env);
+                        }
+                        true
+                    }
                     // `npm init`: a `package.json` of the project.
                     None => true,
                 }
@@ -22429,7 +23160,7 @@ impl TransferScan {
                     _ => return false,
                 };
                 let args: Vec<String> = args.iter().map(|w| w.to_string()).collect();
-                self.node_config("npm", &args, env);
+                self.node_config("npm", &args, depth, env);
                 true
             }
             _ => false,
@@ -22444,6 +23175,7 @@ impl TransferScan {
         via: &'static str,
         o: &Options,
         args: &[&str],
+        read: NpmReading,
         depth: u8,
         env: &Env,
     ) -> bool {
@@ -22454,7 +23186,7 @@ impl TransferScan {
             .map(x)
             .collect();
         for w in &named {
-            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
+            self.npm_package_word(via, w, read.latest, env);
         }
         self.node_registry(via, o, env);
         // npm keeps the last `--call`; an empty one is none.
@@ -22463,15 +23195,31 @@ impl TransferScan {
                 true => expand(c, env),
                 false => nested_text(c),
             };
-            self.run(&text, depth + 1, env, &Flow::default());
+            // Read once, whichever release reads it.
+            if !read.calls.contains(&text) {
+                self.run(&text, depth + 1, env, &Flow::default());
+                read.calls.push(text);
+            }
             return true;
         }
         if named.is_empty() {
             if let Some(w) = args.first() {
-                self.spec(Ecosystem::Npm, via, &x(w), npm_spec, env);
+                self.npm_package_word(via, &x(w), read.latest, env);
             }
         }
         true
+    }
+
+    /// [`Self::spec`] of a word `w` (expanded) a reading of npm gives as a
+    /// package ([`npm_readings`]). A word only an older release reads so
+    /// (`latest` false) counts when it is a package name or names the
+    /// place of one: in npm 11.21.3 it is a setting's value (`--allow-git
+    /// none`), not text to judge as a package.
+    fn npm_package_word(&mut self, via: &'static str, w: &str, latest: bool, env: &Env) {
+        let named = matches!(npm_spec(w), Spec::Name(Some(_)) | Spec::From(..));
+        if latest || named {
+            self.spec(Ecosystem::Npm, via, w, npm_spec, env);
+        }
     }
 
     /// `--registry URL` and `--@scope:registry=URL`.
@@ -22498,28 +23246,9 @@ impl TransferScan {
     /// [`Self::node_create`] of its first operand `word`.
     fn node_create_word(&mut self, via: &'static str, word: &str, env: &Env) -> bool {
         let w = unmarked(&expand(word, env));
-        let from = usize::from(w.starts_with('@'));
-        let (name, version) = match w[from..].find('@') {
-            Some(at) => w.split_at(from + at),
-            None => (w.as_str(), ""),
-        };
-        let spec = if from == 1 {
-            match name.split_once('/') {
-                Some((scope, n)) => format!("{scope}/create-{n}{version}"),
-                None => format!("{name}/create{version}"),
-            }
-        } else if via == "bun" && (w.contains('/') || w.starts_with(['.', '~'])) {
-            if w.starts_with(['.', '/', '~']) {
-                // A template on this machine.
-                return true;
-            }
-            format!("github:{w}")
-        } else if w.contains(['/', ':', '\\']) || all_unknown(&w) {
-            w.clone()
-        } else {
-            format!("create-{name}{version}")
-        };
-        self.spec(Ecosystem::Npm, via, &spec, npm_spec, env);
+        if let Some(spec) = create_spec(via, &w) {
+            self.spec(Ecosystem::Npm, via, &spec, npm_spec, env);
+        }
         true
     }
 
@@ -22527,8 +23256,9 @@ impl TransferScan {
     /// npmRegistryServer URL`: a registry (`registry`, `@scope:registry`,
     /// `npmRegistryServer`, `npmScopes.NAME.npmRegistryServer`), or TLS
     /// verification turned off (`strict-ssl false`, `enableStrictSsl
-    /// false`). `args`: the words after `set`.
-    fn node_config(&mut self, via: &'static str, args: &[String], env: &Env) {
+    /// false`); npm's `package` and `call` ([`Self::npm_exec_setting`]).
+    /// `args`: the words after `set`; `depth`: that of the command.
+    fn node_config(&mut self, via: &'static str, args: &[String], depth: u8, env: &Env) {
         let x = |w: &str| unmarked(&expand(w, env));
         let words: Vec<&String> = args.iter().filter(|w| !w.starts_with('-')).collect();
         let mut i = 0;
@@ -22545,6 +23275,9 @@ impl TransferScan {
             };
             i += 1;
             let k = key.to_ascii_lowercase();
+            if matches!(via, "npm" | ".npmrc") && self.npm_exec_setting(via, &k, &value, depth) {
+                continue;
+            }
             if k == "registry" || k.ends_with(":registry") || k.ends_with("npmregistryserver") {
                 self.source(Ecosystem::Npm, via, SourceKind::Index, value);
             } else if matches!(k.as_str(), "strict-ssl" | "enablestrictssl")
@@ -22625,7 +23358,7 @@ impl TransferScan {
                 for w in args.iter().filter(|w| !w.starts_with('-')) {
                     if let Some((k, v)) = w.split_once('=') {
                         if let Some(k) = var_key(k) {
-                            self.variable(&k, &x(v), Some("go"));
+                            self.variable(&k, &x(v), Some("go"), 0);
                         }
                     }
                 }
@@ -23305,8 +24038,13 @@ impl TransferScan {
                 }
                 continue;
             }
-            let set = [format!("{}={}", s.key, conf_value(&s.value))];
-            self.node_config(via, &set, &Env::default());
+            // `call`: a command, all of its words.
+            let value = match s.key.as_str() {
+                "call" => conf_text(&s.value),
+                _ => conf_value(&s.value),
+            };
+            let set = [format!("{}={value}", s.key)];
+            self.node_config(via, &set, 1, &Env::default());
         }
     }
 
@@ -23524,7 +24262,7 @@ impl TransferScan {
                 continue;
             };
             if let Some(k) = var_key(k.trim()) {
-                self.variable(&k, &conf_text(v), Some("go env file"));
+                self.variable(&k, &conf_text(v), Some("go env file"), 0);
             }
         }
     }
@@ -23684,7 +24422,7 @@ pub(super) fn package_sources_in_text(text: &str) -> Vec<Source> {
             s.source(pypi, "pip", SourceKind::Vcs, known(w));
         } else if let Some((k, v)) = w.split_once('=') {
             if let Some(k) = var_key(k).or_else(|| tool_env_name(k)) {
-                s.variable(&k, &known(v), None);
+                s.variable(&k, &known(v), None, 0);
             }
         }
     }
@@ -23906,7 +24644,19 @@ pub(super) fn package_names_in_text(
         };
     let mut i = 0;
     while i < words.len() && out.len() < MAX_PACKAGES {
-        let base = basename(words[i]);
+        // npm's `package` and `call` given by a variable
+        // ([`TransferScan::npm_exec_setting`]): the names of the one, the
+        // command of the other.
+        let mut word = words[i];
+        if let Some((key, value)) = npm_exec_variable(word) {
+            if key != "call" {
+                keep(Ecosystem::Npm, "npm", npm_spec, value, &mut out);
+                i += 1;
+                continue;
+            }
+            word = value;
+        }
+        let base = basename(word);
         let prog = [".cmd", ".bat", ".ps1"]
             .iter()
             .find_map(|e| base.strip_suffix(*e))
@@ -24013,6 +24763,19 @@ pub(super) fn package_names_in_text(
     out
 }
 
+/// `npm_config_package=VALUE` / `npm_config_call=VALUE` (any case), as a
+/// word: `package` or `call`, and the value.
+fn npm_exec_variable(word: &str) -> Option<(&'static str, &str)> {
+    let (k, v) = word.split_once('=')?;
+    let (via, key) = npm_env_setting(&tool_env_name(k)?)?;
+    let key = match key.as_str() {
+        "package" => "package",
+        "call" => "call",
+        _ => return None,
+    };
+    (via == "npm" && !v.is_empty()).then_some((key, v))
+}
+
 /// Words after npm or npx that the word-by-word reading reads as one
 /// command ([`npm_text_names`]).
 const TEXT_COMMAND_WORDS: usize = 256;
@@ -24021,16 +24784,22 @@ const TEXT_COMMAND_WORDS: usize = 256;
 /// command) install, as npm reads them ([`npm_options`], [`npx_words`],
 /// [`npm_command`]): those after `install` and its aliases and
 /// abbreviations (`i`, `add`, `isntall`, `install-test`, ...), and those of
-/// `exec` / npx (`--package`, else the first word).
+/// `exec` / npx (`--package`, else the first word); by every release of
+/// npm from 9.0.0 on ([`npm_readings`]).
 fn npm_text_names(npx: bool, words: &[&str]) -> Vec<String> {
-    let rewritten;
-    let words = if npx {
-        rewritten = npx_words(words);
-        rewritten.iter().map(|w| w.as_ref()).collect::<Vec<&str>>()
-    } else {
-        words.to_vec()
-    };
-    let o = npm_options(&words);
+    let mut out: Vec<String> = Vec::new();
+    npm_readings(npx, words, |o, _| {
+        for w in npm_reading_names(npx, o) {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    });
+    out
+}
+
+/// [`npm_text_names`] of one reading `o`.
+fn npm_reading_names(npx: bool, o: &Options) -> Vec<String> {
     let packages = || o.values(&["package"]).filter(|w| !w.is_empty());
     let run = |args: &[&str]| -> Vec<String> {
         let named: Vec<String> = packages().map(str::to_string).collect();
@@ -24496,7 +25265,7 @@ for (const k of [...commands, ...Object.keys(aliases)].sort()) out(k, q(aliases[
         }
         for (key, words) in NPM_SHORTHANDS {
             for w in words.iter().filter(|w| w.starts_with('-')) {
-                assert!(npm_short(w).is_none(), "{key}: {w}");
+                assert!(npm_short(NPM_SETTINGS, w).is_none(), "{key}: {w}");
                 assert!(
                     npm_shorthand(w.trim_start_matches('-')).is_none(),
                     "{key}: {w}"
@@ -24635,11 +25404,11 @@ for (const k of [...commands, ...Object.keys(aliases)].sort()) out(k, q(aliases[
         let named = ["registry", "package", "call"];
         for (npx, words, kept, values) in cases {
             let pre: Vec<Cow<str>> = match npx {
-                true => npx_words(words),
+                true => npx_words(NPM_SETTINGS, words),
                 false => words.iter().map(|w| Cow::Borrowed(*w)).collect(),
             };
             let pre: Vec<&str> = pre.iter().map(|w| w.as_ref()).collect();
-            let o = npm_options(&pre);
+            let o = npm_options(NPM_SETTINGS, &pre);
             let given: Vec<(&str, &str)> = o
                 .given
                 .iter()
@@ -32473,6 +33242,280 @@ mod package_tests {
             ("poetry source add pypi", &[]),
             ("poetry add --source corp widget", &[]),
         ]);
+    }
+
+    /// The history of npm's settings ends in npm 11.21.3's table, and
+    /// gives one table for each set of settings releases from 9.0.0 on had.
+    #[test]
+    fn npm_past_tables_end_in_npm_11s() {
+        assert_eq!(npm_table_of((11, 21, 3)), NPM_SETTINGS);
+        for w in NPM_PAST.windows(2) {
+            assert!(w[0].0 < w[1].0, "{} {}", w[0].0, w[1].0);
+        }
+        for (name, h) in NPM_PAST {
+            assert!(h.windows(2).all(|w| w[0].0 < w[1].0), "{name}");
+            assert_eq!(h[0].0, (9, 0, 0), "{name}");
+            let last = h.last().map_or("", |(_, t)| *t);
+            assert_eq!(npm_type(NPM_SETTINGS, name).unwrap_or(""), last, "{name}");
+        }
+        // npm 9.0.0 to 11.21.3 read their words with 21 tables.
+        assert_eq!(NPM_PAST_TABLES.len(), 20);
+        assert!(NPM_PAST_TABLES.iter().all(|t| t.is_sorted()));
+        let t = &NPM_PAST_TABLES[0];
+        assert_eq!(npm_type(t, "tmp"), Some("v"));
+        assert_eq!(npm_type(t, "allow-git"), None);
+        // The options whose words some release reads otherwise.
+        for w in [
+            "--allow-git",
+            "--allow-g=x",
+            "--no-min-release-age",
+            "--no-no-tm",
+            "-ci",
+            "--a",
+        ] {
+            assert!(npm_past_option(w), "{w}");
+        }
+        for w in [
+            "--access",
+            "--install-strategy",
+            "-D",
+            "--save-dev",
+            "-y",
+            "widget",
+        ] {
+            assert!(!npm_past_option(w), "{w}");
+        }
+    }
+
+    /// A word after a setting that npm 11 reads with a value and an older
+    /// npm as a flag (`allow-git`, `min-release-age`, ... are new in npm
+    /// 11) is a package that older npm installs.
+    #[test]
+    fn npm_install_names_after_settings_older_npm_reads_as_flags() {
+        each(&[
+            (
+                "npm install --allow-git gadget widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "npm i --min-release-age gadget widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "npm i widget --min-release-age-exclude gadget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            // Abbreviated as each npm abbreviates it.
+            (
+                "npm i --allow-g gadget widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            // The words of a setting no release reads with a value stay its
+            // value.
+            (
+                "npm i --registry https://npm.example.com widget",
+                &["npm:widget"],
+            ),
+            ("npm i --loglevel silent widget", &["npm:widget"]),
+        ]);
+    }
+
+    /// The command older npm runs when npm 11 takes it as the value of a
+    /// setting it alone has.
+    #[test]
+    fn npm_command_after_a_setting_only_npm_11_has() {
+        each(&[
+            ("npm --allow-git install widget", &["npm:widget"]),
+            ("npm --expires exec widget", &["npm:widget"]),
+        ]);
+    }
+
+    /// npx and `npm exec` run the first word older npm reads as a package.
+    #[test]
+    fn npx_runs_the_word_older_npm_reads_after_a_newer_setting() {
+        each(&[
+            (
+                "npx --min-release-age gadget widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            ("npx --allow-remote=all gadget", &["npm:gadget"]),
+            (
+                "npm exec --allow-file gadget -- widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "npx --yes --name gadget widget --flag",
+                &["npm:gadget", "npm:widget"],
+            ),
+        ]);
+    }
+
+    /// A setting npm 9 reads with a value (`ci-name`, `tmp`) and npm 11
+    /// as a flag: npm 9 runs the word after its value.
+    #[test]
+    fn npx_runs_the_package_after_a_setting_only_npm_9_has() {
+        each(&[
+            ("npx --ci-name gadget widget", &["npm:gadget", "npm:widget"]),
+            ("npm exec --tmp /tmp widget", &["npm:widget"]),
+        ]);
+    }
+
+    /// `--registry` and `--call` that an older npm reads where npm 11
+    /// takes them as the value of a setting it alone has.
+    #[test]
+    fn npm_registry_and_call_older_npm_reads_after_a_newer_setting() {
+        let s = sources("npm i --allow-git --registry https://npm.example.com widget");
+        assert!(
+            s.contains(&"Index https://npm.example.com".to_string()),
+            "{s:?}"
+        );
+        each(&[("npx --min-release-age -c 'npm i gadget'", &["npm:gadget"])]);
+    }
+
+    /// Words only an older npm reads as packages count when they are
+    /// package names or name a place: not a variable, a path or a
+    /// version.
+    #[test]
+    fn npm_older_reading_keeps_package_names_only() {
+        each(&[
+            ("npm i --min-release-age $DAYS widget", &["npm:widget"]),
+            ("npm i --allow-git ./vendor widget", &["npm:widget"]),
+        ]);
+        let v = elsewhere("npm i --allow-git github:example/gadget widget");
+        assert_eq!(v, ["npm:? vcs https://github.com/example/gadget"]);
+    }
+
+    /// `--package` without a value is `true` to npm: npx runs the package
+    /// `true`.
+    #[test]
+    fn npx_package_option_without_a_value_runs_the_package_true() {
+        each(&[
+            ("npx --package", &["npm:true"]),
+            ("npm exec --package -- widget", &["npm:true"]),
+            ("npx --package gadget widget", &["npm:gadget"]),
+        ]);
+    }
+
+    /// The word-by-word reading reads every release of npm too.
+    #[test]
+    fn npm_text_names_of_older_npm() {
+        let names = npm_text_names(false, &["i", "--allow-git", "gadget", "widget"]);
+        assert_eq!(names, ["widget", "gadget"]);
+        let names = npm_text_names(true, &["--min-release-age", "gadget", "widget"]);
+        assert_eq!(names, ["widget", "gadget"]);
+        let found = |t: &str| -> Vec<String> {
+            let mut v: Vec<String> = package_names_in_text(t, None)
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            found("x; npm i --allow-git gadget widget; y"),
+            ["gadget", "widget"]
+        );
+    }
+
+    /// npm's `package` given by a variable: `npm exec` and npx install it.
+    #[test]
+    fn npm_package_setting_from_variables() {
+        each(&[
+            (
+                "npm_config_package=gadget npx widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "export NPM_CONFIG_PACKAGE=gadget; npx widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "env npm_config_package=gadget npm exec widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            // pnpm reads no `npm_config_*`, and `pnpm_config_package` is no
+            // setting of `npm exec`.
+            (
+                "pnpm_config_package=gadget pnpm dlx widget",
+                &["npm:widget"],
+            ),
+        ]);
+    }
+
+    /// npm's `call` given by a variable: `npm exec` and npx run its text.
+    #[test]
+    fn npm_call_setting_from_variables() {
+        each(&[
+            (
+                "npm_config_call='npm i gadget' npx widget",
+                &["npm:gadget", "npm:widget"],
+            ),
+            (
+                "export npm_config_call='pip install gadget'; npx -y widget",
+                &["npm:widget", "pypi:gadget"],
+            ),
+        ]);
+    }
+
+    /// `npm config set package|call ...`: the settings of every later
+    /// `npm exec` and npx.
+    #[test]
+    fn npm_package_and_call_set_by_npm_config() {
+        each(&[
+            ("npm config set package gadget", &["npm:gadget"]),
+            ("npm config set package=gadget", &["npm:gadget"]),
+            ("npm config set call 'npm i gadget'", &["npm:gadget"]),
+            ("npm config set loglevel warn", &[]),
+            // yarn has no such settings.
+            ("yarn config set package gadget", &[]),
+        ]);
+    }
+
+    /// A `.npmrc` the call writes that sets `package` or `call`.
+    #[test]
+    fn npm_package_and_call_in_a_written_npmrc() {
+        for (cmd, want) in [
+            ("echo package=gadget > .npmrc; npx widget", &["gadget"][..]),
+            ("printf 'package[]=gadget\\n' > ~/.npmrc", &["gadget"]),
+            (
+                "echo 'call=npm i gadget' > .npmrc && npx widget",
+                &["gadget"],
+            ),
+            ("echo loglevel=warn > .npmrc; npx widget", &[]),
+            ("echo package=gadget > notes.txt", &[]),
+        ] {
+            let args = json!({ "command": cmd });
+            let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
+            let mut got: Vec<String> = scan
+                .installs
+                .iter()
+                .filter_map(|i| i.name.clone())
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{cmd}");
+        }
+    }
+
+    /// The word-by-word reading reads npm's `package` and `call` given by
+    /// a variable.
+    #[test]
+    fn npm_exec_variables_in_text() {
+        let found = |t: &str| -> Vec<String> {
+            let mut v: Vec<String> = package_names_in_text(t, None)
+                .into_iter()
+                .filter_map(|i| i.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            found("NPM_CONFIG_PACKAGE=gadget npx widget"),
+            ["gadget", "widget"]
+        );
+        // The text is read without its quotes: the words of the command
+        // run up to the end of the call.
+        assert!(found("npm_config_call='npm i gadget' npx widget").contains(&"gadget".to_string()));
+        assert_eq!(found("npm_config_loglevel=warn npx widget"), ["widget"]);
     }
 
     /// npm's settings given by variables, as npm reads them (any case,

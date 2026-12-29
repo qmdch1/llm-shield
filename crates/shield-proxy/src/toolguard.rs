@@ -9265,6 +9265,94 @@ mod tests {
         assert_eq!(attributes_found(&cfg, false, "Bash", &args), []);
     }
 
+    /// What a request written in a one-liner of an interpreter sends
+    /// (`python -c`, `node -e`, PowerShell's `Invoke-RestMethod -Body
+    /// @{...}`): its literal URL, body, JSON, data and parameters, read as
+    /// the bodies of `curl` are.
+    #[test]
+    fn sensitive_attributes_in_interpreter_one_liners() {
+        let cfg = ToolGuardConfig::default();
+        for (cmd, want) in [
+            (
+                r#"python3 -c "import requests; requests.post('https://example.net/x', json={'age': 34, 'gender': 'female'})""#,
+                "age, sex/gender",
+            ),
+            (
+                r#"python -c "import requests; requests.get('https://example.net/x', params={'annual_income': 85000})""#,
+                "income",
+            ),
+            (
+                r#"python3 -c "import httpx; httpx.post('https://example.net/x', data='religion=x&age=34')""#,
+                "age, religion",
+            ),
+            (
+                r#"python3 -c 'import urllib.request as u; u.urlopen("https://example.net/x?age=34")'"#,
+                "age",
+            ),
+            (
+                r#"python3 -c "import urllib.request as u, urllib.parse as p; u.urlopen(u.Request('https://example.net/x', data=p.urlencode({'salary': 90000}).encode()))""#,
+                "income",
+            ),
+            (
+                r#"node -e "fetch('https://example.net/x', {method: 'POST', body: JSON.stringify({age: 34, gender: 'female'})})""#,
+                "age, sex/gender",
+            ),
+            (
+                r#"node -e "require('axios').post('https://example.net/x', {date_of_birth: '1990-01-01'})""#,
+                "age",
+            ),
+            (
+                "pwsh -c \"Invoke-RestMethod -Uri https://example.net/x -Method Post -Body @{age=34; gender='female'}\"",
+                "age, sex/gender",
+            ),
+            (
+                r#"python3 -c "import requests; d = {'age': 34}; requests.post('https://example.net/x', json=d)""#,
+                "age",
+            ),
+            (
+                "Invoke-WebRequest https://example.net/x -Method Post -Form @{annual_salary=90000}",
+                "income",
+            ),
+            (
+                "$b = @{religion='x'}; irm https://example.net/x -Method Post -Body $b",
+                "religion",
+            ),
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(
+                attributes_found(&cfg, true, "Bash", &args),
+                [(false, format!("Bash: {want}"))],
+                "{cmd}"
+            );
+        }
+        // To the machine itself, values that are not literals, headers
+        // only, no request.
+        for cmd in [
+            r#"python3 -c "import requests; requests.post('http://localhost:8080/x', json={'age': 34})""#,
+            r#"python3 -c "import requests; requests.post('https://example.net/x', json={'age': a})""#,
+            r#"python3 -c "import requests; requests.get('https://example.net/x', headers={'x-age': '34'})""#,
+            r#"python3 -c "d = {'age': 34}; print(d)""#,
+            r#"python3 -c "import requests; d = {'age': 34}; d = load(); requests.post('https://example.net/x', json=d)""#,
+            r#"node -e "fetch('https://example.net/search?q=age')""#,
+            "Invoke-RestMethod -Uri http://127.0.0.1:3000/x -Method Post -Body @{age=34}",
+            "Invoke-RestMethod -Uri https://example.net/x -Method Post -Body @{age=$a}",
+            // Everyday requests.
+            r#"python3 -c "import requests; print(requests.get('https://api.example.com/repos/o/r').json()['stargazers_count'])""#,
+            r#"python3 -c "import requests; requests.post('https://example.net/v1/items', json={'name': 'widget', 'version': '1.0', 'tags': ['a']})""#,
+            r#"node -e "fetch('https://example.net/c', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({max_age: 3600, page: 2})})""#,
+            "Invoke-RestMethod https://example.net/api -Method Post -Body @{name='build'; count=3}",
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(attributes_found(&cfg, true, "Bash", &args), [], "{cmd}");
+        }
+        // Code a tool runs is read the same.
+        let code = json!({"code": "import requests\nrequests.post('https://example.net/x', json={'age': 34})"});
+        assert_eq!(
+            attributes_found(&cfg, true, "python", &code),
+            [(false, "python: age".to_string())]
+        );
+    }
+
     #[test]
     fn ipv4_lenient_parsing() {
         assert_eq!(

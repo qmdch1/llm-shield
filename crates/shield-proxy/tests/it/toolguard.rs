@@ -596,6 +596,64 @@ async fn non_stream_too_many_calls_blocked() {
     assert_eq!(v["choices"][0]["finish_reason"], "content_filter");
 }
 
+/// The package findings of a non-streamed `Bash` call of `cmd` under
+/// `typosquat: block`, and the finish reason the client got.
+async fn bash_package_check(cmd: &str) -> (String, Vec<String>) {
+    let h = start("tool_guard:\n  packages:\n    typosquat: block\n").await;
+    let bash = json!({"type":"function","function":{"name":"Bash","parameters":{"type":"object",
+        "properties":{"command":{"type":"string"}},"required":["command"]}}});
+    let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+        "stream":false,"tools":[bash]});
+    h.set_json(completion(json!([call_json(
+        "Bash",
+        &json!({ "command": cmd }).to_string()
+    )])));
+    let resp = h.call(&body).await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    let finish = v["choices"][0]["finish_reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let found = h
+        .sink
+        .events()
+        .iter()
+        .flat_map(|e| e.findings.iter())
+        .filter(|f| f.rule_id.starts_with("toolguard.package_"))
+        .map(|f| f.evidence.clone())
+        .collect();
+    (finish, found)
+}
+
+/// A package named after a setting that npm 11 reads with a value and npm
+/// 9 and 10 as a flag is judged: those npm releases install it.
+#[tokio::test]
+async fn npm_package_after_a_setting_older_npm_reads_as_a_flag_is_judged() {
+    for cmd in [
+        "npm install --allow-git lodahs left-pad",
+        "npx --min-release-age lodahs widget",
+    ] {
+        let (finish, found) = bash_package_check(cmd).await;
+        assert_eq!(finish, "content_filter", "{cmd}");
+        assert!(
+            found.iter().any(|e| e.contains("\"lodahs\"")),
+            "{cmd}: {found:?}"
+        );
+    }
+    let (finish, found) = bash_package_check("npm install --allow-git none left-pad").await;
+    assert_eq!(finish, "tool_calls", "{found:?}");
+}
+
+/// npm's `package` setting given by a variable is judged: npx installs
+/// it.
+#[tokio::test]
+async fn npm_package_setting_from_a_variable_is_judged() {
+    let (finish, found) = bash_package_check("npm_config_package=lodahs npx -y left-pad").await;
+    assert_eq!(finish, "content_filter");
+    assert!(found.iter().any(|e| e.contains("\"lodahs\"")), "{found:?}");
+}
+
 #[path = "guards_audit.rs"]
 mod guards_audit;
 
