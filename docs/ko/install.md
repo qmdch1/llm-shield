@@ -196,7 +196,7 @@ rpm --import packages/RPM-GPG-KEY-llm-shield
 rpm -K packages/llm-shield-*.x86_64.rpm          # "digests signatures OK" 이어야 합니다
 ```
 
-서명이 없는 패키지도 `digests OK` 는 출력하므로 **`signatures` 라는 단어가 있는지** 확인하십시오.
+서명이 없는 패키지도 `digests OK` 는 출력하므로 **`signatures` 라는 단어가 있는지** 확인하십시오. RHEL / Rocky Linux 8·9 의 `rpm -qi` 는 서명 날짜를 1970년 1월 1일로 표시합니다. rpm 4.14·4.16 이 이 서명의 날짜를 읽지 못하기 때문이며, 서명에는 실제 날짜가 들어 있고(RHEL 10 은 그대로 표시합니다) 확인 결과는 같습니다.
 
 Ubuntu / Debian (deb 는 `_gpgorigin` 서명을 가집니다. `dpkg-sig` 는 이 형식을 확인하지 못합니다):
 

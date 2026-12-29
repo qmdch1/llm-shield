@@ -167,6 +167,11 @@ Install only if the line says **`signatures OK`**:
 signed, run `rpm -Kv` on the file: the key ID it shows must be the end of the
 supplier's fingerprint (or of their signing subkey's).
 
+On RHEL / Rocky Linux 8 and 9, `rpm -qi` shows the signature date of these
+packages as 1 January 1970: rpm 4.14 and 4.16 do not read the date from the
+signatures nfpm writes. The signature carries its real date (RHEL 10 shows
+it) and verifies on all three.
+
 `dnf install` of a local file does not check the signature unless told to:
 
 ```sh
