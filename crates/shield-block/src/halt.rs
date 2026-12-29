@@ -39,7 +39,12 @@
 //!
 //! With [`HaltBoard::with_store`] every change is written to a sealed file
 //! ([`shield_history::sealed`]) next to the history database, before the
-//! change is reported. [`HaltBoard::restore`] reads it at startup. A file
+//! change is reported. With [`HaltBoard::with_database_store`] (a
+//! PostgreSQL history, which has no state files' directory) the sealed
+//! record is kept in the history database only: the board seals it, the
+//! binary writes it there ([`HaltBoard::sealed_copy`]) and hands it back at
+//! startup ([`Anchor`]); a database that cannot be read at startup is a
+//! record that cannot be read. [`HaltBoard::restore`] reads it at startup. A file
 //! that cannot be read or verified engages a fail-safe halt (`global`,
 //! `all`, origin `failsafe`) on this instance; the file is kept as
 //! `<file>.rejected.<time>` and replaced by one that records the
@@ -63,6 +68,22 @@
 //! engaged on top of what the newest record holds. Without the database
 //! (history in memory or unavailable at the start) nothing is compared.
 //!
+//! The binary also writes a checkpoint row to the audit trail at every
+//! start and every few hours, naming the generation of the copy and its
+//! digest ([`shield_history::halt_anchor::record_digest`]): the newest
+//! halt row always names the latest generation, so an older copy put back
+//! is refused also after the rows of the changes are past retention, and
+//! a copy replaced at the generation a checkpoint names does not verify.
+//!
+//! An operator's change (an engage of origin [`HaltOrigin::Manual`] or a
+//! release) waits, at most [`COPY_WAIT`], until the binary confirms the
+//! copy of its generation is written ([`HaltBoard::attach_copy_writer`]):
+//! a rollback of the file to a generation before it is then detected
+//! even after a crash. When the copy is not confirmed in time (or its
+//! writes fail) the change is in effect and its result says so
+//! ([`Persistence::CopyPending`]). Automatic changes do not wait; the
+//! binary writes the copy on a graceful shutdown.
+//!
 //! The record also keeps the audit records of halt changes that could not
 //! be written to the audit trail yet ([`HaltBoard::set_pending_audit`]),
 //! so they survive a restart until the trail takes them.
@@ -81,8 +102,8 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -142,6 +163,9 @@ const MAX_AUDIT_BYTES: usize = 8192;
 /// After a failed write, how long until the binary's periodic call
 /// ([`HaltBoard::expire`]) tries again.
 const PERSIST_RETRY: Duration = Duration::from_secs(30);
+/// Longest wait of an operator's change for the copy of the record in the
+/// history database ([`HaltBoard::attach_copy_writer`]).
+pub const COPY_WAIT: Duration = Duration::from_secs(5);
 
 /// Who engaged a halt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -306,6 +330,11 @@ pub enum Anchor {
         record: Option<Vec<u8>>,
         /// The highest record generation its audit trail names (0: none).
         audit_generation: u64,
+        /// The digest of the copy a checkpoint row names for that
+        /// generation ([`shield_history::halt_anchor::record_digest`]),
+        /// when the newest such row is a checkpoint: a copy of that
+        /// generation with another digest is refused.
+        audit_digest: Option<String>,
     },
 }
 
@@ -428,9 +457,16 @@ impl std::error::Error for HaltError {}
 pub enum Persistence {
     /// Written to the halt record.
     Saved,
-    /// The write failed: in effect now, retried every
-    /// [`PERSIST_RETRY`], lost on a restart until it succeeds.
+    /// The write failed (with the record in the history database: or was
+    /// not confirmed within [`COPY_WAIT`]): in effect now, retried, lost
+    /// on a restart until it succeeds.
     Failed,
+    /// Written to the halt record file, but its copy in the history
+    /// database (what a restart compares the file with) was not confirmed
+    /// within [`COPY_WAIT`]: in effect now and kept across a restart; the
+    /// copy is written once the database can be written, and until then a
+    /// rollback of the file to an earlier generation is not detected.
+    CopyPending,
     /// No data directory (in-memory history): in effect until a restart.
     #[default]
     MemoryOnly,
@@ -535,6 +571,8 @@ struct View {
 struct Slot {
     scope: HaltScope,
     until_ms: Option<i64>,
+    /// An operator engaged it (here or on a peer).
+    operator: bool,
 }
 
 impl Slot {
@@ -542,6 +580,7 @@ impl Slot {
         Self {
             scope: r.scope,
             until_ms: r.until_ms,
+            operator: r.origin == HaltOrigin::Manual,
         }
     }
 
@@ -559,10 +598,40 @@ struct Entries {
     tombstones: HashMap<HaltTarget, i64>,
 }
 
+/// Where the record is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Location {
+    /// A sealed file (next to a SQLite history database).
+    File(PathBuf),
+    /// The history database itself (`meta`, written by the binary).
+    Database,
+}
+
+impl std::fmt::Display for Location {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(p) => write!(f, "{}", p.display()),
+            Self::Database => f.write_str("in the history database"),
+        }
+    }
+}
+
+/// How far the copy in the history database is written (see
+/// [`HaltBoard::attach_copy_writer`]).
+#[derive(Debug, Default)]
+struct CopyProgress {
+    /// The binary writes the copy and reports it.
+    attached: bool,
+    /// The highest generation written there (at startup: the copy read).
+    written: u64,
+    /// The last write failed.
+    failing: bool,
+}
+
 /// Where and how the record is persisted.
 #[derive(Debug)]
 struct Store {
-    path: PathBuf,
+    location: Location,
     /// Base key file and whether it may be created (a configured
     /// `history.raw_encryption_key_file` is never created).
     key_file: PathBuf,
@@ -627,25 +696,55 @@ pub fn read_record_with(
     previous_keys: &[PathBuf],
     now_ms: i64,
 ) -> Result<Option<RecordSummary>, String> {
-    let key = if create_key && std::fs::symlink_metadata(key_file).is_err() {
-        None
-    } else {
-        let base = shield_history::crypto::load_key_file(key_file)
-            .map_err(|e| format!("its key file cannot be used ({e})"))?;
-        Some(SealKey::derive(&base, SEAL_LABEL))
-    };
-    let Some(data) = sealed::read(path, MAX_FILE_BYTES)? else {
+    let data = sealed::read(path, MAX_FILE_BYTES)?;
+    read_record_data(data.as_deref(), key_file, create_key, previous_keys, now_ms)
+}
+
+/// As [`read_record_with`], for the sealed record `data` (the record kept
+/// in the history database, [`HaltBoard::with_database_store`]); `None`:
+/// there is none.
+pub fn read_record_data(
+    data: Option<&[u8]>,
+    key_file: &std::path::Path,
+    create_key: bool,
+    previous_keys: &[PathBuf],
+    now_ms: i64,
+) -> Result<Option<RecordSummary>, String> {
+    let key = load_key(key_file, create_key)?;
+    let Some(data) = data else {
         return Ok(None);
     };
+    if data.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
+    }
     let body = match key.as_ref() {
-        Some(k) => sealed::open::<FileBody>(&data, k),
+        Some(k) => sealed::open::<FileBody>(data, k),
         None => Err("cannot be verified: its key file is missing".into()),
     };
     let body = match body {
         Ok(b) => b,
-        Err(reason) => open_with_any(&data, previous_keys).ok_or(reason)?,
+        Err(reason) => open_with_any(data, previous_keys).ok_or(reason)?,
     };
     Ok(Some(summary(body, now_ms)))
+}
+
+/// Why the sealed copy `data` of generation `generation` is not the one a
+/// checkpoint row of the audit trail names (`audit_generation`,
+/// `audit_digest`); `None` when it is, or when no checkpoint names its
+/// generation.
+fn digest_problem(
+    data: &[u8],
+    generation: u64,
+    audit_generation: u64,
+    audit_digest: Option<&str>,
+) -> Option<String> {
+    let named = audit_digest.filter(|_| generation == audit_generation)?;
+    (shield_history::halt_anchor::record_digest(data) != named).then(|| {
+        format!(
+            "is not the record its audit trail names for generation {generation} (another \
+             record was put in its place)"
+        )
+    })
 }
 
 fn summary(body: FileBody, now_ms: i64) -> RecordSummary {
@@ -686,6 +785,7 @@ pub enum AnchorCheck {
 /// Compares the record at `path` (as [`read_record_with`]) with the
 /// copy in the history database. `Err`: the record itself would be
 /// refused (see [`read_record_with`]).
+#[allow(clippy::too_many_arguments)]
 pub fn check_anchor(
     path: &std::path::Path,
     key_file: &std::path::Path,
@@ -693,6 +793,7 @@ pub fn check_anchor(
     previous_keys: &[PathBuf],
     copy: Option<&[u8]>,
     audit_generation: u64,
+    audit_digest: Option<&str>,
     now_ms: i64,
 ) -> Result<AnchorCheck, String> {
     let file = read_record_with(path, key_file, create_key, previous_keys, now_ms)?;
@@ -702,13 +803,16 @@ pub fn check_anchor(
             let opened = load_key(key_file, create_key)
                 .and_then(|k| k.ok_or_else(|| "its key file is missing".to_string()))
                 .and_then(|k| sealed::open::<FileBody>(data, &k));
-            match opened {
-                Ok(b) => Some(Ok(b)),
-                Err(reason) => match open_with_any(data, previous_keys) {
-                    Some(b) => Some(Ok(b)),
-                    None => Some(Err(reason)),
-                },
-            }
+            let opened = match opened {
+                Ok(b) => Ok(b),
+                Err(reason) => open_with_any(data, previous_keys).ok_or(reason),
+            };
+            Some(opened.and_then(|b| {
+                match digest_problem(data, b.generation, audit_generation, audit_digest) {
+                    Some(p) => Err(p),
+                    None => Ok(b),
+                }
+            }))
         }
     };
     let file_gen = file.as_ref().map(|s| s.generation);
@@ -738,6 +842,43 @@ pub fn check_anchor(
         }),
         _ if file.is_none() && audit_generation == 0 => Ok(AnchorCheck::Empty),
         _ => Ok(AnchorCheck::Consistent),
+    }
+}
+
+/// As [`check_anchor`], for a record kept in the history database
+/// ([`HaltBoard::with_database_store`]): `record` (none: missing) compared
+/// with what its audit trail names. `Err`: the record would be refused
+/// (the next start engages the fail-safe halt).
+pub fn check_database_record(
+    record: Option<&[u8]>,
+    key_file: &std::path::Path,
+    create_key: bool,
+    previous_keys: &[PathBuf],
+    audit_generation: u64,
+    audit_digest: Option<&str>,
+    now_ms: i64,
+) -> Result<AnchorCheck, String> {
+    let summary = read_record_data(record, key_file, create_key, previous_keys, now_ms)?;
+    match (summary, record) {
+        (None, _) if audit_generation == 0 => Ok(AnchorCheck::Empty),
+        (None, _) => Ok(AnchorCheck::Unrecoverable(format!(
+            "the halt record is missing from the history database although its audit trail \
+             names generation {audit_generation}"
+        ))),
+        (Some(s), Some(data)) => {
+            if audit_generation > s.generation {
+                return Ok(AnchorCheck::Unrecoverable(format!(
+                    "the halt record in the history database (generation {}) is older than its \
+                     audit trail (generation {audit_generation})",
+                    s.generation
+                )));
+            }
+            match digest_problem(data, s.generation, audit_generation, audit_digest) {
+                Some(p) => Err(p),
+                None => Ok(AnchorCheck::Consistent),
+            }
+        }
+        (Some(_), None) => Ok(AnchorCheck::Consistent),
     }
 }
 
@@ -813,6 +954,9 @@ pub struct HaltBoard {
     node: Option<String>,
     /// `halt.egress_without_token: refuse` ([`HaltSwitch::egress_without_token`]).
     refuse_tokenless_egress: bool,
+    /// `halt.egress_without_token_halts: operator`: only operators' halts
+    /// count for [`Self::refuse_tokenless_egress`].
+    tokenless_egress_operator_only: bool,
     /// Said with every principal halt the admin API engages, when principal
     /// halts do not reach every egress connection ([`Self::with_egress_warning`]).
     egress_warning: Option<String>,
@@ -839,6 +983,16 @@ pub struct HaltBoard {
     /// Audit records not written to the audit trail yet (kept in the
     /// record).
     pending_audit: Mutex<Vec<HaltAudit>>,
+    /// How far the copy in the history database is written, and its
+    /// waiters ([`Self::attach_copy_writer`]).
+    copy: Mutex<CopyProgress>,
+    copy_cv: Condvar,
+    /// How long an operator's change waits for its copy (milliseconds).
+    copy_wait_ms: AtomicU64,
+    /// A record in the history database refused at startup, for the
+    /// binary to keep aside before it is replaced
+    /// ([`Self::take_rejected_record`]).
+    rejected: Mutex<Option<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for HaltBoard {
@@ -886,6 +1040,7 @@ impl HaltBoard {
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             node: None,
             refuse_tokenless_egress: false,
+            tokenless_egress_operator_only: false,
             egress_warning: None,
             agent_principals: Vec::new(),
             automatic_names: OnceLock::new(),
@@ -898,6 +1053,10 @@ impl HaltBoard {
             record_gen: AtomicU64::new(0),
             sealed_copy: Mutex::new(None),
             pending_audit: Mutex::new(Vec::new()),
+            copy: Mutex::new(CopyProgress::default()),
+            copy_cv: Condvar::new(),
+            copy_wait_ms: AtomicU64::new(COPY_WAIT.as_millis() as u64),
+            rejected: Mutex::new(None),
         }
     }
 
@@ -930,6 +1089,15 @@ impl HaltBoard {
         self
     }
 
+    /// `halt.egress_without_token_halts: operator`: with
+    /// [`Self::refuse_tokenless_egress`], only a principal halt an operator
+    /// engaged (here or on a peer) refuses egress connections without a
+    /// token; automatic halts (circuit breaker, autonomy budget) do not.
+    pub fn tokenless_egress_operator_only(mut self, operator_only: bool) -> Self {
+        self.tokenless_egress_operator_only = operator_only;
+        self
+    }
+
     /// A note for the operator who engages a principal halt (the admin API
     /// returns it as a warning): the binary sets one when such a halt does
     /// not reach every egress connection of its principal.
@@ -948,7 +1116,23 @@ impl HaltBoard {
     /// write). Call [`Self::restore`] next.
     pub fn with_store(mut self, path: PathBuf, key_file: PathBuf, create_key: bool) -> Self {
         self.store = Some(Store {
-            path,
+            location: Location::File(path),
+            key_file,
+            create_key,
+            previous_keys: Vec::new(),
+        });
+        self
+    }
+
+    /// Keeps the record in the history database only (a PostgreSQL
+    /// history: no state files' directory), sealed with a key derived from
+    /// `key_file` as [`Self::with_store`]. The binary writes
+    /// [`Self::sealed_copy`] there and hands the stored record to
+    /// [`Self::restore_anchored`]; a database that cannot be read then
+    /// engages the fail-safe halt.
+    pub fn with_database_store(mut self, key_file: PathBuf, create_key: bool) -> Self {
+        self.store = Some(Store {
+            location: Location::Database,
             key_file,
             create_key,
             previous_keys: Vec::new(),
@@ -992,9 +1176,35 @@ impl HaltBoard {
         (self.clock)()
     }
 
-    /// The path of the record, when persisted.
+    /// The path of the record, when persisted in a file.
     pub fn store_path(&self) -> Option<&std::path::Path> {
-        self.store.as_ref().map(|s| s.path.as_path())
+        match &self.store.as_ref()?.location {
+            Location::File(p) => Some(p.as_path()),
+            Location::Database => None,
+        }
+    }
+
+    /// Whether the record is persisted (in a file or in the history
+    /// database).
+    pub fn is_persisted(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Whether the record is kept in the history database only
+    /// ([`Self::with_database_store`]).
+    pub fn record_in_database(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|s| s.location == Location::Database)
+    }
+
+    /// Where the record is kept: `file`, `database` or `memory`.
+    pub fn store_kind(&self) -> &'static str {
+        match self.store.as_ref().map(|s| &s.location) {
+            Some(Location::File(_)) => "file",
+            Some(Location::Database) => "database",
+            None => "memory",
+        }
     }
 
     /// Canonical form of a target (IPv6 aggregated, IPv4-mapped folded).
@@ -1282,6 +1492,7 @@ impl HaltBoard {
         if !target_ok(&target) {
             return Err(HaltError::InvalidTarget);
         }
+        let manual = req.origin == HaltOrigin::Manual;
         let (record, replaced, evicted, generation) = {
             let mut e = lock(&self.entries);
             let current = match &target {
@@ -1382,6 +1593,11 @@ impl HaltBoard {
             generation: 0,
         };
         self.report(evicted.into_iter().chain([engaged]).collect(), generation);
+        let persistence = if manual {
+            self.confirm_copy(persistence, generation)
+        } else {
+            persistence
+        };
         Ok(Engaged {
             record,
             replaced,
@@ -1451,6 +1667,8 @@ impl HaltBoard {
             })
             .collect();
         self.report(changes, generation);
+        // A release is an operator's.
+        let persistence = self.confirm_copy(persistence, generation);
         Some(Released {
             records,
             persistence,
@@ -1756,6 +1974,7 @@ impl HaltBoard {
         let Some(store) = &self.store else {
             return Persistence::MemoryOnly;
         };
+        let in_db = store.location == Location::Database;
         let wanted = self.changes.load(Ordering::Acquire);
         let _g = lock(&self.persist_lock);
         if self.written.load(Ordering::Acquire) >= wanted && !self.dirty.load(Ordering::Acquire) {
@@ -1777,25 +1996,152 @@ impl HaltBoard {
                 // cannot be written.
                 let data = Arc::new(data);
                 self.keep_copy(body.generation, data.clone());
-                sealed::write_atomic(&store.path, &data).map_err(|e| e.to_string())
+                match &store.location {
+                    Location::File(path) => {
+                        sealed::write_atomic(path, &data).map_err(|e| e.to_string())
+                    }
+                    // The binary writes it ([`Self::copy_written`]).
+                    Location::Database => Ok(()),
+                }
             });
+        if in_db && result.is_ok() {
+            self.written.fetch_max(holds, Ordering::AcqRel);
+            return self.persistence_now();
+        }
         self.writes.fetch_add(1, Ordering::Relaxed);
+        let path = &store.location;
         match result {
             Ok(()) => {
                 self.written.fetch_max(holds, Ordering::AcqRel);
                 if self.dirty.swap(false, Ordering::AcqRel) {
-                    tracing::info!(target: "shield::halt", path = %store.path.display(), "halt record written again");
+                    tracing::info!(target: "shield::halt", path = %path, "halt record written again");
                 }
                 Persistence::Saved
             }
             Err(err) => {
                 self.write_failures.fetch_add(1, Ordering::Relaxed);
                 if !self.dirty.swap(true, Ordering::AcqRel) {
-                    tracing::error!(target: "shield::halt", path = %store.path.display(), error = %err, "cannot write the halt record; halts are in effect but are lost on a restart until a write succeeds");
+                    tracing::error!(target: "shield::halt", path = %path, error = %err, "cannot write the halt record; halts are in effect but are lost on a restart until a write succeeds");
                 }
                 Persistence::Failed
             }
         }
+    }
+
+    // ------------------------------------------------------------ the copy
+
+    /// The binary writes the copy of the record to the history database and
+    /// reports it ([`Self::copy_written`], [`Self::copy_failed`]): from now
+    /// on an operator's change waits for the copy of its generation (at
+    /// most [`COPY_WAIT`]) before it is reported done.
+    pub fn attach_copy_writer(&self) {
+        lock(&self.copy).attached = true;
+    }
+
+    /// The copy of generation `generation` is written to the history
+    /// database (with the record kept there: the record is).
+    pub fn copy_written(&self, generation: u64) {
+        {
+            let mut c = lock(&self.copy);
+            c.written = c.written.max(generation);
+            c.failing = false;
+        }
+        self.copy_cv.notify_all();
+        if self.record_in_database() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            let latest = lock(&self.sealed_copy).as_ref().map_or(0, |(g, _)| *g);
+            if generation >= latest && self.dirty.swap(false, Ordering::AcqRel) {
+                tracing::info!(target: "shield::halt", "halt record written to the history database again");
+            }
+        }
+    }
+
+    /// A write of the copy to the history database failed (with the record
+    /// kept there: of the record).
+    pub fn copy_failed(&self) {
+        lock(&self.copy).failing = true;
+        self.copy_cv.notify_all();
+        if self.record_in_database() {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// How long an operator's change waits for its copy (default
+    /// [`COPY_WAIT`]).
+    pub fn set_copy_wait(&self, wait: Duration) {
+        self.copy_wait_ms.store(
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether a writer of the copy is attached ([`Self::attach_copy_writer`]).
+    pub fn copy_writer_attached(&self) -> bool {
+        lock(&self.copy).attached
+    }
+
+    /// The highest generation of the copy written to the history database
+    /// (at startup: of the copy read there, when it verified).
+    pub fn copy_generation(&self) -> u64 {
+        lock(&self.copy).written
+    }
+
+    /// Waits, at most `wait` (blocking), until the copy of `generation` is
+    /// written. False when it is not then, when its writes fail, or when
+    /// no writer is attached.
+    pub fn wait_for_copy(&self, generation: u64, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut c = lock(&self.copy);
+        loop {
+            if !c.attached {
+                return false;
+            }
+            if c.written >= generation {
+                return true;
+            }
+            if c.failing {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            c = self
+                .copy_cv
+                .wait_timeout(c, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
+    /// The persistence of an operator's change that led to `generation`,
+    /// once its copy is written or [`COPY_WAIT`] has passed.
+    fn confirm_copy(&self, persistence: Persistence, generation: u64) -> Persistence {
+        let Some(store) = &self.store else {
+            return persistence;
+        };
+        if !lock(&self.copy).attached {
+            return persistence;
+        }
+        let wait = Duration::from_millis(self.copy_wait_ms.load(Ordering::Relaxed));
+        let written = self.wait_for_copy(generation, wait);
+        match (&store.location, written) {
+            (Location::Database, true) => Persistence::Saved,
+            (Location::Database, false) => Persistence::Failed,
+            (Location::File(_), false) if persistence == Persistence::Saved => {
+                Persistence::CopyPending
+            }
+            (Location::File(_), _) => persistence,
+        }
+    }
+
+    /// The record in the history database refused at startup, once: the
+    /// binary keeps it aside before the record of the fail-safe halt
+    /// replaces it.
+    pub fn take_rejected_record(&self) -> Option<Vec<u8>> {
+        lock(&self.rejected).take()
     }
 
     /// Keeps `data`, the record sealed at `generation`, as the copy for
@@ -1943,11 +2289,15 @@ impl HaltBoard {
         let Some(store) = &self.store else {
             return RestoreOutcome::NoStore;
         };
-        let swept = sealed::sweep_stale_tmp(&store.path);
+        let file = match &store.location {
+            Location::File(path) => path,
+            Location::Database => return self.restore_from_database(store, anchor),
+        };
+        let swept = sealed::sweep_stale_tmp(file);
         if swept > 0 {
             tracing::info!(target: "shield::halt", removed = swept, "removed stale halt record temp files");
         }
-        let loaded = sealed::read(&store.path, MAX_FILE_BYTES).and_then(|data| match data {
+        let loaded = sealed::read(file, MAX_FILE_BYTES).and_then(|data| match data {
             None => Ok(None),
             Some(data) => self
                 .open_body(store, &data)
@@ -1958,12 +2308,20 @@ impl HaltBoard {
             Anchor::Known {
                 record,
                 audit_generation,
-            } => match record.as_deref().map(|d| self.open_body(store, d)) {
+                audit_digest,
+            } => match record
+                .as_deref()
+                .map(|d| self.open_copy(store, d, *audit_generation, audit_digest.as_deref()))
+            {
                 None => (true, None, *audit_generation, None),
-                Some(Ok((b, _))) => (true, Some(b), *audit_generation, None),
+                Some(Ok(b)) => (true, Some(b), *audit_generation, None),
                 Some(Err(reason)) => (true, None, *audit_generation, Some(reason)),
             },
         };
+        // The history database holds that generation already.
+        if let Some(c) = &copy {
+            lock(&self.copy).written = c.generation;
+        }
         let now = self.now_ms();
         // The generation continues from the newest one known.
         let file_gen = loaded
@@ -1981,7 +2339,7 @@ impl HaltBoard {
         .max()
         .unwrap_or(0);
         self.record_gen.fetch_max(known, Ordering::AcqRel);
-        let path = store.path.display();
+        let path = file.display();
         match loaded {
             Err(reason) => {
                 let reason = format!("the halt record {reason}");
@@ -1991,7 +2349,7 @@ impl HaltBoard {
                 // restart stays halted. When the new file cannot be
                 // written the refused one stays in place, with the same
                 // effect.
-                let kept = sealed::copy_aside(&store.path).ok();
+                let kept = sealed::copy_aside(file).ok();
                 let pending = copy
                     .as_mut()
                     .map(|c| std::mem::take(&mut c.pending_audit))
@@ -2035,7 +2393,7 @@ impl HaltBoard {
                     if let Some(p) = &copy_problem {
                         reason.push_str(&format!(" and its copy in the history database {p}"));
                     }
-                    let kept = sealed::copy_aside(&store.path).ok();
+                    let kept = sealed::copy_aside(file).ok();
                     self.engage_failsafe(&reason, Some(body), pending, now);
                     tracing::error!(target: "shield::halt", path = %path, reason = %reason, "halt record older than its audit trail: the service is halted (fail-safe) until an operator releases the global halt");
                     return RestoreOutcome::Failsafe { reason, kept };
@@ -2075,6 +2433,121 @@ impl HaltBoard {
         }
     }
 
+    /// Opens the copy `data` of the record in the history database and
+    /// checks it against the checkpoint of the audit trail.
+    fn open_copy(
+        &self,
+        store: &Store,
+        data: &[u8],
+        audit_generation: u64,
+        audit_digest: Option<&str>,
+    ) -> Result<FileBody, String> {
+        let (body, _) = self.open_body(store, data)?;
+        match digest_problem(data, body.generation, audit_generation, audit_digest) {
+            Some(p) => Err(p),
+            None => Ok(body),
+        }
+    }
+
+    /// [`Self::restore_anchored`] of a record kept in the history database
+    /// (the record is what `anchor` holds).
+    fn restore_from_database(&self, store: &Store, anchor: &Anchor) -> RestoreOutcome {
+        let now = self.now_ms();
+        let Anchor::Known {
+            record,
+            audit_generation,
+            audit_digest,
+        } = anchor
+        else {
+            let reason = "the halt record is kept in the history database, which could not be \
+                          read at this start"
+                .to_string();
+            // Nothing is written until a start with the database.
+            self.dirty.store(true, Ordering::Release);
+            self.engage_failsafe(&reason, None, Vec::new(), now);
+            tracing::error!(target: "shield::halt", reason = %reason, "halt record unreadable: the service is halted (fail-safe) until an operator releases the global halt");
+            return RestoreOutcome::Failsafe { reason, kept: None };
+        };
+        let audit_generation = *audit_generation;
+        let opened = record.as_deref().map(|d| {
+            self.open_body(store, d).and_then(|(body, rekeyed)| {
+                match digest_problem(
+                    d,
+                    body.generation,
+                    audit_generation,
+                    audit_digest.as_deref(),
+                ) {
+                    Some(p) => Err(p),
+                    None => Ok((body, rekeyed)),
+                }
+            })
+        });
+        let record_gen = match &opened {
+            Some(Ok((b, _))) => b.generation,
+            _ => 0,
+        };
+        self.record_gen
+            .fetch_max(record_gen.max(audit_generation), Ordering::AcqRel);
+        let refused = matches!(opened, Some(Err(_)));
+        let failsafe = |reason: String, base: Option<FileBody>, pending: Vec<HaltAudit>| {
+            if refused {
+                *lock(&self.rejected) = record.clone();
+            }
+            self.engage_failsafe(&reason, base, pending, now);
+            tracing::error!(target: "shield::halt", reason = %reason, "halt record refused: the service is halted (fail-safe) until an operator releases the global halt");
+            RestoreOutcome::Failsafe { reason, kept: None }
+        };
+        match opened {
+            None if audit_generation == 0 => RestoreOutcome::Empty,
+            None => failsafe(
+                format!(
+                    "the halt record is missing from the history database although its audit \
+                     trail names its generation {audit_generation}"
+                ),
+                None,
+                Vec::new(),
+            ),
+            Some(Err(reason)) => failsafe(
+                format!("the halt record in the history database {reason}"),
+                None,
+                Vec::new(),
+            ),
+            Some(Ok((mut body, rekeyed))) => {
+                let g = body.generation;
+                let pending = std::mem::take(&mut body.pending_audit);
+                if audit_generation > g {
+                    return failsafe(
+                        format!(
+                            "the halt record in the history database (generation {g}) is older \
+                             than its audit trail (generation {audit_generation})"
+                        ),
+                        Some(body),
+                        pending,
+                    );
+                }
+                let (halts, failsafe) = {
+                    let mut e = lock(&self.entries);
+                    let halts = self.take_body(&mut e, body, now);
+                    let failsafe = e.failsafe.is_some();
+                    self.publish(&e);
+                    (halts, failsafe)
+                };
+                *lock(&self.pending_audit) = pending;
+                self.kick();
+                if rekeyed {
+                    self.persist();
+                    tracing::warn!(target: "shield::halt", "the halt record was sealed with the previous key; restored and sealed again with the configured key");
+                    return RestoreOutcome::Rekeyed { halts, failsafe };
+                }
+                if let Some(d) = record {
+                    lock(&self.copy).written = g;
+                    self.keep_copy(g, Arc::new(d.clone()));
+                }
+                RestoreOutcome::Restored { halts, failsafe }
+            }
+        }
+    }
+
     /// Restores the halts of `copy` (the record in the history database),
     /// newer than the record file (generation `file_gen`, `None`: missing),
     /// and writes the record again.
@@ -2087,7 +2560,7 @@ impl HaltBoard {
         mut pending: Vec<HaltAudit>,
         now: i64,
     ) -> RestoreOutcome {
-        let path = store.path.display();
+        let path = &store.location;
         let copy_gen = copy.generation;
         let mut reason = match file_gen {
             None => format!(
@@ -2195,19 +2668,22 @@ impl HaltSwitch for HaltBoard {
         // this option on: a walk over the halts is fine.
         let v = self.view.load();
         let now = if v.expiring { self.now_ms() } else { 0 };
+        // `halt.egress_without_token_halts: operator`: automatic halts do
+        // not count.
+        let counts = |s: &&Slot| s.operator || !self.tokenless_egress_operator_only;
         let mut hit: Option<HaltHit> = None;
         for (k, s) in &v.keys {
-            consider(&mut hit, Some(s), now, true, || {
+            consider(&mut hit, Some(s).filter(counts), now, true, || {
                 HaltTarget::Principal(Principal::Key(k.clone()))
             });
         }
         for (u, s) in &v.users {
-            consider(&mut hit, Some(s), now, true, || {
+            consider(&mut hit, Some(s).filter(counts), now, true, || {
                 HaltTarget::Principal(Principal::User(u.clone()))
             });
         }
         for (ip, s) in &v.ips {
-            consider(&mut hit, Some(s), now, true, || {
+            consider(&mut hit, Some(s).filter(counts), now, true, || {
                 HaltTarget::Principal(Principal::Ip(*ip))
             });
         }

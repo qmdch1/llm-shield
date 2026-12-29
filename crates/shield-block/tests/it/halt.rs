@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shield_block::halt::{
-    read_record, Anchor, Engage, HaltAudit, HaltBoard, HaltChange, HaltChangeKind, HaltError,
-    HaltOrigin, HaltRecord, HaltSnapshot, Persistence, RestoreOutcome, EVICTION_ACTOR, HALT_FILE,
-    MAX_HALTS,
+    check_database_record, read_record, read_record_data, Anchor, AnchorCheck, Engage, HaltAudit,
+    HaltBoard, HaltChange, HaltChangeKind, HaltError, HaltOrigin, HaltRecord, HaltSnapshot,
+    Persistence, RestoreOutcome, EVICTION_ACTOR, HALT_FILE, MAX_HALTS,
 };
 use shield_core::datetime::{self, UtcDateTime};
 use shield_core::{AutoHalt, HaltScope, HaltSubject, HaltSwitch, HaltTarget, Principal};
+use shield_history::halt_anchor::record_digest;
 
 const T0: i64 = 1_900_000_000_000;
 
@@ -1170,6 +1171,7 @@ fn anchor_of(b: &HaltBoard, audit_generation: u64) -> Anchor {
     Anchor::Known {
         record: b.sealed_copy().map(|(_, d)| d.to_vec()),
         audit_generation,
+        audit_digest: None,
     }
 }
 
@@ -1211,6 +1213,7 @@ fn a_record_missing_or_older_than_its_copy_is_recovered() {
     let first = Anchor::Known {
         record: None,
         audit_generation: 0,
+        audit_digest: None,
     };
     assert_eq!(
         b.restore_anchored(&first),
@@ -1276,6 +1279,7 @@ fn halts_that_cannot_be_established_fail_closed() {
     let RestoreOutcome::Failsafe { reason, .. } = b.restore_anchored(&Anchor::Known {
         record: None,
         audit_generation: g + 3,
+        audit_digest: None,
     }) else {
         panic!("expected the fail-safe halt");
     };
@@ -1293,6 +1297,7 @@ fn halts_that_cannot_be_established_fail_closed() {
     let garbage = Anchor::Known {
         record: Some(b"garbage".to_vec()),
         audit_generation: 0,
+        audit_digest: None,
     };
     assert!(matches!(
         b.restore_anchored(&garbage),
@@ -1329,6 +1334,7 @@ fn nothing_is_compared_without_the_database() {
     let fresh = Anchor::Known {
         record: None,
         audit_generation: 0,
+        audit_digest: None,
     };
     assert_eq!(
         b.restore_anchored(&fresh),
@@ -1384,4 +1390,298 @@ fn audit_records_are_kept_in_the_record() {
         0
     );
     assert!(b.get(&HaltTarget::Global).is_some());
+}
+
+/// A board whose record is kept in the history database only (a
+/// PostgreSQL history), sealed with a key in `dir`.
+fn in_database(dir: &std::path::Path) -> HaltBoard {
+    let (_, c) = clock();
+    HaltBoard::new()
+        .with_clock(c)
+        .with_database_store(dir.join("raw.key"), true)
+}
+
+/// What the binary stores of `b`'s record and audit trail.
+fn stored_copy(b: &HaltBoard, audit_generation: u64, digest: Option<String>) -> Anchor {
+    Anchor::Known {
+        record: b.sealed_copy().map(|(_, d)| d.to_vec()),
+        audit_generation,
+        audit_digest: digest,
+    }
+}
+
+/// With the record in the history database (no file): halts survive a
+/// restart through what the database holds, and a database that cannot
+/// be read, a record that does not verify, or one older than its audit
+/// trail engage the fail-safe halt like an unreadable file does.
+#[test]
+fn a_record_kept_in_the_history_database_follows_the_file_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = in_database(dir.path());
+    assert!(b.record_in_database() && b.is_persisted());
+    assert_eq!((b.store_path(), b.store_kind()), (None, "database"));
+    assert_eq!(
+        b.restore_anchored(&Anchor::Known {
+            record: None,
+            audit_generation: 0,
+            audit_digest: None,
+        }),
+        RestoreOutcome::Empty,
+        "first start"
+    );
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    b.engage(engage(HaltScope::Agents, "global")).unwrap();
+    assert!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .all(|f| f.unwrap().file_name() != HALT_FILE),
+        "no file"
+    );
+    let g = b.record_generation();
+    let anchor = stored_copy(&b, g, None);
+    let Anchor::Known { record, .. } = &anchor else {
+        unreachable!()
+    };
+    let summary = read_record_data(
+        record.as_deref(),
+        &dir.path().join("raw.key"),
+        false,
+        &[],
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((summary.generation, summary.halts.len()), (g, 2));
+    drop(b);
+
+    let b = in_database(dir.path());
+    assert_eq!(
+        b.restore_anchored(&anchor),
+        RestoreOutcome::Restored {
+            halts: 2,
+            failsafe: false
+        }
+    );
+    assert_eq!(b.copy_generation(), g, "the database holds it already");
+    drop(b);
+
+    // The database cannot be read at the start.
+    let b = in_database(dir.path());
+    let RestoreOutcome::Failsafe { reason, .. } = b.restore_anchored(&Anchor::Unavailable) else {
+        panic!("fail-safe");
+    };
+    assert!(reason.contains("could not be read"), "{reason}");
+    assert_eq!(b.stats().persistence, Persistence::Failed);
+    drop(b);
+
+    // A record that does not verify is kept aside for the binary.
+    let b = in_database(dir.path());
+    let garbage = Anchor::Known {
+        record: Some(b"garbage".to_vec()),
+        audit_generation: g,
+        audit_digest: None,
+    };
+    assert!(matches!(
+        b.restore_anchored(&garbage),
+        RestoreOutcome::Failsafe { .. }
+    ));
+    assert_eq!(b.take_rejected_record().as_deref(), Some(&b"garbage"[..]));
+    assert_eq!(b.take_rejected_record(), None, "once");
+    drop(b);
+
+    // Older than its audit trail: fail-safe over the halts it holds.
+    let b = in_database(dir.path());
+    let Anchor::Known { record, .. } = anchor.clone() else {
+        unreachable!()
+    };
+    let RestoreOutcome::Failsafe { reason, .. } = b.restore_anchored(&Anchor::Known {
+        record,
+        audit_generation: g + 2,
+        audit_digest: None,
+    }) else {
+        panic!("fail-safe");
+    };
+    assert!(reason.contains("older than its audit trail"), "{reason}");
+    assert!(b.get(&target("key:a")).is_some());
+    assert!(b.stats().failsafe);
+}
+
+/// The checkpoint row of the audit trail names the copy's digest: a copy
+/// of that generation with other bytes is refused (with the record in the
+/// database: fail-safe; next to a file: the file is kept), and doctor's
+/// check says so.
+#[test]
+fn a_copy_other_than_the_one_its_checkpoint_names_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = in_database(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    let g = b.record_generation();
+    let (_, written) = b.sealed_copy().unwrap();
+    let named = record_digest(&written);
+    // Sealed again at the same generation (other bytes).
+    b.set_pending_audit(vec![HaltAudit::new(
+        T0,
+        "ops".into(),
+        "[halt] engaged key:a".into(),
+        "{}".into(),
+    )]);
+    let (g2, other) = b.sealed_copy().unwrap();
+    assert_eq!(g2, g);
+    assert_ne!(*other, *written);
+    drop(b);
+    let key = dir.path().join("raw.key");
+    assert_eq!(
+        check_database_record(Some(&written), &key, false, &[], g, Some(&named), T0),
+        Ok(AnchorCheck::Consistent)
+    );
+    assert!(check_database_record(Some(&other), &key, false, &[], g, Some(&named), T0).is_err());
+
+    let b = in_database(dir.path());
+    let RestoreOutcome::Failsafe { reason, .. } = b.restore_anchored(&Anchor::Known {
+        record: Some(other.to_vec()),
+        audit_generation: g,
+        audit_digest: Some(named.clone()),
+    }) else {
+        panic!("refused");
+    };
+    assert!(
+        reason.contains("is not the record its audit trail names"),
+        "{reason}"
+    );
+    drop(b);
+    let b = in_database(dir.path());
+    assert!(matches!(
+        b.restore_anchored(&Anchor::Known {
+            record: Some(written.to_vec()),
+            audit_generation: g,
+            audit_digest: Some(named.clone()),
+        }),
+        RestoreOutcome::Restored { halts: 1, .. }
+    ));
+
+    // Next to a file: the file wins, the copy is replaced by it.
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.engage(engage(HaltScope::All, "key:a")).unwrap();
+    let g = b.record_generation();
+    let anchor = Anchor::Known {
+        record: Some(b"{}".to_vec()),
+        audit_generation: g,
+        audit_digest: Some(named),
+    };
+    drop(b);
+    let b = stored(dir.path());
+    assert!(matches!(
+        b.restore_anchored(&anchor),
+        RestoreOutcome::Restored { halts: 1, .. }
+    ));
+}
+
+/// An operator's change waits for the copy of its generation in the
+/// history database (the binary reports it); when the copy cannot be
+/// written the change is in effect and says the copy lags. Automatic
+/// halts do not wait.
+#[test]
+fn an_operator_change_waits_for_its_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Arc::new(stored(dir.path()));
+    b.restore();
+    // Without a writer nothing waits.
+    assert_eq!(
+        b.engage(engage(HaltScope::All, "key:a"))
+            .unwrap()
+            .persistence,
+        Persistence::Saved
+    );
+    b.attach_copy_writer();
+    // A slow machine is not a lagging copy.
+    b.set_copy_wait(std::time::Duration::from_secs(60));
+    // A writer that stores every change's copy.
+    let weak = Arc::downgrade(&b);
+    b.add_hook(Arc::new(move |c: &HaltChange| {
+        let (weak, g) = (weak.clone(), c.generation);
+        std::thread::spawn(move || {
+            if let Some(b) = weak.upgrade() {
+                b.copy_written(g);
+            }
+        });
+    }));
+    let r = b.engage(engage(HaltScope::All, "key:b")).unwrap();
+    assert_eq!(r.persistence, Persistence::Saved);
+    assert!(b.copy_generation() >= b.record_generation());
+    let r = b.release(&target("key:b"), "ops", None).unwrap();
+    assert_eq!(r.persistence, Persistence::Saved);
+    assert!(!b.wait_for_copy(
+        b.record_generation() + 1,
+        std::time::Duration::from_millis(1)
+    ));
+
+    // The database cannot be written: no wait, the copy lags.
+    let dir = tempfile::tempdir().unwrap();
+    let b = stored(dir.path());
+    b.restore();
+    b.attach_copy_writer();
+    b.copy_failed();
+    let r = b.engage(engage(HaltScope::All, "key:c")).unwrap();
+    assert_eq!(r.persistence, Persistence::CopyPending);
+    assert_eq!(b.stats().persistence, Persistence::Saved, "the file is");
+    let auto = b
+        .engage(Engage {
+            origin: HaltOrigin::Auto,
+            ..engage(HaltScope::Agents, "key:d")
+        })
+        .unwrap();
+    assert_eq!(auto.persistence, Persistence::Saved, "automatic: no wait");
+    assert_eq!(
+        b.release(&target("key:c"), "ops", None)
+            .unwrap()
+            .persistence,
+        Persistence::CopyPending
+    );
+
+    // With the record in the database, it is not kept until then.
+    let dir = tempfile::tempdir().unwrap();
+    let b = in_database(dir.path());
+    b.restore_anchored(&Anchor::Known {
+        record: None,
+        audit_generation: 0,
+        audit_digest: None,
+    });
+    b.attach_copy_writer();
+    b.copy_failed();
+    let r = b.engage(engage(HaltScope::All, "key:c")).unwrap();
+    assert_eq!(r.persistence, Persistence::Failed);
+    assert_eq!(b.stats().persistence, Persistence::Failed);
+    b.copy_written(b.record_generation());
+    assert_eq!(b.stats().persistence, Persistence::Saved);
+    assert_eq!(
+        serde_json::to_value(Persistence::CopyPending).unwrap(),
+        "copy_pending"
+    );
+}
+
+/// `halt.egress_without_token_halts: operator`: automatic halts do not
+/// refuse egress connections without a token; an operator's does.
+#[test]
+fn tokenless_egress_can_follow_operator_halts_only() {
+    let (_, c) = clock();
+    let b = HaltBoard::new()
+        .with_clock(c)
+        .refuse_tokenless_egress(true)
+        .tokenless_egress_operator_only(true);
+    b.engage(Engage {
+        origin: HaltOrigin::Auto,
+        actor: "circuit_breaker".into(),
+        ..engage(HaltScope::Agents, "key:auto")
+    })
+    .unwrap();
+    assert_eq!(b.egress_without_token(), None, "automatic: not counted");
+    b.engage(engage(HaltScope::Agents, "user:u")).unwrap();
+    assert_eq!(
+        b.egress_without_token().unwrap().target,
+        target("user:u"),
+        "an operator's halt counts"
+    );
 }

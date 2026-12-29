@@ -13,7 +13,22 @@
 //! event) and the audit trail of halt changes: one admin audit row per
 //! change, queued (in memory and in the halt record) while the audit
 //! store cannot be written, and written with its original time and actor
-//! once it can.
+//! once it can, and a checkpoint row ([`HALT_CHECKPOINT_ENDPOINT`]) at
+//! every start and every [`CHECKPOINT_EVERY`] naming the copy's generation
+//! and digest. With a PostgreSQL history the copy is the record (no file).
+//! An operator's change waits for its copy ([`HaltBoard::attach_copy_writer`]);
+//! the copy of the latest record is written on a graceful shutdown
+//! ([`HaltFlush`]).
+//!
+//! What reaches the SIEM off-host: every start with a persisted record
+//! publishes the record's generation and what the start found (its reason
+//! starts with `[halt_record_start generation=N ...]`), every change its
+//! generation (`[halt_record generation=N change=...]`), so a SIEM rule
+//! sees a generation that went down or a store that was created again
+//! while halts existed. A history database
+//! that did not exist before this start while the data directory shows an
+//! earlier start, and a history database that cannot be used at the
+//! start, raise events of their own.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
@@ -31,6 +46,7 @@ use shield_core::datetime;
 use shield_core::{
     Action, EventKind, EventSink, HaltTarget, Principal, SecurityEvent, Severity, Source, Stage,
 };
+use shield_history::halt_anchor::{record_digest, HALT_CHECKPOINT_ENDPOINT};
 use shield_history::{AdminRecord, HistoryStore, HALT_AUDIT_PREFIX};
 use tokio::sync::mpsc;
 
@@ -43,20 +59,41 @@ const EXPIRY_TICK: Duration = Duration::from_secs(1);
 const LEDGER_RETRY: Duration = Duration::from_secs(10);
 /// Longest actor kept in an audit record of a halt change (characters).
 const MAX_AUDIT_ACTOR_CHARS: usize = 256;
+/// How often the ledger writes a checkpoint row of the halt record while
+/// Shield runs (and once at every start): shorter than the shortest
+/// retention (1 day), so the newest halt row always names the latest
+/// generation.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// The tokens that start the reason of an event of a start and of a
+/// change with the halt record's state (`[halt_record_start generation=N
+/// ...]`, `[halt_record generation=N ...]`): first, so a long note never
+/// pushes them out of a message cut at its length limit, and a SIEM rule
+/// matches them at the start.
+const RECORD_START_TOKEN: &str = "halt_record_start";
+const RECORD_CHANGE_TOKEN: &str = "halt_record";
+/// The history store's sink: the Info event of a start does not go there
+/// (nor to the notifications it feeds), only to the SIEM and the log.
+const HISTORY_SINK: &str = "history";
 
 /// The board: persisted as `halt-state.json` in the state files'
 /// directory, sealed with a key derived from their base key
 /// (`history.raw_encryption_key_file` when set, never created; else
 /// `responses-state.key` there, created by the first write). With the
 /// raw key set, a record still sealed with `responses-state.key` (written
-/// before the raw key was configured) is read and sealed again. In memory
-/// only with an in-memory history.
+/// before the raw key was configured) is read and sealed again. With a
+/// PostgreSQL history (no state files' directory) the record is kept in
+/// the history database only, sealed with a key derived from
+/// `history.raw_encryption_key_file` (which such a history needs). In
+/// memory only with an in-memory history.
 pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
     // IPv6 halts aggregate like blocks (the block list's default prefix).
     let mut b = HaltBoard::new()
         .with_node(node)
         .refuse_tokenless_egress(
             cfg.halt.egress_without_token == shield_config::EgressWithoutToken::Refuse,
+        )
+        .tokenless_egress_operator_only(
+            cfg.halt.egress_without_token_halts == shield_config::EgressWithoutTokenHalts::Operator,
         )
         .with_egress_warning(egress_warning(cfg))
         .with_agent_principals(&cfg.halt.agent_principals);
@@ -66,8 +103,88 @@ pub(crate) fn board(cfg: &Config, node: Option<String>) -> Arc<HaltBoard> {
         for p in previous {
             b = b.with_previous_key(p);
         }
+    } else if let Some(key) = database_record_key(cfg) {
+        b = b.with_database_store(key, false);
     }
     Arc::new(b)
+}
+
+/// The key of a halt record kept in a PostgreSQL history database
+/// (`history.raw_encryption_key_file`); `None` for any other history.
+fn database_record_key(cfg: &Config) -> Option<std::path::PathBuf> {
+    cfg.history
+        .url
+        .starts_with("postgres")
+        .then(|| cfg.history.raw_encryption_key_file.clone())
+        .flatten()
+}
+
+/// The SQLite file of the history (`None`: in memory, or not SQLite).
+fn history_file(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next()?;
+    (!path.is_empty() && !path.contains(":memory:") && !path.starts_with("file::memory"))
+        .then(|| std::path::PathBuf::from(path))
+}
+
+/// What the data directory showed of the history database before this
+/// start opened it ([`history_before_start`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HistoryBefore {
+    /// The SQLite history database did not exist (or was empty).
+    created: bool,
+    /// Then: the files next to it that only an earlier start leaves.
+    earlier_use: Vec<String>,
+}
+
+/// Looks at the history database's directory before the database is
+/// opened (call before `shield_history::start_with`): a database created
+/// by this start while files of an earlier start are there (its chain
+/// key and side files, the halt record, the state files) was deleted, or
+/// the directory was put back from an older copy without it; the halt
+/// record and its copy may be gone with it. A first start finds nothing;
+/// an upgrade finds the database.
+pub(crate) fn history_before_start(cfg: &Config) -> HistoryBefore {
+    let Some(db) = history_file(&cfg.history.url) else {
+        return HistoryBefore::default();
+    };
+    if std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) {
+        return HistoryBefore::default();
+    }
+    HistoryBefore {
+        created: true,
+        earlier_use: earlier_use(&db),
+    }
+}
+
+/// The files next to the history database `db` that an earlier start
+/// leaves, by name.
+fn earlier_use(db: &std::path::Path) -> Vec<String> {
+    let dir = match db.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = db
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    [
+        format!("{name}-wal"),
+        format!("{name}-shm"),
+        format!("{name}.chain.key"),
+        format!("{name}.chain.key.checkpoint"),
+        HALT_FILE.to_string(),
+        shield_proxy::STATE_KEY_FILE.to_string(),
+        "responses-state.json".into(),
+        "quota-state.json".into(),
+        "risk-state.json".into(),
+        "integrity-baseline.json".into(),
+    ]
+    .into_iter()
+    .filter(|n| std::fs::symlink_metadata(dir.join(n)).is_ok())
+    .collect()
 }
 
 /// The halt record's base key file in `dir`, whether it may be created,
@@ -134,10 +251,16 @@ pub(crate) fn breaker(
 
 /// Restores the board's record: a halt survives a restart. A record that
 /// cannot be read or verified halts everything (fail closed) until an
-/// operator releases `global`; that returns the Critical event to publish.
+/// operator releases `global`; that returns a Critical event to publish.
 /// A record that is missing or older than its copy in the history
 /// database (`ledger`) is replaced by the copy, with a Critical event too.
-pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Option<SecurityEvent> {
+/// Also returned: a Critical event when the history database was created
+/// by this start although the data directory shows an earlier one, a High
+/// one when the record could not be compared with its copy, and, when
+/// none of these, an Info event with the kill switch's state. The reason of
+/// each starts with the record's generation and what the start found
+/// ([`RECORD_START_TOKEN`]) for the SIEM.
+pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Vec<SecurityEvent> {
     if board.store_path().is_some() {
         if let Some(why) = &ledger.unanchored {
             tracing::warn!(
@@ -147,15 +270,17 @@ pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Option<SecurityEven
             );
         }
     }
-    match board.restore_anchored(&ledger.anchor) {
+    let outcome = board.restore_anchored(&ledger.anchor);
+    let mut events = Vec::new();
+    let state = match outcome {
         RestoreOutcome::NoStore => {
             tracing::warn!(
                 target: "shield::halt",
                 "the history is in memory: halts are not persisted and end at a restart"
             );
-            None
+            return events;
         }
-        RestoreOutcome::Empty => None,
+        RestoreOutcome::Empty => "empty",
         RestoreOutcome::Restored { halts, failsafe }
         | RestoreOutcome::Rekeyed { halts, failsafe } => {
             if halts > 0 || failsafe {
@@ -168,13 +293,14 @@ pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Option<SecurityEven
             }
             if failsafe {
                 // Still halted from an earlier damaged record: say so again.
-                board
-                    .get(&HaltTarget::Global)
-                    .filter(|r| r.origin == HaltOrigin::Failsafe)
-                    .map(|r| failsafe_event(&r, None))
-            } else {
-                None
+                events.extend(
+                    board
+                        .get(&HaltTarget::Global)
+                        .filter(|r| r.origin == HaltOrigin::Failsafe)
+                        .map(|r| failsafe_event(&r, None)),
+                );
             }
+            "restored"
         }
         RestoreOutcome::Recovered {
             halts,
@@ -189,7 +315,7 @@ pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Option<SecurityEven
                      operator releases the halt of global (shield resume global --note ...)",
                 );
             }
-            Some(
+            events.push(
                 SecurityEvent::new(
                     EventKind::Halted,
                     Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -198,16 +324,110 @@ pub(crate) fn restore(board: &HaltBoard, ledger: &Ledger) -> Option<SecurityEven
                 )
                 .with_severity(Severity::Critical)
                 .with_reason(text),
-            )
+            );
+            "recovered"
         }
         RestoreOutcome::Failsafe { reason, kept } => {
             ledger.status.set_rollback(&reason);
             let kept = kept.map(|p| p.display().to_string());
-            board
-                .get(&HaltTarget::Global)
-                .map(|r| failsafe_event(&r, Some((reason, kept))))
+            events.extend(
+                board
+                    .get(&HaltTarget::Global)
+                    .map(|r| failsafe_event(&r, Some((reason, kept)))),
+            );
+            "failsafe"
+        }
+    };
+    let history = &ledger.history;
+    if history.created && !history.earlier_use.is_empty() && ledger.store.is_some() {
+        let why = format!(
+            "the history database was created at this start, but its directory shows an earlier \
+             start ({}): it was deleted, or the directory was put back without it; a halt \
+             record deleted with it cannot be told from a first start, so halts in effect \
+             before may be lifted (check the data directory, its backups and the SIEM's halt \
+             events; shield halt lists what is in effect now)",
+            history.earlier_use.join(", ")
+        );
+        tracing::error!(target: "shield::halt", "{why}");
+        ledger.status.set_rollback(&why);
+        events.push(ledger_event(Severity::Critical, why));
+    }
+    if board.store_path().is_some() {
+        if let Some(why) = &ledger.unanchored {
+            events.push(ledger_event(
+                Severity::High,
+                format!(
+                    "{why}: the halt record was not compared with its copy in the history \
+                     database at this start, and the copy is not written until a start with \
+                     the database; a record deleted or replaced by an older copy is not \
+                     detected (halts keep working)"
+                ),
+            ));
         }
     }
+    if events.is_empty() {
+        events.push(state_event(board));
+    }
+    let token = start_token(board, ledger, state);
+    for ev in &mut events {
+        let text = ev.reason_text.take().unwrap_or_default();
+        ev.reason_text = Some(format!("{token} {text}"));
+    }
+    events
+}
+
+/// The Info event of a start that found nothing wrong: what the kill
+/// switch holds (`system.halted` while something is halted, else
+/// `system.resumed`).
+fn state_event(board: &HaltBoard) -> SecurityEvent {
+    let n = board.list().len();
+    let (kind, text) = if n > 0 {
+        (
+            EventKind::Halted,
+            format!("kill switch at start: {n} halt(s) in effect (shield halt to list them)"),
+        )
+    } else {
+        (
+            EventKind::Resumed,
+            "kill switch at start: nothing is halted".to_string(),
+        )
+    };
+    SecurityEvent::new(
+        kind,
+        Source::from_peer(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        Stage::Transport,
+        Action::Allow,
+    )
+    .with_severity(Severity::Info)
+    .with_reason(text)
+}
+
+/// The token of a start: the record's generation and what the start
+/// found (`record`: empty, restored, recovered or failsafe; `store`: file
+/// or database; `anchor`: compared with the history database or not;
+/// `history`: existing, created by this start, or unavailable).
+fn start_token(board: &HaltBoard, ledger: &Ledger, state: &str) -> String {
+    let history = if ledger.store.is_none() {
+        "unavailable"
+    } else if ledger.history.created {
+        "created"
+    } else {
+        "existing"
+    };
+    let anchor = if ledger.unanchored.is_none() {
+        "compared"
+    } else {
+        "not_compared"
+    };
+    let stats = board.stats();
+    format!(
+        "[{RECORD_START_TOKEN} generation={} record={state} store={} anchor={anchor} \
+         history={history} halts={} failsafe={}]",
+        board.record_generation(),
+        board.store_kind(),
+        stats.principals_all + stats.principals_agents + usize::from(stats.global.is_some()),
+        stats.failsafe
+    )
 }
 
 fn failsafe_event(r: &HaltRecord, why: Option<(String, Option<String>)>) -> SecurityEvent {
@@ -247,23 +467,33 @@ fn failsafe_event(r: &HaltRecord, why: Option<(String, Option<String>)>) -> Secu
 /// only, as the instance that made them published their event. An expiry
 /// is published by the instance that engaged the halt (`node`), and on
 /// every instance for the global halt. Publishes `startup` first (the
-/// fail-safe event of [`restore`]), and starts the expiry task and the
-/// ledger's (every reported change is also an audit row, and every change
-/// a new copy of the record in the history database).
+/// events of [`restore`]), and starts the expiry task and the ledger's
+/// (every reported change is also an audit row, and every change a new
+/// copy of the record in the history database, which an operator's
+/// change waits for). Returns what writes the copy of the latest record
+/// at a graceful shutdown.
 pub(crate) fn start(
     board: &Arc<HaltBoard>,
     sinks: Vec<Arc<dyn EventSink>>,
     node: Option<String>,
-    startup: Option<SecurityEvent>,
+    startup: Vec<SecurityEvent>,
     ledger: Ledger,
-) {
+) -> HaltFlush {
     // Unbounded: changes are bounded by the board (at most one per target
     // per call), and the sinks queue without waiting for the network.
     let (tx, mut rx) = mpsc::unbounded_channel::<SecurityEvent>();
-    if let Some(ev) = startup {
+    // The Info event of a quiet start goes to the SIEM and the log only.
+    let (quiet, startup): (Vec<_>, Vec<_>) = startup
+        .into_iter()
+        .partition(|ev| ev.severity == Severity::Info);
+    for ev in startup {
         let _ = tx.send(ev);
     }
     let (ledger_tx, ledger_rx) = mpsc::unbounded_channel::<Option<HaltAudit>>();
+    let flush = HaltFlush {
+        board: Arc::downgrade(board),
+        wake: ledger_tx.clone(),
+    };
     let events = tx.clone();
     board.add_hook(Arc::new(move |c: &HaltChange| {
         let now = datetime::unix_millis(datetime::UtcDateTime::now());
@@ -275,6 +505,9 @@ pub(crate) fn start(
         }
     }));
     let mut core = ledger.into_core(board);
+    if core.anchored {
+        board.attach_copy_writer();
+    }
     let weak = Arc::downgrade(board);
     tokio::spawn(async move {
         let mut rx = ledger_rx;
@@ -299,6 +532,11 @@ pub(crate) fn start(
         }
     });
     tokio::spawn(async move {
+        for ev in &quiet {
+            for s in sinks.iter().filter(|s| s.name() != HISTORY_SINK) {
+                s.publish(ev).await;
+            }
+        }
         while let Some(ev) = rx.recv().await {
             for s in &sinks {
                 s.publish(&ev).await;
@@ -316,6 +554,44 @@ pub(crate) fn start(
             let _ = tokio::task::spawn_blocking(move || b.expire()).await;
         }
     });
+    flush
+}
+
+/// Writes the copy of the latest halt record to the history database at a
+/// graceful shutdown ([`start`]): automatic halts and expiries do not wait
+/// for it when they are made.
+pub(crate) struct HaltFlush {
+    board: Weak<HaltBoard>,
+    wake: mpsc::UnboundedSender<Option<HaltAudit>>,
+}
+
+impl HaltFlush {
+    /// Waits at most `wait` for the copy of the latest record. True when
+    /// it is written (or nothing is to be written).
+    pub(crate) async fn flush(&self, wait: Duration) -> bool {
+        let Some(b) = self.board.upgrade() else {
+            return true;
+        };
+        let Some((generation, _)) = b.sealed_copy() else {
+            return true;
+        };
+        if !b.copy_writer_attached() || b.copy_generation() >= generation {
+            return true;
+        }
+        let _ = self.wake.send(None);
+        let written = tokio::task::spawn_blocking(move || b.wait_for_copy(generation, wait))
+            .await
+            .unwrap_or(false);
+        if !written {
+            tracing::warn!(
+                target: "shield::halt",
+                generation,
+                "the copy of the halt record in the history database was not written before the \
+                 shutdown; the next start writes it (the record itself is kept)"
+            );
+        }
+        written
+    }
 }
 
 /// The halt record's copy and the audit trail of halt changes in the
@@ -335,6 +611,9 @@ pub(crate) struct Ledger {
     /// The record's copy is written: it was read at this start, so a
     /// newer copy is never replaced by an older record.
     anchored: bool,
+    /// What the data directory showed before the history database was
+    /// opened.
+    history: HistoryBefore,
     status: Arc<LedgerStatus>,
 }
 
@@ -352,6 +631,14 @@ pub(crate) struct LedgerStatus {
     dropped: AtomicU64,
     /// The generation of the copy last written to the history database.
     anchored_generation: AtomicU64,
+    /// The generation the last checkpoint row named.
+    checkpoint_generation: AtomicU64,
+    /// Where the record is kept (`file`, `database`, `memory`).
+    store: &'static str,
+    /// The history database was created by this start, and the files that
+    /// show an earlier one.
+    history_created: bool,
+    earlier_use: Vec<String>,
 }
 
 impl LedgerStatus {
@@ -359,12 +646,21 @@ impl LedgerStatus {
         *self.rollback.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
     }
 
-    fn json(&self) -> serde_json::Value {
+    fn json(&self, board: Option<&HaltBoard>) -> serde_json::Value {
+        let copy = self.anchored_generation.load(Ordering::Relaxed);
+        let sealed = board.and_then(|b| b.sealed_copy()).map_or(0, |(g, _)| g);
+        let attached = board.is_some_and(|b| b.copy_writer_attached());
         serde_json::json!({
+            "store": self.store,
             "rollback_check": self.unanchored.is_none(),
             "rollback_check_off": self.unanchored,
             "startup_problem": *self.rollback.lock().unwrap_or_else(|e| e.into_inner()),
-            "copy_generation": self.anchored_generation.load(Ordering::Relaxed),
+            "history_created": self.history_created,
+            "earlier_use": self.earlier_use,
+            "record_generation": board.map_or(0, |b| b.record_generation()),
+            "copy_generation": copy,
+            "copy_lagging": attached && sealed > copy,
+            "checkpoint_generation": self.checkpoint_generation.load(Ordering::Relaxed),
             "audit": {
                 "queued": self.queued.load(Ordering::Relaxed),
                 "written_late": self.written_late.load(Ordering::Relaxed),
@@ -375,35 +671,61 @@ impl LedgerStatus {
 }
 
 impl Ledger {
-    fn new(anchor: Anchor, unanchored: Option<String>, store: Option<HistoryStore>) -> Self {
+    fn new(
+        board: &HaltBoard,
+        anchor: Anchor,
+        unanchored: Option<String>,
+        store: Option<HistoryStore>,
+        history: HistoryBefore,
+    ) -> Self {
         let anchored = matches!(anchor, Anchor::Known { .. });
         Self {
             anchor,
             status: Arc::new(LedgerStatus {
                 unanchored: unanchored.clone(),
+                store: board.store_kind(),
+                history_created: history.created,
+                earlier_use: history.earlier_use.clone(),
                 ..Default::default()
             }),
             unanchored,
             store,
             anchored,
+            history,
         }
     }
 
     /// `halt_record` of `/admin/status`.
-    pub(crate) fn status_source(&self) -> shield_admin::StatusSource {
-        let s = self.status.clone();
-        Arc::new(move || s.json())
+    pub(crate) fn status_source(&self, board: &Arc<HaltBoard>) -> shield_admin::StatusSource {
+        let (s, b) = (self.status.clone(), Arc::downgrade(board));
+        Arc::new(move || s.json(b.upgrade().as_deref()))
     }
 
+    /// The ledger's task state, once the board is restored.
     fn into_core(self, board: &HaltBoard) -> LedgerCore {
         let queue: VecDeque<HaltAudit> = board.pending_audit().into();
         self.status
             .queued
             .store(queue.len() as u64, Ordering::Relaxed);
+        // The copy the history database holds (it verified at the
+        // restore): not written again at the same generation, so the
+        // digest a checkpoint names stays the one stored.
+        let held = board.copy_generation();
+        let digest = match &self.anchor {
+            Anchor::Known {
+                record: Some(d), ..
+            } if held > 0 => Some((held, record_digest(d))),
+            _ => None,
+        };
+        self.status
+            .anchored_generation
+            .store(held, Ordering::Relaxed);
         LedgerCore {
             store: self.store,
-            anchored: self.anchored && board.store_path().is_some(),
-            anchored_generation: 0,
+            anchored: self.anchored && board.is_persisted(),
+            anchored_generation: held,
+            digest,
+            checkpoint_due_ms: 0,
             waiting: !queue.is_empty(),
             queue,
             failing: None,
@@ -419,45 +741,67 @@ impl Ledger {
 /// (history in memory or not on SQLite), a history that runs in memory
 /// because its database could not be opened, or a database that cannot be
 /// read.
-pub(crate) async fn ledger(board: &HaltBoard, history: &shield_history::HistorySink) -> Ledger {
+pub(crate) async fn ledger(
+    board: &HaltBoard,
+    history: &shield_history::HistorySink,
+    before: HistoryBefore,
+) -> Ledger {
     ledger_with(
         board,
         history.is_persistent().then(|| history.store().clone()),
+        before,
     )
     .await
 }
 
 /// [`ledger`] with the durable history store, if there is one.
-async fn ledger_with(board: &HaltBoard, store: Option<HistoryStore>) -> Ledger {
-    if board.store_path().is_none() {
+async fn ledger_with(
+    board: &HaltBoard,
+    store: Option<HistoryStore>,
+    before: HistoryBefore,
+) -> Ledger {
+    if !board.is_persisted() {
         return Ledger::new(
+            board,
             Anchor::Unavailable,
-            Some("the halt record is not persisted (history not on a SQLite file)".into()),
+            Some(
+                "the halt record is not persisted (history in memory, or PostgreSQL without \
+                 history.raw_encryption_key_file)"
+                    .into(),
+            ),
             store,
+            before,
         );
     }
     let Some(st) = &store else {
         return Ledger::new(
+            board,
             Anchor::Unavailable,
-            Some("the history database is not available".into()),
+            Some("the history database could not be opened at this start".into()),
             None,
+            before,
         );
     };
     match st.halt_anchor().await {
         Ok(a) => Ledger::new(
+            board,
             Anchor::Known {
                 record: a.record.map(String::into_bytes),
                 audit_generation: a.audit_generation,
+                audit_digest: a.audit_digest,
             },
             None,
             store,
+            before,
         ),
         Err(e) => Ledger::new(
+            board,
             Anchor::Unavailable,
             Some(format!(
                 "the copy of the halt record in the history database cannot be read ({e})"
             )),
             store,
+            before,
         ),
     }
 }
@@ -469,6 +813,10 @@ struct LedgerCore {
     /// The record's copy is written (see [`Ledger::anchored`]).
     anchored: bool,
     anchored_generation: u64,
+    /// The generation and digest of the copy the history database holds.
+    digest: Option<(u64, String)>,
+    /// When the next checkpoint row is due (Unix ms; 0: at the next step).
+    checkpoint_due_ms: i64,
     /// Audit records of halt changes, oldest first.
     queue: VecDeque<HaltAudit>,
     /// Some were waiting (since a failed write, or restored with the
@@ -565,7 +913,7 @@ impl LedgerCore {
     }
 
     async fn write(&mut self, b: &HaltBoard) -> Result<(), String> {
-        let Some(st) = &self.store else {
+        let Some(st) = self.store.clone() else {
             // No copy is kept then (the record was not compared at this
             // start); only audit records make an outage worth reporting.
             return if self.queue.is_empty() {
@@ -575,17 +923,28 @@ impl LedgerCore {
             };
         };
         if self.anchored {
+            // A record in the database refused at the start: kept aside
+            // before the fail-safe record replaces it.
+            if let Some(rejected) = b.take_rejected_record() {
+                let text = String::from_utf8_lossy(&rejected);
+                if let Err(e) = st.set_rejected_halt_record(&text).await {
+                    tracing::error!(target: "shield::halt", error = %e, "cannot keep the refused halt record aside in the history database");
+                }
+            }
             if let Some((generation, data)) = b.sealed_copy() {
                 if generation > self.anchored_generation {
                     let text = std::str::from_utf8(&data)
                         .map_err(|e| format!("the sealed halt record is not text ({e})"))?;
-                    st.set_halt_record(text)
-                        .await
-                        .map_err(|e| format!("cannot store the copy of the halt record: {e}"))?;
+                    if let Err(e) = st.set_halt_record(text).await {
+                        b.copy_failed();
+                        return Err(format!("cannot store the copy of the halt record: {e}"));
+                    }
                     self.anchored_generation = generation;
+                    self.digest = Some((generation, record_digest(&data)));
                     self.status
                         .anchored_generation
                         .store(generation, Ordering::Relaxed);
+                    b.copy_written(generation);
                 }
             }
         }
@@ -607,8 +966,56 @@ impl LedgerCore {
             }
             self.queue.pop_front();
         }
+        self.checkpoint(&st, b.store_kind()).await
+    }
+
+    /// Writes the checkpoint row when it is due: the generation and digest
+    /// of the copy the history database holds, so the newest halt row
+    /// names them whatever retention removed.
+    async fn checkpoint(&mut self, st: &HistoryStore, store: &str) -> Result<(), String> {
+        let now = datetime::unix_millis(datetime::UtcDateTime::now());
+        if !self.anchored || now < self.checkpoint_due_ms {
+            return Ok(());
+        }
+        // No copy yet: the first one written is checkpointed at once.
+        let Some((generation, digest)) = self.digest.clone() else {
+            return Ok(());
+        };
+        let a = checkpoint_of(generation, &digest, store, now);
+        st.log_admin_record(&AdminRecord {
+            id: &a.id,
+            ts_ms: a.ts_ms,
+            admin_id: &a.actor,
+            endpoint: &a.endpoint,
+            query: Some(&a.detail),
+            status: None,
+            client_ip: None,
+        })
+        .await
+        .map_err(|e| format!("cannot write the checkpoint of the halt record: {e}"))?;
+        self.checkpoint_due_ms = now + CHECKPOINT_EVERY.as_millis() as i64;
+        self.status
+            .checkpoint_generation
+            .store(generation, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// The checkpoint row of the copy of generation `generation` with
+/// `digest` (an admin audit row of actor `shield`).
+fn checkpoint_of(generation: u64, digest: &str, store: &str, at_ms: i64) -> HaltAudit {
+    HaltAudit::new(
+        at_ms,
+        "shield".into(),
+        HALT_CHECKPOINT_ENDPOINT.into(),
+        serde_json::json!({
+            "generation": generation,
+            "change": "checkpoint",
+            "record_sha256": digest,
+            "store": store,
+        })
+        .to_string(),
+    )
 }
 
 fn ledger_event(severity: Severity, reason: String) -> SecurityEvent {
@@ -688,9 +1095,19 @@ pub(crate) fn doctor_checks(cfg: &Config) -> Vec<crate::doctor::Check> {
         out.push(crate::doctor::Check {
             name: "halt.egress".into(),
             status: crate::doctor::Status::Info,
-            message: "while a principal halt is in effect, egress connections without their \
-                      request's egress token are refused (halt.egress_without_token: refuse)"
-                .into(),
+            message: if cfg.halt.egress_without_token_halts
+                == shield_config::EgressWithoutTokenHalts::Operator
+            {
+                "while a principal halt an operator engaged is in effect, egress connections \
+                 without their request's egress token are refused (halt.egress_without_token: \
+                 refuse, halt.egress_without_token_halts: operator; automatic halts reach them \
+                 by their token only)"
+                    .into()
+            } else {
+                "while a principal halt is in effect, egress connections without their \
+                 request's egress token are refused (halt.egress_without_token: refuse)"
+                    .into()
+            },
         });
     }
     let a = &cfg.halt.auto;
@@ -785,16 +1202,49 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         status,
         message,
     };
-    let Some(dir) = shield_proxy::halt_state_dir(cfg) else {
-        return checked(
-            Status::Info,
-            "the history is in memory: halts are not kept across a restart".into(),
-        );
-    };
-    let path = dir.join(HALT_FILE);
-    let (key, create, previous) = record_keys(cfg, &dir);
     let now = datetime::unix_millis(datetime::UtcDateTime::now());
-    match shield_block::halt::read_record_with(&path, &key, create, &previous, now) {
+    let (read, path) = match shield_proxy::halt_state_dir(cfg) {
+        Some(dir) => {
+            let path = dir.join(HALT_FILE);
+            let (key, create, previous) = record_keys(cfg, &dir);
+            (
+                shield_block::halt::read_record_with(&path, &key, create, &previous, now),
+                path.display().to_string(),
+            )
+        }
+        None => match database_record_key(cfg) {
+            Some(key) => match read_anchor_now(&cfg.history.url) {
+                Ok(row) => (
+                    shield_block::halt::read_record_data(
+                        row.and_then(|r| r.record).as_deref().map(str::as_bytes),
+                        &key,
+                        false,
+                        &[],
+                        now,
+                    ),
+                    "the halt record in the history database".to_string(),
+                ),
+                Err(e) => {
+                    return checked(
+                        Status::Warn,
+                        format!(
+                            "the halt record is kept in the history database, which cannot be \
+                             read now ({e}); if Shield cannot read it at its start it refuses \
+                             every request (fail-safe) until an operator runs: shield resume \
+                             global --note \"<why>\""
+                        ),
+                    )
+                }
+            },
+            None => {
+                return checked(
+                    Status::Info,
+                    "the history is in memory: halts are not kept across a restart".into(),
+                )
+            }
+        },
+    };
+    match read {
         Ok(None) => checked(Status::Ok, "no halt in effect".into()),
         Ok(Some(s)) if s.failsafe.is_some() => checked(
             Status::Fail,
@@ -826,18 +1276,38 @@ fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         Err(e) => checked(
             Status::Fail,
             format!(
-                "{} cannot be used ({e}): at the next start Shield refuses every request \
-                 (fail-safe) until an operator runs: shield resume global --note \"<why>\"",
-                path.display()
+                "{path} cannot be used ({e}): at the next start Shield refuses every request \
+                 (fail-safe) until an operator runs: shield resume global --note \"<why>\""
             ),
         ),
     }
 }
 
+/// The halt record's anchor in the history database at `url`, read
+/// without changing anything (on its own runtime and thread: the caller
+/// may run in one).
+fn read_anchor_now(url: &str) -> Result<Option<shield_history::HaltAnchorRow>, String> {
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?
+            .block_on(shield_history::read_halt_anchor(&url))
+            .map_err(|e| e.to_string())
+    })
+    .join()
+    .unwrap_or_else(|_| Err("the check panicked".into()))
+}
+
 /// `shield doctor`: the halt record compared with its copy in the history
 /// database (read-only), and the audit records of halt changes waiting in
-/// it. `None` when there is nothing to compare (history in memory, no
-/// database yet, or a record the `halt` check already refuses).
+/// it; with the record in the database, the record compared with its
+/// audit trail. `None` when there is nothing to compare (history in
+/// memory, no database yet, or a record the `halt` check already
+/// refuses). A history database that is missing while its directory
+/// shows an earlier start is said too (the next start raises a critical
+/// event).
 fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
     use crate::doctor::{Check, Status};
     let checked = |status, message: String| Check {
@@ -845,10 +1315,60 @@ fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
         status,
         message,
     };
-    let dir = shield_proxy::halt_state_dir(cfg)?;
+    let now = datetime::unix_millis(datetime::UtcDateTime::now());
+    let Some(dir) = shield_proxy::halt_state_dir(cfg) else {
+        // The record is in the history database (PostgreSQL).
+        let key = database_record_key(cfg)?;
+        let row = read_anchor_now(&cfg.history.url).ok()??;
+        let verdict = shield_block::halt::check_database_record(
+            row.record.as_deref().map(str::as_bytes),
+            &key,
+            false,
+            &[],
+            row.audit_generation,
+            row.audit_digest.as_deref(),
+            now,
+        );
+        return Some(match verdict {
+            Ok(AnchorCheck::Empty) => checked(
+                Status::Ok,
+                "no halt record in the history database yet".into(),
+            ),
+            Ok(AnchorCheck::Consistent | AnchorCheck::Behind { .. }) => checked(
+                Status::Ok,
+                "the halt record in the history database is as new as its audit trail".into(),
+            ),
+            Ok(AnchorCheck::Unrecoverable(why)) => checked(
+                Status::Fail,
+                format!(
+                    "{why}: at the next start Shield refuses every request (fail-safe) until an \
+                     operator runs: shield resume global --note \"<why>\""
+                ),
+            ),
+            Err(why) => checked(
+                Status::Fail,
+                format!(
+                    "the halt record in the history database {why}: at the next start Shield \
+                     refuses every request (fail-safe) until an operator runs: shield resume \
+                     global --note \"<why>\""
+                ),
+            ),
+        });
+    };
+    let before = history_before_start(cfg);
+    if before.created && !before.earlier_use.is_empty() {
+        return Some(checked(
+            Status::Fail,
+            format!(
+                "the history database is missing, but its directory shows an earlier start ({}): \
+                 it was deleted, or the directory was put back without it; the next start raises \
+                 a critical event, and halts recorded only there are not known",
+                before.earlier_use.join(", ")
+            ),
+        ));
+    }
     let path = dir.join(HALT_FILE);
     let (key, create, previous) = record_keys(cfg, &dir);
-    let now = datetime::unix_millis(datetime::UtcDateTime::now());
     let pending = shield_block::halt::read_record_with(&path, &key, create, &previous, now)
         .ok()?
         .map_or(0, |s| s.pending_audit);
@@ -858,19 +1378,7 @@ fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
              trail (written once Shield runs with its history database)"
         )
     });
-    // Its own runtime on its own thread: the caller may run in one.
-    let url = cfg.history.url.clone();
-    let anchor = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?
-            .block_on(shield_history::read_halt_anchor(&url))
-            .map_err(|e| e.to_string())
-    })
-    .join()
-    .unwrap_or_else(|_| Err("the check panicked".into()));
-    let row = match anchor {
+    let row = match read_anchor_now(&cfg.history.url) {
         Ok(Some(row)) => row,
         Ok(None) => return None,
         Err(e) => {
@@ -891,6 +1399,7 @@ fn doctor_anchor_check(cfg: &Config) -> Option<crate::doctor::Check> {
         &previous,
         row.record.as_deref().map(str::as_bytes),
         row.audit_generation,
+        row.audit_digest.as_deref(),
         now,
     )
     .ok()?;
@@ -1030,6 +1539,12 @@ fn event_of(c: &HaltChange, node: Option<&str>, now_ms: i64) -> Option<SecurityE
             reason.push_str(&format!(" (replaces the halt of {})", old.scope));
         }
     }
+    // The generation, for a SIEM rule that follows it across restarts.
+    let reason = format!(
+        "[{RECORD_CHANGE_TOKEN} generation={} change={}] {reason}",
+        c.generation,
+        kind_name(c.kind)
+    );
     Some(
         SecurityEvent::new(kind, source_of(&r.target), Stage::Transport, Action::Allow)
             .with_severity(severity)
@@ -1298,6 +1813,25 @@ mod tests {
         .unwrap();
         use shield_core::HaltSwitch;
         assert!(b.egress_without_token().is_some());
+
+        // `halt.egress_without_token_halts: operator`: automatic halts do
+        // not count.
+        let only = format!(
+            "{listen}halt: {{ egress_without_token: refuse, egress_without_token_halts: operator }}\n"
+        );
+        let c = check(&only).unwrap();
+        assert!(c.message.contains("an operator engaged"), "{}", c.message);
+        let b = board(&config(&only), None);
+        b.engage(Engage {
+            target: "key:team-b".parse().unwrap(),
+            scope: HaltScope::Agents,
+            until: None,
+            origin: HaltOrigin::Auto,
+            actor: shield_block::breaker::ACTOR.into(),
+            note: None,
+        })
+        .unwrap();
+        assert!(b.egress_without_token().is_none());
     }
 
     #[tokio::test]
@@ -1374,9 +1908,34 @@ mod tests {
         assert!(c.message.contains("at the next start"), "{}", c.message);
     }
 
-    /// [`restore`] without the history database (nothing compared).
+    /// [`restore`] without the history database (nothing compared): its
+    /// critical event, if any.
     async fn plain(b: &HaltBoard) -> Option<SecurityEvent> {
-        restore(b, &ledger_with(b, None).await)
+        alarm(restore(
+            b,
+            &ledger_with(b, None, HistoryBefore::default()).await,
+        ))
+        .filter(|e| e.severity == Severity::Critical)
+    }
+
+    /// The first event of a start that is more than its Info state event.
+    fn alarm(events: Vec<SecurityEvent>) -> Option<SecurityEvent> {
+        events.into_iter().find(|e| e.severity > Severity::Info)
+    }
+
+    /// The `[halt_record_start ...]` token that starts the reason of a
+    /// start's events (the same on every one of them).
+    fn start_evidence(events: &[SecurityEvent]) -> String {
+        let all: Vec<&str> = events
+            .iter()
+            .map(|e| {
+                let text = e.reason_text.as_deref().unwrap();
+                assert!(text.starts_with("[halt_record_start "), "{text}");
+                &text[..=text.find(']').unwrap()]
+            })
+            .collect();
+        assert!(all.windows(2).all(|w| w[0] == w[1]), "{all:?}");
+        all[0].to_string()
     }
 
     /// A configuration with its history in `dir`, and that history's store.
@@ -1413,8 +1972,26 @@ mod tests {
         Arc<Mutex<Vec<HaltAudit>>>,
         Arc<LedgerStatus>,
     ) {
+        let (b, events, core, seen, status) =
+            started_with(cfg, store, HistoryBefore::default()).await;
+        (b, alarm(events), core, seen, status)
+    }
+
+    /// [`started`] with every event of the start, and what the data
+    /// directory showed before.
+    async fn started_with(
+        cfg: &Config,
+        store: Option<&HistoryStore>,
+        before: HistoryBefore,
+    ) -> (
+        Arc<HaltBoard>,
+        Vec<SecurityEvent>,
+        LedgerCore,
+        Arc<Mutex<Vec<HaltAudit>>>,
+        Arc<LedgerStatus>,
+    ) {
         let b = board(cfg, Some("shield-a".into()));
-        let l = ledger_with(&b, store.cloned()).await;
+        let l = ledger_with(&b, store.cloned(), before).await;
         let ev = restore(&b, &l);
         let status = l.status.clone();
         let seen: Arc<Mutex<Vec<HaltAudit>>> = Arc::default();
@@ -1457,13 +2034,27 @@ mod tests {
         }
     }
 
+    /// The audit rows of halt changes (not the checkpoints).
     async fn halt_rows(store: &HistoryStore) -> Vec<shield_history::AdminAccessRow> {
         store
             .admin_access_log(500)
             .await
             .unwrap()
             .into_iter()
-            .filter(|r| r.endpoint.starts_with(HALT_AUDIT_PREFIX))
+            .filter(|r| {
+                r.endpoint.starts_with(HALT_AUDIT_PREFIX) && r.endpoint != HALT_CHECKPOINT_ENDPOINT
+            })
+            .collect()
+    }
+
+    /// The checkpoint rows of the halt record.
+    async fn checkpoint_rows(store: &HistoryStore) -> Vec<shield_history::AdminAccessRow> {
+        store
+            .admin_access_log(500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.endpoint == HALT_CHECKPOINT_ENDPOINT)
             .collect()
     }
 
@@ -1475,9 +2066,10 @@ mod tests {
         assert!(ev.is_none(), "first start: {ev:?}");
         assert!(b.list().is_empty());
         assert!(step(&mut core, &b, &seen).await.is_empty());
-        let s = status.json();
+        let s = status.json(Some(&b));
         assert_eq!(s["rollback_check"], true, "{s}");
         assert!(s["startup_problem"].is_null(), "{s}");
+        assert_eq!(s["store"], "file", "{s}");
         let c = doctor_anchor_check(&cfg).expect("compared");
         assert_eq!(c.status, crate::doctor::Status::Ok, "{}", c.message);
     }
@@ -1544,7 +2136,7 @@ mod tests {
             until.map(datetime::unix_millis),
             "its remaining time"
         );
-        assert!(status.json()["startup_problem"].is_string());
+        assert!(status.json(Some(&b))["startup_problem"].is_string());
         // The record is written again: the next start is quiet.
         assert!(dir.path().join(HALT_FILE).exists());
         assert!(step(&mut core, &b, &seen).await.is_empty());
@@ -1593,26 +2185,340 @@ mod tests {
         );
     }
 
-    /// Without the history database nothing is compared: no event, and
-    /// the limit is said (log, status).
+    /// Without the history database (it could not be opened at the start)
+    /// nothing is compared: the limit is said in the log, the status and a
+    /// High `system.degraded` event, which carries the record's generation.
     #[tokio::test]
-    async fn without_the_history_database_nothing_is_compared() {
+    async fn a_history_database_that_cannot_be_opened_raises_an_event() {
         let dir = tempfile::tempdir().unwrap();
         let (cfg, _store) = stored(dir.path()).await;
-        let (b, ev, mut core, seen, status) = started(&cfg, None).await;
-        assert!(ev.is_none());
+        let (b, events, mut core, seen, status) =
+            started_with(&cfg, None, HistoryBefore::default()).await;
+        let ev = alarm(events.clone()).expect("an event");
+        assert_eq!(
+            (ev.kind, ev.severity),
+            (EventKind::SystemDegraded, Severity::High)
+        );
+        let text = ev.reason_text.clone().unwrap();
+        assert!(text.contains("could not be opened"), "{text}");
+        assert!(text.contains("not compared"), "{text}");
+        assert!(
+            start_evidence(&events).contains("anchor=not_compared history=unavailable"),
+            "{events:?}"
+        );
         b.engage(manual("key:team-a", HaltScope::All)).unwrap();
         let events = step(&mut core, &b, &seen).await;
         assert_eq!(events.len(), 1, "the audit record waits: {events:?}");
         drop(b);
         std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
         let (b, ev, _, _, status2) = started(&cfg, None).await;
-        assert!(ev.is_none(), "{ev:?}");
+        assert_eq!(ev.map(|e| e.severity), Some(Severity::High));
         assert!(b.list().is_empty(), "the documented limit");
-        for s in [status.json(), status2.json()] {
+        for s in [status.json(Some(&b)), status2.json(None)] {
             assert_eq!(s["rollback_check"], false, "{s}");
             assert!(s["rollback_check_off"].is_string(), "{s}");
         }
+    }
+
+    /// Every start publishes the record's generation and what it found,
+    /// and every change its generation, so a SIEM can follow it across
+    /// restarts.
+    #[tokio::test]
+    async fn starts_and_changes_carry_the_record_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, store) = stored(dir.path()).await;
+        let (b, events, mut core, seen, _) =
+            started_with(&cfg, Some(&store), HistoryBefore::default()).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            (events[0].kind, events[0].severity),
+            (EventKind::Resumed, Severity::Info)
+        );
+        assert_eq!(
+            start_evidence(&events),
+            "[halt_record_start generation=0 record=empty store=file anchor=compared \
+             history=existing halts=0 failsafe=false]"
+        );
+        let r = b.engage(manual("key:team-a", HaltScope::All)).unwrap();
+        let change = HaltChange {
+            kind: HaltChangeKind::Engaged,
+            record: r.record,
+            replaced: None,
+            actor: "alice".into(),
+            note: None,
+            remote: None,
+            generation: b.record_generation(),
+        };
+        let ev = event_of(&change, Some("shield-a"), NOW).unwrap();
+        let g = b.record_generation();
+        let text = ev.reason_text.unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "[halt_record generation={g} change=engaged] key:team-a"
+            )),
+            "{text}"
+        );
+        step(&mut core, &b, &seen).await;
+        drop(b);
+        let (b, events, ..) = started_with(&cfg, Some(&store), HistoryBefore::default()).await;
+        assert_eq!(
+            (events[0].kind, events[0].severity),
+            (EventKind::Halted, Severity::Info)
+        );
+        let evidence = start_evidence(&events);
+        assert!(
+            evidence.starts_with(&format!(
+                "[halt_record_start generation={} record=restored",
+                b.record_generation()
+            )),
+            "{evidence}"
+        );
+        assert!(evidence.ends_with("halts=1 failsafe=false]"), "{evidence}");
+    }
+
+    /// A history database created by this start while its directory shows
+    /// an earlier one raises a critical event (and `shield doctor` says so
+    /// before); a first start and a database that is there raise nothing.
+    #[tokio::test]
+    async fn a_history_database_created_again_is_critical() {
+        // A first start: nothing there.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("h.db");
+        let cfg = Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: secret }} ] }}\n\
+                 history: {{ url: 'sqlite://{}' }}\n",
+                db.display()
+            ),
+            |_| None,
+        )
+        .unwrap();
+        let before = history_before_start(&cfg);
+        assert!(
+            before.created && before.earlier_use.is_empty(),
+            "{before:?}"
+        );
+        let (_, store) = stored(dir.path()).await;
+        let (b, events, mut core, seen, status) = started_with(&cfg, Some(&store), before).await;
+        assert!(alarm(events.clone()).is_none(), "{events:?}");
+        assert!(start_evidence(&events).contains("history=created"));
+        assert_eq!(status.json(None)["history_created"], true);
+        b.engage(manual("key:team-a", HaltScope::All)).unwrap();
+        step(&mut core, &b, &seen).await;
+        drop(b);
+        store.close().await;
+        // The audit chain's key file the history keeps next to its database.
+        std::fs::write(dir.path().join("h.db.chain.key"), "k").unwrap();
+        assert_eq!(
+            history_before_start(&cfg),
+            HistoryBefore::default(),
+            "the database is there"
+        );
+
+        // The database and its side files are gone, the rest is there.
+        for f in std::fs::read_dir(dir.path()).unwrap() {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("h.db") && !name.ends_with(".chain.key") {
+                std::fs::remove_file(dir.path().join(&name)).unwrap();
+            }
+        }
+        std::fs::remove_file(dir.path().join(HALT_FILE)).unwrap();
+        let c = doctor_anchor_check(&cfg).expect("said");
+        assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
+        assert!(c.message.contains("h.db.chain.key"), "{}", c.message);
+        let before = history_before_start(&cfg);
+        assert!(before.created, "{before:?}");
+        assert!(
+            before.earlier_use.contains(&"h.db.chain.key".to_string())
+                && before
+                    .earlier_use
+                    .contains(&shield_proxy::STATE_KEY_FILE.to_string()),
+            "{before:?}"
+        );
+        let (_, store) = stored(dir.path()).await;
+        let (b, events, _, _, status) = started_with(&cfg, Some(&store), before).await;
+        let ev = alarm(events.clone()).expect("a critical event");
+        assert_eq!(
+            (ev.kind, ev.severity),
+            (EventKind::SystemDegraded, Severity::Critical)
+        );
+        assert!(
+            ev.reason_text.unwrap().contains("created at this start"),
+            "the reason"
+        );
+        assert!(start_evidence(&events).contains("generation=0 record=empty"));
+        assert!(b.list().is_empty(), "nothing to restore from");
+        let s = status.json(Some(&b));
+        assert!(s["startup_problem"].is_string(), "{s}");
+        assert!(
+            s["earlier_use"].as_array().is_some_and(|a| !a.is_empty()),
+            "{s}"
+        );
+    }
+
+    /// The checkpoint rows: one at the start once a copy is held, one
+    /// every [`CHECKPOINT_EVERY`], naming the copy's generation and digest;
+    /// with them, an older copy put back with an older record is refused
+    /// (fail-safe), and a copy other than the one named is not trusted.
+    #[tokio::test]
+    async fn checkpoints_name_the_copy_in_the_history_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, store) = stored(dir.path()).await;
+        let (b, _, mut core, seen, status) = started(&cfg, Some(&store)).await;
+        assert!(step(&mut core, &b, &seen).await.is_empty());
+        assert!(checkpoint_rows(&store).await.is_empty(), "no copy yet");
+        b.engage(manual("key:team-a", HaltScope::All)).unwrap();
+        step(&mut core, &b, &seen).await;
+        let old_file = std::fs::read(dir.path().join(HALT_FILE)).unwrap();
+        let old_copy = store.halt_anchor().await.unwrap().record.unwrap();
+        b.engage(manual("global", HaltScope::All)).unwrap();
+        step(&mut core, &b, &seen).await;
+        // Due again: a second row, naming the latest copy.
+        core.checkpoint_due_ms = 0;
+        step(&mut core, &b, &seen).await;
+        let rows = checkpoint_rows(&store).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let a = store.halt_anchor().await.unwrap();
+        let copy = a.record.clone().unwrap();
+        assert_eq!(a.audit_digest, Some(record_digest(copy.as_bytes())));
+        assert_eq!(a.audit_generation, b.sealed_copy().unwrap().0);
+        assert_eq!(
+            status.json(Some(&b))["checkpoint_generation"],
+            a.audit_generation
+        );
+        assert_eq!(status.json(Some(&b))["copy_lagging"], false);
+        drop(b);
+
+        // Record and copy put back to an older generation together.
+        std::fs::write(dir.path().join(HALT_FILE), &old_file).unwrap();
+        store.set_halt_record(&old_copy).await.unwrap();
+        let c = doctor_anchor_check(&cfg).unwrap();
+        assert_eq!(c.status, crate::doctor::Status::Fail, "{}", c.message);
+        let (b, ev, ..) = started(&cfg, Some(&store)).await;
+        let ev = ev.expect("a critical event");
+        assert!(ev.reason_text.unwrap().contains("audit trail"));
+        assert!(b.stats().failsafe);
+    }
+
+    /// The ledger running: an operator's change is reported once its copy
+    /// is in the history database; when the copy cannot be written the
+    /// change is in effect and says so; the copy of an automatic change is
+    /// written by the shutdown's flush at the latest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_change_is_reported_once_its_copy_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, store) = stored(dir.path()).await;
+        let b = board(&cfg, Some("shield-a".into()));
+        let l = ledger_with(&b, Some(store.clone()), HistoryBefore::default()).await;
+        let startup = restore(&b, &l);
+        let status = l.status_source(&b);
+        let flush = start(&b, Vec::new(), Some("shield-a".into()), startup, l);
+        assert!(b.copy_writer_attached());
+        // A slow machine is not a lagging copy.
+        b.set_copy_wait(Duration::from_secs(60));
+        let engage = |e: Engage| {
+            let b = b.clone();
+            async move {
+                tokio::task::spawn_blocking(move || b.engage(e).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let r = engage(manual("key:team-a", HaltScope::All)).await;
+        assert_eq!(r.persistence, shield_block::halt::Persistence::Saved);
+        let held = store.halt_anchor().await.unwrap().record.unwrap();
+        assert_eq!(
+            held.as_bytes(),
+            &b.sealed_copy().unwrap().1[..],
+            "the copy of this change is stored before it is reported"
+        );
+        // An automatic halt does not wait; the flush writes its copy.
+        engage(Engage {
+            origin: HaltOrigin::Auto,
+            actor: shield_block::breaker::ACTOR.into(),
+            ..manual("user:kim", HaltScope::Agents)
+        })
+        .await;
+        assert!(flush.flush(Duration::from_secs(30)).await);
+        assert!(b.copy_generation() >= b.sealed_copy().unwrap().0);
+        assert_eq!(status()["copy_lagging"], false);
+
+        // The history database cannot be written.
+        store.close().await;
+        let r = engage(manual("key:team-b", HaltScope::All)).await;
+        assert_eq!(r.persistence, shield_block::halt::Persistence::CopyPending);
+        assert!(b.get(&"key:team-b".parse().unwrap()).is_some(), "in effect");
+        assert_eq!(status()["copy_lagging"], true);
+        assert!(!flush.flush(Duration::from_secs(1)).await);
+    }
+
+    /// With a PostgreSQL history the record is kept in the history
+    /// database only (no file): restored from there, written through the
+    /// ledger, and a database that cannot be read engages the fail-safe
+    /// halt. Run here against a SQLite store with the board set up as for
+    /// PostgreSQL.
+    #[tokio::test]
+    async fn a_record_kept_in_the_history_database_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, store) = stored(dir.path()).await;
+        let key = dir.path().join("raw.key");
+        let db_board = || {
+            Arc::new(
+                HaltBoard::new()
+                    .with_node(Some("shield-a".into()))
+                    .with_database_store(key.clone(), true),
+            )
+        };
+        let b = db_board();
+        let l = ledger_with(&b, Some(store.clone()), HistoryBefore::default()).await;
+        let events = restore(&b, &l);
+        assert!(start_evidence(&events).contains("record=empty store=database"));
+        let mut core = l.into_core(&b);
+        b.engage(manual("key:team-a", HaltScope::All)).unwrap();
+        core.push(None);
+        core.step(&Arc::downgrade(&b)).await;
+        assert!(!dir.path().join(HALT_FILE).exists(), "no file");
+        assert!(store.halt_anchor().await.unwrap().record.is_some());
+        assert_eq!(
+            b.stats().persistence,
+            shield_block::halt::Persistence::Saved
+        );
+        drop(b);
+
+        let b = db_board();
+        let l = ledger_with(&b, Some(store.clone()), HistoryBefore::default()).await;
+        let events = restore(&b, &l);
+        assert!(alarm(events.clone()).is_none(), "{events:?}");
+        assert!(b.get(&"key:team-a".parse().unwrap()).is_some());
+        drop(b);
+
+        // The database cannot be read at the start: fail-safe.
+        let b = db_board();
+        let l = ledger_with(&b, None, HistoryBefore::default()).await;
+        let ev = alarm(restore(&b, &l)).expect("an event");
+        assert_eq!(
+            (ev.kind, ev.severity),
+            (EventKind::Halted, Severity::Critical)
+        );
+        assert!(b.stats().failsafe);
+
+        // A record that does not verify is kept aside, then replaced.
+        store.set_halt_record("garbage").await.unwrap();
+        let b = db_board();
+        let l = ledger_with(&b, Some(store.clone()), HistoryBefore::default()).await;
+        let ev = alarm(restore(&b, &l)).expect("an event");
+        assert_eq!(ev.severity, Severity::Critical);
+        let mut core = l.into_core(&b);
+        core.step(&Arc::downgrade(&b)).await;
+        assert_ne!(
+            store.halt_anchor().await.unwrap().record.as_deref(),
+            Some("garbage")
+        );
+        assert_eq!(
+            store.rejected_halt_record().await.unwrap().as_deref(),
+            Some("garbage"),
+            "kept aside"
+        );
     }
 
     /// Halt changes made while the audit trail cannot be written are
@@ -1635,7 +2541,7 @@ mod tests {
         assert_eq!(events[0].kind, EventKind::SystemDegraded);
         assert_eq!(events[0].severity, Severity::High);
         assert_eq!(b.pending_audit().len(), 1, "kept in the halt record");
-        assert_eq!(status.json()["audit"]["queued"], 1);
+        assert_eq!(status.json(None)["audit"]["queued"], 1);
         // Still down: nothing new is said.
         b.release(&HaltTarget::Global, "bob", Some("all clear".into()))
             .unwrap();
@@ -1663,7 +2569,7 @@ mod tests {
             shield_history::clock::fmt_ms(1_800_000_000_000),
             "the original time"
         );
-        assert_eq!(status.json()["audit"]["written_late"], 2);
+        assert_eq!(status.json(None)["audit"]["written_late"], 2);
 
         // Across a restart: what waits in the halt record is written by
         // the next start, once.
