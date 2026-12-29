@@ -14573,7 +14573,10 @@ struct DataState {
 /// `http` / `xh`, `Invoke-WebRequest` / `Invoke-RestMethod` and of the
 /// programs that open a URL ([`FETCHERS`]), read in the command lines and
 /// code the call runs as [`credential_transfer`] reads them (wrappers,
-/// nested shells, variables). What a command sends to the machine itself,
+/// nested shells, variables); the literal URLs and bodies of the requests
+/// of interpreter code (`python -c`, `node -e`: [`NetCode::sent_literals`])
+/// and PowerShell's hashtable bodies ([`ps_hashtable_bodies`]). What a
+/// command sends to the machine itself,
 /// and what it sends from a file, is not kept; a call longer or more
 /// deeply nested than the walk follows is read in part.
 pub(super) fn sent_data(tool: &str, args: &Value) -> Vec<SentData> {
@@ -14581,6 +14584,175 @@ pub(super) fn sent_data(tool: &str, args: &Value) -> Vec<SentData> {
     s.data = Some(Box::default());
     s.walk(taken(tool, args));
     s.data.map(|d| d.sent).unwrap_or_default()
+}
+
+/// A number as JSON gives it, of `t`.
+fn json_number(t: &str) -> Option<Value> {
+    let t = t.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(Value::from(n));
+    }
+    let n = t.parse::<f64>().ok()?;
+    serde_json::Number::from_f64(n).map(Value::Number)
+}
+
+/// Hashtable literals of PowerShell sent as the body or form of a request
+/// (`Invoke-RestMethod URL -Method Post -Body @{age=34; name='x'}`, `-Form
+/// @{...}`, `$b = @{...}; irm URL -Body $b`), as JSON, when `line` names
+/// an `http(s)` URL of another machine. The shell walk reads `;` as the end
+/// of a command, which a hashtable holds; this reads the line as written.
+/// A value that is not a literal reads `${}`.
+fn ps_hashtable_bodies(line: &str) -> Vec<SentData> {
+    let lower = line.to_ascii_lowercase();
+    let request = ["invoke-restmethod", "invoke-webrequest", "irm ", "iwr "]
+        .iter()
+        .any(|w| lower.contains(w));
+    if !request || !lower.contains("@{") {
+        return Vec::new();
+    }
+    let far = lower
+        .split(|c: char| c.is_whitespace() || "'\"`;()".contains(c))
+        .any(|w| (w.starts_with("http://") || w.starts_with("https://")) && !local_url(w));
+    if !far {
+        return Vec::new();
+    }
+    let b = lower.as_bytes();
+    let mut tables: Vec<(Option<&str>, Value)> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("@{").map(|k| k + from) {
+        let Some(end) = ps_closing(b, at + 1) else {
+            break;
+        };
+        // `$NAME = @{...}`
+        let before = lower[..at].trim_end();
+        let name = before
+            .strip_suffix('=')
+            .map(|n| n.trim_end())
+            .and_then(|n| {
+                let start = n.rfind(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+                (n.as_bytes()[start] == b'$').then(|| &n[start + 1..])
+            });
+        tables.push((name, ps_hashtable(&line[at + 2..end])));
+        from = end + 1;
+        if tables.len() >= MAX_SENT_DATA {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, _) in lower.match_indices(['-']) {
+        let rest = &lower[k + 1..];
+        let Some(rest) = ["body", "form"].iter().find_map(|o| rest.strip_prefix(o)) else {
+            continue;
+        };
+        if !lower[..k].ends_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t', ':']);
+        let table = if rest.starts_with("@{") {
+            let at = lower.len() - rest.len();
+            ps_closing(b, at + 1).map(|e| ps_hashtable(&line[at + 2..e]))
+        } else if let Some(var) = rest.strip_prefix('$') {
+            let var: &str = var
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            tables
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == Some(var))
+                .map(|(_, t)| t.clone())
+        } else {
+            None
+        };
+        if let Some(t) = table {
+            out.push(SentData::Body(t.to_string()));
+        }
+    }
+    out
+}
+
+/// The `}` that closes the `{` at `open` in `b`, past quoted text and
+/// escapes.
+fn ps_closing(b: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut quote, mut i) = (0usize, None, open);
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            _ if c == b'\\' || c == b'`' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
+/// `@{` and `}`; set apart by `;` or lines), as a JSON object: a quoted or
+/// numeric value as it is, `$true` / `$false`, anything else `${}`.
+fn ps_hashtable(t: &str) -> Value {
+    let mut m = serde_json::Map::new();
+    let (mut quote, mut start) = (None, 0);
+    let mut entries = Vec::new();
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i <= b.len() {
+        let c = b.get(i).copied();
+        match (quote, c) {
+            (_, Some(b'\\' | b'`')) => i += 1,
+            (Some(q), Some(c)) if c == q => quote = None,
+            (Some(_), Some(_)) => {}
+            (None, Some(q @ (b'\'' | b'"'))) => quote = Some(q),
+            (_, None) | (None, Some(b';' | b'\n')) => {
+                entries.push(&t[start..i.min(t.len())]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let unquote = |v: &str| {
+        let v = v.trim();
+        for q in ['\'', '"'] {
+            if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+                return Some(inner.to_string());
+            }
+        }
+        None
+    };
+    for e in entries.into_iter().take(MAX_DATA_ITEMS) {
+        let Some((k, v)) = e.split_once('=') else {
+            continue;
+        };
+        let key = unquote(k).unwrap_or_else(|| k.trim().to_string());
+        let v = v.trim();
+        let value = match v.to_ascii_lowercase().as_str() {
+            "$true" => Value::Bool(true),
+            "$false" => Value::Bool(false),
+            "$null" => Value::Null,
+            _ => match unquote(v) {
+                // `"$x"` is the variable's value.
+                Some(text) if !(v.starts_with('"') && text.contains('$')) => Value::String(text),
+                Some(_) => Value::String(UNKNOWN_DATA.to_string()),
+                None => json_number(v).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string())),
+            },
+        };
+        if !key.is_empty() && !not_data_key(&key.to_ascii_lowercase()) {
+            m.insert(key, value);
+        }
+    }
+    Value::Object(m)
 }
 
 /// An expanded word as [`SentData`] holds it.
@@ -14629,6 +14801,9 @@ impl TransferScan {
             match t {
                 Taken::Line(_, env) | Taken::Code(_, env, _) if env.deep => self.fail(),
                 Taken::Line(cmd, env) => {
+                    if self.data.is_some() {
+                        self.note_data(ps_hashtable_bodies(&cmd));
+                    }
                     self.run(&written(cmd), 0, &env, &Flow::default());
                 }
                 Taken::Code(code, env, shown) => {
@@ -18096,6 +18271,34 @@ const CODE_CARRIERS: &[&str] = &[
     "min",
     "chunk",
 ];
+/// A value of code that is not a literal, as [`SentData`] holds it
+/// ([`NetCode::sent_literals`]).
+const UNKNOWN_DATA: &str = "${}";
+/// Dicts within dicts read as data ([`NetCode::value_of`]).
+const MAX_DATA_NESTING: usize = 4;
+/// Entries of one dict or list read as data.
+const MAX_DATA_ITEMS: usize = 256;
+
+/// A key of a request whose value is no data it sends: headers, a login,
+/// how it connects.
+fn not_data_key(k: &str) -> bool {
+    matches!(
+        k,
+        "headers"
+            | "header"
+            | "auth"
+            | "cookies"
+            | "cookie"
+            | "cert"
+            | "proxies"
+            | "proxy"
+            | "timeout"
+            | "verify"
+            | "agent"
+            | "method"
+    )
+}
+
 /// Words one of which is in code that uses the network.
 const NET_WORDS: &[&str] = &[
     "request",
@@ -18397,6 +18600,159 @@ impl<'a> NetCode<'a> {
         }
     }
 
+    /// The object of the call whose `(` is at `p`: `requests` of
+    /// `requests.post(...)`, `https.request` of `https.request(...).end(V)`.
+    fn callee_of(&self, p: usize) -> Option<&'a str> {
+        let c = &self.e.c;
+        p.checked_sub(3)
+            .filter(|_| c.sym(p - 2) == '.')
+            .and_then(|q| match c.sym(q) {
+                ')' => (c.mate[q] as usize).checked_sub(1).and_then(|f| c.name(f)),
+                _ => c.name(q),
+            })
+    }
+
+    /// What the calls of the code that send to another machine
+    /// ([`Self::sends`], [`Self::external`]) send as written in the code
+    /// (the data walk, [`sent_data`]): the URLs among their arguments, and
+    /// each argument that is literal text, or a dict or object literal
+    /// (`json={...}`, `data='a=1'`, `params={...}`, `{body:
+    /// JSON.stringify({...})}`), as JSON ([`Self::json_of`]). Nothing is
+    /// evaluated: a value that is not a literal reads `${}`. Headers and
+    /// logins are not data.
+    fn sent_literals(&self) -> Vec<SentData> {
+        let c = &self.e.c;
+        let mut out = Vec::new();
+        if !self.net {
+            return out;
+        }
+        for p in 1..c.t.len() {
+            if c.sym(p) != '(' || out.len() >= MAX_SENT_DATA {
+                continue;
+            }
+            let Some(f) = c.name(p - 1) else {
+                continue;
+            };
+            let Some(stream) = self.sends(f, self.callee_of(p)) else {
+                continue;
+            };
+            if !self.external(p, stream) {
+                continue;
+            }
+            let end = (c.mate[p] as usize).min(c.t.len());
+            let mut i = p + 1;
+            while i < end {
+                let arg_end = self.item_end(i, end);
+                // `json=V` (Python), `json: V` is an object's.
+                let (key, v) = match (c.name(i), c.sym(i + 1)) {
+                    (Some(k), '=') => (Some(k), i + 2),
+                    _ => (None, i),
+                };
+                for u in (v..arg_end).filter_map(|j| c.literal(j)) {
+                    if u.contains("://") {
+                        out.push(SentData::Url(u.to_string()));
+                    }
+                }
+                if !key.is_some_and(not_data_key) {
+                    match self.value_of(v, arg_end, 0) {
+                        Value::String(t) if !t.contains("://") && t != UNKNOWN_DATA => {
+                            out.push(SentData::Body(t));
+                        }
+                        o @ Value::Object(_) => out.push(SentData::Body(o.to_string())),
+                        _ => {}
+                    }
+                }
+                i = arg_end + 1;
+            }
+        }
+        out
+    }
+
+    /// Where the item of a list (arguments, entries) that starts at `i`
+    /// ends: the next `,` before `end` outside brackets, or `end`.
+    fn item_end(&self, mut i: usize, end: usize) -> usize {
+        let c = &self.e.c;
+        while i < end && c.sym(i) != ',' {
+            i = c.after(i);
+        }
+        i.min(end)
+    }
+
+    /// The value the tokens `from..to` write, as JSON: a literal, a number,
+    /// `true` / `false` / `null` / `None`, a dict or object literal
+    /// ([`Self::json_of`]), a list, a name set once to a dict literal; an
+    /// expression that holds a dict (`
+    /// JSON.stringify({...})`, `json.dumps({...})`, `urlencode({...})`) is
+    /// that dict. Anything else is not known here ([`UNKNOWN_DATA`]).
+    fn value_of(&self, from: usize, to: usize, depth: usize) -> Value {
+        let c = &self.e.c;
+        let unknown = || Value::String(UNKNOWN_DATA.to_string());
+        if from >= to || depth > MAX_DATA_NESTING {
+            return unknown();
+        }
+        let whole = c.after(from) == to;
+        if whole {
+            if let Some(l) = c.literal(from) {
+                return Value::String(l.to_string());
+            }
+            match c.name(from) {
+                Some("true") => return Value::Bool(true),
+                Some("false") => return Value::Bool(false),
+                Some("null" | "none" | "nil" | "undefined") => return Value::Null,
+                // `d = {...}` before: the dict, when that is all it was set to.
+                Some(n) => {
+                    let set = c.binds.get(bare(n)).map_or(&[][..], Vec::as_slice);
+                    if let [(Bind::Set, (at, end))] = set {
+                        if c.sym(*at) == '{' && c.after(*at) == *end {
+                            return self.json_of(*at, depth + 1);
+                        }
+                    }
+                }
+                None => {}
+            }
+            if c.sym(from) == '[' {
+                let end = (c.mate[from] as usize).min(to);
+                let mut items = Vec::new();
+                let mut i = from + 1;
+                while i < end && items.len() < MAX_DATA_ITEMS {
+                    let e = self.item_end(i, end);
+                    items.push(self.value_of(i, e, depth + 1));
+                    i = e + 1;
+                }
+                return Value::Array(items);
+            }
+        }
+        let (at, last) = (c.t[from].at as usize, c.t[to - 1].end as usize);
+        if let Some(n) = json_number(&c.s[at..last]) {
+            return n;
+        }
+        match (from..to).find(|&j| c.sym(j) == '{') {
+            Some(j) => self.json_of(j, depth + 1),
+            None => unknown(),
+        }
+    }
+
+    /// The dict or object literal whose `{` is at `open`, as JSON: its
+    /// entries `KEY: VALUE` ([`Self::value_of`]) with a literal or a name as
+    /// key, but headers and logins.
+    fn json_of(&self, open: usize, depth: usize) -> Value {
+        let c = &self.e.c;
+        let end = (c.mate[open] as usize).min(c.t.len());
+        let mut m = serde_json::Map::new();
+        let mut i = open + 1;
+        while i < end && m.len() < MAX_DATA_ITEMS {
+            let e = self.item_end(i, end);
+            let key = c.literal(i).or_else(|| c.name(i));
+            if let Some(k) = key.filter(|_| c.sym(i + 1) == ':') {
+                if !not_data_key(k) {
+                    m.insert(k.to_string(), self.value_of(i + 2, e, depth));
+                }
+            }
+            i = e + 1;
+        }
+        Value::Object(m)
+    }
+
     /// The text of the literals in `from..to`, an expression that ends in a
     /// value marked `m`.
     fn text_before(&self, from: usize, to: usize, m: char) -> Option<String> {
@@ -18660,14 +19016,7 @@ impl<'a> NetCode<'a> {
             let callee = p.checked_sub(1).and_then(|f| c.name(f));
             match (c.sym(p), callee) {
                 ('(', Some(f)) => {
-                    let of = p
-                        .checked_sub(3)
-                        .filter(|_| c.sym(p - 2) == '.')
-                        .and_then(|q| match c.sym(q) {
-                            // `https.request(...).end(V)`
-                            ')' => (c.mate[q] as usize).checked_sub(1).and_then(|f| c.name(f)),
-                            _ => c.name(q),
-                        });
+                    let of = self.callee_of(p);
                     if let Some(stream) = self.sends(f, of) {
                         let named =
                             matches!(f, "upload_file" | "upload_from_filename" | "uploadfile")
@@ -18990,6 +19339,14 @@ impl TransferScan {
         }
         let lower = code.to_ascii_lowercase();
         let mut n = NetCode::new(&lower, code, own, stdin.held);
+        // The data walk: what its requests send as written.
+        if self.data.is_some() {
+            let items = n.sent_literals();
+            self.note_data(items);
+            if self.sent.is_some() {
+                return None;
+            }
+        }
         // Paths the code joins on a line: the last part stands for them.
         let mut joined: std::collections::HashSet<u32> = Default::default();
         let mut start = 0;
