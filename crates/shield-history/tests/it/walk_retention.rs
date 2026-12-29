@@ -10,6 +10,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::testdb::{Backend, TestDb};
 use shield_config::HistoryConfig;
 use shield_core::{
     AccessRecord, AccessVerdict, Action, Category, EventKind, EventSink, Finding, RequestRecorder,
@@ -28,18 +29,21 @@ struct Env {
     dir: tempfile::TempDir,
     cfg: HistoryConfig,
     clock: ManualClock,
+    _db: TestDb,
 }
 
-fn env() -> Env {
+fn env(b: Backend) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     Env {
         dir,
         cfg,
         clock: ManualClock::fixed(),
+        _db: db,
     }
 }
 
@@ -235,8 +239,15 @@ impl Outcome {
 
 /// `old` rows, then (after `age`) `new` rows; a full walk of `chain` is
 /// stopped after its first page while `during` runs.
-async fn walk(chain: Chain, old: usize, age: Duration, new: usize, during: During) -> Outcome {
-    let e = env();
+async fn walk(
+    b: Backend,
+    chain: Chain,
+    old: usize,
+    age: Duration,
+    new: usize,
+    during: During,
+) -> Outcome {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     chain.add(&sink, old, &e.clock).await;
     e.clock.advance(age);
@@ -274,8 +285,8 @@ const YEAR_AND_MORE: Duration = Duration::from_secs(400 * 86_400);
 
 /// Retention removes rows ahead of the walk (the walk has verified rows
 /// 1-10, retention removes 1-30): no gap, no alert, checkpoints go on.
-async fn retention_ahead_of_a_full_walk(chain: Chain) {
-    let o = walk(chain, 30, YEAR_AND_MORE, 5, During::Retention).await;
+async fn retention_ahead_of_a_full_walk(b: Backend, chain: Chain) {
+    let o = walk(b, chain, 30, YEAR_AND_MORE, 5, During::Retention).await;
     let last = match o.table(chain) {
         Some(t) => t.last_seq,
         None => o.report.last_seq,
@@ -286,22 +297,23 @@ async fn retention_ahead_of_a_full_walk(chain: Chain) {
 
 /// Retention removes every row ahead of the walk (nothing is recent): the
 /// chain ends at the anchor, which is not a truncation.
-async fn retention_of_every_row_ahead_of_a_full_walk(chain: Chain) {
-    let o = walk(chain, 30, YEAR_AND_MORE, 0, During::Retention).await;
+async fn retention_of_every_row_ahead_of_a_full_walk(b: Backend, chain: Chain) {
+    let o = walk(b, chain, 30, YEAR_AND_MORE, 0, During::Retention).await;
     o.assert_clean(chain).await;
 }
 
 /// Rows deleted ahead of the walk without retention are reported.
-async fn deletion_ahead_of_a_full_walk(chain: Chain) {
-    let o = walk(chain, 30, YEAR_AND_MORE, 5, During::Delete(vec![15, 16])).await;
+async fn deletion_ahead_of_a_full_walk(b: Backend, chain: Chain) {
+    let o = walk(b, chain, 30, YEAR_AND_MORE, 5, During::Delete(vec![15, 16])).await;
     o.assert_gap(chain, "sequence gap: expected 15, found 17")
         .await;
 }
 
 /// Retention removes rows ahead of the walk and rows after its cut are
 /// deleted too: the walk continues from the anchor and reports the gap.
-async fn deletion_after_the_retention_cut(chain: Chain) {
+async fn deletion_after_the_retention_cut(b: Backend, chain: Chain) {
     let o = walk(
+        b,
         chain,
         30,
         YEAR_AND_MORE,
@@ -315,8 +327,8 @@ async fn deletion_after_the_retention_cut(chain: Chain) {
 
 /// The incremental walk (start-up and every checkpoint interval) reads
 /// the same pages: retention ahead of it is not a gap either.
-async fn retention_ahead_of_an_incremental_walk(chain: Chain) {
-    let e = env();
+async fn retention_ahead_of_an_incremental_walk(b: Backend, chain: Chain) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     chain.add(&sink, 30, &e.clock).await;
     e.clock.advance(YEAR_AND_MORE);
@@ -342,29 +354,32 @@ macro_rules! per_chain {
         mod $m {
             use super::*;
 
-            #[tokio::test]
-            async fn retention_ahead_of_a_full_walk_is_not_a_gap() {
-                retention_ahead_of_a_full_walk($chain).await;
+            async fn retention_ahead_of_a_full_walk_is_not_a_gap(b: Backend) {
+                super::retention_ahead_of_a_full_walk(b, $chain).await;
             }
 
-            #[tokio::test]
-            async fn retention_of_every_row_ahead_of_a_full_walk_is_not_a_truncation() {
-                retention_of_every_row_ahead_of_a_full_walk($chain).await;
+            async fn retention_of_every_row_ahead_of_a_full_walk_is_not_a_truncation(b: Backend) {
+                super::retention_of_every_row_ahead_of_a_full_walk(b, $chain).await;
             }
 
-            #[tokio::test]
-            async fn deletion_ahead_of_a_full_walk_is_reported() {
-                deletion_ahead_of_a_full_walk($chain).await;
+            async fn deletion_ahead_of_a_full_walk_is_reported(b: Backend) {
+                super::deletion_ahead_of_a_full_walk(b, $chain).await;
             }
 
-            #[tokio::test]
-            async fn deletion_after_the_retention_cut_is_reported() {
-                deletion_after_the_retention_cut($chain).await;
+            async fn deletion_after_the_retention_cut_is_reported(b: Backend) {
+                super::deletion_after_the_retention_cut(b, $chain).await;
             }
 
-            #[tokio::test]
-            async fn retention_ahead_of_an_incremental_walk_is_not_a_gap() {
-                retention_ahead_of_an_incremental_walk($chain).await;
+            async fn retention_ahead_of_an_incremental_walk_is_not_a_gap(b: Backend) {
+                super::retention_ahead_of_an_incremental_walk(b, $chain).await;
+            }
+
+            crate::backend_tests! {
+                retention_ahead_of_a_full_walk_is_not_a_gap,
+                retention_of_every_row_ahead_of_a_full_walk_is_not_a_truncation,
+                deletion_ahead_of_a_full_walk_is_reported,
+                deletion_after_the_retention_cut_is_reported,
+                retention_ahead_of_an_incremental_walk_is_not_a_gap,
             }
         }
     )*};
@@ -379,10 +394,10 @@ per_chain! {
 
 /// Early retention (`history.max_db_mb`) removes rows ahead of the walk
 /// (access records: it cuts them by time, at least an hour old).
-#[tokio::test]
-async fn early_retention_ahead_of_a_full_walk_is_not_a_gap() {
+async fn early_retention_ahead_of_a_full_walk_is_not_a_gap(b: Backend) {
     let chain = Chain::RequestLog;
     let o = walk(
+        b,
         chain,
         30,
         Duration::from_secs(2 * 3600),
@@ -396,9 +411,8 @@ async fn early_retention_ahead_of_a_full_walk_is_not_a_gap() {
 /// Retention removes events (and their findings) after the walk read a
 /// page of events and before it read their findings: the events it read
 /// are gone, which is not a modified row.
-#[tokio::test]
-async fn retention_between_events_and_their_findings_is_not_a_modified_row() {
-    let e = env();
+async fn retention_between_events_and_their_findings_is_not_a_modified_row(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     Chain::Events.add(&sink, 30, &e.clock).await;
     e.clock.advance(YEAR_AND_MORE);
@@ -422,4 +436,9 @@ async fn retention_between_events_and_their_findings_is_not_a_modified_row() {
     }
     .assert_clean(Chain::Events)
     .await;
+}
+
+crate::backend_tests! {
+    early_retention_ahead_of_a_full_walk_is_not_a_gap,
+    retention_between_events_and_their_findings_is_not_a_modified_row,
 }

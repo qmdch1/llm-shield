@@ -176,21 +176,43 @@ fn generation_of(query: &str) -> Option<(u64, Option<String>)> {
 }
 
 /// Reads the halt record's anchor of the database at `url` without
-/// changing anything (no migration; a SQLite file is opened read-only),
-/// for `shield doctor`. `Ok(None)`: no database file (yet), or an
-/// in-memory database. A PostgreSQL URL needs a build with the `postgres`
-/// feature (else an error).
+/// changing anything (no migration; a SQLite file is opened read-only, a
+/// PostgreSQL session is read-only), for `shield doctor`. `Ok(None)`: no
+/// database file (yet), a PostgreSQL database without the history tables
+/// (yet), or an in-memory database. A PostgreSQL URL (with its password:
+/// [`crate::pg::connect_url`]) needs a build with the `postgres` feature
+/// (else an error).
 pub async fn read_halt_anchor(url: &str) -> Result<Option<HaltAnchorRow>, HistoryError> {
     if url.starts_with("postgres") {
         sqlx::any::install_default_drivers();
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::Executor::execute(
+                        conn,
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
-        let out = read_anchor(&pool).await;
+        let tables = sqlx::query(
+            "SELECT to_regclass('meta') IS NOT NULL AND to_regclass('admin_access_log') IS NOT NULL AS e",
+        )
+        .fetch_one(&pool)
+        .await
+        .and_then(|r| r.try_get::<bool, _>("e"));
+        let out = match tables {
+            Ok(true) => read_anchor(&pool).await.map(Some),
+            Ok(false) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
         pool.close().await;
-        return out.map(Some);
+        return out;
     }
     let Some(path) = crate::db::sqlite_file_path(url) else {
         return Ok(None);
@@ -213,12 +235,13 @@ pub async fn read_halt_anchor(url: &str) -> Result<Option<HaltAnchorRow>, Histor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdb::{Backend, TestDb};
     use crate::StoreOptions;
 
-    #[tokio::test]
-    async fn the_anchor_is_stored_and_read_back() {
+    async fn the_anchor_is_stored_and_read_back(b: Backend) {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("h.db").display());
+        let db = TestDb::new(b, dir.path());
+        let url = db.url.clone();
         assert_eq!(read_halt_anchor(&url).await.unwrap(), None, "no database");
         let store = HistoryStore::connect(&url, StoreOptions::default())
             .await
@@ -280,10 +303,10 @@ mod tests {
 
     /// A checkpoint row names the digest of the copy with its generation;
     /// a newer change row without one supersedes it.
-    #[tokio::test]
-    async fn a_checkpoint_names_the_digest_of_its_generation() {
+    async fn a_checkpoint_names_the_digest_of_its_generation(b: Backend) {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("h.db").display());
+        let db = TestDb::new(b, dir.path());
+        let url = db.url.clone();
         let store = HistoryStore::connect(&url, StoreOptions::default())
             .await
             .unwrap();
@@ -339,49 +362,8 @@ mod tests {
         store.close().await;
     }
 
-    /// With a PostgreSQL history the halt record and its audit rows are
-    /// kept in PostgreSQL and read back (also by `shield doctor`). Runs
-    /// with `--features postgres` and `SHIELD_TEST_POSTGRES_URL` set to a
-    /// database it may write to; skipped otherwise.
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    async fn postgres_keeps_the_halt_record() {
-        let Ok(url) = std::env::var("SHIELD_TEST_POSTGRES_URL") else {
-            eprintln!("SHIELD_TEST_POSTGRES_URL not set: skipped");
-            return;
-        };
-        let store = HistoryStore::connect(&url, StoreOptions::default())
-            .await
-            .unwrap();
-        let tag = uuid::Uuid::now_v7().to_string();
-        let sealed = format!("{{\"sealed\":\"{tag}\"}}");
-        store.set_halt_record(&sealed).await.unwrap();
-        let before = store.halt_anchor().await.unwrap().audit_generation;
-        let generation = before + 1;
-        let id = uuid::Uuid::now_v7().to_string();
-        store
-            .log_admin_record(&AdminRecord {
-                id: &id,
-                ts_ms: 1_000,
-                admin_id: "shield",
-                endpoint: HALT_CHECKPOINT_ENDPOINT,
-                query: Some(&format!(
-                    "{{\"generation\":{generation},\"record_sha256\":\"{}\"}}",
-                    record_digest(sealed.as_bytes())
-                )),
-                status: None,
-                client_ip: None,
-            })
-            .await
-            .unwrap();
-        let a = store.halt_anchor().await.unwrap();
-        assert_eq!(a.record.as_deref(), Some(sealed.as_str()));
-        assert_eq!(a.audit_generation, generation);
-        assert_eq!(
-            a.audit_digest.as_deref(),
-            Some(record_digest(sealed.as_bytes()).as_str())
-        );
-        store.close().await;
-        assert_eq!(read_halt_anchor(&url).await.unwrap(), Some(a));
+    crate::backend_tests! {
+        the_anchor_is_stored_and_read_back,
+        a_checkpoint_names_the_digest_of_its_generation,
     }
 }

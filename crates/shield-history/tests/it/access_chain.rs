@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::testdb::{Backend, TestDb};
 use shield_config::HistoryConfig;
 use shield_core::datetime::{SignedDuration, UtcDateTime};
 use shield_core::{AccessRecord, AccessVerdict, RequestRecorder, Source};
@@ -23,18 +24,21 @@ struct Env {
     dir: tempfile::TempDir,
     cfg: HistoryConfig,
     clock: ManualClock,
+    db: TestDb,
 }
 
-fn env() -> Env {
+fn env(b: Backend) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     Env {
         dir,
         cfg,
         clock: ManualClock::fixed(),
+        db,
     }
 }
 
@@ -166,9 +170,8 @@ async fn meta(pool: &sqlx::AnyPool, key: &str) -> Option<String> {
 
 // ------------------------------------------------------------ the chain
 
-#[tokio::test]
-async fn access_records_form_a_verified_chain() {
-    let e = env();
+async fn access_records_form_a_verified_chain(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 20).await;
     let store = sink.store().clone();
@@ -224,9 +227,8 @@ async fn access_records_form_a_verified_chain() {
 
 /// Changing any stored column of a row (identity, result, token counts,
 /// timestamps, chain columns) is detected at that row.
-#[tokio::test]
-async fn editing_any_column_is_detected() {
-    let e = env();
+async fn editing_any_column_is_detected(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 10).await;
     let pool = sink.store().pool().clone();
@@ -304,9 +306,8 @@ async fn editing_any_column_is_detected() {
 /// A row deleted in the middle, two rows swapped, and forged rows (at the
 /// end, before the first row, with a hash made with another key, and
 /// without chain columns) are all detected.
-#[tokio::test]
-async fn deleted_swapped_and_forged_rows_are_detected() {
-    let e = env();
+async fn deleted_swapped_and_forged_rows_are_detected(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 10).await;
     let pool = sink.store().pool().clone();
@@ -430,9 +431,8 @@ async fn deleted_swapped_and_forged_rows_are_detected() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn truncating_newest_access_records_is_detected_live() {
-    let e = env();
+async fn truncating_newest_access_records_is_detected_live(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 10).await;
     let store = sink.store().clone();
@@ -450,9 +450,8 @@ async fn truncating_newest_access_records_is_detected_live() {
 /// Newest access records deleted while Shield is stopped: the stored
 /// checkpoint, then the checkpoint file, then an externally kept
 /// checkpoint catch it, each one when the ones before are gone too.
-#[tokio::test]
-async fn truncation_while_stopped_is_detected_by_every_checkpoint() {
-    let e = env();
+async fn truncation_while_stopped_is_detected_by_every_checkpoint(b: Backend) {
+    let e = env(b);
     let external: Checkpoint;
     {
         let (sink, handle) = e.start().await;
@@ -512,9 +511,8 @@ async fn truncation_while_stopped_is_detected_by_every_checkpoint() {
 /// Only access records are chained, then tail, stored checkpoint and
 /// checkpoint file are all deleted while stopped: the missing baseline is
 /// reported (the access-record chain counts as chained rows).
-#[tokio::test]
-async fn deleting_tail_and_every_checkpoint_is_reported() {
-    let e = env();
+async fn deleting_tail_and_every_checkpoint_is_reported(b: Backend) {
+    let e = env(b);
     {
         let (sink, handle) = e.start().await;
         record_n(&sink, &e.clock, 0, 6).await;
@@ -537,9 +535,8 @@ async fn deleting_tail_and_every_checkpoint_is_reported() {
 
 /// `history.integrity` (in `/admin/status`) turns bad when the
 /// access-record chain fails, and no checkpoint is signed meanwhile.
-#[tokio::test]
-async fn integrity_status_follows_the_access_record_chain() {
-    let e = env();
+async fn integrity_status_follows_the_access_record_chain(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 5).await;
     assert_eq!(sink.status().integrity, "ok");
@@ -572,9 +569,8 @@ async fn integrity_status_follows_the_access_record_chain() {
 /// Retention by age cuts a prefix in chain order: rows written after a
 /// younger row stay until the rows before them are old too, the last cut
 /// row becomes the signed anchor, and a forged beginning is detected.
-#[tokio::test]
-async fn retention_cuts_a_prefix_in_chain_order() {
-    let e = env();
+async fn retention_cuts_a_prefix_in_chain_order(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     let store = sink.store().clone();
     let pool = store.pool().clone();
@@ -691,7 +687,7 @@ async fn retention_cuts_a_prefix_in_chain_order() {
 /// prefix with a signed anchor, never the last hour.
 #[tokio::test]
 async fn size_cap_trims_access_records_as_a_prefix() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     // Old records two hours before the store clock (past the one-hour
     // floor), all written before the cap applies.
     let past = ManualClock::fixed();
@@ -742,9 +738,8 @@ async fn size_cap_trims_access_records_as_a_prefix() {
 
 /// The chain continues across restarts; records queued right before a
 /// shutdown are written and covered by the shutdown checkpoint.
-#[tokio::test]
-async fn chain_continues_across_restarts() {
-    let e = env();
+async fn chain_continues_across_restarts(b: Backend) {
+    let e = env(b);
     {
         let (sink, handle) = e.start().await;
         record_n(&sink, &e.clock, 0, 5).await;
@@ -773,20 +768,35 @@ async fn chain_continues_across_restarts() {
 /// A batch that fails leaves nothing behind: no row of it is committed,
 /// the head stays where it was (the rows are counted as dropped) and the
 /// next batch continues the chain from there.
-#[tokio::test]
-async fn a_failed_batch_leaves_the_head_where_it_was() {
-    let e = env();
+async fn a_failed_batch_leaves_the_head_where_it_was(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     record_n(&sink, &e.clock, 0, 5).await;
     let store = sink.store().clone();
     let pool = store.pool().clone();
     let before = store.verify_chain().await.unwrap();
-    exec(
-        &pool,
-        "CREATE TRIGGER fail_access BEFORE INSERT ON request_log WHEN NEW.path = '/fail' \
-         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
-    )
-    .await;
+    if b.is_postgres() {
+        exec(
+            &pool,
+            "CREATE FUNCTION fail_access() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.path = '/fail' THEN RAISE EXCEPTION 'injected failure'; END IF; \
+             RETURN NEW; END $$",
+        )
+        .await;
+        exec(
+            &pool,
+            "CREATE TRIGGER fail_access BEFORE INSERT ON request_log \
+             FOR EACH ROW EXECUTE FUNCTION fail_access()",
+        )
+        .await;
+    } else {
+        exec(
+            &pool,
+            "CREATE TRIGGER fail_access BEFORE INSERT ON request_log WHEN NEW.path = '/fail' \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+        )
+        .await;
+    }
     // One batch: two good rows around a failing one.
     for i in 5..8 {
         let mut r = rec(i, e.clock.now());
@@ -801,7 +811,11 @@ async fn a_failed_batch_leaves_the_head_where_it_was() {
     let after = store.verify_chain().await.unwrap();
     assert!(after.ok, "{after:?}");
     assert_eq!(after.heads, before.heads);
-    exec(&pool, "DROP TRIGGER fail_access").await;
+    if b.is_postgres() {
+        exec(&pool, "DROP TRIGGER fail_access ON request_log").await;
+    } else {
+        exec(&pool, "DROP TRIGGER fail_access").await;
+    }
     record_n(&sink, &e.clock, 8, 2).await;
     let rep = store.verify_chain().await.unwrap();
     assert!(rep.ok, "{rep:?}");
@@ -812,9 +826,8 @@ async fn a_failed_batch_leaves_the_head_where_it_was() {
 /// Records from many tasks, interleaved with admin-log writes, block
 /// changes and retention runs (which share the chain-head lock), end up in
 /// one contiguous chain.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_producers_build_one_chain() {
-    let e = env();
+async fn concurrent_producers_build_one_chain(b: Backend) {
+    let e = env(b);
     let mut opts = e.opts();
     opts.request_log_capacity = 100_000;
     let (sink, handle) = start_with(&e.cfg, opts).await.unwrap();
@@ -884,9 +897,8 @@ async fn concurrent_producers_build_one_chain() {
 
 /// A record of a request id that is already stored does not change the
 /// stored record (access records are append-only); it is counted as dropped.
-#[tokio::test]
-async fn a_committed_record_is_never_changed() {
-    let e = env();
+async fn a_committed_record_is_never_changed(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     let mut r = rec(1, e.clock.now());
     r.verdict = AccessVerdict::Block;
@@ -923,7 +935,7 @@ async fn a_committed_record_is_never_changed() {
 /// chain; writing resumes after the head.
 #[tokio::test]
 async fn low_disk_drops_records_without_breaking_the_chain() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     {
         let (sink, handle) = e.start().await;
         record_n(&sink, &e.clock, 0, 3).await;
@@ -961,9 +973,8 @@ async fn low_disk_drops_records_without_breaking_the_chain() {
 /// While history runs on the in-memory store the access records form a
 /// chain there (never the durable one); the durable chain continues
 /// unharmed once the database is back.
-#[tokio::test]
-async fn memory_fallback_keeps_the_durable_chain_intact() {
-    let e = env();
+async fn memory_fallback_keeps_the_durable_chain_intact(b: Backend) {
+    let e = env(b);
     let db = e.dir.path().join("h.db");
     let aside = e.dir.path().join("h.db.aside");
     {
@@ -971,8 +982,12 @@ async fn memory_fallback_keeps_the_durable_chain_intact() {
         record_n(&sink, &e.clock, 0, 3).await;
         handle.shutdown().await;
     }
-    std::fs::rename(&db, &aside).unwrap();
-    std::fs::write(&db, vec![0x5au8; 8192]).unwrap();
+    if b.is_postgres() {
+        e.db.refuse_open(true).await;
+    } else {
+        std::fs::rename(&db, &aside).unwrap();
+        std::fs::write(&db, vec![0x5au8; 8192]).unwrap();
+    }
     {
         let (sink, handle) = e.start().await;
         assert!(!sink.is_persistent(), "{:?}", sink.status());
@@ -982,8 +997,12 @@ async fn memory_fallback_keeps_the_durable_chain_intact() {
         assert_eq!(rl(&rep).checked, 4);
         handle.shutdown().await;
     }
-    std::fs::remove_file(&db).unwrap();
-    std::fs::rename(&aside, &db).unwrap();
+    if b.is_postgres() {
+        e.db.refuse_open(false).await;
+    } else {
+        std::fs::remove_file(&db).unwrap();
+        std::fs::rename(&aside, &db).unwrap();
+    }
     let (sink, handle) = e.start().await;
     assert!(sink.is_persistent());
     sink.flush().await.unwrap();
@@ -1053,7 +1072,7 @@ async fn stored_records(pool: &sqlx::AnyPool) -> Vec<StoredRecord> {
 /// record or a forged unchained one is detected, and old records age out.
 #[tokio::test]
 async fn v020_database_upgrades_with_unchained_old_records() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     for f in ["h.db", "chain.key", "chain.key.checkpoint"] {
         std::fs::copy(v020_dir().join(f), e.dir.path().join(f)).unwrap();
         #[cfg(unix)]
@@ -1202,4 +1221,20 @@ async fn v020_database_upgrades_with_unchained_old_records() {
         "{t:?}"
     );
     handle.shutdown().await;
+}
+
+crate::backend_tests! {
+    access_records_form_a_verified_chain,
+    editing_any_column_is_detected,
+    deleted_swapped_and_forged_rows_are_detected,
+    truncating_newest_access_records_is_detected_live,
+    truncation_while_stopped_is_detected_by_every_checkpoint,
+    deleting_tail_and_every_checkpoint_is_reported,
+    integrity_status_follows_the_access_record_chain,
+    retention_cuts_a_prefix_in_chain_order,
+    chain_continues_across_restarts,
+    a_failed_batch_leaves_the_head_where_it_was,
+    multi_thread concurrent_producers_build_one_chain,
+    a_committed_record_is_never_changed,
+    memory_fallback_keeps_the_durable_chain_intact,
 }

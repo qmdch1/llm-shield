@@ -28,6 +28,23 @@ pub fn request_id_str(id: &Uuid) -> String {
     format!("req_{}", id.simple())
 }
 
+/// Text as the history stores (and hashes) it: NUL (`\0`), which a
+/// PostgreSQL text column cannot hold, becomes U+FFFD, with either backend,
+/// so a value with one is stored instead of failing the write. Rows
+/// written before keep their text: only what is stored is hashed.
+pub fn db_text(s: &str) -> String {
+    if s.contains('\0') {
+        s.replace('\0', "\u{FFFD}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// [`db_text`] of an optional value.
+pub fn db_text_opt(s: Option<&str>) -> Option<String> {
+    s.map(db_text)
+}
+
 /// Truncates to at most [`EVIDENCE_CAP`] characters (char-boundary safe).
 pub fn cap_evidence(s: &str) -> String {
     if s.chars().count() <= EVIDENCE_CAP {
@@ -157,13 +174,13 @@ impl FindingRow {
     pub fn from_finding(idx: usize, f: &Finding) -> Self {
         Self {
             idx: idx as i64,
-            detector: f.detector.clone(),
-            rule_id: f.rule_id.clone(),
-            category: f.category.as_string(),
+            detector: db_text(&f.detector),
+            rule_id: db_text(&f.rule_id),
+            category: db_text(&f.category.as_string()),
             method: method_str(f),
             score: round_score(f.score),
             stage: f.stage.as_str().to_string(),
-            evidence: cap_evidence(&f.evidence),
+            evidence: db_text(&cap_evidence(&f.evidence)),
         }
     }
 }
@@ -263,21 +280,21 @@ pub fn build_row(ev: &SecurityEvent, cx: &RowContext) -> (EventRow, Vec<FindingR
         peer_ip: Some(ev.source.peer_ip.to_string()),
         forwarded_chain: Value::Array(chain).to_string(),
         client_ip: Some(ev.source.client_ip.to_string()),
-        user_id: ev.source.user_id.clone(),
-        key_id: ev.source.key_id.clone(),
-        user_agent: ev.source.user_agent.clone(),
+        user_id: db_text_opt(ev.source.user_id.as_deref()),
+        key_id: db_text_opt(ev.source.key_id.as_deref()),
+        user_agent: db_text_opt(ev.source.user_agent.as_deref()),
         tls_fingerprint: None,
-        model: ev.model.clone(),
-        path: ev.path.clone(),
+        model: db_text_opt(ev.model.as_deref()),
+        path: db_text_opt(ev.path.as_deref()),
         score: ev.score.map(round_score),
-        rule_id: primary.map(|f| f.rule_id.clone()),
-        category: primary.map(|f| f.category.as_string()),
-        reason_text: ev.reason_text.clone().or_else(|| match &ev.action {
-            Action::Block { reason } => Some(reason.clone()),
+        rule_id: primary.map(|f| db_text(&f.rule_id)),
+        category: primary.map(|f| db_text(&f.category.as_string())),
+        reason_text: db_text_opt(ev.reason_text.as_deref().or(match &ev.action {
+            Action::Block { reason } => Some(reason.as_str()),
             _ => None,
-        }),
+        })),
         summary: None,
-        block_target,
+        block_target: db_text_opt(block_target.as_deref()),
         block_level,
         block_until,
         strike_count,

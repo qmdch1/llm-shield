@@ -128,6 +128,52 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --all-targets --locked
 
+  # The history store on PostgreSQL (history.url: postgres://...): every shield-history test
+  # (each has a SQLite and a PostgreSQL variant, each PostgreSQL one in a database of its own)
+  # and the shield binary's PostgreSQL tests (shield --check, doctor, the kill switch record,
+  # a second instance refused). The server runs in a container pinned by digest
+  # (postgres:17-alpine) started by the step, not as a job service: its password is generated
+  # for the run and never written in the workflow. SHIELD_TEST_POSTGRES_REQUIRED=1 makes a
+  # test that cannot reach it fail instead of skipping.
+  # Reproduce: SHIELD_TEST_POSTGRES_URL=postgres://user:password@127.0.0.1:5432/db \
+  #   cargo test -p shield-history --features postgres && cargo test -p shield --test postgres_history
+  postgres-history:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_IMAGE: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325  # 17-alpine
+      SHIELD_TEST_POSTGRES_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the tests
+        run: |
+          cargo test -p shield-history --features postgres --locked --no-run
+          cargo test -p shield --test postgres_history --locked --no-run
+      - name: Tests against PostgreSQL (a skipped test fails)
+        run: |
+          set -euo pipefail
+          pw="$(openssl rand -hex 24)"
+          echo "::add-mask::$pw"
+          docker run -d --name shield-pg -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=shield -e POSTGRES_DB=shield -e POSTGRES_PASSWORD="$pw" \
+            "$POSTGRES_IMAGE" -c max_connections=500
+          for _ in $(seq 60); do
+            docker exec shield-pg pg_isready -U shield -d shield -h 127.0.0.1 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec shield-pg pg_isready -U shield -d shield -h 127.0.0.1
+          export SHIELD_TEST_POSTGRES_URL="postgres://shield:$pw@127.0.0.1:5432/shield"
+          cargo test -p shield-history --features postgres --locked --no-fail-fast
+          cargo test -p shield --test postgres_history --locked
+      - name: PostgreSQL log
+        if: failure()
+        run: docker logs --tail 100 shield-pg || true
+
   # auto_block.kernel_drop against real nftables (crates/shield-block/tests/kernel_real.rs,
   # ignored unless SHIELD_REAL_NFT=1). cargo builds as the runner user and runs the test
   # binary as root through the target runner (`sudo -E`); every test creates its own

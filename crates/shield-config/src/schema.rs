@@ -3103,27 +3103,53 @@ impl NotifyFormat {
     }
 }
 
+/// The database of the history (`history.driver`); must match the scheme
+/// of `history.url`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryDriver {
+    /// A SQLite file next to the other state files (`sqlite://...`).
     #[default]
     Sqlite,
+    /// A PostgreSQL database (`postgres://...`), one per Shield instance.
     Postgres,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryConfig {
+    /// `sqlite` (default) or `postgres`; must match the scheme of `url`.
     #[serde(default)]
     pub driver: HistoryDriver,
+    /// `sqlite:///var/lib/shield/history.db` (default
+    /// `sqlite://shield-history.db`), or
+    /// `postgres://user@host:5432/dbname?sslmode=verify-full&sslrootcert=/etc/shield/pg-ca.pem`:
+    /// one database (or schema, `options=-c search_path=...`) per Shield
+    /// instance; a database in use by another instance, or written with
+    /// another audit chain key, is refused (history then runs degraded).
+    /// Query parameters accepted: `sslmode`, `sslrootcert`, `sslcert`,
+    /// `sslkey`, `application_name`, `options`, `host`, `hostaddr`, `port`,
+    /// `dbname`, `user`, `statement-cache-capacity`. The password is best
+    /// given by `password_file` (or `PGPASSWORD` / `PGPASSFILE` in the
+    /// service's environment); never in a `password=` query parameter.
     #[serde(default = "d_history_url")]
     pub url: String,
     #[serde(default)]
     pub retention: RetentionConfig,
     #[serde(default)]
     pub store_raw: bool,
+    /// 32-byte key file (hex). Encrypts stored raw bodies and, when no
+    /// chain key file exists next to a SQLite database, derives the audit
+    /// chain key. Required with PostgreSQL (the audit chain key and the
+    /// kill switch record are derived from it).
     #[serde(default)]
     pub raw_encryption_key_file: Option<PathBuf>,
+    /// PostgreSQL only: file holding the database password (its first
+    /// line; mode 0600 or 0400, refused when group or others can write
+    /// it). Not with a password in `url`. Default: none (the password, if
+    /// any, comes from `url`, `PGPASSWORD` or the `PGPASSFILE` file).
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
     /// Capacity of the in-memory event queue in front of the writer.
     #[serde(default = "d_queue_size")]
     pub queue_size: usize,
@@ -3153,6 +3179,7 @@ impl Default for HistoryConfig {
             retention: RetentionConfig::default(),
             store_raw: false,
             raw_encryption_key_file: None,
+            password_file: None,
             queue_size: d_queue_size(),
             max_db_mb: 0,
             min_free_disk_mb: d_min_free_disk_mb(),
@@ -3163,6 +3190,361 @@ impl Default for HistoryConfig {
 
 fn d_min_free_disk_mb() -> u64 {
     1024
+}
+
+/// The `postgres://` (or `postgresql://`) URL of a PostgreSQL history,
+/// split into its parts without any network access. The parts are kept as
+/// written (percent-encoded). Error messages never quote the URL or a
+/// value of it (they can hold a password): they name the part or the
+/// query parameter.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PostgresUrl {
+    scheme: String,
+    user: Option<String>,
+    password: Option<String>,
+    /// As written: a name, an IPv4 address, `[v6]`, or empty.
+    host: String,
+    port: Option<String>,
+    /// `/dbname`, or empty.
+    path: String,
+    params: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for PostgresUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.redacted())
+    }
+}
+
+/// `sslmode` values (libpq's).
+pub const PG_SSLMODES: &[&str] = &[
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
+
+/// Query parameters of a PostgreSQL history URL (sqlx's, without
+/// `password`), with their aliases.
+const PG_PARAMS: &[&str] = &[
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "application_name",
+    "options",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "statement-cache-capacity",
+];
+
+/// Percent-decodes `s` (invalid escapes are kept as written).
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied(), b.get(i + 2).copied()) {
+            (b'%', Some(h), Some(l)) if hex(h).is_some() && hex(l).is_some() => {
+                out.push((hex(h).unwrap_or(0) * 16 + hex(l).unwrap_or(0)) as u8);
+                i += 3;
+            }
+            (b'+', _, _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A query parameter name for an error message: printable, bounded.
+fn param_name_for_message(k: &str) -> String {
+    let k: String = k.chars().filter(|c| !c.is_control()).take(40).collect();
+    format!("{k:?}")
+}
+
+impl PostgresUrl {
+    /// Whether `url` is a PostgreSQL URL (by its scheme).
+    pub fn is_postgres(url: &str) -> bool {
+        url.starts_with("postgres://") || url.starts_with("postgresql://")
+    }
+
+    /// `None` when `url` is not a PostgreSQL URL; else the parts, or why
+    /// it is refused.
+    pub fn parse(url: &str) -> Option<Result<Self, String>> {
+        if !Self::is_postgres(url) {
+            return None;
+        }
+        Some(Self::parse_inner(url))
+    }
+
+    fn parse_inner(url: &str) -> Result<Self, String> {
+        let (scheme, rest) = url.split_once("://").unwrap_or(("postgres", url));
+        if rest.contains('#') {
+            return Err("a PostgreSQL history.url has no #fragment".into());
+        }
+        let (before_query, query) = match rest.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (rest, None),
+        };
+        let (authority, path) = match before_query.find('/') {
+            Some(i) => (&before_query[..i], &before_query[i..]),
+            None => (before_query, ""),
+        };
+        if path.len() > 1 && path[1..].contains('/') {
+            return Err("the database name in history.url has a '/'".into());
+        }
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+        let (user, password) = match userinfo {
+            None => (None, None),
+            Some(u) => match u.split_once(':') {
+                Some((n, p)) => (Some(n.to_string()), Some(p.to_string())),
+                None => (Some(u.to_string()), None),
+            },
+        };
+        if hostport.contains(',') {
+            return Err(
+                "history.url names several hosts; one PostgreSQL server per history".into(),
+            );
+        }
+        let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+            let (h, after) = v6
+                .split_once(']')
+                .ok_or("history.url has an unterminated [IPv6] host")?;
+            let port = match after {
+                "" => None,
+                p => Some(
+                    p.strip_prefix(':')
+                        .ok_or("history.url has text after the [IPv6] host")?
+                        .to_string(),
+                ),
+            };
+            (format!("[{h}]"), port)
+        } else {
+            match hostport.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), Some(p.to_string())),
+                None => (hostport.to_string(), None),
+            }
+        };
+        if let Some(p) = &port {
+            if p.parse::<u16>().map_or(true, |p| p == 0) {
+                return Err("the port in history.url is not a port number".into());
+            }
+        }
+        if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("the host in history.url has whitespace or control characters".into());
+        }
+        let mut params = Vec::new();
+        for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = pct_decode(k);
+            if key == "password" {
+                return Err(
+                    "history.url has a password= query parameter: give the password in \
+                     history.password_file (or PGPASSWORD / PGPASSFILE) instead"
+                        .into(),
+                );
+            }
+            if !PG_PARAMS.contains(&key.as_str()) {
+                return Err(format!(
+                    "history.url has the query parameter {}, which Shield does not use; \
+                     accepted: {}",
+                    param_name_for_message(&key),
+                    PG_PARAMS.join(", ")
+                ));
+            }
+            if matches!(key.as_str(), "sslmode" | "ssl-mode")
+                && !PG_SSLMODES.contains(&pct_decode(v).as_str())
+            {
+                return Err(format!(
+                    "history.url: sslmode must be one of {}",
+                    PG_SSLMODES.join(", ")
+                ));
+            }
+            params.push((k.to_string(), v.to_string()));
+        }
+        Ok(Self {
+            scheme: scheme.to_string(),
+            user,
+            password,
+            host,
+            port,
+            path: path.to_string(),
+            params,
+        })
+    }
+
+    /// Whether the URL holds a password (`user:password@`).
+    pub fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+
+    /// The decoded value of query parameter `key` (or of an alias of it).
+    pub fn param(&self, key: &str) -> Option<String> {
+        let aliases: &[&str] = match key {
+            "sslmode" => &["sslmode", "ssl-mode"],
+            "sslrootcert" => &["sslrootcert", "ssl-root-cert", "ssl-ca"],
+            "sslcert" => &["sslcert", "ssl-cert"],
+            "sslkey" => &["sslkey", "ssl-key"],
+            other => return self.find_param(&[other]),
+        };
+        self.find_param(aliases)
+    }
+
+    fn find_param(&self, keys: &[&str]) -> Option<String> {
+        self.params
+            .iter()
+            .rev()
+            .find(|(k, _)| keys.contains(&pct_decode(k).as_str()))
+            .map(|(_, v)| pct_decode(v))
+    }
+
+    /// The `sslmode` written in the URL, else `PGSSLMODE` of `env`, else
+    /// `prefer` (sqlx's and libpq's default).
+    pub fn sslmode(&self, env: impl Fn(&str) -> Option<String>) -> String {
+        self.param("sslmode")
+            .or_else(|| env("PGSSLMODE").filter(|m| PG_SSLMODES.contains(&m.as_str())))
+            .unwrap_or_else(|| "prefer".into())
+    }
+
+    /// The server's host as written (`host=` parameter first; empty when
+    /// none is written).
+    pub fn host(&self) -> String {
+        self.param("host").unwrap_or_else(|| pct_decode(&self.host))
+    }
+
+    /// The server is on this machine: a Unix socket, `localhost`, a
+    /// loopback address, or no host written (sqlx then uses `PGHOST`, a
+    /// local socket or `localhost`). Then TLS adds nothing.
+    pub fn host_is_local(&self, env: impl Fn(&str) -> Option<String>) -> bool {
+        let addr_local = |h: &str| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        };
+        if let Some(a) = self.param("hostaddr") {
+            return addr_local(&a);
+        }
+        let mut host = self.host();
+        if host.is_empty() {
+            host = env("PGHOST").unwrap_or_default();
+        }
+        host.is_empty()
+            || host.starts_with('/')
+            || host.eq_ignore_ascii_case("localhost")
+            || addr_local(&host)
+    }
+
+    /// The URL with the password replaced by `<redacted>`: what may be
+    /// shown or logged.
+    pub fn redacted(&self) -> String {
+        self.render(self.password.as_ref().map(|_| "<redacted>"))
+    }
+
+    /// The URL to connect with, with `password` (encoded here) in place
+    /// of any written one, and `application_name` when none is written.
+    /// Holds the password: never show or log it.
+    pub fn connect_string(&self, password: Option<&str>) -> String {
+        let encoded = password.map(pct_encode);
+        let mut s = self.render(encoded.as_deref().or(self.password.as_deref()));
+        if self.param("application_name").is_none() {
+            s.push(if self.params.is_empty() { '?' } else { '&' });
+            s.push_str("application_name=llm-shield");
+        }
+        s
+    }
+
+    fn render(&self, password: Option<&str>) -> String {
+        let mut s = format!("{}://", self.scheme);
+        if let Some(u) = &self.user {
+            s.push_str(u);
+            if let Some(p) = password {
+                s.push(':');
+                s.push_str(p);
+            }
+            s.push('@');
+        }
+        s.push_str(&self.host);
+        if let Some(p) = &self.port {
+            s.push(':');
+            s.push_str(p);
+        }
+        s.push_str(&self.path);
+        for (i, (k, v)) in self.params.iter().enumerate() {
+            s.push(if i == 0 { '?' } else { '&' });
+            s.push_str(k);
+            s.push('=');
+            s.push_str(v);
+        }
+        s
+    }
+}
+
+/// Shows the URL without its password ([`HistoryConfig::url_for_display`]).
+impl std::fmt::Debug for HistoryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryConfig")
+            .field("driver", &self.driver)
+            .field("url", &self.url_for_display())
+            .field("retention", &self.retention)
+            .field("store_raw", &self.store_raw)
+            .field("raw_encryption_key_file", &self.raw_encryption_key_file)
+            .field("password_file", &self.password_file)
+            .field("queue_size", &self.queue_size)
+            .field("max_db_mb", &self.max_db_mb)
+            .field("min_free_disk_mb", &self.min_free_disk_mb)
+            .field("min_free_disk_pct", &self.min_free_disk_pct)
+            .finish()
+    }
+}
+
+impl HistoryConfig {
+    /// The history URL as it may be shown: a PostgreSQL password replaced
+    /// by `<redacted>` (a URL that does not parse is shown by its scheme
+    /// only).
+    pub fn url_for_display(&self) -> String {
+        match PostgresUrl::parse(&self.url) {
+            None => self.url.clone(),
+            Some(Ok(u)) => u.redacted(),
+            Some(Err(_)) => format!(
+                "{}://<not shown>",
+                self.url.split("://").next().unwrap_or("")
+            ),
+        }
+    }
 }
 fn d_min_free_disk_pct() -> u8 {
     2

@@ -1491,11 +1491,20 @@ fn log_03(cfg: &Config, _: &Facts, l: Lang) -> Outcome {
             "history.url 이 파일 기반 SQLite 데이터베이스이며, 해시 체인과 서명된 체크포인트는 항상 적용됩니다."
         ));
     }
+    if cfg.history.driver == HistoryDriver::Postgres
+        && shield_config::PostgresUrl::is_postgres(&cfg.history.url)
+    {
+        return Outcome::pass(tr!(
+            l,
+            "history.url is a PostgreSQL database; the hash chain and signed checkpoints are always on.",
+            "history.url 이 PostgreSQL 데이터베이스이며, 해시 체인과 서명된 체크포인트는 항상 적용됩니다."
+        ));
+    }
     Outcome::fail(
         tr!(
             l,
-            "history.url is not a file-backed SQLite database (in-memory records are lost at every restart).",
-            "history.url 이 파일 기반 SQLite 데이터베이스가 아닙니다(메모리 저장 기록은 재시작 시 사라집니다)."
+            "history.url is neither a file-backed SQLite database nor PostgreSQL (in-memory records are lost at every restart).",
+            "history.url 이 파일 기반 SQLite 데이터베이스나 PostgreSQL 이 아닙니다(메모리 저장 기록은 재시작 시 사라집니다)."
         ),
         tr!(
             l,
@@ -2828,7 +2837,6 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
             "sqlite://file::memory:",
             "sqlite:h?mode=memory",
             "sqlite://",
-            "postgres://db/shield",
         ] {
             expect(
                 "LOG-03",
@@ -2837,6 +2845,16 @@ admin:\n  allow_non_loopback: true\n  jwt: {{ issuer: i, audience: [a], jwks_url
                 Status::Fail,
             );
         }
+
+        expect(
+            "LOG-03",
+            &history(
+                "driver: postgres, url: 'postgres://shield@db.example.com/shield?sslmode=verify-full', \
+                 raw_encryption_key_file: /etc/shield/raw.key",
+            ),
+            &f,
+            Status::Pass,
+        );
 
         let siem = "siem: { targets: [ { address: 'siem:514' } ] }\n";
         expect("LOG-04", &cfg(""), &f, Status::Warn);

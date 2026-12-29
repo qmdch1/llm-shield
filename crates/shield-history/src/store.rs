@@ -22,7 +22,9 @@ use crate::clock::{fmt_ms, fmt_ts, to_ms, SharedClock};
 use crate::crypto::{ChainKey, Cipher};
 use crate::db::{self, Bind, Where};
 use crate::model::*;
-use crate::record::{aux_chain_hash, EventRow, FindingRow, EVENTS_CHAIN, GENESIS_HASH};
+use crate::record::{
+    aux_chain_hash, db_text, db_text_opt, EventRow, FindingRow, EVENTS_CHAIN, GENESIS_HASH,
+};
 use crate::HistoryError;
 use shield_core::datetime::UtcDateTime;
 
@@ -700,6 +702,13 @@ impl HistoryStore {
         head: &mut Head,
         op: &BlockOp,
     ) -> Result<(), sqlx::Error> {
+        let clean;
+        let op = if block_op_needs_db_text(op) {
+            clean = block_op_db_text(op);
+            &clean
+        } else {
+            op
+        };
         match op {
             BlockOp::Apply {
                 target,
@@ -987,7 +996,7 @@ impl HistoryStore {
         .bind(u.attempts)
         .bind(u.next_attempt_at_ms)
         .bind(u.last_http_status)
-        .bind(u.last_error.clone())
+        .bind(db_text_opt(u.last_error.as_deref()))
         .bind(u.delivered_at_ms)
         .bind(id.to_string())
         .execute(&self.inner.pool)
@@ -1469,6 +1478,9 @@ impl HistoryStore {
         status: Option<u16>,
         client_ip: Option<String>,
     ) -> Result<(), HistoryError> {
+        let (admin_id, endpoint, query) =
+            (&db_text(admin_id), &db_text(endpoint), db_text_opt(query));
+        let query = query.as_deref();
         // Holding the head lock across the insert keeps the chain ordered.
         let mut heads = self.inner.aux_heads.lock().await;
         let (prev_seq, prev_hash) = heads
@@ -1847,16 +1859,16 @@ impl LogRow {
         Self {
             request_id: crate::record::request_id_str(&e.request_id),
             ts: to_ms(e.ts),
-            key_id: e.key_id.clone(),
-            user_id: e.user_id.clone(),
+            key_id: db_text_opt(e.key_id.as_deref()),
+            user_id: db_text_opt(e.user_id.as_deref()),
             client_ip: e.client_ip.map(|i| i.to_string()),
-            model: e.model.clone(),
-            path: e.path.clone(),
+            model: db_text_opt(e.model.as_deref()),
+            path: db_text_opt(e.path.as_deref()),
             prompt_tokens: e.prompt_tokens.map(|v| v as i64),
             completion_tokens: e.completion_tokens.map(|v| v as i64),
             latency_ms: e.latency_ms.map(|v| v as i64),
             status: e.status.map(i64::from),
-            verdict: e.verdict.clone(),
+            verdict: db_text(&e.verdict),
             seq: 0,
             hash: String::new(),
         }
@@ -1895,7 +1907,7 @@ fn merge_request_logs(entries: &[RequestLogEntry]) -> Vec<LogRow> {
                 r.completion_tokens = e.completion_tokens.map(|v| v as i64);
                 r.latency_ms = e.latency_ms.map(|v| v as i64);
                 r.status = e.status.map(i64::from);
-                r.verdict.clone_from(&e.verdict);
+                r.verdict = db_text(&e.verdict);
             }
             None => {
                 at.insert(e.request_id, rows.len());
@@ -1974,6 +1986,52 @@ async fn existing_request_ids(
 }
 
 /// Fields of a new `block_history` row.
+/// Whether a text of `op` holds a NUL (see [`db_text`]).
+fn block_op_needs_db_text(op: &BlockOp) -> bool {
+    let (target, actor, note) = match op {
+        BlockOp::Apply {
+            target,
+            actor,
+            note,
+            ..
+        }
+        | BlockOp::Remove {
+            target,
+            actor,
+            note,
+            ..
+        } => (target, actor, note),
+    };
+    [Some(target.as_str()), Some(actor.as_str()), note.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|s| s.contains('\0'))
+}
+
+/// `op` with its texts as stored ([`db_text`]).
+fn block_op_db_text(op: &BlockOp) -> BlockOp {
+    let mut op = op.clone();
+    match &mut op {
+        BlockOp::Apply {
+            target,
+            actor,
+            note,
+            ..
+        }
+        | BlockOp::Remove {
+            target,
+            actor,
+            note,
+            ..
+        } => {
+            *target = db_text(target);
+            *actor = db_text(actor);
+            *note = db_text_opt(note.as_deref());
+        }
+    }
+    op
+}
+
 struct BlockHistoryInsert<'a> {
     target: &'a str,
     request_id: Option<&'a str>,

@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::testdb::{Backend, TestDb};
 use shield_config::{HistoryConfig, NotifyTarget};
 use shield_core::{Action, Category, EventKind, Finding, SecurityEvent, Severity, Source, Stage};
 use shield_history::{
@@ -13,18 +14,30 @@ struct Env {
     _dir: tempfile::TempDir,
     cfg: HistoryConfig,
     clock: ManualClock,
+    db: TestDb,
 }
 
-fn env() -> Env {
+fn env(b: Backend) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     Env {
         _dir: dir,
         cfg,
         clock: ManualClock::fixed(),
+        db,
+    }
+}
+
+impl Env {
+    fn opts(&self) -> HistoryOptions {
+        HistoryOptions {
+            chain_key_file: self.db.default_chain_key(self._dir.path()),
+            ..opts(&self.clock)
+        }
     }
 }
 
@@ -66,10 +79,9 @@ async fn publish(sink: &HistorySink, ev: &SecurityEvent) {
     sink.publish(ev).await;
 }
 
-#[tokio::test]
-async fn hash_chain_verifies_and_detects_tampering() {
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+async fn hash_chain_verifies_and_detects_tampering(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     for i in 0..5 {
         publish(
             &sink,
@@ -113,11 +125,10 @@ async fn hash_chain_verifies_and_detects_tampering() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn deleted_row_breaks_chain_and_chain_survives_restart() {
-    let e = env();
+async fn deleted_row_breaks_chain_and_chain_survives_restart(b: Backend) {
+    let e = env(b);
     {
-        let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+        let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
         for _ in 0..3 {
             publish(
                 &sink,
@@ -129,7 +140,7 @@ async fn deleted_row_breaks_chain_and_chain_survives_restart() {
         handle.shutdown().await;
     }
     // Restart: chain continues from the stored head.
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     publish(&sink, &event(EventKind::InboundAlert, "10.0.0.1", &e.clock)).await;
     sink.flush().await.unwrap();
     let store = sink.store().clone();
@@ -151,10 +162,9 @@ async fn deleted_row_breaks_chain_and_chain_survives_restart() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn outbox_rows_created_for_matching_targets() {
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+async fn outbox_rows_created_for_matching_targets(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let store = sink.store().clone();
     store
         .sync_config_targets(&[
@@ -224,10 +234,9 @@ async fn outbox_rows_created_for_matching_targets() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn queries_blocks_and_request_log() {
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+async fn queries_blocks_and_request_log(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let store = sink.store().clone();
     publish(
         &sink,
@@ -292,10 +301,9 @@ async fn queries_blocks_and_request_log() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn retention_keeps_chain_verifiable() {
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+async fn retention_keeps_chain_verifiable(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let store = sink.store().clone();
     for _ in 0..3 {
         publish(
@@ -325,9 +333,8 @@ async fn retention_keeps_chain_verifiable() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn raw_requests_are_encrypted() {
-    let mut e = env();
+async fn raw_requests_are_encrypted(b: Backend) {
+    let mut e = env(b);
     let key = e._dir.path().join("raw.key");
     std::fs::write(&key, hex::encode([9u8; 32])).unwrap();
     #[cfg(unix)]
@@ -337,7 +344,7 @@ async fn raw_requests_are_encrypted() {
     }
     e.cfg.store_raw = true;
     e.cfg.raw_encryption_key_file = Some(key);
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let ev = event(EventKind::InboundBlocked, "10.0.0.1", &e.clock);
     let rid = ev.request_id.unwrap();
     sink.store_raw(rid, b"secret prompt").unwrap();
@@ -360,7 +367,7 @@ async fn raw_requests_are_encrypted() {
     // store_raw without a key is rejected.
     let mut cfg = e.cfg.clone();
     cfg.raw_encryption_key_file = None;
-    assert!(start_with(&cfg, opts(&e.clock)).await.is_err());
+    assert!(start_with(&cfg, e.opts()).await.is_err());
 }
 
 /// A 32-byte key file (hex, mode 0600) named `name` in the test directory.
@@ -382,12 +389,13 @@ fn raw_key_file(e: &Env, name: &str) -> std::path::PathBuf {
 /// tampered with), and new rows continue the same chain.
 #[tokio::test]
 async fn enabling_raw_storage_later_keeps_the_audit_chain_key() {
-    let mut e = env();
+    let b = Backend::Sqlite;
+    let mut e = env(b);
     let key_file = e._dir.path().join("h.db.chain.key");
 
     // As installed: no raw-body key, the chain key is the file next to
     // the database.
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     publish(
         &sink,
         &event(EventKind::InboundBlocked, "10.0.0.1", &e.clock),
@@ -411,7 +419,7 @@ async fn enabling_raw_storage_later_keeps_the_audit_chain_key() {
     // The operator turns raw storage on (restart).
     e.cfg.store_raw = true;
     e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     assert!(sink.is_persistent(), "{:?}", sink.status());
     let rep = sink.store().verify_chain().await.unwrap();
     assert!(rep.ok, "the rows written before still verify: {rep:?}");
@@ -444,12 +452,12 @@ async fn enabling_raw_storage_later_keeps_the_audit_chain_key() {
 
     // A database that starts with a raw-body key has no key file: the key
     // stays derived from the raw-body key across restarts.
-    let mut e = env();
+    let mut e = env(b);
     let key_file = e._dir.path().join("h.db.chain.key");
     e.cfg.store_raw = true;
     e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
     for round in 0..2 {
-        let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+        let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
         publish(
             &sink,
             &event(EventKind::InboundBlocked, "10.0.0.3", &e.clock),
@@ -463,10 +471,9 @@ async fn enabling_raw_storage_later_keeps_the_audit_chain_key() {
     }
 }
 
-#[tokio::test]
-async fn batched_writes_keep_the_chain_and_isolate_a_bad_event() {
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+async fn batched_writes_keep_the_chain_and_isolate_a_bad_event(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     // Queued back to back, so the writer commits them in batches; the
     // duplicate id makes its batch fail, which must fall back to per-event
     // writes and drop only the duplicate.
@@ -487,11 +494,83 @@ async fn batched_writes_keep_the_chain_and_isolate_a_bad_event() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn webhook_secret_is_encrypted_at_rest_without_a_raw_key() {
+/// A value with a NUL character (which a PostgreSQL text column cannot
+/// hold) is stored with U+FFFD in its place, with either backend: the row
+/// is written, counted in no failure and verifies like any other.
+async fn values_with_nul_are_stored_and_verify(b: Backend) {
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
+    let store = sink.store().clone();
+    let nul = |s: &str| format!("{s}\0x");
+    let mut ev = event(EventKind::InboundBlocked, "10.0.0.9", &e.clock);
+    ev.model = Some(nul("model"));
+    ev.source.user_agent = Some(nul("agent"));
+    ev.source.user_id = Some(nul("user"));
+    ev.findings[0].evidence = nul("evidence");
+    publish(&sink, &ev).await;
+    sink.log_request(RequestLogEntry {
+        request_id: Uuid::now_v7(),
+        ts: e.clock.now(),
+        key_id: Some(nul("team")),
+        user_id: None,
+        client_ip: None,
+        model: Some(nul("model")),
+        path: Some(nul("/v1/chat/completions")),
+        prompt_tokens: None,
+        completion_tokens: None,
+        latency_ms: Some(3),
+        status: Some(200),
+        verdict: "allow".into(),
+    });
+    sink.record_block(BlockOp::Apply {
+        target: "ip:10.0.0.9".into(),
+        action: "blocked",
+        level: 1,
+        until: None,
+        strike_count: 1,
+        request_id: None,
+        actor: "admin:ops".into(),
+        note: Some(nul("note")),
+        at: e.clock.now(),
+        kernel_drop: false,
+    })
+    .unwrap();
+    sink.flush().await.unwrap();
+    store
+        .log_admin_access("ops", "GET /admin/events", Some(&nul("q=")), Some(200))
+        .await
+        .unwrap();
+    let st = sink.stats().snapshot();
+    assert_eq!(
+        (st.write_failures, st.request_log_dropped, st.block_dropped),
+        (0, 0, 0),
+        "{st:?}"
+    );
+    let stored = store.list_events(&EventFilter::default()).await.unwrap();
+    let row = &stored.items[0].row;
+    assert_eq!(row.model.as_deref(), Some("model\u{FFFD}x"));
+    assert_eq!(row.user_agent.as_deref(), Some("agent\u{FFFD}x"));
+    let findings = store.findings_of(&row.id).await.unwrap();
+    assert_eq!(findings[0].evidence, "evidence\u{FFFD}x");
+    let note: String = sqlx::query_scalar("SELECT note FROM block_history")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(note, "note\u{FFFD}x");
+    let logs = store.admin_access_log(10).await.unwrap();
+    assert_eq!(logs[0].query.as_deref(), Some("q=\u{FFFD}x"));
+    assert_eq!(store.request_log_count().await.unwrap(), 1);
+    let rep = store.verify_chain().await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    let full = sink.verify_full(None).await.unwrap();
+    assert!(full.ok, "{full:?}");
+    handle.shutdown().await;
+}
+
+async fn webhook_secret_is_encrypted_at_rest_without_a_raw_key(b: Backend) {
     use sqlx::Row;
-    let e = env();
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let e = env(b);
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let store = sink.store().clone();
     store
         .sync_config_targets(&[NotifyTarget {
@@ -527,14 +606,13 @@ async fn webhook_secret_is_encrypted_at_rest_without_a_raw_key() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn legacy_plain_secrets_are_resealed_on_open() {
+async fn legacy_plain_secrets_are_resealed_on_open(b: Backend) {
     use sqlx::Row;
-    let e = env();
+    let e = env(b);
     let key_file = e._dir.path().join("chain.key");
     let mk = || HistoryOptions {
         chain_key_file: Some(key_file.clone()),
-        ..opts(&e.clock)
+        ..e.opts()
     };
     let (sink, handle) = start_with(&e.cfg, mk()).await.unwrap();
     let store = sink.store().clone();
@@ -589,12 +667,11 @@ async fn legacy_plain_secrets_are_resealed_on_open() {
 
 /// A stored raw body only decrypts under the reference of its own request:
 /// the evidence of an event is never the body of another request.
-#[tokio::test]
-async fn raw_evidence_is_bound_to_its_own_reference() {
-    let mut e = env();
+async fn raw_evidence_is_bound_to_its_own_reference(b: Backend) {
+    let mut e = env(b);
     e.cfg.store_raw = true;
     e.cfg.raw_encryption_key_file = Some(raw_key_file(&e, "raw.key"));
-    let (sink, handle) = start_with(&e.cfg, opts(&e.clock)).await.unwrap();
+    let (sink, handle) = start_with(&e.cfg, e.opts()).await.unwrap();
     let a = event(EventKind::InboundBlocked, "10.0.0.1", &e.clock);
     let b = event(EventKind::InboundBlocked, "10.0.0.2", &e.clock);
     sink.store_raw(a.request_id.unwrap(), b"body of request a")
@@ -648,4 +725,18 @@ async fn raw_evidence_is_bound_to_its_own_reference() {
         b"body of request b"
     );
     handle.shutdown().await;
+}
+
+crate::backend_tests! {
+    hash_chain_verifies_and_detects_tampering,
+    deleted_row_breaks_chain_and_chain_survives_restart,
+    outbox_rows_created_for_matching_targets,
+    queries_blocks_and_request_log,
+    retention_keeps_chain_verifiable,
+    raw_requests_are_encrypted,
+    batched_writes_keep_the_chain_and_isolate_a_bad_event,
+    values_with_nul_are_stored_and_verify,
+    webhook_secret_is_encrypted_at_rest_without_a_raw_key,
+    legacy_plain_secrets_are_resealed_on_open,
+    raw_evidence_is_bound_to_its_own_reference,
 }
