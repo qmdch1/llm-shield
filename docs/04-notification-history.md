@@ -188,7 +188,15 @@ Every time an attack is blocked, Shield records **who (IP, user) sent what and w
 
 ## 5. History Schema
 
-SQLite (WAL mode) by default; switch to PostgreSQL with a feature flag. The driver is `sqlx`.
+SQLite (WAL mode) by default; PostgreSQL with `history.driver: postgres` and a `postgres://` URL. The driver is `sqlx` (its `Any` driver: the same queries and the same hash chains on both).
+
+PostgreSQL specifics:
+
+- **One database or schema per instance.** The writer keeps the chain heads in memory, so two writers would collide (their rows are refused by the unique `seq` indexes and lost). At start Shield takes a session advisory lock keyed by the schema and keeps it for its whole run (checked every 30 s, taken again after a reconnect), and records its owner (a fingerprint of the audit chain key, node, process, time) in `meta.instance_owner`. A database locked by a running instance, or owned by another chain key, is not opened: history runs in memory (`announce_degraded`), the proxy keeps serving. A lost lock taken by someone else degrades `history_owner` (Critical).
+- **Keys.** `history.raw_encryption_key_file` is required: the audit chain key and the halt record key are derived from it (there is no data directory next to the database for key files). There is no checkpoint file outside the database: keep signed checkpoints elsewhere (`POST /admin/audit/checkpoint`).
+- **Connection.** `history.password_file` (first line, mode 0600), or the URL, or `PGPASSWORD` / `~/.pgpass`; a `password=` parameter and unknown parameters are refused (sqlx logs unknown parameters with their values). TLS through rustls (aws-lc-rs) with the OS trust store plus `sslrootcert`; `sslmode` `disable | allow | prefer | require | verify-ca | verify-full`. The password is never shown: URLs are displayed with `<redacted>`.
+- **Text.** PostgreSQL `TEXT` cannot hold NUL: a NUL in a stored value is replaced by U+FFFD on both backends before the row is hashed (rows stay verifiable; old SQLite rows are unchanged).
+- **SQLite only.** `max_db_mb`, the free-disk watermark, WAL truncation and the state files kept next to the SQLite file (quota, risk, Responses API, integrity baseline).
 
 ```sql
 events(
