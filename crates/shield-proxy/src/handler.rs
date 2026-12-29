@@ -1037,7 +1037,7 @@ enum Refused {
     Blocked,
     /// Missing, wrong, disabled or expired credentials, a refused JWT
     /// (`None`), or a valid key from a forbidden network (`Some`).
-    Credentials(Option<NetworkRefusal>),
+    Credentials(Option<Box<NetworkRefusal>>),
 }
 
 impl Refused {
@@ -1054,7 +1054,7 @@ impl Refused {
         match self {
             Refused::Blocked => ApiError::blocked(&cfg.messages),
             Refused::Credentials(network) => {
-                refuse_credentials(cx, presents_token, network, count).await
+                refuse_credentials(cx, presents_token, network.map(|n| *n), count).await
             }
         }
     }
@@ -1157,11 +1157,11 @@ async fn authenticate(
             if let Some(t) = trace {
                 t.set_source(&who);
             }
-            Err(Refused::Credentials(Some(NetworkRefusal {
+            Err(Refused::Credentials(Some(Box::new(NetworkRefusal {
                 who,
                 client,
                 policy_of: jwt_user.is_some().then_some(policy_of),
-            })))
+            }))))
         }
     }
 }

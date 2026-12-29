@@ -280,6 +280,10 @@ pub async fn fetch(dir: &Path, spec: &ModelSpec, source: &Source) -> Result<Fetc
             // reqwest has no built-in crypto provider (see the workspace
             // Cargo.toml).
             shield_tls::install_crypto_provider();
+            // Run by `shield models fetch` only, never by the server: like
+            // curl it uses the proxy that `HTTPS_PROXY` / `ALL_PROXY` /
+            // `NO_PROXY` name (reqwest's default), and the command prints
+            // which one before downloading.
             Some(
                 with_time_limits(reqwest::Client::builder(), IDLE_TIMEOUT)
                     .https_only(true)

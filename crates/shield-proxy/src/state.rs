@@ -188,6 +188,12 @@ impl AppState {
         let connections = Counter::new(http.max_connections_per_ip, v6);
         let inflight = Counter::new(http.max_inflight_per_client, v6);
         let client = upstream_client(&config)?;
+        if let Some(w) = crate::auth::outbound::guard_env_proxy_note(
+            &config,
+            crate::auth::outbound::env_proxy_for,
+        ) {
+            tracing::warn!(target: "shield::config", "{w}");
+        }
         let probe = &config.integrity_probe;
         let mut disabled = Vec::new();
         // An unusable prompts file disables the probe, not the proxy (the
@@ -224,7 +230,7 @@ impl AppState {
                 JwtVerifier::with_proxy(j, config.auth.key_fetch_proxy.as_deref()).map(Arc::new)
             })
             .transpose()
-            .map_err(BuildError::Jwt)?;
+            .map_err(key_client_error(BuildError::Jwt))?;
         let cf_access = config
             .auth
             .cloudflare_access
@@ -234,7 +240,7 @@ impl AppState {
                     .map(Arc::new)
             })
             .transpose()
-            .map_err(BuildError::CloudflareAccess)?;
+            .map_err(key_client_error(BuildError::CloudflareAccess))?;
         let response_budget = response_budget(&config);
         // Access records: the verdict of a request comes from its events,
         // so the table listens to them. Only when someone records (a
@@ -377,7 +383,7 @@ impl AppState {
                 Some(v.clone())
             }
             (_, Some(b), _) => Some(Arc::new(
-                JwtVerifier::with_proxy(b, proxy).map_err(BuildError::Jwt)?,
+                JwtVerifier::with_proxy(b, proxy).map_err(key_client_error(BuildError::Jwt))?,
             )),
             (_, None, _) => None,
         };
@@ -390,7 +396,8 @@ impl AppState {
         ) {
             (Some(a), Some(b), Some(v)) if a == b && same_proxy => Some(v.clone()),
             (_, Some(b), _) => Some(Arc::new(
-                JwtVerifier::cloudflare_access(b, proxy).map_err(BuildError::CloudflareAccess)?,
+                JwtVerifier::cloudflare_access(b, proxy)
+                    .map_err(key_client_error(BuildError::CloudflareAccess))?,
             )),
             (_, None, _) => None,
         };
@@ -844,6 +851,12 @@ fn upstream_client(config: &Config) -> Result<reqwest::Client, reqwest::Error> {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
+}
+
+/// A key client's build error without the user info of any URL in it
+/// (`auth.key_fetch_proxy` may carry `user:password@`).
+fn key_client_error(wrap: fn(String) -> BuildError) -> impl Fn(String) -> BuildError {
+    move |e| wrap(crate::auth::outbound::redact_url_userinfo(&e))
 }
 
 /// `inbound.inspect_concurrency` (`0`: one slot per detection thread).
