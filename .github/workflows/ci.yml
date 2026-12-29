@@ -204,16 +204,50 @@ jobs:
         run: |
           set -eu
           u=deploy/systemd/shield.service
+          # The single-quoted patterns here and below are literal text to find.
+          # shellcheck disable=SC2016
           for want in '^Type=notify$' '^RestartPreventExitStatus=78$' '^ExecStart=/usr/local/bin/shield ' \
             '^ExecReload=/bin/kill -HUP \$MAINPID$' '^#WatchdogSec='; do
             grep -q "$want" "$u" || { echo "::error::$u: no line matching $want"; exit 1; }
           done
-          grep -qF 'include_str!("../../../deploy/systemd/shield.service")' bin/shield/src/init.rs
-          grep -qF 'UNIT_SRC="$SRC/deploy/systemd/shield.service"' scripts/build-packages.sh
-          grep -qF 'cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"' scripts/make-offline-bundle.sh
+          # shellcheck disable=SC2016
+          {
+            grep -qF 'include_str!("../../../deploy/systemd/shield.service")' bin/shield/src/init.rs
+            grep -qF 'UNIT_SRC="$SRC/deploy/systemd/shield.service"' scripts/build-packages.sh
+            grep -qF 'cp "$SRC/deploy/systemd/shield.service" "$B/systemd/"' scripts/make-offline-bundle.sh
+          }
 
   # Signed rpm / deb with a throwaway key, verified with gpg and rpm -K. nfpm is
   # the version release.yml uses.
+  # Security audit of the workflows themselves (template injection, credentials
+  # left in checkouts, permissions, unpinned or impostor action commits, ...):
+  # zizmor, pinned version and SHA-256. Online audits use the read-only job token.
+  workflow-lint:
+    runs-on: ubuntu-latest
+    env:
+      ZIZMOR_VERSION: "1.33.1"
+      ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  # x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install zizmor (pinned version, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tgz="zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/$tgz" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/$tgz"
+          echo "$ZIZMOR_SHA256  $RUNNER_TEMP/$tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zizmor"
+          tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP/zizmor" zizmor
+          echo "$RUNNER_TEMP/zizmor" >> "$GITHUB_PATH"
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zizmor --version
+          zizmor --format github .github/workflows .github/dependabot.yml
+
   package-signing:
     runs-on: ubuntu-latest
     env:
