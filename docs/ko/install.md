@@ -96,7 +96,7 @@ gh attestation verify FILE --repo qmdch1/llm-shield \
     --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
-인터넷이 없는 서버는 연결된 PC 에서 `gh attestation download FILE --repo qmdch1/llm-shield` 와 `gh attestation trusted-root > trusted_root.jsonl` 로 받아 두고 `--bundle`, `--custom-trusted-root` 옵션으로 검증합니다. 0.2.0 다음 릴리스부터는 바이너리 아카이브마다 SBOM(`shield-<target>.cdx.json`, CycloneDX, 바이너리에 들어 있는 의존성 목록에서 생성)도 함께 배포되며, `SHA256SUMS` 에 포함되고 해당 아카이브에 대해 증명됩니다(`--predicate-type https://cyclonedx.org/bom`). 자세한 내용은 [deploy/packaging/README.md](../../deploy/packaging/README.md) 의 "Provenance and SBOM of a release"(영문)를 보십시오.
+인터넷이 없는 서버는 연결된 PC 에서 `gh attestation download FILE --repo qmdch1/llm-shield` 와 `gh attestation trusted-root > trusted_root.jsonl` 로 받아 두고 `--bundle`, `--custom-trusted-root` 옵션으로 검증합니다. 0.3.0 부터는 바이너리 아카이브마다 SBOM(`shield-<target>.cdx.json`, CycloneDX, 바이너리에 들어 있는 의존성 목록에서 생성)도 함께 배포되며, `SHA256SUMS` 에 포함되고 해당 아카이브에 대해 증명됩니다(`--predicate-type https://cyclonedx.org/bom`). 자세한 내용은 [deploy/packaging/README.md](../../deploy/packaging/README.md) 의 "Provenance and SBOM of a release"(영문)를 보십시오.
 
 번들의 구성은 다음과 같습니다.
 
@@ -543,7 +543,7 @@ curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
 
 ### 9.1 업그레이드 [root · 변경]
 
-1. 새 번들을 5.1, 5.2 와 같이 확인합니다. 버전마다 달라지는 동작과 조치는 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)의 버전별 표(예: "Upgrading past 0.2.0")와 [CHANGELOG.md](../../CHANGELOG.md)에 있습니다. 업그레이드 전에 읽으십시오.
+1. 새 번들을 5.1, 5.2 와 같이 확인합니다. 버전마다 달라지는 동작과 조치는 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)의 버전별 표(예: "Upgrading to 0.3.0")와 [CHANGELOG.md](../../CHANGELOG.md)에 있습니다. 업그레이드 전에 읽으십시오.
 2. 백업합니다. 백업에는 비밀 값이 포함됩니다. 이력 DB 를 일관되게 백업하려면 서비스를 먼저 정지합니다.
 
 ```sh

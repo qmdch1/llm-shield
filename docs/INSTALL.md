@@ -385,10 +385,10 @@ The steps:
   docker compose -f deploy/docker/compose.ollama.yml up -d shield
   ```
 - Step by step instead of `shield setup --restart`: `shield --check --service` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
-- Coming from 0.1.0: read the next section first.
-- Coming from any earlier version or build: also read "Upgrading past 0.2.0", "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
+- Coming from 0.2.0: read the next section, "Upgrading to 0.3.0". Coming from 0.1.0: read "Upgrading from 0.1.0" (at the end of this chapter) first.
+- Coming from any earlier version or build: also read "Upgrading to 0.3.0", "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
 
-### Upgrading past 0.2.0 (changes not released yet)
+### Upgrading to 0.3.0
 
 | Change | What to do |
 |---|---|
@@ -762,7 +762,7 @@ gh attestation verify FILE --repo qmdch1/llm-shield \
     --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
-For a server without internet access, fetch `gh attestation download FILE --repo qmdch1/llm-shield` and `gh attestation trusted-root > trusted_root.jsonl` on a connected machine and verify there with `--bundle` and `--custom-trusted-root`. From the release after 0.2.0 the binary archives also have an SBOM (`shield-<target>.cdx.json`, CycloneDX, read from the dependency list embedded in the binary), listed in `SHA256SUMS` and attested against its archive (`--predicate-type https://cyclonedx.org/bom`). Details: [deploy/packaging/README.md](../deploy/packaging/README.md), "Provenance and SBOM of a release".
+For a server without internet access, fetch `gh attestation download FILE --repo qmdch1/llm-shield` and `gh attestation trusted-root > trusted_root.jsonl` on a connected machine and verify there with `--bundle` and `--custom-trusted-root`. From 0.3.0 the binary archives also have an SBOM (`shield-<target>.cdx.json`, CycloneDX, read from the dependency list embedded in the binary), listed in `SHA256SUMS` and attested against its archive (`--predicate-type https://cyclonedx.org/bom`). Details: [deploy/packaging/README.md](../deploy/packaging/README.md), "Provenance and SBOM of a release".
 
 - The packages and the offline bundles of both architectures carry the static (musl) binary: they run on RHEL / Rocky Linux 8, 9 and 10 and on Ubuntu and Debian, on either architecture.
 - `install-offline.sh` installs and runs only what it verified, and refuses a bundle in which a file is a link, writable by group or others, or owned by an account other than root and the one that called sudo: unpack it yourself, or as root, in a directory nobody else can write.

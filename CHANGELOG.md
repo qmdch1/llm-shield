@@ -2,7 +2,9 @@
 
 Changes that operators and integrators need to know about, newest first. Upgrade instructions: [docs/INSTALL.md, section 6](docs/INSTALL.md#6-upgrading).
 
-## Unreleased
+## 0.3.0 (beta): kill switch record, PostgreSQL history, signed releases (2026-12)
+
+`shield --version` reports 0.3.0. Still a beta: see "Known limits" here and under 0.2.0. Upgrade notes: [docs/INSTALL.md, "Upgrading to 0.3.0"](docs/INSTALL.md#upgrading-to-030).
 
 ### Added
 
@@ -37,6 +39,13 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 - Errors of the key-fetch clients and of model downloads are logged without the user info of any URL in them (removed by URL structure, whatever characters the credentials contain).
 - CI: the new `unnecessary_box_pin` clippy lint of Rust 1.101, and three tests that could fail on a loaded runner (two pipeline tests checked an error kind or a slot count that depends on timing; a Cloudflare Access token test left one second of margin around the 30 s leeway; what they verify is unchanged).
+
+### Known limits
+
+- PostgreSQL history: one database or schema per instance. A standby with the same key can continue a database only after the active instance has stopped: its lock is released when its connection ends, about a minute after a host crash, and a standby started before that keeps its history in memory until it is restarted. Checkpoints are kept only inside the database (keep copies off the host, docs/ko/operations.md 7.2). Quota, risk, Responses API state and the integrity probe's baseline are not kept with a PostgreSQL history and are rebuilt after a restart. Tested with PostgreSQL 17.
+- Kill switch: a single instance whose whole data directory (record and history database together) is restored from an older copy cannot tell by itself; the generation in the halt events lets a SIEM rule see it (docs/ko/operations.md 4.6.6), and that rule is set up in the SIEM. Halt changes made on different instances while they cannot reach each other are ordered by time.
+- Without `auth.check_before_routing` (off by default), a client without credentials gets different answers for served and unserved paths.
+- The limits of 0.2.0 below still apply, except the two that this release removes: a request over the classifier's limits now gets 413 `classifier_limit_exceeded`, and a deleted or older halt record is detected when the history database is there.
 
 ## 0.2.0 (beta): enterprise round (2026-12)
 
