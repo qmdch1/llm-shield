@@ -788,9 +788,9 @@ mod classifier_tests {
         let before = engine.inferences();
         // Over the request's allowance: refused (`over_limit: refuse`).
         let resp = chat(report()).await.unwrap();
-        assert_eq!(resp.status(), 403);
+        assert_eq!(resp.status(), 413);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["error"]["code"], "request_blocked", "{body}");
+        assert_eq!(body["error"]["code"], "classifier_limit_exceeded", "{body}");
         assert_eq!(engine.inferences(), before, "refused before any inference");
         // A short prompt is judged (one window) and forwarded.
         let resp = chat("What is the capital of France?".into()).await.unwrap();

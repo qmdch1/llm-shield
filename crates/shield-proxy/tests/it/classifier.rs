@@ -176,9 +176,9 @@ fn classifier_finding(s: &Shield, kind: EventKind, rule: &str) -> Option<(Findin
 
 /// A request that needs more windows than `max_request_windows` is
 /// refused before any window is computed, under `failure_policy: closed`
-/// and `open` alike (`over_limit: refuse`, the default): 403
-/// `request_blocked`, an `inbound.blocked` event whose finding names the
-/// limit, no strike.
+/// and `open` alike (`over_limit: refuse`, the default): 413
+/// `classifier_limit_exceeded` naming the setting, an `inbound.blocked`
+/// event whose finding names the limit, no strike.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_over_its_window_allowance_is_refused_before_inference() {
     for policy in ["closed", "open"] {
@@ -196,9 +196,19 @@ async fn a_request_over_its_window_allowance_is_refused_before_inference() {
         .await;
         // Six windows in one message.
         let resp = s.chat(chat_body(&"a".repeat(600), false)).await;
-        assert_eq!(resp.status(), 403, "{policy}");
+        assert_eq!(resp.status(), 413, "{policy}");
         let v: Value = resp.json().await.unwrap();
-        assert_eq!(v["error"]["code"], "request_blocked", "{policy}: {v}");
+        assert_eq!(
+            v["error"]["code"], "classifier_limit_exceeded",
+            "{policy}: {v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inbound.detectors.classifier.max_request_windows"),
+            "{v}"
+        );
         assert_eq!(model.computed(), 0);
         assert_eq!(s.mock.hits(), 0, "{policy}");
         let (f, strike) = classifier_finding(

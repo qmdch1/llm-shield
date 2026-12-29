@@ -312,7 +312,7 @@ pub fn is_classifier_over_limit(message: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClassifierOverLimit {
-    /// Refused (403 `request_blocked`, an `inbound.blocked` event whose
+    /// Refused (413 `classifier_limit_exceeded`, an `inbound.blocked` event whose
     /// finding names the limit), whatever `failure_policy` says. No strike.
     #[default]
     Refuse,

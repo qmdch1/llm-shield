@@ -2486,6 +2486,7 @@ async fn handle_inner(
             .filter(|f| f.detector == MEDIA_DETECTOR)
             .map(|f| f.rule_id.clone())
             .collect();
+        let classifier_limits = classifier_limit_rules(&findings);
         findings.extend(tool_alerts);
         findings.extend(media.sources_for(&result.finding_segments));
         if !inspection_failed {
@@ -2507,6 +2508,8 @@ async fn handle_inner(
         if enforced {
             return Err(if inspection_failed {
                 inspection_error(&result.failures)
+            } else if let Some(rules) = classifier_limits {
+                classifier_limit_exceeded(&rules)
             } else {
                 media_blocked(&cfg.messages, &media_rules)
             });
@@ -2965,6 +2968,48 @@ impl MediaOutcome {
             .map(|(_, f)| f.clone())
             .collect()
     }
+}
+
+/// The classifier size limits (`over_limit.*` rules) of `findings` when
+/// they are the only findings, i.e. the request was refused only because
+/// it is too large for the classifier to judge (`over_limit: refuse`).
+fn classifier_limit_rules(findings: &[Finding]) -> Option<Vec<&'static str>> {
+    if findings.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::new();
+    for f in findings {
+        let rule = match (f.detector == shield_config::CLASSIFIER_KEY).then_some(f.rule_id.as_str())
+        {
+            Some("over_limit.max_windows") => "inbound.detectors.classifier.max_windows",
+            Some("over_limit.max_request_windows") => {
+                "inbound.detectors.classifier.max_request_windows"
+            }
+            Some("over_limit.deadline") => "the classifier's longest deadline",
+            _ => return None,
+        };
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Some(rules)
+}
+
+/// 413 for a request refused only because it is larger than the
+/// prompt-injection classifier may judge (`over_limit: refuse`): the
+/// client did nothing wrong but must send less text; retrying the same
+/// request cannot help.
+fn classifier_limit_exceeded(rules: &[&str]) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        "classifier_limit_exceeded",
+        format!(
+            "The request has more text than the security classifier may judge (limit reached: \
+             {}). Send less text, for example fewer or shorter messages or documents.",
+            rules.join(", ")
+        ),
+    )
 }
 
 /// 403 for a request blocked by the policy: `media_attack_detected` naming
