@@ -18,11 +18,12 @@ Changes that operators and integrators need to know about, newest first. Upgrade
 
 - **`auth.cloudflare_access` is checked before the route.** Without a valid assertion every path but `/healthz` gets the same 401, so a client that did not pass Access cannot tell which paths exist; probe events for unserved paths are still recorded (an unauthenticated admin-path probe now also counts as an authentication failure).
 - CI: a `workflow-lint` job audits the workflows with zizmor (pinned); `dtolnay/rust-toolchain` is pinned to a commit of its default branch; Dependabot waits 7 days before proposing a new release (security updates are exempt); the release's static-binary and tag checks no longer depend on pipe timing.
-- Dependencies: quick-xml 0.43; Docker base images (rust, debian) at their current digests.
+- Dependencies: quick-xml 0.43, rustix 1.1.7; Docker base images (rust, debian) at their current digests; nfpm 2.49.2 for the packages.
+- Release: the package signing secrets belong in the repository's `release` environment, which only the default branch and `v*` tags can use (deploy/packaging/README.md); a weekly `tool-pins` workflow opens an issue when a tool the workflows pin by version and SHA-256 (zizmor, nfpm, syft) has a newer release.
 
 ### Fixed
 
-- CI: the new `unnecessary_box_pin` clippy lint of Rust 1.101, and two pipeline tests that could fail on a loaded runner (they checked an error kind or a slot count that depends on timing; what they verify is unchanged).
+- CI: the new `unnecessary_box_pin` clippy lint of Rust 1.101, and three tests that could fail on a loaded runner (two pipeline tests checked an error kind or a slot count that depends on timing; a Cloudflare Access token test left one second of margin around the 30 s leeway; what they verify is unchanged).
 
 ## 0.2.0 (beta): enterprise round (2026-12)
 
