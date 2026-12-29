@@ -668,6 +668,7 @@ journalctl -u shield -n 20 --no-pager      # "applied" 확인
 | 상황 | 동작 | 조치 |
 |---|---|---|
 | 검사기 실패·시간 초과 | `failure_policy: closed`(기본)이면 503 `inspection_unavailable`. 위반 횟수에 포함하지 않음 | 로그와 부하 확인 |
+| 프롬프트 인젝션 분류기 크기 한도 초과(한 텍스트가 `max_windows`, 한 요청이 `max_request_windows` 를 넘음) | `failure_policy` 와 관계없이 `inbound.detectors.classifier.over_limit` 에 따름. `refuse`(기본)이면 403 `request_blocked` 와 한도를 규칙 이름(`over_limit.max_windows` 등)으로 밝힌 `inbound.blocked` 이벤트, 가드 모델은 호출하지 않음. `rules_only` 이면 규칙 검사기와 한도 안에서 판정한 결과로 전달하고 `system.degraded`. 위반 횟수에 포함하지 않음 | 정상 요청이 막히면 한도를 올리거나 `over_limit: rules_only` 를 검토 |
 | 텍스트 검사 요청이 몰림 | 동시에 CPU 수만큼만 검사하고 나머지는 순서를 기다립니다. `inbound.inspect_queue_wait_ms`(기본 2초) 안에 순서가 오지 않으면 503 `inspection_busy` 와 `Retry-After: 1`. `failure_policy: open` 이어도 검사하지 않은 요청은 전달하지 않음. 위반 횟수에 포함하지 않음 | `shield_inspect_waiting`, `shield_inspect_busy_total` 확인. 계속되면 코어 또는 인스턴스 증설 |
 | 모델 서버 중단 | 502 `upstream_error` 등. `/healthz` 는 200 | 모델 서버 확인, `shield status` |
 | 검사 모델 없음·손상 | 텍스트는 처리, 해당 이미지·음성·스캔 문서는 503 `media_inspection_unavailable` | `shield models verify`, 재설치 후 재시작 |
