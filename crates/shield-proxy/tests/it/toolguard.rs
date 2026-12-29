@@ -699,7 +699,8 @@ async fn npm_proxy_setting_from_a_variable_is_a_package_source() {
         "{found:?}"
     );
     // Approved.
-    let yaml = "tool_guard:\n  packages:\n    source: block\n    approved_sources: [proxy.example.com]\n";
+    let yaml =
+        "tool_guard:\n  packages:\n    source: block\n    approved_sources: [proxy.example.com]\n";
     let (finish, found) = bash_findings(yaml, cmd).await;
     assert_eq!(finish, "tool_calls", "{found:?}");
 }

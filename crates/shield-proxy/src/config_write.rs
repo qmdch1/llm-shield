@@ -82,6 +82,13 @@
 //!   written earlier and named by `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
 //!   or `XDG_CONFIG_HOME` of a git command (staged); `git config --global`
 //!   writes the file the variable names;
+//! * npm, pnpm or yarn are given a setting that names a program or a file
+//!   of code they run, by a variable of the command or on its command line
+//!   (`npm_config_script_shell`, `--script-shell`, `npx --shell`, `git`,
+//!   `node-gyp`, `init-module`, `node-options` with `--require FILE`,
+//!   `YARN_YARN_PATH`; [`node_program_settings`]): a write of `.npmrc` /
+//!   `.yarnrc.yml`, as `npm config set` of it is, when the value is a path,
+//!   a shell snippet or not known here;
 //! * a patch names it: the `diff --git` / `---` / `+++` / `rename to` /
 //!   `copy to` / `Index:` names of a patch given to `git apply`, `git am`
 //!   or `patch` inline (heredoc, `printf ... |`) or written earlier in the
