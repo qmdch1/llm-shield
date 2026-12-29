@@ -728,6 +728,19 @@ pub struct AuthConfig {
     /// is not repeated in errors; admin previews show only scheme and host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fetch_proxy: Option<String>,
+    /// Check the client's credentials before the route is looked up, as
+    /// `auth.cloudflare_access` does with its assertion: a request without
+    /// a valid API key or JWT gets the same 401 for every path but
+    /// `/healthz` (a served path, a wrong method on it, a path Shield does
+    /// not serve), so it learns nothing about which routes exist. A path
+    /// that is not served still raises its `admin_endpoint_probe` /
+    /// `path_not_allowed` event (a probe path keeps its one strike instead
+    /// of an authentication failure). Off (default): an unknown path gets
+    /// 404 with the list of served routes before credentials are checked.
+    /// Without `required`, requests without credentials still see the
+    /// routes (only wrong credentials are refused first).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_before_routing: bool,
 }
 
 impl Default for AuthConfig {
@@ -740,6 +753,7 @@ impl Default for AuthConfig {
             jwt: None,
             cloudflare_access: None,
             key_fetch_proxy: None,
+            check_before_routing: false,
         }
     }
 }

@@ -421,6 +421,7 @@ mod tests {
             jwt: None,
             cloudflare_access: None,
             key_fetch_proxy: None,
+            check_before_routing: false,
         })
     }
 
@@ -514,6 +515,7 @@ mod tests {
             jwt: None,
             cloudflare_access: None,
             key_fetch_proxy: None,
+            check_before_routing: false,
         })
     }
 
