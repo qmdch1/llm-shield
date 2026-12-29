@@ -85,6 +85,15 @@ CSR 은 5.6 단계에서 만듭니다.
 gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
 ```
 
+릴리스의 모든 파일에는 빌드 출처 증명(GitHub·Sigstore: 어느 태그의 어느 워크플로 실행이 빌드했는지)도 있으며, GitHub CLI 로 확인합니다.
+
+```sh
+gh attestation verify FILE --repo qmdch1/llm-shield \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+```
+
+인터넷이 없는 서버는 연결된 PC 에서 `gh attestation download FILE --repo qmdch1/llm-shield` 와 `gh attestation trusted-root > trusted_root.jsonl` 로 받아 두고 `--bundle`, `--custom-trusted-root` 옵션으로 검증합니다. 0.2.0 다음 릴리스부터는 바이너리 아카이브마다 SBOM(`shield-<target>.cdx.json`, CycloneDX, 바이너리에 들어 있는 의존성 목록에서 생성)도 함께 배포되며, `SHA256SUMS` 에 포함되고 해당 아카이브에 대해 증명됩니다(`--predicate-type https://cyclonedx.org/bom`). 자세한 내용은 [deploy/packaging/README.md](../../deploy/packaging/README.md) 의 "Provenance and SBOM of a release"(영문)를 보십시오.
+
 번들의 구성은 다음과 같습니다.
 
 | 경로 | 내용 |
@@ -524,7 +533,7 @@ curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
 - Ollama 네이티브 클라이언트: `OLLAMA_HOST=https://<SHIELD_HOST>:8443` 과 `upstream.flavor: ollama`. Ollama 클라이언트가 API 키를 보낼 수 있는지 확인하십시오. `auth.required: true` 인 상태에서 키를 보내지 않으면 401 입니다.
 - 브라우저의 JavaScript 에서 직접 호출하는 웹 화면은 `inbound.http.browser.allowed_origins` 에 출처를 등록해야 합니다. 서버에서 호출하는 방식은 해당 없습니다.
 - 웹서버·CDN·로드밸런서(nginx, Apache httpd, Cloudflare 등) 뒤에 두거나 Tomcat 의 업무 시스템에서 접속하는 방법은 [deployment-recipes.md](deployment-recipes.md)를 참조하십시오.
-- 사설망에서 TLS 를 끝내는 프록시 뒤에 둔다면 `inbound.http.tls_terminated_by_proxy: true` 를 설정하십시오. 컴플라이언스 점검 TLS-01(`shield doctor --compliance`)이 이를 반영합니다. 공인 주소의 `listen.api` 는 여전히 실패합니다. Cloudflare 뒤에서는 Access 토큰 검증(`auth.cloudflare_access`)과 AI Gateway 헤더 전달(`upstream.headers`)을 쓸 수 있습니다.
+- 사설망에서 TLS 를 끝내는 프록시 뒤에 둔다면 `inbound.http.tls_terminated_by_proxy: true` 를 설정하십시오. 컴플라이언스 점검 TLS-01(`shield doctor --compliance`)이 이를 반영합니다. 공인 주소의 `listen.api` 는 여전히 실패합니다. Cloudflare 뒤에서는 Access 토큰 검증(`auth.cloudflare_access`, 경로보다 먼저 확인하므로 토큰이 없으면 `/healthz` 외의 모든 경로가 같은 `401`)과 AI Gateway 헤더 전달(`upstream.headers`)을 쓸 수 있고, 자체 경로가 붙은 OpenAI 호환 게이트웨이 주소(Cloudflare AI Gateway `.../compat`)는 `upstream.url_replaces_v1` 로 씁니다. HTTP 프록시로만 인터넷에 나가는 호스트는 서명 키(`auth.jwt`, `auth.cloudflare_access`, `admin.jwt`)를 `auth.key_fetch_proxy` 로 가져옵니다.
 
 ## 9. 업그레이드, 롤백, 제거
 
