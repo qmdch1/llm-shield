@@ -15,11 +15,11 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 
 ## Summary by licence
 
-338 crates.
+337 crates.
 
 | Licence expression | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 183 |
+| MIT OR Apache-2.0 | 182 |
 | MIT | 56 |
 | Apache-2.0 OR MIT | 29 |
 | Unicode-3.0 | 18 |
@@ -194,7 +194,6 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | inventory | 0.3.25 | MIT OR Apache-2.0 | https://github.com/dtolnay/inventory |
 | ipnet | 2.12.3 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/is_terminal_polyfill |
-| itertools | 0.13.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itertools | 0.15.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
@@ -255,7 +254,7 @@ in the binary (Adobe CMap tables, popular package lists) and for the model files
 | prost-derive | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
 | quick-error | 2.0.1 | MIT OR Apache-2.0 | http://github.com/tailhook/quick-error |
-| quick-xml | 0.42.0 | MIT | https://github.com/tafia/quick-xml |
+| quick-xml | 0.43.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
 | rand | 0.10.5 | MIT OR Apache-2.0 | https://github.com/rust-random/rand |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_core |
