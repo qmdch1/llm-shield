@@ -65,6 +65,28 @@ inbound:
       allowed_origins: ["https://chat.example.com"]
 ```
 
+### What a client without a key sees
+
+| Request | Default | With `auth.check_before_routing: true` |
+|---|---|---|
+| A path Shield serves | `401` | `401` |
+| A wrong method on a served path | `405` with `Allow` | `401` |
+| A path Shield does not serve | `404` with the list of served routes | `401` (the same answer as a served path) |
+| CORS preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) from an allowed origin | The same `204` for every path, served or not | The same |
+| `GET /healthz` | `200` | `200` |
+
+`auth.check_before_routing` (default `false`, reloads) checks the key or JWT before Shield looks at the path, as `auth.cloudflare_access` does with its token: a client without valid credentials cannot tell which routes exist. With a valid key the answers are as in the default column. A request to a path that is not served still raises its event (`admin_endpoint_probe` for an admin or scanner path, `path_not_allowed` otherwise); a request to a probe path earns one block-list strike (the probe), not an authentication failure on top. Every other refusal counts as an authentication failure (`auto_block.auth_failure_threshold`), so a front-end without a key that polls `/health` or `/api/tags` is counted too. It is off by default because the `404` that lists the served routes helps clients with a wrong base URL, and because such polls would then count as authentication failures. With `auth.required: false` only wrong credentials are refused before the route.
+
+### Outbound connections and proxies
+
+| Connection | Proxy |
+|---|---|
+| Upstream model server, guard model (`guard.endpoint`), webhooks, cluster peers | Always direct. `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are never read |
+| Signing keys (`auth.jwt.jwks_url`, `auth.cloudflare_access`, `admin.jwt.jwks_url`) | `auth.key_fetch_proxy` when set ([below](#cloudflare-access-in-front)); never the environment |
+| `shield models fetch` (a command, not the server) | Reads `HTTPS_PROXY` / `https_proxy`, `ALL_PROXY` and `NO_PROXY` like curl, and prints the proxy it uses before downloading (without its user name and password) |
+
+Earlier versions sent guard model calls through a proxy named in the environment. When one of these variables names a proxy for `guard.endpoint`, Shield logs a warning at startup and `shield doctor` reports `guard.proxy`: the guard model receives every prompt, so run it where Shield reaches it directly (or list its host in `NO_PROXY` to silence the note when it is reachable). Errors of these connections are logged without the user name and password of any URL in them.
+
 ### Client addresses
 
 Shield reads the client address from `X-Forwarded-For` only. It does not read `Forwarded`, `X-Real-IP`, `True-Client-IP` or `CF-Connecting-IP`. The header counts only when the TCP peer is in `auto_block.trusted_proxies`. Shield walks it from right to left, skips trusted addresses and takes the first other one, so list every hop of a chain (CDN, load balancer, web server). A range that covers every address is refused.
@@ -557,7 +579,7 @@ auth:
 | Without `key` (default) | The token is required **in addition** to Shield's own authentication: clients still send `Authorization: Bearer` with a Shield key (or `auth.jwt` token) |
 | With `key: <auth.keys id>` | A request with a valid token and no `Authorization` header is served under that key's policy (models, limits, quota, `allowed_ips`), each identity with its own rate-limit bucket. A request that sends `Authorization` is checked as usual |
 
-Shield fetches the keys from `https://<team_domain>` directly (an outbound firewall must allow it). A host that reaches the internet only through an HTTP proxy names it in `auth.key_fetch_proxy` (below). `/healthz` needs no token. Every other path needs it once the section is set, and it is checked before Shield looks at the path: without a valid token, a path Shield serves and one it does not get the same `401`, so a client that did not pass Access cannot tell which paths exist (a probe of an admin path is still recorded as `admin_endpoint_probe`). Set the section only when every client comes through Access. Requiring the token as well as a key is the default because it keeps two independent checks; with `key`, Access alone decides who gets in. With a tunnel, `originRequest.access` can also make `cloudflared` check the token.
+Shield fetches the keys from `https://<team_domain>` directly (an outbound firewall must allow it). A host that reaches the internet only through an HTTP proxy names it in `auth.key_fetch_proxy` (below). `/healthz` needs no token. Every other path needs it once the section is set, and it is checked before Shield looks at the path: without a valid token, a path Shield serves and one it does not get the same `401`, so a client that did not pass Access cannot tell which paths exist (a probe of an admin path is still recorded as `admin_endpoint_probe`, and earns one block-list strike, not an authentication failure on top). CORS preflights need no token and get the same answer for every path. Set the section only when every client comes through Access. Requiring the token as well as a key is the default because it keeps two independent checks; with `key`, Access alone decides who gets in. With a tunnel, `originRequest.access` can also make `cloudflared` check the token.
 
 ```yaml
 auth:
@@ -621,7 +643,7 @@ The same option fits any OpenAI-compatible base that carries its own prefix, for
 | Streaming | [streaming command](#check-commands) | Text arrives piece by piece |
 | Client address | `shield requests --limit 1` | Your address, not the proxy's |
 | Body limit | [5 MB request](#check-commands) | Not `413` |
-| Admin not exposed | `curl -i https://llm.example.com/admin/status` | `404` (`401` with `auth.cloudflare_access` and no Access token) |
+| Admin not exposed | `curl -i https://llm.example.com/admin/status` | `404` (`401` with `auth.cloudflare_access` and no Access token, or with `auth.check_before_routing`) |
 
 ### Pitfalls
 
