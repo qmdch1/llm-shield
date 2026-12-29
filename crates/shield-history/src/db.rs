@@ -24,7 +24,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 ];
 
 /// Newest schema version this build knows (its last migration).
-const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+pub(crate) const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 
 pub(crate) fn is_sqlite_url(url: &str) -> bool {
     url.starts_with("sqlite:")
@@ -244,6 +244,10 @@ pub(crate) fn is_row_error(e: &HistoryError) -> bool {
     match e {
         HistoryError::Db(sqlx::Error::Database(d)) => {
             !matches!(d.kind(), sqlx::error::ErrorKind::Other)
+                // PostgreSQL "data exception" (SQLSTATE class 22: a value
+                // the column cannot hold) and "integrity constraint
+                // violation" (class 23, also the kinds above).
+                || d.code().is_some_and(|c| c.starts_with("22") || c.starts_with("23"))
         }
         HistoryError::Db(_) => false,
         _ => true,

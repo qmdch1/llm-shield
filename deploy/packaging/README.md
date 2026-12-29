@@ -23,6 +23,18 @@ The deb signature is checked with `debsig-verify` or with `ar` and `gpg`.
 `dpkg-sig --verify` does **not** check this type. `dpkg -i` and `rpm -U` do not
 require a signature by default, so verify **before** installing.
 
+## The release key of qmdch1/llm-shield
+
+Releases of this repository (from v0.3.0) are signed with:
+
+```
+37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC
+LLM Shield package signing (https://github.com/qmdch1/llm-shield)
+RSA 4096, sign only, created 2026-12-29, expires 2028-12-28
+```
+
+The public key is [RPM-GPG-KEY-llm-shield](RPM-GPG-KEY-llm-shield) next to this file. The release workflow publishes no release that is not signed with this key ("Release workflow" below).
+
 ## For the builder
 
 ### Create a signing key (once)
@@ -87,11 +99,15 @@ Environments, `release`, Environment secrets):
 | `PKG_SIGNING_KEY` | the whole ASCII-armored private key file |
 | `PKG_SIGNING_PASSPHRASE` | its passphrase |
 
-The release then also has `RPM-GPG-KEY-llm-shield` and, per architecture,
-`SHA256SUMS-<arch>` with `SHA256SUMS-<arch>.asc`. Without `PKG_SIGNING_KEY`
-the job succeeds with unsigned packages and a warning in its summary. A key
-that cannot be used (wrong passphrase, expired, not RSA) fails the job.
-Build-only dry runs are never signed.
+The release then also has `RPM-GPG-KEY-llm-shield` and `SHA256SUMS.asc`, the
+signature of the one `SHA256SUMS` over every asset. The release key is pinned
+by [RPM-GPG-KEY-llm-shield](RPM-GPG-KEY-llm-shield) in this directory: a
+release fails when `PKG_SIGNING_KEY` is not set, holds any other key (or more
+than one), or cannot be used (wrong passphrase, expired, not RSA). To change
+the release key, replace that file in the default branch first, then the
+secrets. A fork that deletes the file releases with the key of its own secret,
+or, without the secret, unsigned with a warning in the job summary. Dry runs
+sign with a throwaway key made in the job, never with the release key.
 
 The same workflow, with no secret, attests every file of a published release
 (build provenance) and the binary archives with their SBOM (next section).

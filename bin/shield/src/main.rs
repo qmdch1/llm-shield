@@ -996,7 +996,8 @@ fn cli_main() -> anyhow::Result<()> {
 /// errors (with the configuration warnings) but do not fail the check, so
 /// an `ExecStartPre=shield --check` never blocks a start that would work.
 fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
-    let pf = Preflight::run(config, path);
+    let mut pf = Preflight::run(config, path);
+    postgres_history_check(path, config, &mut pf);
     for w in config.warnings().iter().chain(&pf.warnings) {
         eprintln!("warning: {w}");
     }
@@ -1032,6 +1033,47 @@ fn check(path: &Path, config: &Config) -> anyhow::Result<()> {
         ),
     }
     Ok(())
+}
+
+/// `--check` with a PostgreSQL history: the database is probed the way a
+/// start opens it, reading only (`doctor::check_history_postgres`). What
+/// would leave history degraded is an error line, a missing TLS a warning.
+/// Not for a configuration another account can change (the probe sends
+/// this account's database credentials to the server it names).
+fn postgres_history_check(path: &Path, config: &Config, pf: &mut Preflight) {
+    if !shield_config::PostgresUrl::is_postgres(&config.history.url) {
+        return;
+    }
+    if let Some(uid) = fsafe::foreign_owner(path) {
+        pf.warnings.push(format!(
+            "the PostgreSQL history database was not probed: {} belongs to uid {uid}, another \
+             account; run the check as that account (shield --check --service)",
+            path.display()
+        ));
+        return;
+    }
+    let checks = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(doctor::check_history_postgres(config)),
+        Err(e) => {
+            pf.warnings.push(format!(
+                "the PostgreSQL history database was not probed: {e}"
+            ));
+            return;
+        }
+    };
+    for c in checks {
+        match c.status {
+            doctor::Status::Fail => pf.degraded.push(("history", c.message)),
+            // A server on another machine reached without TLS is already
+            // a configuration warning (`history_url_warnings`).
+            doctor::Status::Warn if c.message.contains("WITHOUT TLS") => {}
+            doctor::Status::Warn => pf.warnings.push(c.message),
+            doctor::Status::Ok | doctor::Status::Info => {}
+        }
+    }
 }
 
 fn serve(path: &Path, mut config: Config) -> anyhow::Result<()> {

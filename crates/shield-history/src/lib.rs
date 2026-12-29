@@ -27,9 +27,12 @@ pub mod halt_anchor;
 pub mod health;
 mod integrity;
 pub mod model;
+pub mod pg;
 pub mod record;
 pub mod sealed;
 mod store;
+#[cfg(test)]
+mod testdb;
 mod writer;
 
 use std::path::PathBuf;
@@ -588,6 +591,8 @@ pub struct HistoryHandle {
     /// Stops the integrity, maintenance, retention and log-writer tasks.
     aux_stop: watch::Sender<bool>,
     aux_tasks: Vec<JoinHandle<()>>,
+    /// PostgreSQL: this instance's hold on the database, given up last.
+    lease: Option<Arc<pg::Lease>>,
 }
 
 impl HistoryHandle {
@@ -640,6 +645,9 @@ impl HistoryHandle {
         let _ = self.writer.await;
         for t in self.aux_tasks {
             let _ = t.await;
+        }
+        if let Some(lease) = self.lease {
+            lease.release().await;
         }
     }
 }
@@ -730,11 +738,13 @@ pub async fn start_with(
     // Durable store and its first writer, within the start-up budget.
     let mut degraded_reason = None;
     let mut durable = None;
+    let mut lease = None;
     match tokio::time::timeout_at(deadline, open_durable(cfg, &opts)).await {
         Err(_) => degraded_reason = Some(timed_out()),
         Ok(Err(OpenError::Config(m))) => return Err(HistoryError::Config(m)),
         Ok(Err(OpenError::Unavailable(m))) => degraded_reason = Some(m),
-        Ok(Ok((store, raw_enabled))) => {
+        Ok(Ok((store, raw_enabled, held))) => {
+            lease = held;
             let integrity =
                 Integrity::new(store.clone(), health.clone(), tx.clone(), stats.clone());
             let deps = WriterDeps {
@@ -760,6 +770,11 @@ pub async fn start_with(
                 Err(_) => {
                     degraded_reason = Some(timed_out());
                     store.close().await;
+                }
+            }
+            if durable.is_none() {
+                if let Some(l) = lease.take() {
+                    l.release().await;
                 }
             }
         }
@@ -865,6 +880,21 @@ pub async fn start_with(
             move || integrity.clone().run(every),
         ));
     }
+    if let Some(lease) = &lease {
+        let (lease, reporter) = (lease.clone(), reporter.clone());
+        aux_tasks.push(supervise(
+            pg::OWNER_COMPONENT,
+            health.clone(),
+            aux_stop_rx.clone(),
+            move || {
+                let reporter = reporter.clone();
+                lease.clone().watch(move |r| match r {
+                    Ok(()) => reporter.recovered(pg::OWNER_COMPONENT),
+                    Err(why) => reporter.degraded(pg::OWNER_COMPONENT, &why, Severity::Critical),
+                })
+            },
+        ));
+    }
     if let (true, Some(every), Some(db_path)) =
         (persistent, opts.maintenance_interval, sqlite_file.clone())
     {
@@ -944,6 +974,7 @@ pub async fn start_with(
             writer_stop,
             aux_stop,
             aux_tasks,
+            lease,
         },
     ))
 }
@@ -1164,8 +1195,17 @@ impl Maintenance {
 async fn open_durable(
     cfg: &HistoryConfig,
     opts: &HistoryOptions,
-) -> Result<(HistoryStore, bool), OpenError> {
+) -> Result<(HistoryStore, bool, Option<Arc<pg::Lease>>), OpenError> {
     let unavailable = |e: HistoryError| OpenError::Unavailable(e.to_string());
+    let postgres = shield_config::PostgresUrl::is_postgres(&cfg.url);
+    if postgres && !cfg!(feature = "postgres") {
+        return Err(OpenError::Config(
+            "PostgreSQL URL given but shield-history was built without the `postgres` feature"
+                .into(),
+        ));
+    }
+    // Holds the database password (history.password_file): never shown.
+    let url = pg::connect_url(cfg).map_err(classify)?;
     let raw_key = match &cfg.raw_encryption_key_file {
         Some(p) => Some(crypto::load_key_file(p).map_err(unavailable)?),
         None => None,
@@ -1175,7 +1215,7 @@ async fn open_durable(
         KeySource::Ready(k) => k,
         KeySource::Invalid(path, msg) => {
             // Replace it only if nothing was chained with the lost key.
-            let pool = db::connect(&cfg.url, 1).await.map_err(classify)?;
+            let pool = db::connect(&url, 1).await.map_err(classify)?;
             let has_rows = db_has_chained_rows(&pool).await.map_err(unavailable);
             pool.close().await;
             if has_rows? {
@@ -1188,8 +1228,27 @@ async fn open_durable(
             ChainKey::new(crypto::replace_chain_key(&path).map_err(unavailable)?)
         }
     };
-    let store = HistoryStore::connect(
-        &cfg.url,
+    // PostgreSQL: this instance's database alone, before anything in it
+    // is read or written (see `pg`).
+    let lease = if postgres {
+        let since = clock::fmt_ts(opts.clock.now());
+        let l = pg::Lease::acquire(&url, &chain_key, &opts.node, since)
+            .await
+            .map_err(OpenError::Unavailable)?;
+        Some(Arc::new(l))
+    } else {
+        None
+    };
+    let release = |lease: &Option<Arc<pg::Lease>>| {
+        let lease = lease.clone();
+        async move {
+            if let Some(l) = lease {
+                l.release().await;
+            }
+        }
+    };
+    let store = match HistoryStore::connect(
+        &url,
         StoreOptions {
             max_connections: opts.max_connections,
             cipher: cipher.clone(),
@@ -1199,8 +1258,21 @@ async fn open_durable(
         },
     )
     .await
-    .map_err(classify)?;
-    Ok((store, cfg.store_raw && cipher.is_some()))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            release(&lease).await;
+            return Err(classify(e));
+        }
+    };
+    if let Some(l) = &lease {
+        if let Err(e) = l.claim(store.pool()).await {
+            store.close().await;
+            release(&lease).await;
+            return Err(classify(e));
+        }
+    }
+    Ok((store, cfg.store_raw && cipher.is_some(), lease))
 }
 
 /// Config errors from `db::connect` (unsupported URL / missing feature)

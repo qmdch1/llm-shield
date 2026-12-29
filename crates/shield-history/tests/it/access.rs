@@ -4,14 +4,16 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::testdb::{Backend, TestDb};
 use shield_config::HistoryConfig;
 use shield_core::{AccessRecord, AccessVerdict, RequestRecorder, Source};
 use shield_history::{start_with, Clock, HistoryOptions, ManualClock, RequestLogFilter};
 use uuid::Uuid;
 
-fn opts(clock: &ManualClock) -> HistoryOptions {
+fn opts(clock: &ManualClock, chain_key_file: Option<std::path::PathBuf>) -> HistoryOptions {
     HistoryOptions {
         retention_interval: None,
+        chain_key_file,
         clock: Arc::new(clock.clone()),
         node: "test-node".into(),
         ..Default::default()
@@ -45,15 +47,17 @@ fn record(
     }
 }
 
-#[tokio::test]
-async fn access_records_are_stored_filtered_and_paged() {
+async fn access_records_are_stored_filtered_and_paged(b: Backend) {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     let clock = ManualClock::fixed();
-    let (sink, handle) = start_with(&cfg, opts(&clock)).await.unwrap();
+    let (sink, handle) = start_with(&cfg, opts(&clock, db.default_chain_key(dir.path())))
+        .await
+        .unwrap();
     let recorder: &dyn RequestRecorder = &*sink;
     assert!(!recorder.stores_raw(), "store_raw is off by default");
 
@@ -229,15 +233,17 @@ async fn access_records_are_stored_filtered_and_paged() {
 
 /// A record of the same request id (a retry of the write, or a late
 /// completion) updates the row instead of duplicating it.
-#[tokio::test]
-async fn a_request_has_one_access_record() {
+async fn a_request_has_one_access_record(b: Backend) {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     let clock = ManualClock::fixed();
-    let (sink, handle) = start_with(&cfg, opts(&clock)).await.unwrap();
+    let (sink, handle) = start_with(&cfg, opts(&clock, db.default_chain_key(dir.path())))
+        .await
+        .unwrap();
     let mut r = record(
         &clock,
         "10.0.0.1",
@@ -267,15 +273,17 @@ async fn a_request_has_one_access_record() {
 /// the proxy's address, so the access record holds no client address
 /// (and it is not listed under the proxy's address). A client the proxy
 /// named is recorded with its address.
-#[tokio::test]
-async fn an_unknown_client_address_is_not_recorded_as_the_proxys() {
+async fn an_unknown_client_address_is_not_recorded_as_the_proxys(b: Backend) {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     let clock = ManualClock::fixed();
-    let (sink, handle) = start_with(&cfg, opts(&clock)).await.unwrap();
+    let (sink, handle) = start_with(&cfg, opts(&clock, db.default_chain_key(dir.path())))
+        .await
+        .unwrap();
     let recorder: &dyn RequestRecorder = &*sink;
 
     let mut unnamed = record(
@@ -317,4 +325,10 @@ async fn an_unknown_client_address_is_not_recorded_as_the_proxys() {
     assert_eq!(all.items[1].client_ip, None);
     assert_eq!(all.items[1].key_id.as_deref(), Some("team-a"));
     handle.shutdown().await;
+}
+
+crate::backend_tests! {
+    access_records_are_stored_filtered_and_paged,
+    a_request_has_one_access_record,
+    an_unknown_client_address_is_not_recorded_as_the_proxys,
 }

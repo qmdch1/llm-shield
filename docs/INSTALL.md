@@ -385,10 +385,10 @@ The steps:
   docker compose -f deploy/docker/compose.ollama.yml up -d shield
   ```
 - Step by step instead of `shield setup --restart`: `shield --check --service` (read its `error:` lines), restart, then verify with `shield doctor --self-test`.
-- Coming from 0.1.0: read the next section first.
-- Coming from any earlier version or build: also read "Upgrading past 0.2.0", "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
+- Coming from 0.2.0: read the next section, "Upgrading to 0.3.0". Coming from 0.1.0: read "Upgrading from 0.1.0" (at the end of this chapter) first.
+- Coming from any earlier version or build: also read "Upgrading to 0.3.0", "Upgrading to 0.2.0", "Security follow-up round (2026-12)", "Audit round (2026-12)", "Residual-risk round (2026-12)", "Residual-risk round, second pass (2026-12)" and "Agent-attack round (2026-12)" below.
 
-### Upgrading past 0.2.0 (changes not released yet)
+### Upgrading to 0.3.0
 
 | Change | What to do |
 |---|---|
@@ -396,6 +396,10 @@ The steps:
 | The guard model client (`guard.endpoint`) no longer reads `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`. A startup warning and the `shield doctor` check `guard.proxy` name the variable when one would have applied | If the guard host is reachable only through that proxy, set `guard.proxy` |
 | CORS preflights get the same answer for every path, served or not; a preflight to an unserved path raises its event without a block-list strike. With `auth.cloudflare_access`, a request to a probe path without an assertion earns one strike, not two | Nothing |
 | New `auth.check_before_routing` (default off): the API key or JWT is checked before the route, so a client without valid credentials gets the same 401 on every path but `/healthz` | Turn it on when unauthenticated clients must not learn which routes exist (key-less health polls then count as authentication failures) |
+| `history.driver: postgres` needs a `postgres://` URL and `history.raw_encryption_key_file`, and a PostgreSQL `history.url` needs `driver: postgres`; otherwise the configuration is refused. Before, `driver: postgres` gave a warning and SQLite was used | Before the upgrade, remove `history.driver: postgres` from a configuration that uses a SQLite file, or set up PostgreSQL as below; `shield --check --service` with the new binary shows the error |
+| The history database can be PostgreSQL (`history.driver: postgres`): one database or schema and one role per instance, the password in `history.password_file`, `sslmode=verify-full` with `sslrootcert` for a server on another host. A database in use by another instance or written with another key is not opened (history runs in memory) | Optional. Set-up, backups and what a restore means for the kill switch record: [docs/ko/operations.md 7.3](ko/operations.md#73-postgresql-이력-db). Check with `shield --check` and `shield doctor` |
+| A NUL character in a stored history value is saved as U+FFFD | Nothing: existing rows are unchanged and verify |
+| Releases are signed with the release key `37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC`: `SHA256SUMS.asc`, the rpm and deb signatures and `RPM-GPG-KEY-llm-shield` are in the release, and the offline bundle's `packages/` carries them | Compare the key's fingerprint with this value (also in SECURITY.md) once, import it, and from then on verify with `rpm -K`, `gpg --verify SHA256SUMS.asc SHA256SUMS` or `install-offline.sh --require-signature` |
 
 ### Upgrading to 0.2.0 (enterprise round, 2026-12)
 
@@ -745,7 +749,7 @@ sh install-offline.sh --require-signature                         # root; --dry-
 shield setup --upstream http://127.0.0.1:11434                    # configure, start and verify (the installer's last lines say so)
 ```
 
-A release publishes the bundle and the packages for x86_64 and aarch64. Every asset of a release is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` with the key `RPM-GPG-KEY-llm-shield` (compare its fingerprint with one received by another channel):
+A release publishes the bundle and the packages for x86_64 and aarch64. Every asset of a release is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` with the key `RPM-GPG-KEY-llm-shield`. Releases of qmdch1/llm-shield from v0.3.0 are signed with the key `37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC` (also in [SECURITY.md](../SECURITY.md) and [deploy/packaging/README.md](../deploy/packaging/README.md)); compare all 40 digits of `gpg --show-keys --with-fingerprint RPM-GPG-KEY-llm-shield` with it, and with the one in your contract documents when a supplier signs with its own key:
 
 ```sh
 gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
@@ -758,7 +762,7 @@ gh attestation verify FILE --repo qmdch1/llm-shield \
     --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
-For a server without internet access, fetch `gh attestation download FILE --repo qmdch1/llm-shield` and `gh attestation trusted-root > trusted_root.jsonl` on a connected machine and verify there with `--bundle` and `--custom-trusted-root`. From the release after 0.2.0 the binary archives also have an SBOM (`shield-<target>.cdx.json`, CycloneDX, read from the dependency list embedded in the binary), listed in `SHA256SUMS` and attested against its archive (`--predicate-type https://cyclonedx.org/bom`). Details: [deploy/packaging/README.md](../deploy/packaging/README.md), "Provenance and SBOM of a release".
+For a server without internet access, fetch `gh attestation download FILE --repo qmdch1/llm-shield` and `gh attestation trusted-root > trusted_root.jsonl` on a connected machine and verify there with `--bundle` and `--custom-trusted-root`. From 0.3.0 the binary archives also have an SBOM (`shield-<target>.cdx.json`, CycloneDX, read from the dependency list embedded in the binary), listed in `SHA256SUMS` and attested against its archive (`--predicate-type https://cyclonedx.org/bom`). Details: [deploy/packaging/README.md](../deploy/packaging/README.md), "Provenance and SBOM of a release".
 
 - The packages and the offline bundles of both architectures carry the static (musl) binary: they run on RHEL / Rocky Linux 8, 9 and 10 and on Ubuntu and Debian, on either architecture.
 - `install-offline.sh` installs and runs only what it verified, and refuses a bundle in which a file is a link, writable by group or others, or owned by an account other than root and the one that called sudo: unpack it yourself, or as root, in a directory nobody else can write.
@@ -1060,4 +1064,4 @@ The budget names a client the same way automatic blocks do (`auto_block.identity
 
 ### High availability and sizing
 
-With `cluster` configured (above) the instances share the block state and, within the stated bound, rate-limit counters, quotas and risk scores; the history database, the audit chain and the Responses state are per instance. Without `cluster` everything is per instance. Run instances behind a load balancer with source-IP stickiness (the Responses API needs it, and it keeps the overshoot bound unused) and collect the records in a SIEM. `GET /healthz` checks the process only; use `GET /v1/models` with a dedicated key to include the model server. Sizing figures and measured overhead: [docs/ko/deployment-ha.md](ko/deployment-ha.md).
+With `cluster` configured (above) the instances share the block state and, within the stated bound, rate-limit counters, quotas and risk scores; the history database, the audit chain and the Responses state are per instance (a PostgreSQL history database too: one database or schema each, and a second instance is refused, [docs/ko/deployment-ha.md](ko/deployment-ha.md)). Without `cluster` everything is per instance. Run instances behind a load balancer with source-IP stickiness (the Responses API needs it, and it keeps the overshoot bound unused) and collect the records in a SIEM. `GET /healthz` checks the process only; use `GET /v1/models` with a dedicated key to include the model server. Sizing figures and measured overhead: [docs/ko/deployment-ha.md](ko/deployment-ha.md).

@@ -296,7 +296,7 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 
 #### 4.6.5 정지 기록 파일이 손상된 경우
 
-- 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다. PostgreSQL 이력 DB(`history.url: postgres://...`)에는 상태 파일 디렉터리가 없으므로 정지 기록을 파일 없이 이력 DB 의 `meta` 테이블(`halt_record`)에만 저장하고, `history.raw_encryption_key_file` 에서 만든 키로 검증합니다(4.6.6). 이 경우 아래의 "파일" 은 이력 DB 의 정지 기록을 뜻하며, 시작할 때 이력 DB 를 읽지 못해도 정지 기록을 읽지 못한 것이므로 fail-safe 로 시작합니다. 검증하지 못한 기록은 `meta` 의 `halt_record_rejected` 에 보관됩니다. 현재 배포 빌드는 PostgreSQL 이력 DB 를 지원하지 않습니다(`postgres` 기능을 켜서 빌드한 경우에만 해당).
+- 정지 상태는 이력 DB 와 같은 디렉터리의 `halt-state.json` 에 위변조 검증 정보와 함께 저장됩니다. PostgreSQL 이력 DB(`history.url: postgres://...`)에는 상태 파일 디렉터리가 없으므로 정지 기록을 파일 없이 이력 DB 의 `meta` 테이블(`halt_record`)에만 저장하고, `history.raw_encryption_key_file` 에서 만든 키로 검증합니다(4.6.6). 이 경우 아래의 "파일" 은 이력 DB 의 정지 기록을 뜻하며, 시작할 때 이력 DB 를 읽지 못해도 정지 기록을 읽지 못한 것이므로 fail-safe 로 시작합니다. 검증하지 못한 기록은 `meta` 의 `halt_record_rejected` 에 보관됩니다. PostgreSQL 이력 DB 의 설정은 [7.3](#73-postgresql-이력-db) 을 참조하십시오.
 - 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
 - 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
 - 이 명령은 이 인스턴스의 fail-safe 정지만 해제합니다. 운영자가 건 전체 정지(이 인스턴스나 다른 인스턴스에서 건 것)가 함께 걸려 있으면 유지되며 `shield halt` 목록에 남습니다(관리 API 응답의 `still_halted`, `warnings`). 그 정지도 풀려면 같은 명령을 한 번 더 실행합니다.
@@ -456,14 +456,14 @@ journalctl -u shield --since today --no-pager | grep '"target":"shield::audit"'
 
 ## 7. 이력 DB 관리
 
-기본 DB 는 SQLite 파일 `/var/lib/shield/history.db` 입니다.
+기본 DB 는 SQLite 파일 `/var/lib/shield/history.db` 입니다. PostgreSQL 서버에 둘 수도 있습니다([7.3](#73-postgresql-이력-db)).
 
 | 설정 | 기본값 | 의미 |
 |---|---|---|
 | `history.retention.events_days` | 365 (enterprise 730) | 보안 이벤트 보존 일수. 지나면 자동 삭제 |
 | `history.retention.request_log_days` | 90 (enterprise 730) | 접속기록 보존 일수 |
-| `history.max_db_mb` | 0(끔) | DB 크기 상한. 넘으면 가장 오래된 이벤트부터 앞당겨 삭제. **보존 의무가 있으면 사용에 주의** |
-| `history.min_free_disk_mb` / `min_free_disk_pct` | 1024 / 2 | 여유 공간이 부족하면 중요하지 않은 기록을 중단 |
+| `history.max_db_mb` | 0(끔) | DB 크기 상한. 넘으면 가장 오래된 이벤트부터 앞당겨 삭제. **보존 의무가 있으면 사용에 주의**. SQLite 전용 |
+| `history.min_free_disk_mb` / `min_free_disk_pct` | 1024 / 2 | 여유 공간이 부족하면 중요하지 않은 기록을 중단. SQLite 전용 |
 
 `history` 설정 변경은 재시작이 필요합니다.
 
@@ -516,6 +516,108 @@ curl -sS -X POST -H @<(AUTH_AUDITOR) -H 'Content-Type: application/json' \
 
 체크포인트에는 네 체인의 최신 위치가 들어 있습니다. 접속기록이 쓰인 구간마다 체크포인트가 갱신되므로(`system.checkpoint` 이벤트), 요청이 계속 들어오는 서버에서는 이전 버전보다 체크포인트가 자주 발급됩니다. 이전 버전(접속기록 체인이 없던 때)에 보관한 체크포인트도 그대로 검증에 쓸 수 있습니다.
 
+### 7.3 PostgreSQL 이력 DB
+
+이력 DB 를 PostgreSQL 서버에 둘 수 있습니다(시험한 버전: PostgreSQL 17). 테이블, 해시 체인, 무결성 검증, 체크포인트, 보존 정리는 SQLite 와 같습니다. 설정 예:
+
+```yaml
+history:
+  driver: postgres
+  url: "postgres://shield_a@db.example.com:5432/shield_a?sslmode=verify-full&sslrootcert=/etc/shield/pg-ca.crt"
+  password_file: /etc/shield/secrets/history-db-password   # 0600, 첫 줄이 비밀번호
+  raw_encryption_key_file: /etc/shield/secrets/raw.key     # 필수
+```
+
+`history` 설정 변경은 재시작이 필요합니다. 설정을 바꾼 뒤 `shield --check` 로 연결을 확인하십시오.
+
+**URL.** `postgres://[사용자@]호스트[:포트]/데이터베이스[?매개변수&...]` 형식입니다(`postgresql://` 도 됩니다).
+
+- 쓸 수 있는 매개변수: `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `options`, `application_name`, `host`, `hostaddr`, `port`, `dbname`, `user`, `statement-cache-capacity`.
+- 그 밖의 매개변수, 호스트 여러 개, `password=` 매개변수는 설정 검증에서 거부합니다. 오류에는 매개변수 이름만 나오고 값은 나오지 않습니다.
+- `history.driver: postgres` 와 `postgres://` URL 은 함께 써야 합니다.
+- `history.raw_encryption_key_file` 이 필요합니다. 데이터베이스 옆에 키 파일을 둘 데이터 디렉터리가 없으므로, 감사 체인 키와 정지 기록 키를 이 키에서 만듭니다. 이 키를 잃으면 기록을 검증할 수 없으므로 데이터베이스와 따로 백업하십시오.
+
+**비밀번호.** 다음 중 하나로 줍니다.
+
+- `history.password_file`(권장): 파일의 첫 줄을 비밀번호로 씁니다. 파일 권한은 0600 으로 두십시오.
+  - 그룹이나 다른 사용자가 쓸 수 있는 파일은 쓰지 않습니다. 이때 이력 DB 를 열지 않고 메모리로 운영합니다.
+  - 다른 사용자가 읽을 수 있으면 경고합니다.
+- URL 의 `사용자:비밀번호@`: 특수 문자는 퍼센트 인코딩합니다(`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `%` → `%25`). 설정 파일의 환경 변수 치환(`${HISTORY_DB_PASSWORD}`)을 쓸 때도 값은 인코딩된 상태여야 합니다.
+- 위 둘 다 없으면 PostgreSQL 클라이언트 관례대로 `PGPASSWORD` 환경 변수나 `~/.pgpass`(`PGPASSFILE`)를 읽습니다.
+
+URL 의 비밀번호와 `password_file` 을 함께 쓰면 설정 검증에서 거부합니다. 비밀번호는 로그, 오류 메시지, `shield status`, `/admin/status`, `shield doctor`, `shield --check`, 설정 미리보기 어디에도 나오지 않습니다. URL 을 보여 줄 때는 비밀번호 자리에 `<redacted>` 를 씁니다.
+
+**TLS.** `sslmode` 로 정합니다. TLS 는 rustls(TLS 1.2, 1.3)로 처리합니다.
+
+| `sslmode` | 동작 |
+|---|---|
+| `disable` | TLS 를 쓰지 않습니다. |
+| `allow`, `prefer`(기본값) | 서버가 TLS 를 지원하면 쓰고, 지원하지 않으면 평문으로 연결합니다. 인증서는 검증하지 않습니다. |
+| `require` | TLS 를 필수로 쓰지만 서버 인증서를 검증하지 않습니다. 중간에서 서버를 가장한 상대를 막지 못합니다. |
+| `verify-ca` | 서버 인증서가 신뢰하는 CA 에서 발급되었는지 확인합니다. 서버 이름은 확인하지 않습니다. |
+| `verify-full` | CA 와 함께 서버 이름(URL 의 호스트)을 확인합니다. 다른 호스트의 서버에는 이것을 쓰십시오. |
+
+- CA 인증서는 `sslrootcert=<PEM 파일>` 로 지정합니다. 지정하지 않으면 운영체제의 신뢰 저장소를 씁니다.
+- 서버가 클라이언트 인증서를 요구하면 `sslcert`, `sslkey` 로 지정합니다.
+- 서버 이름이 인증서와 다르거나, 신뢰하지 않는 CA 이거나, `require` 이상인데 서버가 TLS 를 지원하지 않으면 연결하지 않습니다. 이때 이력 DB 를 메모리로 운영합니다.
+- 다른 호스트의 서버에 `verify-full` 이 아닌 값을 쓰면 `shield --check` 와 시작 로그가 경고합니다. 루프백 주소, `localhost`, 로컬 소켓은 다른 호스트로 보지 않습니다.
+- `shield doctor` 는 다른 호스트의 서버에 TLS 없이 연결되면 WARN 을 표시합니다.
+
+**인스턴스마다 데이터베이스(또는 스키마) 하나.** 한 데이터베이스 또는 스키마는 Shield 인스턴스 하나만 씁니다. 기록하는 인스턴스가 감사 체인의 최신 위치를 메모리에 두므로, 두 인스턴스가 함께 쓰면 기록이 서로 충돌해 버려지기 때문입니다. Shield 는 다음으로 이것을 지킵니다.
+
+- **잠금.** 시작할 때 데이터베이스(스키마)별 잠금(PostgreSQL advisory lock)을 잡고 실행 내내 유지합니다.
+  - 다른 인스턴스가 잡고 있으면 이력 DB 를 열지 않고 메모리로 운영합니다. `system.degraded` 이벤트가 남고, `/admin/status` 의 이력 저하 사유에 "in use by another Shield instance" 와 그 인스턴스의 노드 이름, 프로세스 번호가 표시됩니다. 프록시는 계속 동작합니다.
+  - 실행 중에는 30초마다 잠금을 확인합니다. 연결이 끊겨 잠금을 잃으면 다시 잡습니다. 그 사이 다른 인스턴스가 잡았으면 `history_owner` 구성 요소를 Critical 로 저하 처리합니다.
+  - 잠금은 Shield 의 연결이 끊기면 풀립니다. 호스트가 갑자기 꺼진 경우에는 TCP keepalive 로 약 1분 안에 풀립니다.
+- **소유 기록.** 처음 쓰는 인스턴스는 `meta` 테이블에 소유 기록을 남깁니다(감사 체인 키의 지문, 노드 이름, 프로세스 번호, 시각).
+  - 다른 감사 체인 키(다른 `raw_encryption_key_file`)로 쓰인 데이터베이스는 열지 않고 그대로 둡니다. 이때도 메모리로 운영합니다.
+  - 같은 키의 인스턴스는 이전 인스턴스가 멈춘 뒤 같은 데이터베이스를 이어 쓸 수 있습니다.
+
+여러 인스턴스를 한 PostgreSQL 서버에 둘 때는 인스턴스마다 데이터베이스와 계정을 만드는 것을 권장합니다.
+
+```sql
+CREATE ROLE shield_a LOGIN;               -- 비밀번호는 psql 의 \password shield_a 로 지정
+CREATE DATABASE shield_a OWNER shield_a;
+```
+
+한 데이터베이스를 나눠 쓰려면 인스턴스마다 스키마를 만들고, URL 의 `options` 로 그 스키마를 지정합니다.
+
+```sql
+CREATE SCHEMA shield_b AUTHORIZATION shield_b;
+```
+
+```yaml
+  url: "postgres://shield_b@db.example.com/shield?sslmode=verify-full&sslrootcert=/etc/shield/pg-ca.crt&options=-c%20search_path%3Dshield_b"
+```
+
+Shield 의 계정에는 그 데이터베이스(스키마)에 테이블을 만들 권한이 필요합니다. 첫 시작과 업그레이드 때 테이블을 만들고 바꿉니다. 여러 인스턴스 구성(Active-Standby, Active-Active)에서도 인스턴스마다 이력 DB 를 따로 두며, 차단 상태와 사용량의 공유는 지금처럼 `cluster` 로 합니다([deployment-ha.md](deployment-ha.md)).
+
+**PostgreSQL 에서 달라지는 점.**
+
+- `history.max_db_mb`, `history.min_free_disk_mb`, `history.min_free_disk_pct` 는 적용되지 않습니다. 데이터베이스 서버의 디스크와 크기는 PostgreSQL 쪽에서 감시하십시오.
+- 상태 파일(`quota-state.json`, `risk-state.json`, `responses-state.json`, `integrity-baseline.json`)은 SQLite 이력 DB 와 같은 디렉터리에 두므로, PostgreSQL 이력 DB 에서는 저장하지 않습니다. 할당량 사용량, 위험 점수, Responses API 대화 상태, 무결성 점검 기준선은 재시작하면 다시 쌓입니다.
+- 정지 기록은 파일 없이 이력 DB 에만 둡니다([4.6.6](#466-정지-기록-파일이-없거나-오래된-경우)).
+- 체크포인트 파일(`.chain.key.checkpoint`)을 만들지 않습니다. 체크포인트는 데이터베이스 안에만 있으므로 [7.2](#72-체크포인트-외부-보관) 의 외부 보관을 하십시오.
+
+**`shield --check` 와 `shield doctor`.** Shield 가 쓸 비밀번호와 TLS 설정으로 연결해 다음을 확인합니다.
+
+- 연결 가능 여부와 TLS 사용 여부
+- 스키마 버전(이 버전이 아는 것보다 새로우면 FAIL)
+- 소유 기록과 사용 중 여부
+
+연결은 읽기 전용 세션이며, 잠금은 잡자마자 풉니다. 연결할 수 없거나 다른 키의 데이터베이스이면 `shield --check` 는 `error: history is degraded: ...` 를 출력하지만 실패로 끝나지 않습니다. 시작을 막지 않는 저하이기 때문입니다. 다른 계정이 소유한 설정 파일은 root 로 점검해도 그 설정의 서버에 연결하지 않습니다. 이때는 `shield --check --service` 로 서비스 계정으로 점검하십시오.
+
+**백업과 복구.**
+
+- 백업은 `pg_dump -Fc` 로 합니다(실행 중에도 일관된 스냅숏입니다). `history.raw_encryption_key_file` 은 따로, 함께 보관하십시오.
+- 복구는 Shield 를 정지하고, 빈 데이터베이스에 `pg_restore` 한 뒤 시작합니다. 그 뒤 [7.1](#71-무결성-검증) 의 검증을 수행하십시오.
+
+복구하면 다음과 같이 됩니다.
+
+- 백업 이후의 기록은 사라집니다. 백업 시점까지의 체인은 그대로 검증되므로, 사라진 구간은 [7.2](#72-체크포인트-외부-보관) 에 보관한 더 최근 체크포인트로 검증해야 드러납니다.
+- 정지 기록도 백업 시점으로 돌아갑니다. 백업 이후에 건 정지는 풀린 상태가 되고, 백업 이후에 해제한 정지는 다시 걸립니다. 시작한 뒤 `shield halt` 로 확인하고 필요하면 다시 거십시오. SIEM 규칙([4.6.6](#466-정지-기록-파일이-없거나-오래된-경우))이 세대가 줄어든 것을 알립니다.
+- 소유 기록도 함께 복원되므로 같은 키의 인스턴스는 그대로 엽니다.
+
 ## 8. 백업과 복구
 
 ### 8.1 백업 대상
@@ -528,7 +630,7 @@ curl -sS -X POST -H @<(AUTH_AUDITOR) -H 'Content-Type: application/json' \
 
 백업에는 비밀 값과 키가 들어 있으므로 암호화하여 접근을 제한하십시오. `models/` 는 번들에서 다시 설치할 수 있어 제외할 수 있습니다. `history.raw_encryption_key_file` 을 별도 위치에 두었다면 함께 백업하십시오.
 
-이력 DB 와 키는 **한 묶음**입니다. 감사 체인 키(`history.db.chain.key`, 또는 이 파일이 없는 설치에서는 원문 암호화 키) 없이 DB 만 복원하면 무결성 검증이 실패합니다. 키를 교체할 때의 주의 사항은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
+PostgreSQL 이력 DB 는 [7.3](#73-postgresql-이력-db) 의 방법으로 따로 백업합니다. 이력 DB 와 키는 **한 묶음**입니다. 감사 체인 키(`history.db.chain.key`, 또는 이 파일이 없는 설치에서는 원문 암호화 키) 없이 DB 만 복원하면 무결성 검증이 실패합니다. 키를 교체할 때의 주의 사항은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
 
 ### 8.2 백업 [root · 변경: 서비스 정지]
 

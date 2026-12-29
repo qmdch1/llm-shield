@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "shield"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2800,6 +2800,7 @@ dependencies = [
  "shield-proxy",
  "shield-siem",
  "shield-tls",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2810,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "shield-admin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2839,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "shield-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2862,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "shield-block"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2881,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "shield-cluster"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2915,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "shield-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "ipnet",
@@ -2928,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2944,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "shield-detect"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -2967,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "shield-dlp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2995,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "shield-egress"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "http",
@@ -3013,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "shield-guard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -3040,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "shield-history"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3067,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "shield-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cfb",
  "chardetng",
@@ -3106,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "shield-notify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3132,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "shield-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "serde",
@@ -3145,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "shield-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3196,7 +3197,7 @@ dependencies = [
 
 [[package]]
 name = "shield-siem"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "rcgen",
@@ -3217,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "shield-tls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -3331,6 +3332,7 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -3340,7 +3342,6 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
- "webpki-roots",
 ]
 
 [[package]]
@@ -4453,15 +4454,6 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

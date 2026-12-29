@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::testdb::{Backend, TestDb};
 use shield_config::HistoryConfig;
 use shield_core::{
     Action, Category, EventKind, EventSink, Finding, SecurityEvent, Severity, Source, Stage,
@@ -21,18 +22,21 @@ struct Env {
     dir: tempfile::TempDir,
     cfg: HistoryConfig,
     clock: ManualClock,
+    db: TestDb,
 }
 
-fn env() -> Env {
+fn env(b: Backend) -> Env {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::new(b, dir.path());
     let cfg = HistoryConfig {
-        url: format!("sqlite://{}", dir.path().join("h.db").display()),
+        url: db.url.clone(),
         ..Default::default()
     };
     Env {
         dir,
         cfg,
         clock: ManualClock::fixed(),
+        db,
     }
 }
 
@@ -122,9 +126,8 @@ fn degraded_reason(sink: &HistorySink, component: &str) -> String {
 
 /// After a restart only rows written after the newest checkpoint are
 /// walked (in the background); a full walk is still available on demand.
-#[tokio::test]
-async fn startup_verification_is_incremental() {
-    let e = env();
+async fn startup_verification_is_incremental(b: Backend) {
+    let e = env(b);
     {
         let (sink, handle) = e.start().await;
         publish_n(&sink, 0, 300, &e.clock).await;
@@ -154,9 +157,8 @@ async fn startup_verification_is_incremental() {
 /// New rows are verified incrementally; a modified or deleted old row is
 /// still found by the full walk, which then blocks checkpoints until it
 /// passes again.
-#[tokio::test]
-async fn new_rows_verified_incrementally_old_rows_by_the_full_walk() {
-    let e = env();
+async fn new_rows_verified_incrementally_old_rows_by_the_full_walk(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     let store = sink.store().clone();
     publish_n(&sink, 0, 10, &e.clock).await;
@@ -240,9 +242,8 @@ async fn new_rows_verified_incrementally_old_rows_by_the_full_walk() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn full_verification_is_single_flight_and_rate_limited() {
-    let e = env();
+async fn full_verification_is_single_flight_and_rate_limited(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     publish_n(&sink, 0, 1500, &e.clock).await;
     let (a, b) = tokio::join!(sink.verify_full(None), sink.verify_full(None));
@@ -261,7 +262,7 @@ async fn full_verification_is_single_flight_and_rate_limited() {
 
 #[tokio::test]
 async fn missing_data_and_key_directories_are_created() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let mut cfg = e.cfg.clone();
     cfg.url = format!("sqlite://{}", e.dir.path().join("a/b/h.db").display());
     let mut opts = e.opts();
@@ -312,7 +313,7 @@ async fn unwritable_data_directory_degrades() {
     if is_root() {
         return;
     }
-    let e = env();
+    let e = env(Backend::Sqlite);
     let ro = e.dir.path().join("ro");
     std::fs::create_dir(&ro).unwrap();
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -329,7 +330,7 @@ async fn unwritable_data_directory_degrades() {
 
 #[tokio::test]
 async fn corrupt_database_degrades_quickly() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     std::fs::write(e.dir.path().join("h.db"), vec![0x5au8; 8192]).unwrap();
     let t = Instant::now();
     let (sink, handle) = e.start().await;
@@ -342,7 +343,7 @@ async fn corrupt_database_degrades_quickly() {
 
 #[tokio::test]
 async fn locked_database_degrades_within_the_startup_timeout() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     sqlx::any::install_default_drivers();
     let url = format!("{}?mode=rwc", e.cfg.url);
     let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(&url)
@@ -382,7 +383,7 @@ async fn read_only_database_degrades() {
     if is_root() {
         return;
     }
-    let e = env();
+    let e = env(Backend::Sqlite);
     let data = e.dir.path().join("data");
     let mut cfg = e.cfg.clone();
     cfg.url = format!("sqlite://{}", data.join("h.db").display());
@@ -404,9 +405,8 @@ async fn read_only_database_degrades() {
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[tokio::test]
-async fn failed_migration_degrades() {
-    let e = env();
+async fn failed_migration_degrades(b: Backend) {
+    let e = env(b);
     let pool = raw_pool(&format!("{}?mode=rwc", e.cfg.url)).await;
     // Claims schema v1 but has none of its tables: migration 2 fails.
     sqlx::query(
@@ -426,9 +426,8 @@ async fn failed_migration_degrades() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn empty_chain_key_is_replaced_only_when_nothing_is_chained() {
-    let e = env();
+async fn empty_chain_key_is_replaced_only_when_nothing_is_chained(b: Backend) {
+    let e = env(b);
     // Empty key file, no database yet: a new key is written.
     std::fs::write(e.key_path(), b"").unwrap();
     #[cfg(unix)]
@@ -460,9 +459,8 @@ async fn empty_chain_key_is_replaced_only_when_nothing_is_chained() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn invalid_configuration_still_refuses_to_start() {
-    let e = env();
+async fn invalid_configuration_still_refuses_to_start(b: Backend) {
+    let e = env(b);
     let mut cfg = e.cfg.clone();
     cfg.store_raw = true;
     assert!(matches!(
@@ -479,9 +477,8 @@ async fn invalid_configuration_still_refuses_to_start() {
 
 // ------------------------------------------------------------ item 6 / 9
 
-#[tokio::test]
-async fn publish_never_blocks_and_block_changes_survive_an_event_flood() {
-    let e = env();
+async fn publish_never_blocks_and_block_changes_survive_an_event_flood(b: Backend) {
+    let e = env(b);
     let mut opts = e.opts();
     opts.queue_capacity = 8;
     let (sink, handle) = start_with(&e.cfg, opts).await.unwrap();
@@ -581,7 +578,7 @@ fn aged_clocks(e: &Env) -> ManualClock {
 
 #[tokio::test]
 async fn max_db_mb_trims_the_oldest_rows_with_a_signed_anchor() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let mut cfg = e.cfg.clone();
     cfg.max_db_mb = 1;
     let mut opts = e.opts();
@@ -615,7 +612,7 @@ async fn max_db_mb_trims_the_oldest_rows_with_a_signed_anchor() {
 /// the newest events and the last hour survive and the chain verifies.
 #[tokio::test]
 async fn max_db_mb_never_trims_below_the_floor_behind_a_slow_writer() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let mut cfg = e.cfg.clone();
     cfg.max_db_mb = 1;
     let mut opts = e.opts();
@@ -647,7 +644,7 @@ async fn max_db_mb_never_trims_below_the_floor_behind_a_slow_writer() {
 /// (reported) instead of deleting events down to the floor.
 #[tokio::test]
 async fn max_db_mb_stops_when_other_data_fills_the_database() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let past = aged_clocks(&e);
     {
         let (sink, handle) = e.start().await;
@@ -681,7 +678,7 @@ async fn max_db_mb_stops_when_other_data_fills_the_database() {
 
 #[tokio::test]
 async fn low_free_disk_pauses_non_critical_events_only() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let mut cfg = e.cfg.clone();
     // A watermark no volume can meet.
     cfg.min_free_disk_mb = u64::MAX / (1024 * 1024);
@@ -715,7 +712,7 @@ async fn low_free_disk_pauses_non_critical_events_only() {
 
 #[tokio::test]
 async fn wal_size_is_limited() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let (sink, handle) = e.start().await;
     let limit: i64 = sqlx::query("PRAGMA journal_size_limit")
         .fetch_one(sink.store().pool())
@@ -728,9 +725,8 @@ async fn wal_size_is_limited() {
 
 /// The periodic retention run is a supervised task like the writer
 /// (listed in the status, restarted after a panic, stopped on shutdown).
-#[tokio::test]
-async fn retention_ticker_is_supervised() {
-    let e = env();
+async fn retention_ticker_is_supervised(b: Backend) {
+    let e = env(b);
     let opts = HistoryOptions {
         retention_interval: Some(Duration::from_secs(3600)),
         ..e.opts()
@@ -752,7 +748,7 @@ async fn retention_ticker_is_supervised() {
         .unwrap();
     assert_eq!(task.state, TaskState::Stopped);
     // Without an interval there is no task.
-    let e = env();
+    let e = env(b);
     let (sink, handle) = e.start().await;
     assert!(!sink
         .status()
@@ -764,9 +760,8 @@ async fn retention_ticker_is_supervised() {
 
 // ------------------------------------------------------------ item 8
 
-#[tokio::test]
-async fn absurd_retention_values_neither_panic_nor_wipe() {
-    let e = env();
+async fn absurd_retention_values_neither_panic_nor_wipe(b: Backend) {
+    let e = env(b);
     let mut cfg = e.cfg.clone();
     cfg.retention.events_days = 999_999_999;
     cfg.retention.request_log_days = u32::MAX;
@@ -786,7 +781,7 @@ async fn absurd_retention_values_neither_panic_nor_wipe() {
     handle.shutdown().await;
 
     // 0 days is raised to 1: an hourly run must not delete everything.
-    let e = env();
+    let e = env(b);
     let mut cfg = e.cfg.clone();
     cfg.retention.events_days = 0;
     let (sink, handle) = start_with(&cfg, e.opts()).await.unwrap();
@@ -815,7 +810,7 @@ async fn absurd_retention_values_neither_panic_nor_wipe() {
 /// WAL) before the checkpoint file is written.
 #[tokio::test]
 async fn checkpoint_reaches_the_database_file_before_the_checkpoint_file() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     let (sink, handle) = e.start().await;
     publish_n(&sink, 0, 3, &e.clock).await;
     let cp = sink.checkpoint().await.unwrap();
@@ -841,9 +836,8 @@ async fn checkpoint_reaches_the_database_file_before_the_checkpoint_file() {
 /// A checkpoint file slightly ahead of an otherwise intact database (the
 /// result of a power loss with the old code) alarms once, is kept aside
 /// and checkpointing resumes.
-#[tokio::test]
-async fn checkpoint_file_slightly_ahead_recovers_after_one_alert() {
-    let e = env();
+async fn checkpoint_file_slightly_ahead_recovers_after_one_alert(b: Backend) {
+    let e = env(b);
     let cp1;
     {
         let (sink, handle) = e.start().await;
@@ -911,9 +905,8 @@ async fn checkpoint_file_slightly_ahead_recovers_after_one_alert() {
 
 // The panic hook exists in debug builds only (`panic_writer_for_tests`).
 #[cfg(debug_assertions)]
-#[tokio::test]
-async fn writer_panic_is_supervised_and_restarted() {
-    let e = env();
+async fn writer_panic_is_supervised_and_restarted(b: Backend) {
+    let e = env(b);
     let (sink, handle) = e.start().await;
     publish_n(&sink, 0, 3, &e.clock).await;
     sink.panic_writer_for_tests().unwrap();
@@ -952,7 +945,7 @@ fn fixture_dir() -> PathBuf {
 /// secret readable and continue the chains.
 #[tokio::test]
 async fn v010_database_key_and_checkpoint_still_load() {
-    let e = env();
+    let e = env(Backend::Sqlite);
     for f in ["h.db", "chain.key", "chain.key.checkpoint"] {
         std::fs::copy(fixture_dir().join(f), e.dir.path().join(f)).unwrap();
     }
@@ -1060,11 +1053,15 @@ async fn v010_database_key_and_checkpoint_still_load() {
 
 /// The memory fallback (history degraded at start-up) runs the same
 /// migrations: block eligibility round-trips there too.
-#[tokio::test]
-async fn kernel_drop_flag_round_trips_in_memory_fallback() {
-    let e = env();
-    // Not a SQLite file: history degrades to the in-memory store.
-    std::fs::write(e.dir.path().join("h.db"), vec![0x5au8; 8192]).unwrap();
+async fn kernel_drop_flag_round_trips_in_memory_fallback(b: Backend) {
+    let e = env(b);
+    // Not a SQLite file (a database of a newer release with PostgreSQL):
+    // history degrades to the in-memory store.
+    if b.is_postgres() {
+        e.db.refuse_open(true).await;
+    } else {
+        std::fs::write(e.dir.path().join("h.db"), vec![0x5au8; 8192]).unwrap();
+    }
     let (sink, handle) = e.start().await;
     assert!(!sink.is_persistent(), "{:?}", sink.status());
     for (target, kernel_drop) in [("ip:192.0.2.7", true), ("unauth-ip:192.0.2.8", false)] {
@@ -1097,16 +1094,51 @@ fn db_files(e: &Env) -> (Vec<u8>, u64) {
     (db, wal)
 }
 
+/// Every row of every table of a PostgreSQL history database, as text
+/// (what "not written" is compared on).
+async fn pg_contents(pool: &sqlx::AnyPool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for table in [
+        "schema_version",
+        "meta",
+        "events",
+        "findings",
+        "request_log",
+        "notify_targets",
+        "deliveries",
+        "block_history",
+        "active_blocks",
+        "admin_access_log",
+        "raw_requests",
+        "added_by_a_newer_release",
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(t AS TEXT) FROM {table} t ORDER BY CAST(t AS TEXT)"
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        out.extend(format!("{table}: {rows:?}\n").into_bytes());
+    }
+    out
+}
+
 /// A database written by a newer release (its schema version is one above
 /// this build's, as after an upgrade followed by a rollback to the older
 /// package) is refused: history degrades to the in-memory store with a
 /// message that says what happened and what to do, Shield keeps working,
 /// and the database is never written.
-#[tokio::test]
-async fn database_of_a_newer_release_is_refused_and_never_written() {
-    let e = env();
+async fn database_of_a_newer_release_is_refused_and_never_written(b: Backend) {
+    let e = env(b);
     let v020 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v0.2.0");
-    for f in ["h.db", "chain.key", "chain.key.checkpoint"] {
+    // PostgreSQL: a database this build created (there is no file of an
+    // older release to start from).
+    let files: &[&str] = if b.is_postgres() {
+        &[]
+    } else {
+        &["h.db", "chain.key", "chain.key.checkpoint"]
+    };
+    for f in files {
         std::fs::copy(v020.join(f), e.dir.path().join(f)).unwrap();
         #[cfg(unix)]
         {
@@ -1142,12 +1174,16 @@ async fn database_of_a_newer_release_is_refused_and_never_written() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    let before = if b.is_postgres() {
+        (pg_contents(&pool).await, 0)
+    } else {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        db_files(&e)
+    };
     pool.close().await;
-    let before = db_files(&e);
     assert_eq!(before.1, 0);
 
     let (sink, handle) = e.start().await;
@@ -1169,10 +1205,14 @@ async fn database_of_a_newer_release_is_refused_and_never_written() {
     sink.store().close().await;
     drop(sink);
 
-    let after = db_files(&e);
-    assert!(after.0 == before.0, "the database file was written");
-    assert_eq!(after.1, 0, "the WAL was written");
     let pool = raw_pool(&e.cfg.url).await;
+    let after = if b.is_postgres() {
+        (pg_contents(&pool).await, 0)
+    } else {
+        db_files(&e)
+    };
+    assert!(after.0 == before.0, "the database was written");
+    assert_eq!(after.1, 0, "the WAL was written");
     let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
         .fetch_one(&pool)
         .await
@@ -1184,4 +1224,20 @@ async fn database_of_a_newer_release_is_refused_and_never_written() {
         .unwrap();
     assert_eq!(n, events);
     pool.close().await;
+}
+
+crate::backend_tests! {
+    startup_verification_is_incremental,
+    new_rows_verified_incrementally_old_rows_by_the_full_walk,
+    full_verification_is_single_flight_and_rate_limited,
+    failed_migration_degrades,
+    empty_chain_key_is_replaced_only_when_nothing_is_chained,
+    invalid_configuration_still_refuses_to_start,
+    publish_never_blocks_and_block_changes_survive_an_event_flood,
+    retention_ticker_is_supervised,
+    absurd_retention_values_neither_panic_nor_wipe,
+    checkpoint_file_slightly_ahead_recovers_after_one_alert,
+    writer_panic_is_supervised_and_restarted,
+    kernel_drop_flag_round_trips_in_memory_fallback,
+    database_of_a_newer_release_is_refused_and_never_written,
 }

@@ -79,7 +79,11 @@ CSR 은 5.6 단계에서 만듭니다.
 | 위 파일의 SHA-256 값(`.sha256`) | 매체와 **다른** 경로. 매체와 함께 온 체크섬은 손상만 확인할 수 있습니다. |
 | 서명 번들인 경우 GPG 공개키와 지문 | 매체와 **다른** 경로 |
 
-릴리스는 x86_64 와 aarch64 두 아키텍처의 번들과 패키지를 제공하며, 모두 정적 바이너리라 RHEL / Rocky Linux 8·9·10, Ubuntu, Debian 에서 그대로 실행됩니다. 릴리스에서 직접 내려받은 경우에는 전체 자산 목록인 `SHA256SUMS` 와 그 서명 `SHA256SUMS.asc` 로 확인합니다(공개키 `RPM-GPG-KEY-llm-shield` 의 지문은 다른 경로로 받은 값과 비교하십시오).
+릴리스는 x86_64 와 aarch64 두 아키텍처의 번들과 패키지를 제공하며, 모두 정적 바이너리라 RHEL / Rocky Linux 8·9·10, Ubuntu, Debian 에서 그대로 실행됩니다. 릴리스에서 직접 내려받은 경우에는 전체 자산 목록인 `SHA256SUMS` 와 그 서명 `SHA256SUMS.asc` 로 확인합니다. qmdch1/llm-shield 의 v0.3.0 이후 릴리스는 아래 키로 서명됩니다. `gpg --show-keys --with-fingerprint RPM-GPG-KEY-llm-shield` 의 지문 40자리 전체를 이 값과, 공급자가 자체 키로 서명한 경우에는 계약 문서 등 다른 경로로 받은 값과 비교하십시오(같은 값이 [SECURITY.md](../../SECURITY.md) 와 [deploy/packaging/README.md](../../deploy/packaging/README.md) 에도 있습니다).
+
+```
+37D3 0686 DE01 D820 391B  6067 6F0D 5B81 A091 C5EC
+```
 
 ```sh
 gpg --import RPM-GPG-KEY-llm-shield && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
@@ -92,7 +96,7 @@ gh attestation verify FILE --repo qmdch1/llm-shield \
     --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
-인터넷이 없는 서버는 연결된 PC 에서 `gh attestation download FILE --repo qmdch1/llm-shield` 와 `gh attestation trusted-root > trusted_root.jsonl` 로 받아 두고 `--bundle`, `--custom-trusted-root` 옵션으로 검증합니다. 0.2.0 다음 릴리스부터는 바이너리 아카이브마다 SBOM(`shield-<target>.cdx.json`, CycloneDX, 바이너리에 들어 있는 의존성 목록에서 생성)도 함께 배포되며, `SHA256SUMS` 에 포함되고 해당 아카이브에 대해 증명됩니다(`--predicate-type https://cyclonedx.org/bom`). 자세한 내용은 [deploy/packaging/README.md](../../deploy/packaging/README.md) 의 "Provenance and SBOM of a release"(영문)를 보십시오.
+인터넷이 없는 서버는 연결된 PC 에서 `gh attestation download FILE --repo qmdch1/llm-shield` 와 `gh attestation trusted-root > trusted_root.jsonl` 로 받아 두고 `--bundle`, `--custom-trusted-root` 옵션으로 검증합니다. 0.3.0 부터는 바이너리 아카이브마다 SBOM(`shield-<target>.cdx.json`, CycloneDX, 바이너리에 들어 있는 의존성 목록에서 생성)도 함께 배포되며, `SHA256SUMS` 에 포함되고 해당 아카이브에 대해 증명됩니다(`--predicate-type https://cyclonedx.org/bom`). 자세한 내용은 [deploy/packaging/README.md](../../deploy/packaging/README.md) 의 "Provenance and SBOM of a release"(영문)를 보십시오.
 
 번들의 구성은 다음과 같습니다.
 
@@ -539,7 +543,7 @@ curl --cacert <CA_FILE> https://<SHIELD_HOST>:8443/v1/chat/completions \
 
 ### 9.1 업그레이드 [root · 변경]
 
-1. 새 번들을 5.1, 5.2 와 같이 확인합니다. 버전마다 달라지는 동작과 조치는 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)의 버전별 표(예: "Upgrading past 0.2.0")와 [CHANGELOG.md](../../CHANGELOG.md)에 있습니다. 업그레이드 전에 읽으십시오.
+1. 새 번들을 5.1, 5.2 와 같이 확인합니다. 버전마다 달라지는 동작과 조치는 [docs/INSTALL.md 6장](../INSTALL.md#6-upgrading)의 버전별 표(예: "Upgrading to 0.3.0")와 [CHANGELOG.md](../../CHANGELOG.md)에 있습니다. 업그레이드 전에 읽으십시오.
 2. 백업합니다. 백업에는 비밀 값이 포함됩니다. 이력 DB 를 일관되게 백업하려면 서비스를 먼저 정지합니다.
 
 ```sh

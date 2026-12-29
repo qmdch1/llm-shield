@@ -17,7 +17,9 @@ shield-config.workspace = true
 shield-proxy.workspace = true
 shield-detect.workspace = true
 shield-policy.workspace = true
-shield-history.workspace = true
+# PostgreSQL history backend (`history.url: postgres://...`), TLS through
+# rustls with the aws-lc-rs provider and the operating system trust store.
+shield-history = { workspace = true, features = ["postgres"] }
 shield-notify.workspace = true
 shield-dlp.workspace = true
 shield-block.workspace = true
@@ -50,6 +52,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+# tests/postgres_history.rs creates and drops its test databases.
+sqlx = { workspace = true, features = ["postgres"] }
 
 [lints]
 workspace = true
