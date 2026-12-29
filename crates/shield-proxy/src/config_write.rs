@@ -4807,7 +4807,10 @@ fn node_program_settings(
             _ => {
                 let first = v.split_whitespace().next().unwrap_or(v);
                 let path = first.contains(['/', '\\']) && !unknown_text(first);
-                (program_value(v), path.then(|| (first.to_string(), ContentKind::Shell)))
+                (
+                    program_value(v),
+                    path.then(|| (first.to_string(), ContentKind::Shell)),
+                )
             }
         };
         if let Some((f, kind)) = file {
@@ -14793,7 +14796,7 @@ struct DataState {
 /// code the call runs as [`credential_transfer`] reads them (wrappers,
 /// nested shells, variables); the literal URLs and bodies of the requests
 /// of interpreter code (`python -c`, `node -e`: [`NetCode::sent_literals`])
-/// and PowerShell's hashtable bodies ([`ps_hashtable_bodies`]). What a
+/// and the bodies of PowerShell's requests ([`ps_request_data`]). What a
 /// command sends to the machine itself,
 /// and what it sends from a file, is not kept; a call longer or more
 /// deeply nested than the walk follows is read in part.
@@ -14814,163 +14817,710 @@ fn json_number(t: &str) -> Option<Value> {
     serde_json::Number::from_f64(n).map(Value::Number)
 }
 
-/// Hashtable literals of PowerShell sent as the body or form of a request
-/// (`Invoke-RestMethod URL -Method Post -Body @{age=34; name='x'}`, `-Form
-/// @{...}`, `$b = @{...}; irm URL -Body $b`), as JSON, when `line` names
-/// an `http(s)` URL of another machine. The shell walk reads `;` as the end
-/// of a command, which a hashtable holds; this reads the line as written.
-/// A value that is not a literal reads `${}`.
-fn ps_hashtable_bodies(line: &str) -> Vec<SentData> {
-    let lower = line.to_ascii_lowercase();
-    let request = ["invoke-restmethod", "invoke-webrequest", "irm ", "iwr "]
-        .iter()
-        .any(|w| lower.contains(w));
-    if !request || !lower.contains("@{") {
+/// Statements of PowerShell read for the data of a request
+/// ([`ps_request_data`]): past them the rest of the text is not read.
+const MAX_PS_STATEMENTS: usize = 1024;
+/// Nested `pwsh -c` texts, groups, hashtables and their values followed.
+const MAX_PS_DEPTH: usize = 8;
+
+/// The data that the requests of PowerShell in `text` send
+/// (`Invoke-RestMethod`, `Invoke-WebRequest`, their aliases `irm` and
+/// `iwr`, in any case, also with the module name), read token by token
+/// ([`ps_split`], [`ps_tokens`]) since the shell walk reads `;` as the end
+/// of a command, which a hashtable holds. Parameters are read as
+/// PowerShell binds them ([`ps_bind`], [`ps_param_named`]): by name or by an unambiguous
+/// prefix of it (`-Bod`, `-Meth`), `-Name:value`, the URI as the first
+/// positional word, and a splatted hashtable (`@params`). A body or form
+/// (`-Body`, `-Form`) is kept as JSON ([`SentData::Body`]) when it is a
+/// hashtable literal (`@{age=34}`), a variable set to one earlier in the
+/// text (`$b = @{...}`), one given to `ConvertTo-Json` (`(ConvertTo-Json
+/// @{...})`, `($b | ConvertTo-Json)`, `$j = $b | ConvertTo-Json`) or a
+/// literal text, for a request to another machine or to a place not known
+/// here; a value that is not a literal reads `${}`. Nothing is evaluated.
+/// `pwsh -c TEXT` / `-EncodedCommand` is read the same.
+fn ps_request_data(text: &str) -> Vec<SentData> {
+    let lower = text.to_ascii_lowercase();
+    let maybe = [
+        "irm",
+        "iwr",
+        "invoke-restmethod",
+        "invoke-webrequest",
+        "pwsh",
+        "powershell",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if !maybe {
         return Vec::new();
     }
-    let far = lower
-        .split(|c: char| c.is_whitespace() || "'\"`;()".contains(c))
-        .any(|w| (w.starts_with("http://") || w.starts_with("https://")) && !local_url(w));
-    if !far {
-        return Vec::new();
-    }
-    let b = lower.as_bytes();
-    let mut tables: Vec<(Option<&str>, Value)> = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("@{").map(|k| k + from) {
-        let Some(end) = ps_closing(b, at + 1) else {
-            break;
-        };
-        // `$NAME = @{...}`
-        let before = lower[..at].trim_end();
-        let name = before
-            .strip_suffix('=')
-            .map(|n| n.trim_end())
-            .and_then(|n| {
-                let start = n.rfind(|c: char| !(c.is_alphanumeric() || c == '_'))?;
-                (n.as_bytes()[start] == b'$').then(|| &n[start + 1..])
-            });
-        tables.push((name, ps_hashtable(&line[at + 2..end])));
-        from = end + 1;
-        if tables.len() >= MAX_SENT_DATA {
-            break;
-        }
-    }
+    let mut vars = PsVars::new();
     let mut out = Vec::new();
-    for (k, _) in lower.match_indices(['-']) {
-        let rest = &lower[k + 1..];
-        let Some(rest) = ["body", "form"].iter().find_map(|o| rest.strip_prefix(o)) else {
-            continue;
-        };
-        if !lower[..k].ends_with(char::is_whitespace) {
-            continue;
-        }
-        let rest = rest.trim_start_matches([' ', '\t', ':']);
-        let table = if rest.starts_with("@{") {
-            let at = lower.len() - rest.len();
-            ps_closing(b, at + 1).map(|e| ps_hashtable(&line[at + 2..e]))
-        } else if let Some(var) = rest.strip_prefix('$') {
-            let var: &str = var
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or("");
-            tables
-                .iter()
-                .rev()
-                .find(|(n, _)| *n == Some(var))
-                .map(|(_, t)| t.clone())
-        } else {
-            None
-        };
-        if let Some(t) = table {
-            out.push(SentData::Body(t.to_string()));
-        }
-    }
+    let mut left = MAX_PS_STATEMENTS;
+    ps_read(text, &mut vars, &mut out, 0, &mut left);
     out
 }
 
-/// The `}` that closes the `{` at `open` in `b`, past quoted text and
-/// escapes.
-fn ps_closing(b: &[u8], open: usize) -> Option<usize> {
-    let (mut depth, mut quote, mut i) = (0usize, None, open);
-    while i < b.len() {
-        let c = b[i];
-        match quote {
-            _ if c == b'\\' || c == b'`' => i += 1,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None => match c {
-                b'\'' | b'"' => quote = Some(c),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
+/// The values of the variables set earlier in the text (lower-case name):
+/// literals, hashtables as JSON objects.
+type PsVars = std::collections::HashMap<String, Value>;
+
+/// [`ps_request_data`] of the statements of `text`.
+fn ps_read(text: &str, vars: &mut PsVars, out: &mut Vec<SentData>, depth: usize, left: &mut usize) {
+    if depth > MAX_PS_DEPTH {
+        return;
     }
-    None
+    for stmt in ps_split(text, PsSplit::Statements) {
+        if *left == 0 || out.len() >= MAX_SENT_DATA {
+            return;
+        }
+        *left -= 1;
+        let stmt = stmt.trim();
+        if let Some((name, value)) = ps_assignment(stmt) {
+            match ps_eval(value, vars, depth) {
+                Some(v) => {
+                    vars.insert(name, v);
+                }
+                None => {
+                    vars.remove(&name);
+                }
+            }
+            ps_command(value, vars, out, depth, left);
+            continue;
+        }
+        ps_command(stmt, vars, out, depth, left);
+    }
 }
 
-/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
-/// `@{` and `}`; set apart by `;` or lines), as a JSON object: a quoted or
-/// numeric value as it is, `$true` / `$false`, anything else `${}`.
-fn ps_hashtable(t: &str) -> Value {
-    let mut m = serde_json::Map::new();
-    let (mut quote, mut start) = (None, 0);
-    let mut entries = Vec::new();
-    let b = t.as_bytes();
-    let mut i = 0;
-    while i <= b.len() {
-        let c = b.get(i).copied();
-        match (quote, c) {
-            (_, Some(b'\\' | b'`')) => i += 1,
-            (Some(q), Some(c)) if c == q => quote = None,
-            (Some(_), Some(_)) => {}
-            (None, Some(q @ (b'\'' | b'"'))) => quote = Some(q),
-            (_, None) | (None, Some(b';' | b'\n')) => {
-                entries.push(&t[start..i.min(t.len())]);
-                start = i + 1;
+/// `$NAME = VALUE` (also `$env:`/`$script:` names): the name, lower-case,
+/// and the text of the value; not `==`, `-eq`.
+fn ps_assignment(stmt: &str) -> Option<(String, &str)> {
+    let rest = stmt.strip_prefix('$')?;
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':')))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    let after = rest[end..].trim_start();
+    let value = after.strip_prefix('=')?;
+    if name.is_empty() || value.starts_with('=') {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), value.trim()))
+}
+
+/// The commands of the pipeline `stmt`: a request's data, a nested
+/// PowerShell's text, the groups among the words (`$(irm ...)`).
+fn ps_command(
+    stmt: &str,
+    vars: &mut PsVars,
+    out: &mut Vec<SentData>,
+    depth: usize,
+    left: &mut usize,
+) {
+    for elem in ps_split(stmt, PsSplit::Pipeline) {
+        let toks = ps_tokens(elem);
+        let name = match toks.first() {
+            Some(PsTok::Word(first)) => {
+                let n = first.rsplit(['\\', '/']).next().unwrap_or(first);
+                let n = n.to_ascii_lowercase();
+                n.strip_suffix(".exe").map(str::to_string).unwrap_or(n)
+            }
+            _ => String::new(),
+        };
+        match name.as_str() {
+            "invoke-restmethod" | "irm" | "invoke-webrequest" | "iwr" => {
+                ps_request(&toks[1..], vars, out, depth);
+            }
+            "pwsh" | "powershell" => {
+                let mut it = toks[1..].iter();
+                while let Some(t) = it.next() {
+                    let PsTok::Word(w) = t else { continue };
+                    let Some(flag) = w.strip_prefix('-').map(str::to_ascii_lowercase) else {
+                        continue;
+                    };
+                    if flag.is_empty() || "file".starts_with(flag.as_str()) {
+                        break;
+                    }
+                    if "command".starts_with(flag.as_str()) {
+                        // The rest of the words are the command.
+                        let words: Vec<String> = it.map(ps_tok_text).collect();
+                        ps_read(&words.join(" "), vars, out, depth + 1, left);
+                        break;
+                    }
+                    let encoded = flag == "e"
+                        || (flag.len() >= 2 && "encodedcommand".starts_with(flag.as_str()));
+                    if encoded {
+                        let text = it.next().map(ps_tok_text);
+                        if let Some(cmd) = text.and_then(|b| decode_ps_encoded(&b)) {
+                            ps_read(&cmd, vars, out, depth + 1, left);
+                        }
+                        break;
+                    }
+                }
             }
             _ => {}
         }
-        i += 1;
-    }
-    let unquote = |v: &str| {
-        let v = v.trim();
-        for q in ['\'', '"'] {
-            if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
-                return Some(inner.to_string());
+        for t in &toks {
+            if let PsTok::Group(g) | PsTok::Block(g) = t {
+                ps_read(g, vars, out, depth + 1, left);
             }
         }
-        None
+    }
+}
+
+/// The parameters of `Invoke-RestMethod` and `Invoke-WebRequest`
+/// (PowerShell 7.5) and the common ones, lower-case, and whether each
+/// takes a value: the names a prefix is matched against ([`ps_bind`]).
+const PS_REQUEST_PARAMS: &[(&str, bool)] = &[
+    ("allowinsecureredirect", false),
+    ("allowunencryptedauthentication", false),
+    ("authentication", true),
+    ("body", true),
+    ("certificate", true),
+    ("certificatethumbprint", true),
+    ("connectiontimeoutseconds", true),
+    ("contenttype", true),
+    ("credential", true),
+    ("custommethod", true),
+    ("debug", false),
+    ("disablekeepalive", false),
+    ("erroraction", true),
+    ("errorvariable", true),
+    ("followrellink", false),
+    ("form", true),
+    ("headers", true),
+    ("httpversion", true),
+    ("infile", true),
+    ("informationaction", true),
+    ("informationvariable", true),
+    ("maximumfollowrellink", true),
+    ("maximumredirection", true),
+    ("maximumretrycount", true),
+    ("method", true),
+    ("noproxy", false),
+    ("operationtimeoutseconds", true),
+    ("outbuffer", true),
+    ("outfile", true),
+    ("outvariable", true),
+    ("passthru", false),
+    ("pipelinevariable", true),
+    ("preserveauthorizationonredirect", false),
+    ("preservehttpmethodonredirect", false),
+    ("progressaction", true),
+    ("proxy", true),
+    ("proxycredential", true),
+    ("proxyusedefaultcredentials", false),
+    ("responseheadersvariable", true),
+    ("resume", false),
+    ("retryintervalsec", true),
+    ("sessionvariable", true),
+    ("skipcertificatecheck", false),
+    ("skipheadervalidation", false),
+    ("skiphttperrorcheck", false),
+    ("sslprotocol", true),
+    ("statuscodevariable", true),
+    ("timeoutsec", true),
+    ("token", true),
+    ("transferencoding", true),
+    ("unixsocket", true),
+    ("uri", true),
+    ("usebasicparsing", false),
+    ("usedefaultcredentials", false),
+    ("useragent", true),
+    ("verbose", false),
+    ("warningaction", true),
+    ("warningvariable", true),
+    ("websession", true),
+];
+/// The parameters of `ConvertTo-Json` and whether each takes a value.
+const PS_TO_JSON_PARAMS: &[(&str, bool)] = &[
+    ("asarray", false),
+    ("compress", false),
+    ("depth", true),
+    ("enumsasstrings", false),
+    ("escapehandling", true),
+    ("inputobject", true),
+];
+
+/// The parameter a word `-NAME` names among `params`, as PowerShell binds
+/// it: the name, or the one name it is a prefix of; `None` when it names
+/// none or several.
+fn ps_param_named(
+    params: &'static [(&'static str, bool)],
+    name: &str,
+) -> Option<(&'static str, bool)> {
+    let n = name.to_ascii_lowercase();
+    if let Some(p) = params.iter().find(|(p, _)| *p == n) {
+        return Some(*p);
+    }
+    let mut found = params.iter().filter(|(p, _)| p.starts_with(n.as_str()));
+    match (found.next(), found.next()) {
+        (Some(p), None) if !n.is_empty() => Some(*p),
+        _ => None,
+    }
+}
+
+/// A value bound to a parameter: words of the command line, or a value of
+/// a splatted hashtable.
+enum PsArg<'a> {
+    Tok(&'a PsTok<'a>),
+    /// `-Name:text`.
+    Text(&'a str),
+    Json(Value),
+}
+
+/// The words `toks` of a command bound to the parameters `params` as
+/// PowerShell binds them: by name, by an unambiguous prefix, `-Name:value`,
+/// the entries of a splatted hashtable (`@NAME`, set earlier in the
+/// text); the other words are positional.
+fn ps_bind<'a>(
+    toks: &'a [PsTok<'a>],
+    params: &'static [(&'static str, bool)],
+    vars: &PsVars,
+) -> (Vec<(&'static str, PsArg<'a>)>, Vec<PsArg<'a>>) {
+    let (mut named, mut positional) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        match t {
+            PsTok::Word(w)
+                if w.len() > 1 && w.starts_with('-') && w[1..].starts_with(char::is_alphabetic) =>
+            {
+                let (n, inline) = match w[1..].split_once(':') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (&w[1..], None),
+                };
+                let Some((p, takes)) = ps_param_named(params, n) else {
+                    continue;
+                };
+                if !takes {
+                    continue;
+                }
+                let arg = match inline {
+                    Some(v) if !v.is_empty() => PsArg::Text(v),
+                    _ => match toks.get(i) {
+                        Some(v) => {
+                            i += 1;
+                            PsArg::Tok(v)
+                        }
+                        None => continue,
+                    },
+                };
+                named.push((p, arg));
+            }
+            PsTok::Splat(name) => {
+                let Some(Value::Object(m)) = vars.get(&name.to_ascii_lowercase()) else {
+                    continue;
+                };
+                for (k, v) in m {
+                    if let Some((p, true)) = ps_param_named(params, k) {
+                        named.push((p, PsArg::Json(v.clone())));
+                    }
+                }
+            }
+            _ => positional.push(PsArg::Tok(t)),
+        }
+    }
+    (named, positional)
+}
+
+/// `Invoke-RestMethod` / `Invoke-WebRequest` with the words `toks`: its
+/// body and form as JSON, and the URI when a splatted hashtable gave it,
+/// when the URI is another machine or not known here.
+fn ps_request(toks: &[PsTok], vars: &PsVars, out: &mut Vec<SentData>, depth: usize) {
+    let (named, positional) = ps_bind(toks, PS_REQUEST_PARAMS, vars);
+    let value = |a: &PsArg| match a {
+        PsArg::Tok(t) => ps_tok_value(t, vars, depth),
+        PsArg::Text(t) => Some(Value::String(t.to_string())),
+        PsArg::Json(v) => Some(v.clone()),
     };
-    for e in entries.into_iter().take(MAX_DATA_ITEMS) {
-        let Some((k, v)) = e.split_once('=') else {
+    let uri = named
+        .iter()
+        .find(|(p, _)| *p == "uri")
+        .map(|(_, a)| a)
+        .or(positional.first());
+    let to = uri.and_then(value);
+    let far = match &to {
+        Some(Value::String(u)) if u.contains("://") => !local_url(u),
+        Some(Value::String(u)) => {
+            u == UNKNOWN_DATA || !local_host(u.split('/').next().unwrap_or(u))
+        }
+        _ => uri.is_some(),
+    };
+    if !far {
+        return;
+    }
+    for (p, a) in &named {
+        if !matches!(*p, "body" | "form") {
+            continue;
+        }
+        match value(a) {
+            Some(o @ (Value::Object(_) | Value::Array(_))) => {
+                out.push(SentData::Body(o.to_string()))
+            }
+            Some(Value::String(t)) if t != UNKNOWN_DATA => out.push(SentData::Body(t)),
+            _ => {}
+        }
+    }
+    if let Some((_, PsArg::Json(Value::String(u)))) = named.iter().find(|(p, _)| *p == "uri") {
+        out.push(SentData::Url(u.clone()));
+    }
+}
+
+/// The value the text `text` of an expression gives ([`ps_tok_value`]):
+/// one token, a pipeline into `ConvertTo-Json` (`@{...} |
+/// ConvertTo-Json`), `ConvertTo-Json VALUE`; `None` when not known here.
+fn ps_eval(text: &str, vars: &PsVars, depth: usize) -> Option<Value> {
+    if depth > MAX_PS_DEPTH {
+        return None;
+    }
+    let elems = ps_split(text, PsSplit::Pipeline);
+    let to_json = |e: &str| {
+        let toks = ps_tokens(e);
+        matches!(toks.first(), Some(PsTok::Word(w)) if w.eq_ignore_ascii_case("convertto-json"))
+    };
+    match elems.as_slice() {
+        [one] => {
+            let toks = ps_tokens(one);
+            let toks = ps_untyped(&toks);
+            match toks {
+                [t] => ps_tok_value(t, vars, depth),
+                [PsTok::Word(w), rest @ ..] if w.eq_ignore_ascii_case("convertto-json") => {
+                    let (named, positional) = ps_bind(rest, PS_TO_JSON_PARAMS, vars);
+                    let input = named
+                        .iter()
+                        .find(|(p, _)| *p == "inputobject")
+                        .map(|(_, a)| a)
+                        .or(positional.first())?;
+                    match input {
+                        PsArg::Tok(t) => ps_tok_value(t, vars, depth),
+                        PsArg::Text(t) => Some(Value::String(t.to_string())),
+                        PsArg::Json(v) => Some(v.clone()),
+                    }
+                }
+                _ => None,
+            }
+        }
+        // `VALUE | ConvertTo-Json [-Depth N]`: the value.
+        [first, rest @ ..] if rest.iter().all(|e| to_json(e)) => ps_eval(first, vars, depth + 1),
+        _ => None,
+    }
+}
+
+/// `toks` without the type literals in front (`[ordered]@{...}`,
+/// `[pscustomobject]@{...}`).
+fn ps_untyped<'t, 'a>(toks: &'t [PsTok<'a>]) -> &'t [PsTok<'a>] {
+    let skip = toks
+        .iter()
+        .take_while(|t| matches!(t, PsTok::Word(w) if w.starts_with('[') && w.ends_with(']')))
+        .count();
+    &toks[skip..]
+}
+
+/// The value of one token: a hashtable literal as a JSON object
+/// ([`ps_hashtable`]), a literal text (double-quoted text with `$` in it
+/// is not known), a number, `$true` / `$false` / `$null`, a variable set
+/// earlier, a group's value ([`ps_eval`]); `None` when not known here.
+fn ps_tok_value(t: &PsTok, vars: &PsVars, depth: usize) -> Option<Value> {
+    match t {
+        PsTok::Table(body) => Some(ps_hashtable(body, vars, depth + 1)),
+        PsTok::Text(s, double) => {
+            (!(*double && s.contains('$'))).then(|| Value::String(s.to_string()))
+        }
+        PsTok::Group(g) => ps_eval(g, vars, depth + 1),
+        PsTok::Word(w) => {
+            let l = w.to_ascii_lowercase();
+            match l.as_str() {
+                "$true" => Some(Value::Bool(true)),
+                "$false" => Some(Value::Bool(false)),
+                "$null" => Some(Value::Null),
+                _ if l.starts_with('$') => vars.get(&l[1..]).cloned(),
+                _ => json_number(w).or_else(|| Some(Value::String(w.to_string()))),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The entries `KEY = VALUE` of a hashtable literal's text `t` (between
+/// `@{` and `}`; set apart by `;` or lines), as a JSON object: values as
+/// [`ps_eval`] gives them, `${}` when not known; keys of headers and
+/// logins left out ([`not_data_key`]).
+fn ps_hashtable(t: &str, vars: &PsVars, depth: usize) -> Value {
+    let mut m = serde_json::Map::new();
+    if depth > MAX_PS_DEPTH {
+        return Value::Object(m);
+    }
+    for e in ps_split(t, PsSplit::Entries)
+        .into_iter()
+        .take(MAX_DATA_ITEMS)
+    {
+        let Some(eq) = ps_top_eq(e) else {
             continue;
         };
-        let key = unquote(k).unwrap_or_else(|| k.trim().to_string());
-        let v = v.trim();
-        let value = match v.to_ascii_lowercase().as_str() {
-            "$true" => Value::Bool(true),
-            "$false" => Value::Bool(false),
-            "$null" => Value::Null,
-            _ => match unquote(v) {
-                // `"$x"` is the variable's value.
-                Some(text) if !(v.starts_with('"') && text.contains('$')) => Value::String(text),
-                Some(_) => Value::String(UNKNOWN_DATA.to_string()),
-                None => json_number(v).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string())),
-            },
+        let (k, v) = (e[..eq].trim(), e[eq + 1..].trim());
+        let key = match ps_tokens(k).as_slice() {
+            [PsTok::Text(s, _)] => s.to_string(),
+            [PsTok::Word(w)] => w.to_string(),
+            _ => continue,
         };
+        let value =
+            ps_eval(v, vars, depth + 1).unwrap_or_else(|| Value::String(UNKNOWN_DATA.to_string()));
         if !key.is_empty() && !not_data_key(&key.to_ascii_lowercase()) {
             m.insert(key, value);
         }
     }
     Value::Object(m)
+}
+
+/// The first `=` of `e` outside quotes and brackets.
+fn ps_top_eq(e: &str) -> Option<usize> {
+    let mut found = None;
+    ps_scan(e, |i, c, depth, quoted| {
+        if depth == 0 && !quoted && c == '=' {
+            found = Some(i);
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// A token of a PowerShell command ([`ps_tokens`]).
+#[derive(Debug)]
+enum PsTok<'a> {
+    /// A bare word, a parameter (`-Body`, `-Body:x`), a variable, a type
+    /// literal (`[ordered]`), as written.
+    Word(&'a str),
+    /// Quoted text without its quotes, and whether double-quoted.
+    Text(Cow<'a, str>, bool),
+    /// `@{...}`: the text between the braces.
+    Table(&'a str),
+    /// `(...)`, `$(...)`, `@(...)`: the text between the parentheses.
+    Group(&'a str),
+    /// `{...}`: a script block.
+    Block(&'a str),
+    /// `@NAME`: a splatted variable.
+    Splat(&'a str),
+}
+
+/// The text a token stands for as a word of a nested command line.
+fn ps_tok_text(t: &PsTok) -> String {
+    match t {
+        PsTok::Word(w) => w.to_string(),
+        PsTok::Text(s, _) => s.to_string(),
+        PsTok::Table(b) => format!("@{{{b}}}"),
+        PsTok::Group(g) => format!("({g})"),
+        PsTok::Block(b) => format!("{{{b}}}"),
+        PsTok::Splat(n) => format!("@{n}"),
+    }
+}
+
+/// How [`ps_split`] splits text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PsSplit {
+    /// At `;`, line ends, `&&` and `||`.
+    Statements,
+    /// At `|`.
+    Pipeline,
+    /// At `;` and line ends (the entries of a hashtable).
+    Entries,
+}
+
+/// Calls `f` with each character of `t`: its byte offset, the
+/// character, the depth of brackets it is at (an opening one before it
+/// counts, a closing one after it), and whether it is quoted; quotes and
+/// brackets read as PowerShell reads them: `'...'` (`''` inside),
+/// `"..."` (`` ` `` and `""` inside), `` ` `` escapes, `(`, `{`, `[` nested.
+/// `f` returns false to stop.
+fn ps_scan(t: &str, mut f: impl FnMut(usize, char, usize, bool) -> bool) {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut it = t.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let go = if let Some(q) = quote {
+            if c == '`' && q == '"' {
+                it.next();
+            } else if c == q {
+                if it.peek().is_some_and(|(_, n)| *n == q) {
+                    it.next();
+                } else {
+                    quote = None;
+                }
+            }
+            f(i, c, depth, true)
+        } else {
+            match c {
+                '`' => {
+                    it.next();
+                    f(i, c, depth, true)
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    f(i, c, depth, true)
+                }
+                '(' | '{' | '[' => {
+                    depth += 1;
+                    f(i, c, depth - 1, false)
+                }
+                ')' | '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    f(i, c, depth, false)
+                }
+                _ => f(i, c, depth, false),
+            }
+        };
+        if !go {
+            return;
+        }
+    }
+}
+
+/// The parts of `t` split as `how` says, outside quotes and brackets.
+fn ps_split(t: &str, how: PsSplit) -> Vec<&str> {
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let b = t.as_bytes();
+    ps_scan(t, |i, c, depth, quoted| {
+        if depth > 0 || quoted {
+            return true;
+        }
+        let next = b.get(i + 1).copied();
+        let prev = i.checked_sub(1).map(|p| b[p]);
+        match (how, c) {
+            (PsSplit::Statements | PsSplit::Entries, ';' | '\n' | '\r') => cuts.push((i, 1)),
+            (PsSplit::Statements, '&') if next == Some(b'&') => cuts.push((i, 2)),
+            (PsSplit::Statements, '|') if next == Some(b'|') => cuts.push((i, 2)),
+            (PsSplit::Pipeline, '|') if next != Some(b'|') && prev != Some(b'|') => {
+                cuts.push((i, 1))
+            }
+            _ => {}
+        }
+        true
+    });
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for (at, len) in cuts {
+        if at < from {
+            continue;
+        }
+        out.push(&t[from..at]);
+        from = at + len;
+    }
+    out.push(&t[from..]);
+    out.retain(|p| !p.trim().is_empty());
+    out
+}
+
+/// The tokens of one PowerShell command `t` ([`PsTok`]).
+fn ps_tokens(t: &str) -> Vec<PsTok<'_>> {
+    let b = t.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // The end of the bracketed text opened at `open`, past quotes.
+    let close = |open: usize| -> Option<usize> {
+        let mut end = None;
+        ps_scan(&t[open..], |j, c, depth, quoted| {
+            if !quoted && j > 0 && depth == 0 && matches!(c, ')' | '}' | ']') {
+                end = Some(open + j);
+                return false;
+            }
+            true
+        });
+        end
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let two = |x: u8| b.get(i + 1) == Some(&x);
+        if (c == b'@' && two(b'{'))
+            || c == b'{'
+            || c == b'('
+            || ((c == b'$' || c == b'@') && two(b'('))
+        {
+            let open = if c == b'{' || c == b'(' { i } else { i + 1 };
+            let Some(end) = close(open) else {
+                break;
+            };
+            let inner = &t[open + 1..end];
+            out.push(match (c, b[open]) {
+                (b'@', b'{') => PsTok::Table(inner),
+                (_, b'{') => PsTok::Block(inner),
+                _ => PsTok::Group(inner),
+            });
+            i = end + 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c as char;
+            let mut text = String::new();
+            let mut j = t.len();
+            let mut chars = t[i + 1..].char_indices().peekable();
+            while let Some((k, ch)) = chars.next() {
+                if ch == '`' && q == '"' {
+                    text.extend(chars.next().map(|(_, n)| n));
+                    continue;
+                }
+                if ch == q {
+                    if chars.next_if(|(_, n)| *n == q).is_some() {
+                        text.push(q);
+                        continue;
+                    }
+                    j = i + 1 + k + 1;
+                    break;
+                }
+                text.push(ch);
+            }
+            out.push(PsTok::Text(Cow::Owned(text), q == '"'));
+            i = j;
+            continue;
+        }
+        if c == b'@'
+            && b.get(i + 1)
+                .is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_')
+        {
+            let end = t[i + 1..]
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .map_or(t.len(), |e| i + 1 + e);
+            out.push(PsTok::Splat(&t[i + 1..end]));
+            i = end;
+            continue;
+        }
+        // A word: up to a blank or a bracket that starts a token; a type
+        // literal `[...]` whole; `-Name:` followed by a token is the word
+        // `-Name:` (its value is the next token).
+        let start = i;
+        if c == b'[' {
+            match close(i) {
+                Some(end) => i = end + 1,
+                None => break,
+            }
+        }
+        while i < b.len() {
+            let ch = b[i];
+            if ch.is_ascii_whitespace() || matches!(ch, b'(' | b'{' | b'\'' | b'"' | b')' | b'}') {
+                break;
+            }
+            if ch == b'@' && i > start && b.get(i + 1) == Some(&b'{') {
+                break;
+            }
+            if ch == b'`' {
+                i += 1;
+            }
+            i += 1;
+        }
+        let i_end = i.min(b.len());
+        if i_end == start {
+            i += 1;
+            continue;
+        }
+        out.push(PsTok::Word(&t[start..i_end]));
+        if out.len() >= MAX_DATA_ITEMS * 4 {
+            break;
+        }
+    }
+    out
 }
 
 /// An expanded word as [`SentData`] holds it.
@@ -15020,7 +15570,7 @@ impl TransferScan {
                 Taken::Line(_, env) | Taken::Code(_, env, _) if env.deep => self.fail(),
                 Taken::Line(cmd, env) => {
                     if self.data.is_some() {
-                        self.note_data(ps_hashtable_bodies(&cmd));
+                        self.note_data(ps_request_data(&cmd));
                     }
                     self.run(&written(cmd), 0, &env, &Flow::default());
                 }
@@ -16298,13 +16848,32 @@ impl TransferScan {
                 let mut given: Vec<(String, &str)> = Vec::new();
                 let mut operands = Vec::new();
                 let mut it = rest.iter().peekable();
+                // The requests bind parameters as PowerShell does: by an
+                // unambiguous prefix, `-Name:value`, switches take no value
+                // ([`ps_param_named`]).
+                let request = matches!(
+                    prog,
+                    "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm"
+                );
                 while let Some(w) = it.next() {
                     let Some(n) = w.strip_prefix('-') else {
                         operands.push(w.as_str());
                         continue;
                     };
-                    let value = it.next_if(|v| !v.starts_with('-'));
-                    given.push((n.to_ascii_lowercase(), value.map_or("", |v| v.as_str())));
+                    let (n, inline) = match n.split_once(':') {
+                        Some((n, v)) if request => (n, Some(v)),
+                        _ => (n, None),
+                    };
+                    let (name, takes) = match ps_param_named(PS_REQUEST_PARAMS, n) {
+                        Some((p, takes)) if request => (p.to_string(), takes),
+                        _ => (n.to_ascii_lowercase(), true),
+                    };
+                    let value = match inline {
+                        Some(v) if !v.is_empty() => Some(v),
+                        _ if takes => it.next_if(|v| !v.starts_with('-')).map(|v| v.as_str()),
+                        _ => None,
+                    };
+                    given.push((name, value.unwrap_or("")));
                 }
                 let of = |n: &[&str]| {
                     let mut l = given.iter().filter(|(k, _)| n.contains(&k.as_str()));
@@ -18867,13 +19436,32 @@ impl<'a> NetCode<'a> {
                     _ => (None, i),
                 };
                 for u in (v..arg_end).filter_map(|j| c.literal(j)) {
-                    if u.contains("://") {
+                    // A URL, or the path and query of one on a connection
+                    // (`c.request('GET', '/x?a=1')`).
+                    if u.contains("://") || (u.starts_with('/') && u.contains('?')) {
                         out.push(SentData::Url(u.to_string()));
                     }
                 }
+                // `"k" => V` among the arguments (Ruby's hash without
+                // braces): a map of one entry.
+                let pair = (c.literal(v).is_some() || c.name(v).is_some()) && c.sym(v + 1) == '>';
+                if pair {
+                    let k = c.literal(v).or_else(|| c.name(v)).unwrap_or("");
+                    if !not_data_key(k) {
+                        let mut m = serde_json::Map::new();
+                        m.insert(k.to_string(), self.value_of(v + 2, arg_end, 1));
+                        out.push(SentData::Body(Value::Object(m).to_string()));
+                    }
+                    i = arg_end + 1;
+                    continue;
+                }
                 if !key.is_some_and(not_data_key) {
                     match self.value_of(v, arg_end, 0) {
-                        Value::String(t) if !t.contains("://") && t != UNKNOWN_DATA => {
+                        Value::String(t)
+                            if !t.contains("://")
+                                && !(t.starts_with('/') && t.contains('?'))
+                                && t != UNKNOWN_DATA =>
+                        {
                             out.push(SentData::Body(t));
                         }
                         o @ Value::Object(_) => out.push(SentData::Body(o.to_string())),
@@ -18928,6 +19516,13 @@ impl<'a> NetCode<'a> {
                 }
                 None => {}
             }
+            // `["k" => V, ...]` (PHP), `[k => V, ...]` (Perl): a map.
+            let pairs = c.sym(from) == '['
+                && (c.literal(from + 1).is_some() || c.name(from + 1).is_some())
+                && c.sym(from + 2) == '>';
+            if pairs {
+                return self.json_of(from, depth + 1);
+            }
             if c.sym(from) == '[' {
                 let end = (c.mate[from] as usize).min(to);
                 let mut items = Vec::new();
@@ -18961,9 +19556,15 @@ impl<'a> NetCode<'a> {
         while i < end && m.len() < MAX_DATA_ITEMS {
             let e = self.item_end(i, end);
             let key = c.literal(i).or_else(|| c.name(i));
-            if let Some(k) = key.filter(|_| c.sym(i + 1) == ':') {
+            // `KEY: V`; `KEY => V` (Ruby, Perl, PHP).
+            // The tokens read `=>` as `>` ([`Code`]).
+            let at = match c.sym(i + 1) {
+                ':' | '>' => Some(i + 2),
+                _ => None,
+            };
+            if let (Some(k), Some(at)) = (key, at) {
                 if !not_data_key(k) {
-                    m.insert(k.to_string(), self.value_of(i + 2, e, depth));
+                    m.insert(k.to_string(), self.value_of(at, e, depth));
                 }
             }
             i = e + 1;
@@ -20461,10 +21062,25 @@ const PACKAGE_VARIABLES: &[(&str, Ecosystem, &str, SourceKind)] = &[
         SourceKind::Index,
     ),
     ("yarn_http_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
-    ("yarn_https_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
+    (
+        "yarn_https_proxy",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Proxy,
+    ),
     ("yarn_proxy", Ecosystem::Npm, "yarn", SourceKind::Proxy),
-    ("yarn_ca_file_path", Ecosystem::Npm, "yarn", SourceKind::Trust),
-    ("yarn_https_ca_file_path", Ecosystem::Npm, "yarn", SourceKind::Trust),
+    (
+        "yarn_ca_file_path",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Trust,
+    ),
+    (
+        "yarn_https_ca_file_path",
+        Ecosystem::Npm,
+        "yarn",
+        SourceKind::Trust,
+    ),
     ("yarn_cafile", Ecosystem::Npm, "yarn", SourceKind::Trust),
     ("yarn_ca", Ecosystem::Npm, "yarn", SourceKind::Trust),
     (
@@ -21058,58 +21674,191 @@ type NpmTable = &'static [(&'static str, &'static str)];
 /// `lib/utils/config/definitions.js` (npm 8 and 9), with the code of
 /// [`NPM_SETTINGS`].
 const NPM_PAST: &[(&str, &[(NpmRelease, &str)])] = &[
-    ("access", &[((8, 0, 0), "[Z|'restricted|'public"), ((11, 16, 0), "[Z|'restricted|'public|'private")]),
-    ("allow-directory", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
-    ("allow-file", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
-    ("allow-git", &[((8, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")]),
-    ("allow-remote", &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")]),
+    (
+        "access",
+        &[
+            ((8, 0, 0), "[Z|'restricted|'public"),
+            ((11, 16, 0), "[Z|'restricted|'public|'private"),
+        ],
+    ),
+    (
+        "allow-directory",
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-file",
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-git",
+        &[((8, 0, 0), ""), ((11, 9, 0), "['all|'none|'root")],
+    ),
+    (
+        "allow-remote",
+        &[((8, 0, 0), ""), ((11, 14, 0), "['all|'none|'root")],
+    ),
     ("allow-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "[S|V")]),
-    ("allow-scripts-pending", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    (
+        "allow-scripts-pending",
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
     ("allow-scripts-pin", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
-    ("auth-type", &[((8, 0, 0), "['legacy|'sso|'saml|'oauth"), ((8, 12, 0), "['legacy|'webauthn|'sso|'saml|'oauth"), ((8, 14, 0), "['legacy|'web|'sso|'saml|'oauth|'webauthn"), ((9, 0, 0), "['legacy|'web")]),
+    (
+        "auth-type",
+        &[
+            ((8, 0, 0), "['legacy|'sso|'saml|'oauth"),
+            ((8, 12, 0), "['legacy|'webauthn|'sso|'saml|'oauth"),
+            ((8, 14, 0), "['legacy|'web|'sso|'saml|'oauth|'webauthn"),
+            ((9, 0, 0), "['legacy|'web"),
+        ],
+    ),
     ("bypass-2fa", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
     ("ci-name", &[((8, 0, 0), "[Z|S"), ((10, 0, 0), "")]),
-    ("cpu", &[((8, 0, 0), ""), ((9, 9, 0), "[Z|S"), ((10, 0, 0), ""), ((10, 1, 0), "[Z|S")]),
-    ("dangerously-allow-all-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
-    ("expect-result-count", &[((8, 0, 0), ""), ((10, 5, 0), "[Z|N")]),
+    (
+        "cpu",
+        &[
+            ((8, 0, 0), ""),
+            ((9, 9, 0), "[Z|S"),
+            ((10, 0, 0), ""),
+            ((10, 1, 0), "[Z|S"),
+        ],
+    ),
+    (
+        "dangerously-allow-all-scripts",
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
+    (
+        "expect-result-count",
+        &[((8, 0, 0), ""), ((10, 5, 0), "[Z|N")],
+    ),
     ("expect-results", &[((8, 0, 0), ""), ((10, 5, 0), "[Z|B")]),
     ("expires", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|N")]),
-    ("include-attestations", &[((8, 0, 0), ""), ((11, 12, 0), "b")]),
-    ("include-workspace-root", &[((8, 0, 0), ""), ((8, 1, 0), "b")]),
+    (
+        "include-attestations",
+        &[((8, 0, 0), ""), ((11, 12, 0), "b")],
+    ),
+    (
+        "include-workspace-root",
+        &[((8, 0, 0), ""), ((8, 1, 0), "b")],
+    ),
     ("init-private", &[((8, 0, 0), ""), ((11, 4, 0), "b")]),
     ("init-type", &[((8, 0, 0), ""), ((11, 2, 0), "s")]),
     ("install-links", &[((8, 0, 0), ""), ((8, 8, 0), "b")]),
-    ("install-strategy", &[((8, 0, 0), ""), ((9, 0, 0), "['hoisted|'nested|'shallow"), ((9, 4, 0), "['hoisted|'nested|'shallow|'linked")]),
+    (
+        "install-strategy",
+        &[
+            ((8, 0, 0), ""),
+            ((9, 0, 0), "['hoisted|'nested|'shallow"),
+            ((9, 4, 0), "['hoisted|'nested|'shallow|'linked"),
+        ],
+    ),
     ("libc", &[((8, 0, 0), ""), ((10, 3, 0), "[Z|S")]),
-    ("lockfile-version", &[((8, 0, 0), ""), ((8, 1, 0), "[Z|V"), ((8, 1, 2), "[Z|V|'1|'2|'3")]),
-    ("loglevel", &[((8, 0, 0), "['silent|'error|'warn|'notice|'http|'timing|'info|'verbose|'silly"), ((9, 0, 0), "['silent|'error|'warn|'notice|'http|'info|'verbose|'silly")]),
+    (
+        "lockfile-version",
+        &[
+            ((8, 0, 0), ""),
+            ((8, 1, 0), "[Z|V"),
+            ((8, 1, 2), "[Z|V|'1|'2|'3"),
+        ],
+    ),
+    (
+        "loglevel",
+        &[
+            (
+                (8, 0, 0),
+                "['silent|'error|'warn|'notice|'http|'timing|'info|'verbose|'silly",
+            ),
+            (
+                (9, 0, 0),
+                "['silent|'error|'warn|'notice|'http|'info|'verbose|'silly",
+            ),
+        ],
+    ),
     ("logs-dir", &[((8, 0, 0), ""), ((8, 6, 0), "[Z|V")]),
     ("min-release-age", &[((8, 0, 0), ""), ((11, 10, 0), "[Z|N")]),
-    ("min-release-age-exclude", &[((8, 0, 0), ""), ((11, 17, 0), "[V|S")]),
+    (
+        "min-release-age-exclude",
+        &[((8, 0, 0), ""), ((11, 17, 0), "[V|S")],
+    ),
     ("name", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
     ("node-gyp", &[((8, 0, 0), ""), ((11, 3, 0), "v")]),
     ("node-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
     ("npm-version", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
-    ("omit-lockfile-registry-resolved", &[((8, 0, 0), ""), ((8, 10, 0), "b")]),
+    (
+        "omit-lockfile-registry-resolved",
+        &[((8, 0, 0), ""), ((8, 10, 0), "b")],
+    ),
     ("orgs", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
-    ("orgs-permission", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|'read-only|'read-write|'no-access")]),
-    ("os", &[((8, 0, 0), ""), ((9, 9, 0), "[Z|S"), ((10, 0, 0), ""), ((10, 1, 0), "[Z|S")]),
+    (
+        "orgs-permission",
+        &[
+            ((8, 0, 0), ""),
+            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
+        ],
+    ),
+    (
+        "os",
+        &[
+            ((8, 0, 0), ""),
+            ((9, 9, 0), "[Z|S"),
+            ((10, 0, 0), ""),
+            ((10, 1, 0), "[Z|S"),
+        ],
+    ),
     ("packages", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
     ("packages-all", &[((8, 0, 0), ""), ((11, 6, 3), "b")]),
-    ("packages-and-scopes-permission", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"), ((11, 20, 0), "[Z|'read-only|'read-write|'read-write-stage-only|'no-access")]),
+    (
+        "packages-and-scopes-permission",
+        &[
+            ((8, 0, 0), ""),
+            ((11, 6, 3), "[Z|'read-only|'read-write|'no-access"),
+            (
+                (11, 20, 0),
+                "[Z|'read-only|'read-write|'read-write-stage-only|'no-access",
+            ),
+        ],
+    ),
     ("password", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
     ("prefer-dedupe", &[((8, 0, 0), ""), ((9, 7, 0), "b")]),
     ("provenance", &[((8, 0, 0), ""), ((9, 5, 0), "b")]),
     ("provenance-file", &[((8, 0, 0), ""), ((9, 7, 0), "v")]),
-    ("replace-registry-host", &[((8, 0, 0), ""), ((8, 16, 0), "['npmjs|'never|'always|S")]),
-    ("sbom-format", &[((8, 0, 0), ""), ((9, 9, 0), "['cyclonedx|'spdx"), ((10, 0, 0), ""), ((10, 2, 0), "['cyclonedx|'spdx")]),
-    ("sbom-type", &[((8, 0, 0), ""), ((9, 9, 0), "['library|'application|'framework"), ((10, 0, 0), ""), ((10, 2, 0), "['library|'application|'framework")]),
+    (
+        "replace-registry-host",
+        &[((8, 0, 0), ""), ((8, 16, 0), "['npmjs|'never|'always|S")],
+    ),
+    (
+        "sbom-format",
+        &[
+            ((8, 0, 0), ""),
+            ((9, 9, 0), "['cyclonedx|'spdx"),
+            ((10, 0, 0), ""),
+            ((10, 2, 0), "['cyclonedx|'spdx"),
+        ],
+    ),
+    (
+        "sbom-type",
+        &[
+            ((8, 0, 0), ""),
+            ((9, 9, 0), "['library|'application|'framework"),
+            ((10, 0, 0), ""),
+            ((10, 2, 0), "['library|'application|'framework"),
+        ],
+    ),
     ("scopes", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S|V")]),
     ("sso-poll-frequency", &[((8, 0, 0), "v"), ((9, 0, 0), "")]),
-    ("sso-type", &[((8, 0, 0), "[Z|'oauth|'saml"), ((9, 0, 0), "")]),
-    ("strict-allow-scripts", &[((8, 0, 0), ""), ((11, 16, 0), "b")]),
+    (
+        "sso-type",
+        &[((8, 0, 0), "[Z|'oauth|'saml"), ((9, 0, 0), "")],
+    ),
+    (
+        "strict-allow-scripts",
+        &[((8, 0, 0), ""), ((11, 16, 0), "b")],
+    ),
     ("tmp", &[((8, 0, 0), "v"), ((10, 0, 0), "")]),
-    ("token-description", &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")]),
+    (
+        "token-description",
+        &[((8, 0, 0), ""), ((11, 6, 3), "[Z|S")],
+    ),
     ("workspaces", &[((8, 0, 0), "b"), ((8, 1, 0), "[Z|B")]),
     ("workspaces-update", &[((8, 0, 0), ""), ((8, 6, 0), "b")]),
 ];
@@ -25014,7 +25763,8 @@ fn npm_quoted_settings(text: &str) -> (Cow<'_, str>, Vec<(&'static str, String)>
     let mut at = 0;
     while let Some(k) = lower[at..].find(KEY).map(|k| k + at) {
         at = k + KEY.len();
-        let starts = k == 0 || lower[..k].ends_with(|c: char| c.is_whitespace() || ";&|(".contains(c));
+        let starts =
+            k == 0 || lower[..k].ends_with(|c: char| c.is_whitespace() || ";&|(".contains(c));
         let (key, open) = if lower[at..].starts_with("package=") {
             ("package", at + "package=".len())
         } else if lower[at..].starts_with("call=") {
@@ -28493,7 +29243,11 @@ mod w5_tests {
             "pnpm_config_script_shell=./x.sh npm run build",
             "npm_config_loglevel=warn npm ci",
         ] {
-            assert!(sh(cmd).is_empty(), "false positive: {cmd:?} -> {:?}", sh(cmd));
+            assert!(
+                sh(cmd).is_empty(),
+                "false positive: {cmd:?} -> {:?}",
+                sh(cmd)
+            );
         }
     }
 
@@ -33623,14 +34377,7 @@ mod package_tests {
         ] {
             assert!(npm_past_option(w), "{w}");
         }
-        for w in [
-            "--access",
-            "--loglevel",
-            "-D",
-            "--save-dev",
-            "-y",
-            "widget",
-        ] {
+        for w in ["--access", "--loglevel", "-D", "--save-dev", "-y", "widget"] {
             assert!(!npm_past_option(w), "{w}");
         }
     }
@@ -33747,7 +34494,10 @@ mod package_tests {
     #[test]
     fn npm_older_reading_checks_words_as_their_form() {
         each(&[
-            ("npm i --min-release-age $DAYS widget", &["npm:?", "npm:widget"]),
+            (
+                "npm i --min-release-age $DAYS widget",
+                &["npm:?", "npm:widget"],
+            ),
             ("npm i --allow-git ./vendor widget", &["npm:widget"]),
             (
                 "npm i --allow-git gadget@npm:widgett lodash",
@@ -33977,7 +34727,10 @@ mod package_tests {
             ),
             ("npm_config_cafile=/tmp/ca.pem npm i widget", &["Trust "]),
             ("npm i --cafile ./ca.pem widget", &["Trust "]),
-            ("YARN_HTTPS_CA_FILE_PATH=./ca.pem yarn add widget", &["Trust "]),
+            (
+                "YARN_HTTPS_CA_FILE_PATH=./ca.pem yarn add widget",
+                &["Trust "],
+            ),
             ("npm config set cafile /tmp/ca.pem", &["Trust "]),
             (
                 "yarn config set unsafeHttpWhitelist npm.example.com",
@@ -34052,7 +34805,11 @@ mod package_tests {
         // A written `.npmrc`.
         let args = json!({ "command": "echo 'node-options=-r gadget' > .npmrc" });
         let scan = package_config_sources("Bash", Some(&args), &args.to_string(), None);
-        let got: Vec<_> = scan.installs.iter().filter_map(|i| i.name.clone()).collect();
+        let got: Vec<_> = scan
+            .installs
+            .iter()
+            .filter_map(|i| i.name.clone())
+            .collect();
         assert_eq!(got, ["gadget"]);
     }
 

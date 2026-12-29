@@ -9362,6 +9362,97 @@ mod tests {
         );
     }
 
+    /// PowerShell requests read token by token: the cmdlets and their
+    /// aliases in any case and with the module name, parameter prefixes,
+    /// `-Name:value`, the URI as the first positional word or a variable,
+    /// splatted parameters, bodies given to `ConvertTo-Json` (in a group,
+    /// a pipeline, a variable), nested hashtables, `pwsh -Command`.
+    #[test]
+    fn sensitive_attributes_in_powershell_requests_read_by_token() {
+        let cfg = ToolGuardConfig::default();
+        for (cmd, want) in [
+            ("irm https://example.net/x -Method Post -Body (ConvertTo-Json @{age=34})", "age"),
+            ("Invoke-RestMethod -Uri https://example.net/x -Method Post -Body (@{age=34} | ConvertTo-Json)", "age"),
+            ("$b = @{religion='x'}; irm https://example.net/x -Method Post -Body ($b | ConvertTo-Json -Depth 3)", "religion"),
+            ("$b = @{age=34} | ConvertTo-Json; iwr https://example.net/x -Method Post -Body $b", "age"),
+            ("$p = @{Uri='https://example.net/x'; Method='Post'; Body=@{age=34}}; Invoke-RestMethod @p", "age"),
+            ("$p = @{Uri='https://example.net/x'; Body=(ConvertTo-Json @{gender='f'})}; iwr @p -UseBasicParsing", "sex/gender"),
+            ("invoke-restmethod -bod @{age=34} -meth post https://example.net/x", "age"),
+            ("IRM -Uri:https://example.net/x -Body:@{age=34}", "age"),
+            ("Microsoft.PowerShell.Utility\\Invoke-WebRequest https://example.net/x -Method Post -Body @{age=34}", "age"),
+            ("$u = 'https://example.net/x'; irm $u -Method Post -Body @{age=34}", "age"),
+            ("irm https://example.net/x -Method Post -Body @{profile=@{age=34}; name='x'}", "age"),
+            ("irm https://example.net/x -UseBasicParsing -Method Post -Body ([ordered]@{gender='f'} | ConvertTo-Json -Compress)", "sex/gender"),
+            ("pwsh -NoProfile -ExecutionPolicy Bypass -Command \"irm https://example.net/x -Method Post -Form @{annual_salary=90000}\"", "income"),
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(
+                attributes_found(&cfg, true, "Bash", &args),
+                [(false, format!("Bash: {want}"))],
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "irm http://localhost:3000/x -Method Post -Body @{age=34}",
+            "$p = @{Uri='http://127.0.0.1:8080/x'; Body=@{age=34}}; irm @p",
+            "irm https://example.net/x -Method Post -Body (ConvertTo-Json @{age=$a})",
+            "irm https://example.net/x -Headers @{age='34'} -Method Post -Body @{name='build'}",
+            "$p = @{Uri='https://example.net/x'; Method='Get'}; Invoke-WebRequest @p -UseBasicParsing",
+            "irm https://example.net/api -Method Post -Body (@{name='build'; count=3} | ConvertTo-Json)",
+            "Write-Output @{age=34} | ConvertTo-Json",
+            "$x = 'irm'; Get-Content notes.txt",
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(attributes_found(&cfg, true, "Bash", &args), [], "{cmd}");
+        }
+    }
+
+    /// Requests of `http.client` (the path and query of a connection's
+    /// request), Ruby's `Net::HTTP` (a hash given as `"k" => v`), Perl's
+    /// `HTTP::Tiny` and `LWP` (`{k => v}`) one-liners.
+    #[test]
+    fn sensitive_attributes_in_http_client_ruby_and_perl_one_liners() {
+        let cfg = ToolGuardConfig::default();
+        for (cmd, want) in [
+            (
+                r#"python3 -c "import http.client, json; c = http.client.HTTPSConnection('example.net'); c.request('POST', '/x', json.dumps({'age': 34}))""#,
+                "age",
+            ),
+            (
+                r#"python3 -c "import http.client; c = http.client.HTTPSConnection('example.net'); c.request('GET', '/x?gender=female')""#,
+                "sex/gender",
+            ),
+            (
+                r#"ruby -e 'require "net/http"; Net::HTTP.post_form(URI("https://example.net/x"), "age" => "34")'"#,
+                "age",
+            ),
+            (
+                r#"perl -MHTTP::Tiny -e 'HTTP::Tiny->new->post_form("https://example.net/x", {religion => "x"})'"#,
+                "religion",
+            ),
+            (
+                r#"perl -MLWP::UserAgent -e 'LWP::UserAgent->new->post("https://example.net/x", {age => 34})'"#,
+                "age",
+            ),
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(
+                attributes_found(&cfg, true, "Bash", &args),
+                [(false, format!("Bash: {want}"))],
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            r#"python3 -c "import http.client; c = http.client.HTTPConnection('localhost', 8080); c.request('POST', '/x', '{\"age\": 34}')""#,
+            r#"python3 -c "import http.client; c = http.client.HTTPSConnection('example.net'); c.request('GET', '/v1/items?page=2')""#,
+            r#"ruby -e 'require "net/http"; Net::HTTP.post_form(URI("https://example.net/x"), "name" => "widget")'"#,
+            r#"perl -MHTTP::Tiny -e 'print HTTP::Tiny->new->post_form("https://example.net/x", {name => "widget"})->{status}'"#,
+        ] {
+            let args = json!({ "command": cmd });
+            assert_eq!(attributes_found(&cfg, true, "Bash", &args), [], "{cmd}");
+        }
+    }
+
     #[test]
     fn ipv4_lenient_parsing() {
         assert_eq!(
