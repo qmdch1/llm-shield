@@ -1,0 +1,77 @@
+name: tool pins
+
+# Weekly check of the tools the workflows download by version and SHA-256
+# (zizmor, nfpm, syft): Dependabot does not track them.
+# scripts/check-tool-pins.sh compares every pin with the tool's latest
+# release. When one is behind, this job keeps one open issue (label
+# `tool-pins`) listing them, and closes it once every pin is current. The
+# job only reads the repository; it never changes a pin itself.
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tool-pins
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: compare pinned tools with their latest releases
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write         # open, update or close the one tool-pins issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare, then open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rows="$RUNNER_TEMP/rows.md"
+          rc=0
+          sh scripts/check-tool-pins.sh > "$rows" || rc=$?
+          cat "$rows"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::error::the pins or the latest releases could not be read"
+            exit 1
+          fi
+          open=$(gh issue list --repo "$REPO" --state open --label tool-pins \
+            --json number --jq '.[0].number // empty')
+          if [ "$rc" -eq 0 ]; then
+            echo "Every pinned tool is at its latest release."
+            if [ -n "$open" ]; then
+              gh issue close "$open" --repo "$REPO" \
+                --comment "Every pinned tool is at its latest release now."
+            fi
+            exit 0
+          fi
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "The workflows pin these tools by version and SHA-256, and a newer release exists"
+            echo "(or two workflows pin different versions). Found by \`scripts/check-tool-pins.sh\`."
+            echo
+            echo "| Tool | Releases | Pinned | Latest | Pinned in |"
+            echo "|---|---|---|---|---|"
+            cat "$rows"
+            echo
+            echo "To update: read the release notes, take the new version **and** its SHA-256 from"
+            echo "that release's checksum file, and change both in every workflow listed."
+            echo "This issue is updated weekly and closed when every pin is current."
+          } > "$body"
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --repo "$REPO" --body-file "$body"
+          else
+            gh label create tool-pins --repo "$REPO" --force \
+              --color c5def5 --description "Hand-pinned CI tools behind their latest release"
+            gh issue create --repo "$REPO" --title "Pinned CI tools have newer releases" \
+              --label tool-pins --body-file "$body"
+          fi
