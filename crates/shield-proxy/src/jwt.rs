@@ -17,7 +17,9 @@
 //! `jwks_refresh_s`; an unknown `kid` triggers an early refresh at most
 //! every [`MIN_REFETCH`]. Refreshes are single-flight and never block
 //! requests that can be verified with the current keys; keys older than
-//! `jwks_max_age_s` are dropped (fail closed) (ING-7).
+//! `jwks_max_age_s` are dropped (fail closed) (ING-7). Keys are fetched
+//! directly, or through `auth.key_fetch_proxy` when it is set (an
+//! explicit HTTP proxy; proxy environment variables are never read).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -260,6 +262,10 @@ fn parse_jwks(bytes: &[u8]) -> Result<Vec<PublicKey>, String> {
 /// while the JWKS endpoint stays unreachable.
 struct JwksCache {
     url: String,
+    /// Fetches go through `auth.key_fetch_proxy`.
+    uses_proxy: bool,
+    /// The user info of `auth.key_fetch_proxy`, removed from logged errors.
+    proxy_userinfo: Option<String>,
     refresh: Duration,
     max_age: Duration,
     min_refetch: Duration,
@@ -285,24 +291,73 @@ struct Snapshot {
     may_retry: bool,
 }
 
+/// The user info (`user:password`) of a proxy URL, if any.
+fn proxy_userinfo(proxy: &str) -> Option<String> {
+    let rest = proxy.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (user, _) = authority.rsplit_once('@')?;
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+/// The HTTP client of key fetches: a timeout, no redirects, certificates
+/// verified as for every client. With `proxy` (`auth.key_fetch_proxy`)
+/// every fetch goes through that proxy (`CONNECT` for https; its user
+/// info, if any, becomes `Proxy-Authorization` for the proxy only);
+/// without, fetches are direct. Proxy environment variables are never
+/// read either way.
+fn key_client(
+    builder: reqwest::ClientBuilder,
+    proxy: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let builder = builder
+        .timeout(JWKS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = match proxy {
+        // The value is not repeated: its user info may hold a password.
+        Some(p) => builder.proxy(
+            reqwest::Proxy::all(p).map_err(|_| "auth.key_fetch_proxy is not a valid proxy URL")?,
+        ),
+        None => builder.no_proxy(),
+    };
+    builder.build().map_err(|e| e.to_string())
+}
+
 impl JwksCache {
     fn new(
         url: &str,
         refresh: Duration,
         max_age: Duration,
         min_refetch: Duration,
+        proxy: Option<&str>,
     ) -> Result<Self, String> {
-        Ok(Self {
-            url: url.to_string(),
+        Self::with_builder(
+            url,
             refresh,
             max_age,
             min_refetch,
-            client: crate::tls::http_client_builder()
-                .timeout(JWKS_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .map_err(|e| e.to_string())?,
+            proxy,
+            crate::tls::http_client_builder(),
+        )
+    }
+
+    /// [`JwksCache::new`] on `builder` (tests: a builder with their own
+    /// trust roots).
+    fn with_builder(
+        url: &str,
+        refresh: Duration,
+        max_age: Duration,
+        min_refetch: Duration,
+        proxy: Option<&str>,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            url: url.to_string(),
+            uses_proxy: proxy.is_some(),
+            proxy_userinfo: proxy.and_then(proxy_userinfo),
+            refresh,
+            max_age,
+            min_refetch,
+            client: key_client(builder, proxy)?,
             state: Default::default(),
             refreshing: Default::default(),
         })
@@ -372,7 +427,18 @@ impl JwksCache {
                 st.fetched_at = Some(Instant::now());
             }
             // Keep serving the previous keys until they reach `max_age`.
-            Err(e) => tracing::warn!(url = %self.url, error = %e, "JWKS fetch failed"),
+            Err(e) => {
+                let e = match &self.proxy_userinfo {
+                    Some(u) => e.replace(u.as_str(), "<redacted>"),
+                    None => e,
+                };
+                tracing::warn!(
+                    url = %self.url,
+                    via_proxy = self.uses_proxy,
+                    error = %e,
+                    "JWKS fetch failed"
+                )
+            }
         }
     }
 
@@ -446,14 +512,22 @@ fn now_secs() -> f64 {
 }
 
 impl JwtVerifier {
-    /// Loads static keys (PEM files) or prepares the JWKS cache.
+    /// Loads static keys (PEM files) or prepares the JWKS cache (direct
+    /// fetches).
     pub fn new(cfg: &JwtConfig) -> Result<Self, String> {
+        Self::with_proxy(cfg, None)
+    }
+
+    /// [`JwtVerifier::new`], the JWKS fetched through `proxy`
+    /// (`auth.key_fetch_proxy`) when one is given.
+    pub fn with_proxy(cfg: &JwtConfig, proxy: Option<&str>) -> Result<Self, String> {
         let keys = match &cfg.jwks_url {
             Some(url) => KeySource::Jwks(Arc::new(JwksCache::new(
                 url,
                 Duration::from_secs(cfg.jwks_refresh_s),
                 Duration::from_secs(cfg.jwks_max_age_s),
                 MIN_REFETCH,
+                proxy,
             )?)),
             None => {
                 use rustls::pki_types::pem::{PemObject, SectionKind};
@@ -490,9 +564,13 @@ impl JwtVerifier {
     /// algorithm Cloudflare Access signs with), keys from the team
     /// domain's certs endpoint, `iss` = `https://<team_domain>`, `aud`
     /// one of the configured AUD tags. The user is `email`, or
-    /// `common_name` for a service token (whose `sub` is empty).
-    pub fn cloudflare_access(cfg: &shield_config::CloudflareAccessConfig) -> Result<Self, String> {
-        let mut v = Self::new(&cfg.verifier_config())?;
+    /// `common_name` for a service token (whose `sub` is empty). The keys
+    /// are fetched through `proxy` (`auth.key_fetch_proxy`) when given.
+    pub fn cloudflare_access(
+        cfg: &shield_config::CloudflareAccessConfig,
+        proxy: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut v = Self::with_proxy(&cfg.verifier_config(), proxy)?;
         v.user_claims = vec!["email".into(), "common_name".into()];
         Ok(v)
     }
@@ -936,6 +1014,7 @@ mod tests {
                 Duration::from_millis(50),
                 Duration::from_secs(60),
                 Duration::ZERO,
+                None,
             )
             .unwrap(),
         );
@@ -969,6 +1048,7 @@ mod tests {
                 Duration::from_millis(50),
                 Duration::from_millis(300),
                 Duration::ZERO,
+                None,
             )
             .unwrap(),
         );
@@ -1059,7 +1139,7 @@ mod tests {
     }
 
     fn cf_verifier(url: &str, min_refetch: Duration) -> JwtVerifier {
-        let mut v = JwtVerifier::cloudflare_access(&cf_cfg(url)).unwrap();
+        let mut v = JwtVerifier::cloudflare_access(&cf_cfg(url), None).unwrap();
         let c = cf_cfg(url).verifier_config();
         v.keys = KeySource::Jwks(Arc::new(
             JwksCache::new(
@@ -1067,6 +1147,7 @@ mod tests {
                 Duration::from_secs(c.jwks_refresh_s),
                 Duration::from_secs(c.jwks_max_age_s),
                 min_refetch,
+                None,
             )
             .unwrap(),
         ));
@@ -1187,5 +1268,224 @@ mod tests {
         assert!(v.verify(&t1).await.is_ok());
         assert!(v.verify(&t2).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    // ------------------------------------------- auth.key_fetch_proxy
+
+    /// A test CA (PEM) and a server certificate and key for `host`
+    /// signed by it.
+    fn tls_material(host: &str) -> (String, String, String) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let issuer = Issuer::new(ca, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf.subject_alt_names = vec![SanType::DnsName(host.try_into().unwrap())];
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        (ca_pem, cert.pem(), key.serialize_pem())
+    }
+
+    /// Reads an HTTP head (up to the blank line) from `s`.
+    async fn read_head<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            if s.read(&mut byte).await.unwrap_or(0) == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// An HTTPS JWKS endpoint for `keys.example.com` (one Ed25519 key,
+    /// `kid` k1). Returns its address, its CA and the request heads it got.
+    async fn tls_jwks_server() -> (
+        std::net::SocketAddr,
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::AsyncWriteExt;
+        let (ca, cert, key) = tls_material("keys.example.com");
+        let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let server =
+            rustls::ServerConfig::builder_with_provider(shield_tls::shared_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                let (acceptor, h) = (acceptor.clone(), h.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let head = read_head(&mut tls).await;
+                    h.lock().unwrap().push(head);
+                    let body = json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "k1",
+                        "x": URL_SAFE_NO_PAD.encode([7u8; 32])}]})
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (addr, ca, heads)
+    }
+
+    /// A forward proxy that answers `CONNECT` and tunnels every request to
+    /// `target` (whatever host it names). Returns its address and the
+    /// request heads it got.
+    async fn connect_proxy(
+        target: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = l.accept().await {
+                let h = h.clone();
+                tokio::spawn(async move {
+                    let head = read_head(&mut client).await;
+                    let connect = head.starts_with("CONNECT ");
+                    h.lock().unwrap().push(head);
+                    if !connect {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (addr, heads)
+    }
+
+    /// A client builder that trusts only `ca_pem`.
+    fn trusting(ca_pem: &str) -> reqwest::ClientBuilder {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::CertificateDer;
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(shield_tls::shared_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        crate::tls::http_client_builder().tls_backend_preconfigured(cfg)
+    }
+
+    fn proxied_cache(proxy: &str, builder: reqwest::ClientBuilder) -> Arc<JwksCache> {
+        Arc::new(
+            JwksCache::with_builder(
+                "https://keys.example.com/jwks",
+                Duration::from_secs(300),
+                Duration::from_secs(3600),
+                Duration::ZERO,
+                Some(proxy),
+                builder,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// With `auth.key_fetch_proxy` the keys are fetched through the proxy
+    /// (`CONNECT` to the key host); the proxy's user info goes to the
+    /// proxy as `Proxy-Authorization` and nowhere else; the key server's
+    /// certificate is still verified through the tunnel.
+    #[tokio::test]
+    async fn keys_fetched_through_connect_proxy() {
+        use base64::engine::general_purpose::STANDARD;
+        let (jwks, ca, served) = tls_jwks_server().await;
+        let (proxy, seen) = connect_proxy(jwks).await;
+        let password = ["pr0xy", "-pass"].concat();
+        let url = format!("http://fetcher:{password}@{proxy}");
+        let cache = proxied_cache(&url, trusting(&ca));
+        assert_eq!(cache.keys(Some("k1")).await.len(), 1);
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        let head = heads[0].to_ascii_lowercase();
+        assert!(
+            head.starts_with("connect keys.example.com:443 http/1.1"),
+            "{head}"
+        );
+        let basic = STANDARD
+            .encode(format!("fetcher:{password}"))
+            .to_ascii_lowercase();
+        assert!(
+            head.contains(&format!("proxy-authorization: basic {basic}")),
+            "{head}"
+        );
+        let served = served.lock().unwrap().clone();
+        assert_eq!(served.len(), 1);
+        assert!(served[0].starts_with("GET /jwks HTTP/1.1"), "{served:?}");
+        let inner = served[0].to_ascii_lowercase();
+        assert!(
+            !inner.contains("proxy-authorization") && !inner.contains(&password),
+            "the proxy credentials reached the key server: {inner}"
+        );
+
+        // A proxy URL without user info: no Proxy-Authorization at all.
+        let (proxy, seen) = connect_proxy(jwks).await;
+        let cache = proxied_cache(&format!("http://{proxy}"), trusting(&ca));
+        assert_eq!(cache.keys(Some("k1")).await.len(), 1);
+        let head = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(head.starts_with("connect "), "{head}");
+        assert!(!head.contains("proxy-authorization"), "{head}");
+
+        // Certificates are verified through the tunnel: the default trust
+        // roots do not know the test CA, so no keys.
+        let (proxy, seen) = connect_proxy(jwks).await;
+        let cache = proxied_cache(
+            &format!("http://{proxy}"),
+            crate::tls::http_client_builder(),
+        );
+        assert!(cache.keys(Some("k1")).await.is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1, "the fetch went to the proxy");
+    }
+
+    #[test]
+    fn proxy_user_info_is_found_for_redaction() {
+        assert_eq!(
+            proxy_userinfo("http://u:p@proxy.example.com:3128").as_deref(),
+            Some("u:p")
+        );
+        assert_eq!(proxy_userinfo("http://proxy.example.com:3128"), None);
+        assert_eq!(proxy_userinfo("https://@proxy.example.com"), None);
+        assert!(key_client(crate::tls::http_client_builder(), Some("not a url")).is_err());
     }
 }

@@ -1968,6 +1968,26 @@ mod tests {
         );
     }
 
+    /// `auth.key_fetch_proxy` may carry `user:password@`: a preview shows
+    /// the proxy's scheme and host only.
+    #[test]
+    fn diff_hides_key_fetch_proxy_credentials() {
+        let password = ["s3cret", "-proxy"].concat();
+        let new =
+            format!("auth:\n  key_fetch_proxy: http://fetch:{password}@proxy.example.com:3128\n");
+        let (d, _) = redacted_diff("auth: {}\n", &new);
+        let all = d.join("\n");
+        assert!(!all.contains(&password) && !all.contains("fetch:"), "{all}");
+        assert!(
+            all.contains("key_fetch_proxy: http://proxy.example.com:3128"),
+            "{all}"
+        );
+        assert_eq!(
+            redact_userinfo(&format!("http://fetch:{password}@proxy.example.com:3128")),
+            "http://<redacted>@proxy.example.com:3128"
+        );
+    }
+
     #[test]
     fn diff_redacts_secret_values() {
         let old = "a: 1\nadmin:\n  tokens:\n  - id: root\n    sha256: aaaa\nz: 9\n";
