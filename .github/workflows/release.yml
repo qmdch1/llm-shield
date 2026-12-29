@@ -10,6 +10,16 @@ name: release
 # the offline bundles and the checksum list signed by a throwaway key.
 # Third-party actions are pinned by full commit SHA (updated by Dependabot).
 # No caches are restored or saved: release artifacts are built from scratch.
+#
+# Supply chain of a published release (nothing of this runs for a dry run or a
+# pull request: the `release` job only exists when `prepare` says publish):
+#  - every release file has a GitHub build-provenance attestation (Sigstore,
+#    keyless): `gh attestation verify FILE --repo OWNER/REPO`;
+#  - every binary archive has an SBOM (CycloneDX, read by syft from the
+#    cargo-auditable data inside the binary) that is a release file itself, is
+#    listed in the signed SHA256SUMS and is attested against its archive;
+#  - `id-token: write` and `attestations: write` are granted to the jobs that
+#    sign (`release`, `image`) and to no other.
 
 on:
   push:
@@ -59,13 +69,16 @@ jobs:
             tag="$INPUT_TAG"
           fi
           if [ -z "$tag" ]; then
-            echo "ref=$REF" >> "$GITHUB_OUTPUT"
-            echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "ref=$REF"
+              echo "tag="
+              echo "publish=false"
+            } >> "$GITHUB_OUTPUT"
             echo "build-only dry run"
             exit 0
           fi
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$'; then
+          # bash's [[ =~ ]]: `$` is the end of the string, not of a line.
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]]; then
             echo "::error::tag '$tag' does not look like vX.Y.Z"; exit 1
           fi
           if [ "$EVENT" != "push" ]; then
@@ -96,14 +109,16 @@ jobs:
           runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100" \
             --jq '.check_runs[] | select(.app.slug == "github-actions") | [.name, .conclusion] | @tsv')"
           for job in fmt clippy test msrv shell-lint docker-build cargo-deny cargo-audit; do
-            if ! printf '%s\n' "$runs" | grep -q "^$job	success$"; then
+            if ! grep -q "^$job	success$" <<<"$runs"; then
               echo "::error::CI job '$job' has no successful run for commit $sha; fix or re-run CI on that commit before releasing $tag"; exit 1
             fi
           done
           echo "CI is green for $sha"
-          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "publish=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "ref=refs/tags/$tag"
+            echo "tag=$tag"
+            echo "publish=true"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
@@ -129,7 +144,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.ref }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.94.0"
           targets: ${{ matrix.target }}
@@ -168,14 +183,16 @@ jobs:
           set -euo pipefail
           bin="target/$TARGET/release/shield"
           file "$bin"
-          if readelf -l "$bin" | grep -q 'INTERP'; then
+          # No `grep -q` after a pipe: with pipefail, readelf would die of SIGPIPE
+          # once grep quits on the match, and the check would pass a dynamic binary.
+          if readelf -l "$bin" | grep 'INTERP' >/dev/null; then
             echo "::error::$bin needs a program interpreter: it is not static"; exit 1
           fi
       - name: Check cross-compiled binary
         if: matrix.cross
         env:
           TARGET: ${{ matrix.target }}
-        run: file ./target/"$TARGET"/release/shield | grep -q x86_64
+        run: file ./target/"$TARGET"/release/shield | grep x86_64 >/dev/null
       - name: Package
         shell: bash
         env:
@@ -237,6 +254,9 @@ jobs:
   # (deploy/packaging/README.md); a build-only dry run signs with a throwaway
   # key made here, so that it exercises the same steps. The secrets are
   # visible to this job only, and only when it builds a release.
+  # It also makes the SBOM of every binary archive (scripts/make-sboms.sh) and
+  # hands them to release-assets.sh, so that SHA256SUMS (and its signature)
+  # cover them like every other release file.
   assets:
     name: packages, offline bundles, signed checksums
     needs: [prepare, build, models]
@@ -246,6 +266,8 @@ jobs:
     env:
       NFPM_VERSION: "2.49.1"
       NFPM_SHA256: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6  # Linux_x86_64.tar.gz
+      SYFT_VERSION: "1.58.0"
+      SYFT_SHA256: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  # linux_amd64.tar.gz
     steps:
       - name: Free disk space (two 1.4 GB bundles, built and unpacked once each)
         run: |
@@ -276,6 +298,26 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
           command -v rpm >/dev/null || { sudo apt-get update && sudo apt-get install -y rpm; }
+      # Pinned version and SHA-256 (from the release's syft_<version>_checksums.txt),
+      # like nfpm above: nothing is added to Cargo.toml or Cargo.lock.
+      - name: Install syft (pinned version, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tgz="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/$tgz" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/$tgz"
+          echo "$SYFT_SHA256  $RUNNER_TEMP/$tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft"
+          tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP/syft" syft
+          echo "$RUNNER_TEMP/syft" >> "$GITHUB_PATH"
+      # The cargo-auditable data of each binary archive, as CycloneDX: the
+      # dependency graph of the binary that ships, for its target and features.
+      # The script fails when a binary has none (or a short list).
+      - name: SBOM of every binary archive
+        run: |
+          set -euo pipefail
+          syft --version
+          sh scripts/make-sboms.sh --artifacts bin --out sbom
       - name: Build, sign and check every asset
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -318,7 +360,7 @@ jobs:
           set --
           [ -z "$keyfile" ] || set -- --sign-key "$keyfile"
           SHIELD_SIGN_PASSPHRASE="$pass" sh scripts/release-assets.sh --artifacts bin --models models \
-            --version "$version" --out dist --arches "amd64 arm64" "$@"
+            --version "$version" --out dist --arches "amd64 arm64" --extra sbom "$@"
           unset pass
           {
             echo "$summary"
@@ -359,14 +401,47 @@ jobs:
             case "$f" in SHA256SUMS | SHA256SUMS.asc) continue ;; esac
             grep -q "  $f\$" SHA256SUMS || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
           done
+      # Provenance of every file of the release (the archives, rpm, deb, offline
+      # bundles, SBOMs, checksum lists and their signature): which workflow run
+      # of which commit built it. Created here, after the files were checked and
+      # before the release is made: a failure leaves no release behind.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.rpm
-            dist/*.deb
-            dist/SHA256SUMS
+          subject-path: dist/*
+      # The SBOM of each binary archive, attested against that archive (the
+      # SBOM file is a release file too). actions/attest is what attest-sbom
+      # wraps; attest-sbom is deprecated and warns on every run.
+      - name: Attest SBOM (x86_64-unknown-linux-gnu)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-x86_64-unknown-linux-gnu.tar.gz
+          sbom-path: dist/shield-x86_64-unknown-linux-gnu.cdx.json
+      - name: Attest SBOM (aarch64-unknown-linux-gnu)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-aarch64-unknown-linux-gnu.tar.gz
+          sbom-path: dist/shield-aarch64-unknown-linux-gnu.cdx.json
+      - name: Attest SBOM (x86_64-unknown-linux-musl)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-x86_64-unknown-linux-musl.tar.gz
+          sbom-path: dist/shield-x86_64-unknown-linux-musl.cdx.json
+      - name: Attest SBOM (aarch64-unknown-linux-musl)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-aarch64-unknown-linux-musl.tar.gz
+          sbom-path: dist/shield-aarch64-unknown-linux-musl.cdx.json
+      - name: Attest SBOM (aarch64-apple-darwin)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-aarch64-apple-darwin.tar.gz
+          sbom-path: dist/shield-aarch64-apple-darwin.cdx.json
+      - name: Attest SBOM (x86_64-apple-darwin)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/shield-x86_64-apple-darwin.tar.gz
+          sbom-path: dist/shield-x86_64-apple-darwin.cdx.json
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}

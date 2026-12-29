@@ -4,8 +4,11 @@
 key it signs both, and the person installing can check who supplied them
 before installing.
 
-**An unsigned package installs normally but is unverified**: nothing shows who
-built it or that it was not replaced on the way.
+**An unsigned package installs normally but is unverified** by the package
+tools: nothing in the file shows who built it or that it was not replaced on
+the way. The files of a GitHub release have a second, key-free check that does
+not depend on the signing key: a build-provenance attestation (see
+[Provenance and SBOM](#provenance-and-sbom-of-a-release) below).
 
 What a signed build writes to the output directory:
 
@@ -88,6 +91,9 @@ The release then also has `RPM-GPG-KEY-llm-shield` and, per architecture,
 the job succeeds with unsigned packages and a warning in its summary. A key
 that cannot be used (wrong passphrase, expired, not RSA) fails the job.
 Build-only dry runs are never signed.
+
+The same workflow, with no secret, attests every file of a published release
+(build provenance) and the binary archives with their SBOM (next section).
 
 Anyone who can change the workflow can reach repository secrets: protect `v*`
 tags and the default branch.
@@ -219,6 +225,124 @@ In the offline bundle these files are in `packages/`. On a GitHub release one
 `sha256sum -c --ignore-missing` if you downloaded only some files). Release
 assets of a pre-release have `-` where the checksum file has `~` in the name:
 rename the download to the listed name.
+
+## Provenance and SBOM of a release
+
+Every file of a GitHub release (the archives, rpm, deb, offline bundles, their
+`.sha256` files, the SBOMs, `SHA256SUMS` and its signature) has a **build
+provenance attestation**: a statement, signed with a short-lived Sigstore
+certificate and stored by GitHub, that this exact file (by SHA-256) was built
+by the workflow `.github/workflows/release.yml` of `qmdch1/llm-shield` at the
+release tag. No key has to be managed or distributed. It works the same with
+or without the package signing key above, and it does not replace it: the
+attestation says **where the file was built**, the package signature says
+**who vouches for it**.
+
+The six binary archives (`shield-<target>.tar.gz`) also have an **SBOM
+attestation**: the release holds `shield-<target>.cdx.json`, a CycloneDX 1.6
+SBOM of the `shield` binary inside, made from the dependency list that the
+release build embeds in the binary (cargo-auditable): the crates, with their
+versions, that this binary, for this target, was compiled from. Its top-level
+component is named by the SHA-256 of the binary.
+
+Releases up to v0.2.0 have the provenance attestation for the archives, the
+packages, the offline bundles and `SHA256SUMS` (not for the `.sha256` files),
+and no SBOM: the SBOMs start with the first release made by the workflow that
+contains them.
+
+Verification needs `sha256sum` (macOS: `shasum -a 256`) and, for the
+attestations, the [GitHub CLI](https://cli.github.com) `gh` (a current
+version; the commands below were run with 2.106).
+
+### 1. Checksums
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS      # every file you downloaded: OK
+```
+
+`SHA256SUMS` lists every file of the release, the SBOMs included, and is
+signed (`SHA256SUMS.asc`, see above) when the release is signed. Checksums
+alone only prove that the file arrived intact: a checksum that comes from the
+same place as the file proves nothing about who made it.
+
+### 2. Provenance (online)
+
+```sh
+gh attestation verify llm-shield-X.Y.Z-1.x86_64.rpm --repo qmdch1/llm-shield
+```
+
+It exits with status 0 and prints `Verification succeeded` on a terminal. The strict form also insists that
+the file was made by the release workflow, from the tag you mean to install:
+
+```sh
+gh attestation verify llm-shield-X.Y.Z-1.x86_64.rpm --repo qmdch1/llm-shield \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml \
+    --source-ref refs/tags/vX.Y.Z
+```
+
+Use the exact file name of the download. An error such as "no attestations
+found" or a mismatch of the signer or the ref means: do not install that file.
+
+### 3. Provenance (offline, for a server without internet)
+
+`gh attestation verify` normally asks GitHub for the attestation and for the
+Sigstore trust root. Fetch both once on a connected machine, carry them with
+the file, and verify without a network:
+
+```sh
+# connected machine
+gh attestation download llm-shield-X.Y.Z-1.x86_64.rpm --repo qmdch1/llm-shield
+gh attestation trusted-root > trusted_root.jsonl
+# writes sha256:<digest>.jsonl next to the file (the attestation bundle)
+
+# isolated machine: the file, sha256:<digest>.jsonl and trusted_root.jsonl
+gh attestation verify llm-shield-X.Y.Z-1.x86_64.rpm --repo qmdch1/llm-shield \
+    --bundle 'sha256:<digest>.jsonl' --custom-trusted-root trusted_root.jsonl \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml
+```
+
+The trust root is what the verification rests on: take it from a machine you
+trust, and fetch a new one from time to time (Sigstore rotates its keys; a
+stale trust root fails on newer attestations). The check does not need `gh` to
+be logged in.
+
+### 4. SBOM
+
+An SBOM is attested against its archive with the predicate type
+`https://cyclonedx.org/bom`; without that option `gh` looks for provenance
+only:
+
+```sh
+gh attestation verify shield-x86_64-unknown-linux-musl.tar.gz --repo qmdch1/llm-shield \
+    --predicate-type https://cyclonedx.org/bom \
+    --signer-workflow qmdch1/llm-shield/.github/workflows/release.yml
+# the attested SBOM itself (it is a release file too):
+gh attestation verify shield-x86_64-unknown-linux-musl.cdx.json --repo qmdch1/llm-shield
+```
+
+For the offline form use `gh attestation download` on the archive (it fetches
+the provenance and the SBOM attestation into the same `.jsonl`) and the two
+`--bundle` / `--custom-trusted-root` options of section 3. Check that the SBOM
+describes the binary you will run:
+
+```sh
+tar -xzOf shield-x86_64-unknown-linux-musl.tar.gz ./shield | sha256sum
+grep -o '"version":"sha256:[0-9a-f]*"' shield-x86_64-unknown-linux-musl.cdx.json | head -n 1
+```
+
+The two digests must be the same. The rpm, the deb and the offline bundle of
+an architecture contain the binary of the static (musl) archive of the same
+architecture: its SBOM applies to them. The SBOM lists crates (names and
+versions); feed it to a scanner of your choice for known vulnerabilities, or
+run `cargo audit bin shield` on the binary itself.
+
+### What this does and does not show
+
+A verified attestation shows that the file is the output of that workflow run
+of that repository at that ref, and was not changed afterwards. It does not
+show that the source is free of bugs, and it cannot be better than the
+repository's own protection of the `v*` tags, the default branch and the
+workflow (see "Release workflow" above).
 
 ## What has been tested
 
