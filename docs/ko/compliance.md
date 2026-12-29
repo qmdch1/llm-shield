@@ -63,7 +63,7 @@ shield doctor --compliance --config /etc/shield/shield.yaml --json > compliance-
 |---|---|---|---|---|
 | LOG-01 | 보안 이벤트 1년 이상 보관 | `events_days >= 365`. 미만이면 FAIL. `history.max_db_mb` 를 쓰면 조기 삭제 가능성 때문에 WARN | `history.retention.events_days` | 개인정보의 안전성 확보조치 기준 제8조(접속기록의 보관 및 점검), ISMS-P 2.9.4 로그 및 접속기록 관리 |
 | LOG-02 | 요청(접속) 기록 1년 이상 보관 | `request_log_days >= 365`. 기본값 90 은 FAIL | `history.retention.request_log_days` | 위와 같음 |
-| LOG-03 | 기록의 위·변조 확인 및 영속 저장 | 이력 DB 가 파일 기반 SQLite. 메모리 DB 등은 FAIL | `history.url` | 위와 같음 |
+| LOG-03 | 기록의 위·변조 확인 및 영속 저장 | 이력 DB 가 파일 기반 SQLite 또는 PostgreSQL. 메모리 DB 등은 FAIL | `history.url` | 위와 같음 |
 | LOG-04 | 보안 이벤트 외부 전송 | `siem.targets` 또는 `notify.targets` 1개 이상 | `siem`, `notify` | ISMS-P 2.9.4 로그 및 접속기록 관리, ISMS-P 2.9.5 로그 및 접속기록 점검, ISMS-P 2.11.3 이상행위 분석 및 모니터링 |
 | LOG-05 | 관리자 접속기록 외부 전송 | `siem.admin_audit` 이고, `admin.audit` 유형을 `min_severity` 제한 없이 받는 대상이 있음 | `siem.targets[].types`, `min_severity` | 위와 같음 |
 | LOG-06 | 시각 동기화 | 항상 MANUAL (NTP / chrony 확인) | (호스트) | ISMS-P 2.9.6 시간 동기화 |
