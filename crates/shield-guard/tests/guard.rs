@@ -18,6 +18,7 @@ struct Mock {
     calls: AtomicUsize,
     bodies: Mutex<Vec<Value>>,
     auth: Mutex<Vec<Option<String>>>,
+    proxy_auth: Mutex<Vec<Option<String>>>,
 }
 
 async fn chat(
@@ -29,6 +30,11 @@ async fn chat(
     m.auth.lock().unwrap().push(
         headers
             .get("authorization")
+            .map(|v| v.to_str().unwrap().to_string()),
+    );
+    m.proxy_auth.lock().unwrap().push(
+        headers
+            .get("proxy-authorization")
             .map(|v| v.to_str().unwrap().to_string()),
     );
     let all: String = body["messages"]
@@ -146,6 +152,34 @@ async fn llama_safe_and_unsafe() {
     let b = m.bodies.lock().unwrap()[0].clone();
     assert_eq!(b["temperature"], 0);
     assert_eq!(m.auth.lock().unwrap()[0].as_deref(), Some("Bearer tok"));
+}
+
+/// `guard.proxy`: guard calls go through the configured proxy, with its
+/// user info as `Proxy-Authorization` (the mock answers as the proxy: an
+/// http endpoint is requested from the proxy in absolute form, so the
+/// endpoint's host is never resolved here).
+#[tokio::test]
+async fn guard_calls_go_through_guard_proxy() {
+    let (url, m) = serve().await;
+    let addr = url.trim_start_matches("http://");
+    let mut c = cfg("http://guard.example.net:8000", GuardKind::LlamaGuard);
+    c.timeout = DurationSpec(Duration::from_secs(10));
+    c.proxy = Some(format!("http://fetch:{}@{addr}", ["pw", "x"].concat()));
+    let d = detector(&c);
+    assert!(d
+        .inspect(&ctx(Stage::RequestPrompt), "hello")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(m.calls.load(Ordering::SeqCst), 1);
+    let pa = m.proxy_auth.lock().unwrap()[0].clone();
+    assert!(
+        pa.as_deref().is_some_and(|v| v.starts_with("Basic ")),
+        "{pa:?}"
+    );
+
+    c.proxy = Some("not a proxy url".into());
+    assert!(Backend::new(&c).is_err());
 }
 
 #[tokio::test]

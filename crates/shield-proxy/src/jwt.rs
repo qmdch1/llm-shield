@@ -428,12 +428,14 @@ impl JwksCache {
             }
             // Keep serving the previous keys until they reach `max_age`.
             Err(e) => {
-                let e = match &self.proxy_userinfo {
-                    Some(u) => e.replace(u.as_str(), "<redacted>"),
-                    None => e,
-                };
+                // By structure (the user info of every URL in the text), then
+                // the proxy's own user info wherever else it appears.
+                let mut e = crate::auth::outbound::redact_url_userinfo(&e);
+                if let Some(u) = &self.proxy_userinfo {
+                    e = e.replace(u.as_str(), "<redacted>");
+                }
                 tracing::warn!(
-                    url = %self.url,
+                    url = %crate::auth::outbound::redact_url_userinfo(&self.url),
                     via_proxy = self.uses_proxy,
                     error = %e,
                     "JWKS fetch failed"
@@ -449,14 +451,14 @@ impl JwksCache {
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::auth::outbound::redacted_error_chain(&e))?;
         if !resp.status().is_success() {
             return Err(format!("status {}", resp.status()));
         }
         let mut buf = Vec::new();
         let mut body = resp.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
+            let chunk = chunk.map_err(|e| crate::auth::outbound::redacted_error_chain(&e))?;
             if buf.len() + chunk.len() > MAX_JWKS_BYTES {
                 return Err("JWKS too large".into());
             }

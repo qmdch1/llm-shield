@@ -90,6 +90,16 @@ pub struct GuardConfig {
     /// Optional Bearer token. Use `${GUARD_API_KEY}`.
     #[serde(default, deserialize_with = "crate::secret::guard_api_key")]
     pub api_key: Option<String>,
+    /// Outbound HTTP proxy for guard calls, for a guard host Shield
+    /// reaches only through one: `http://host:port` or `https://host:port`,
+    /// optionally with `user:password@` (sent to the proxy as
+    /// `Proxy-Authorization: Basic`, and nowhere else). Unset (default):
+    /// guard calls go directly; `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`
+    /// are never read. The proxy sees the host of every guard call, and
+    /// with an `http://` endpoint every prompt: prefer an `https://`
+    /// endpoint. The value is not repeated in errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     /// Per guard call (connecting is capped at 1s of it).
     #[serde(default = "d_timeout")]
     pub timeout: DurationSpec,
@@ -139,6 +149,7 @@ impl Default for GuardConfig {
             endpoint: String::new(),
             model: d_model(),
             api_key: None,
+            proxy: None,
             timeout: d_timeout(),
             failure_policy: d_guard_failure_policy(),
             stages: d_stages(),
@@ -168,6 +179,14 @@ impl GuardConfig {
             e.push("guard.endpoint is required when guard.enabled".into());
         } else if !(ep.starts_with("http://") || ep.starts_with("https://")) {
             e.push("guard.endpoint must start with http:// or https://".into());
+        }
+        if let Some(p) = &self.proxy {
+            if let Err(why) = crate::validate::check_proxy_url(p) {
+                e.push(format!(
+                    "guard.proxy {why}; write it as http://host:port or https://host:port \
+                     (optionally user:password@host), the value is not repeated here"
+                ));
+            }
         }
         if self.timeout.0 == Duration::ZERO {
             e.push("guard.timeout must be > 0".into());
@@ -676,6 +695,27 @@ fn d_classifier_per_window_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `guard.proxy` is checked like `auth.key_fetch_proxy`, and the error
+    /// never repeats the value.
+    #[test]
+    fn guard_proxy_is_checked_without_repeating_it() {
+        let secret = ["s3", "cr3t"].concat();
+        let c = GuardConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8000".into(),
+            proxy: Some(format!("ftp://u:{secret}@proxy.example.com")),
+            ..Default::default()
+        };
+        let e = c.validate().join("; ");
+        assert!(e.contains("guard.proxy"), "{e}");
+        assert!(!e.contains(&secret), "{e}");
+        let ok = GuardConfig {
+            proxy: Some(format!("http://u:{secret}@proxy.example.com:3128")),
+            ..c.clone()
+        };
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+    }
 
     #[test]
     fn disabled_is_always_valid() {

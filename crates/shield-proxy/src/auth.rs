@@ -480,7 +480,7 @@ pub mod outbound {
         env_proxy: impl Fn(&str) -> Option<EnvProxy>,
     ) -> Option<String> {
         let g = &config.guard;
-        if !g.enabled {
+        if !g.enabled || g.proxy.is_some() {
             return None;
         }
         let p = env_proxy(&g.endpoint)?;
@@ -489,8 +489,9 @@ pub mod outbound {
              proxy in {} ({}), which earlier versions used for it. The guard model receives every \
              prompt, so it is never reached through an environment proxy; if the guard host is \
              reachable only through that proxy, its calls fail (guard.failure_policy applies): \
-             run the guard model where Shield reaches it directly, or add the guard host to \
-             NO_PROXY to silence this note when it is reachable",
+             set guard.proxy to that proxy, run the guard model where Shield reaches it \
+             directly, or add the guard host to NO_PROXY to silence this note when it is \
+             reachable",
             p.var, p.url
         ))
     }
@@ -678,6 +679,15 @@ pub mod outbound {
                 guard_env_proxy_note(&cfg(true), |u| env_proxy_with(u, env(&vars))),
                 None
             );
+            // With guard.proxy set, the guard's proxy is the configured one.
+            let vars = [("http_proxy", proxy.as_str())];
+            let mut with_proxy = cfg(true);
+            with_proxy.guard.proxy = Some("http://proxy.example.com:3128".into());
+            assert_eq!(
+                guard_env_proxy_note(&with_proxy, |u| env_proxy_with(u, env(&vars))),
+                None
+            );
+            assert!(note.contains("guard.proxy"), "{note}");
         }
 
         /// Credentials with URL-encoded and special characters never
