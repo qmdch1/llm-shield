@@ -185,6 +185,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<String> {
 
     let key_ids: Vec<&str> = cfg.auth.keys.iter().map(|k| k.id.as_str()).collect();
     crate::cloudflare_access::validate(cfg.auth.cloudflare_access.as_ref(), &key_ids, &mut e);
+    if let Some(p) = &cfg.auth.key_fetch_proxy {
+        if let Err(why) = check_proxy_url(p) {
+            e.push(format!(
+                "auth.key_fetch_proxy {why}; write it as http://host:port or https://host:port \
+                 (optionally user:password@host), the value is not repeated here"
+            ));
+        }
+    }
 
     // admin
     let mut admin_ids = HashSet::new();
@@ -743,6 +751,17 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     w.extend(cfg.stream.warnings());
     w.extend(cfg.upstream.warnings());
     crate::cloudflare_access::warnings(cfg.auth.cloudflare_access.as_ref(), &mut w);
+    if cfg.auth.key_fetch_proxy.is_some()
+        && cfg.auth.cloudflare_access.is_none()
+        && cfg.auth.jwt.as_ref().is_none_or(|j| j.jwks_url.is_none())
+        && cfg.admin.jwt.as_ref().is_none_or(|j| j.jwks_url.is_none())
+    {
+        w.push(
+            "auth.key_fetch_proxy is set but no keys are fetched (no auth.jwt.jwks_url, no \
+             auth.cloudflare_access, no admin.jwt.jwks_url): it is not used"
+                .into(),
+        );
+    }
     let ib = &cfg.inbound;
     shared_admin_secrets(cfg, &mut w);
 
@@ -1118,6 +1137,68 @@ pub(crate) fn url_scheme_hint(u: &str) -> String {
         }
         _ => "the value has no scheme://; the URL is not repeated here".into(),
     }
+}
+
+/// Checks an outbound proxy URL (`auth.key_fetch_proxy`): `http://` or
+/// `https://`, a host (name, IPv4 or bracketed IPv6) with an optional
+/// port, optional `user[:password]@`, no path (a lone `/` aside), query or
+/// fragment, no whitespace or control characters. The error never quotes
+/// the value (user info may hold a password).
+pub(crate) fn check_proxy_url(url: &str) -> Result<(), &'static str> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("must not contain spaces or control characters");
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or("must start with http:// or https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if !(tail.is_empty() || tail == "/") {
+        return Err("must not have a path, query or fragment");
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((user, hp)) => {
+            if user.is_empty() || user.starts_with(':') {
+                return Err("has an empty user name before @");
+            }
+            hp
+        }
+        None => authority,
+    };
+    let port = if let Some(v6) = host_port.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']').ok_or("has an unclosed [ in the host")?;
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("has an invalid IPv6 address");
+        }
+        match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or("has text after the IPv6 address")?,
+            ),
+        }
+    } else {
+        let (host, port) = match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        let host_ok = !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|l| {
+                !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !host_ok {
+            return Err("has no valid host");
+        }
+        port
+    };
+    if let Some(p) = port {
+        if !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().map_or(true, |n| n == 0) {
+            return Err("has an invalid port");
+        }
+    }
+    Ok(())
 }
 
 /// Host part of an http(s) URL (brackets removed for IPv6).
@@ -1514,5 +1595,154 @@ mod tests {
         assert!(is_loopback_host("::1"));
         assert!(is_loopback_host("localhost"));
         assert!(!is_loopback_host("10.0.0.2"));
+    }
+
+    #[test]
+    fn key_fetch_proxy_urls() {
+        for ok in [
+            "http://proxy.example.com:3128",
+            "https://proxy.example.com",
+            "http://proxy.example.com:3128/",
+            "http://user:p%40ss@proxy.example.com:8080",
+            "http://10.0.0.1:3128",
+            "http://[2001:db8::1]:3128",
+            "http://[::1]",
+        ] {
+            assert_eq!(check_proxy_url(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "proxy.example.com:3128",
+            "socks5://proxy.example.com:1080",
+            "ftp://proxy.example.com",
+            "http://proxy.example.com:3128/path",
+            "http://proxy.example.com/?x=1",
+            "http://proxy.example.com#f",
+            "http://",
+            "http://:3128",
+            "http://@proxy.example.com",
+            "http://proxy.example.com:0",
+            "http://proxy.example.com:99999",
+            "http://proxy.example.com:x",
+            "http://[2001:db8::1",
+            "http://[nothex]:1",
+            "http://[::1]x",
+            "http://proxy example.com",
+            "http://pro_xy.example.com",
+        ] {
+            assert!(check_proxy_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `auth.key_fetch_proxy` is checked at load, and the error never
+    /// repeats the value (its user info may hold a password).
+    #[test]
+    fn key_fetch_proxy_is_validated_without_repeating_it() {
+        let secret = ["hunter", "2-proxy"].concat();
+        let err = crate::Config::from_yaml_str_with(
+            &format!(
+                "upstream: {{ url: 'http://127.0.0.1:1' }}\nauth: {{ keys: [ {{ id: a, key: k }} ], \
+                 key_fetch_proxy: 'http://u:{secret}@proxy.example.com/x' }}\n"
+            ),
+            |_| None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("auth.key_fetch_proxy"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+
+        // Valid, but nothing fetches keys: a warning.
+        let c = crate::Config::from_yaml_str_with(
+            "upstream: { url: 'http://127.0.0.1:1' }\n\
+             auth: { keys: [ { id: a, key: k } ], key_fetch_proxy: 'http://proxy.example.com:3128' }\n",
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            c.auth.key_fetch_proxy.as_deref(),
+            Some("http://proxy.example.com:3128")
+        );
+        assert!(c.warnings().iter().any(|w| w.contains("key_fetch_proxy")));
+        let c = crate::Config::from_yaml_str_with(
+            "upstream: { url: 'http://127.0.0.1:1' }\n\
+             auth: { keys: [ { id: a, key: k } ], key_fetch_proxy: 'http://proxy.example.com:3128', \
+             cloudflare_access: { team_domain: example.cloudflareaccess.com, audience: [x] } }\n",
+            |_| None,
+        )
+        .unwrap();
+        assert!(!c.warnings().iter().any(|w| w.contains("key_fetch_proxy")));
+        // Unset by default.
+        assert!(load("").unwrap().auth.key_fetch_proxy.is_none());
+    }
+
+    fn upstream(fields: &str) -> Result<crate::Config, crate::ConfigError> {
+        crate::Config::from_yaml_str_with(
+            &format!("upstream: {{ {fields} }}\nauth: {{ required: false }}\n"),
+            |_| None,
+        )
+    }
+
+    #[test]
+    fn url_replaces_v1_maps_paths_and_is_validated() {
+        // Default: the client path is appended unchanged.
+        let c = upstream("url: 'https://gw.example.com/base'").unwrap();
+        assert!(!c.upstream.url_replaces_v1);
+        assert_eq!(
+            c.upstream.upstream_path("/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+        let c = upstream("url: 'https://gw.example.com/v1/acct/gw/compat', url_replaces_v1: true")
+            .unwrap();
+        let u = &c.upstream;
+        assert_eq!(u.upstream_path("/v1/chat/completions"), "/chat/completions");
+        assert_eq!(u.upstream_path("/v1/models"), "/models");
+        assert_eq!(u.upstream_path("/v1"), "");
+        assert_eq!(
+            u.upstream_path("/v1/responses/resp_1/input_items?limit=2"),
+            "/responses/resp_1/input_items?limit=2"
+        );
+        assert_eq!(u.upstream_path("/v1?x"), "?x");
+        // Only a whole leading `/v1` segment.
+        assert_eq!(u.upstream_path("/v10/x"), "/v10/x");
+        assert_eq!(u.upstream_path("/api/chat"), "/api/chat");
+        assert!(!c.warnings().iter().any(|w| w.contains("/v1/v1")));
+
+        for (fields, want) in [
+            (
+                "url: 'https://gw.example.com', url_replaces_v1: true",
+                "with a path",
+            ),
+            (
+                "url: 'https://gw.example.com/', url_replaces_v1: true",
+                "with a path",
+            ),
+            (
+                "url: 'https://gw.example.com/x', url_replaces_v1: true, flavor: ollama",
+                "flavor: openai",
+            ),
+            (
+                "url: 'https://gw.example.com/x', url_replaces_v1: true, flavor: auto",
+                "flavor: openai",
+            ),
+        ] {
+            let err = upstream(fields).unwrap_err().to_string();
+            assert!(err.contains(want), "{fields}: {err}");
+        }
+        // The integrity probe maps its paths the same way.
+        crate::Config::from_yaml_str_with(
+            "upstream: { url: 'https://gw.example.com/x', url_replaces_v1: true }\n\
+             auth: { required: false }\nintegrity_probe: { enabled: true }\n",
+            |_| None,
+        )
+        .unwrap();
+
+        // A base that ends in /v1 without the option: a warning.
+        let c = upstream("url: 'https://gw.example.com/openai/v1/'").unwrap();
+        assert!(c.warnings().iter().any(|w| w.contains("/v1/v1")));
+        let c = upstream("url: 'https://gw.example.com/openai/v1', url_replaces_v1: true").unwrap();
+        assert_eq!(
+            c.upstream.upstream_path("/v1/chat/completions"),
+            "/chat/completions"
+        );
+        assert!(!c.warnings().iter().any(|w| w.contains("/v1/v1")));
     }
 }

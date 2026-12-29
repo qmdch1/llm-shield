@@ -8,12 +8,12 @@
 # The directory holds the files under their registry names (`shield models verify --all` lists
 # them) or the Whisper files in the Hugging Face layout (whisper-small/model.safetensors, ...).
 # By default this stage is empty and the files are downloaded from their pinned URLs.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS empty
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS empty
 WORKDIR /empty
 FROM scratch AS shield-models
 COPY --from=empty /empty/ /
 
-FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /src
 COPY . .
 # cargo-auditable embeds the dependency list in the binary: the image SBOM (BuildKit) and
@@ -44,7 +44,7 @@ RUN --mount=type=bind,from=shield-models,target=/models-src \
     && /out/shield models fetch --dir /out/models "$@" \
     && /out/shield models verify --dir /out/models
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

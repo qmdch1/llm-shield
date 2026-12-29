@@ -272,13 +272,17 @@ async fn build_registry(
     };
 
     // Kill switch (`shield halt`): restored before anything is served, so a
-    // halt survives a restart (a damaged record halts everything).
+    // halt survives a restart (a damaged record halts everything; one that
+    // is missing or older than its copy in the history database is
+    // replaced by the copy).
     let node = cluster
         .as_ref()
         .map(|c| c.stats().node)
         .or_else(|| cfg.notify.node.clone());
     let halts = halt::board(cfg, node.clone());
-    let halt_startup = halt::restore(&halts);
+    let halt_ledger = halt::ledger(&halts, &history_sink).await;
+    let halt_startup = halt::restore(&halts, &halt_ledger);
+    let halt_record_status = halt_ledger.status_source();
     auto_block.add_apply_hook(halt::wake_on_block(&halts));
     if let Some(c) = &cluster {
         c.share_halts(halts.clone()).await;
@@ -346,7 +350,13 @@ async fn build_registry(
         .with_sink(Arc::new(TracingSink))
         .with_sink(breaker.clone())
         .with_halts(halts.clone());
-    halt::start(&halts, registry.sinks.clone(), node, halt_startup);
+    halt::start(
+        &halts,
+        registry.sinks.clone(),
+        node,
+        halt_startup,
+        halt_ledger,
+    );
     let registry =
         register_dlp(registry, &cfg.response_dlp, pf, degraded).map_err(service::refused)?;
     // Request-side DLP (`inbound.dlp`): personal data, credentials and
@@ -388,6 +398,7 @@ async fn build_registry(
             match shield_admin::AdminState::new(history_sink.clone())
                 .with_blocks(auto_block.clone())
                 .with_halts(halts.clone())
+                .with_status_source("halt_record", halt_record_status)
                 .with_notifier(notify.notifier().clone())
                 .with_access_config_report(&cfg.admin)
             {
@@ -409,7 +420,8 @@ async fn build_registry(
                     // its keys cannot be loaded the admin API runs with
                     // admin.tokens only.
                     if let Some(jwt) = &cfg.admin.jwt {
-                        match admin_sso::build(jwt) {
+                        match admin_sso::build_with_proxy(jwt, cfg.auth.key_fetch_proxy.as_deref())
+                        {
                             Ok(sso) => {
                                 state = state.with_sso(sso.clone());
                                 admin_sso = Some(sso);

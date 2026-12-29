@@ -420,6 +420,7 @@ mod tests {
             legacy_user_signature: false,
             jwt: None,
             cloudflare_access: None,
+            key_fetch_proxy: None,
         })
     }
 
@@ -512,6 +513,7 @@ mod tests {
             legacy_user_signature: false,
             jwt: None,
             cloudflare_access: None,
+            key_fetch_proxy: None,
         })
     }
 

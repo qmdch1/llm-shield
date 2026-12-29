@@ -9,7 +9,8 @@
 //!     key: sso-users        # optional, see below
 //! ```
 //!
-//! When set, **every** request to the API routes must carry a valid
+//! When set, **every** request (any path but `/healthz`, checked before
+//! the route is looked up) must carry a valid
 //! assertion: RS256 (the only algorithm Cloudflare Access signs with),
 //! signed by a key from `https://<team_domain>/cdn-cgi/access/certs`,
 //! `iss` = `https://<team_domain>`, `aud` containing one of `audience`,
@@ -51,7 +52,8 @@ pub struct CloudflareAccessConfig {
     /// Where the signing keys are fetched. Default
     /// `https://<team_domain>/cdn-cgi/access/certs`; only an https URL on
     /// the team domain itself or a loopback address (a local mirror) is
-    /// accepted.
+    /// accepted. A host that reaches the internet only through an HTTP
+    /// proxy fetches them through `auth.key_fetch_proxy`.
     #[serde(default)]
     pub certs_url: Option<String>,
 }

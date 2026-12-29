@@ -564,7 +564,24 @@ auth:
 | `key` 없음 (기본) | Shield 자체 인증에 **더해** 토큰이 필요합니다. 클라이언트는 계속 Shield 키(또는 `auth.jwt` 토큰)를 `Authorization: Bearer` 로 보냅니다 |
 | `key: <auth.keys 의 id>` | 유효한 토큰이 있고 `Authorization` 헤더가 없는 요청은 그 키의 정책(모델, 제한, 할당량, `allowed_ips`)으로 처리하며, 사용자마다 속도 제한을 따로 둡니다. `Authorization` 을 보낸 요청은 평소대로 확인합니다 |
 
-Shield 가 `https://<team_domain>` 에 직접 접속할 수 있어야 합니다(외부 방화벽에서 허용. `auth.jwt.jwks_url` 처럼 HTTP 프록시를 거치지 않습니다). `/healthz` 는 토큰이 필요 없습니다. 설정하면 모든 API 요청에 토큰이 필요하므로 모든 클라이언트가 Access 를 거칠 때만 설정하십시오. 키와 토큰을 모두 요구하는 것이 기본인 이유는 서로 독립된 두 가지 확인을 유지하기 때문입니다. `key` 를 쓰면 접속 허용 여부는 Access 만 결정합니다. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 도 토큰을 확인하게 할 수 있습니다.
+Shield 는 `https://<team_domain>` 에서 키를 직접 가져옵니다(외부 방화벽에서 허용). 인터넷에 HTTP 프록시로만 나갈 수 있는 호스트는 `auth.key_fetch_proxy` 에 그 프록시를 적습니다(아래). `/healthz` 는 토큰이 필요 없습니다. 설정하면 그 밖의 모든 경로에 토큰이 필요하고, Shield 가 경로를 보기 전에 확인합니다. 유효한 토큰이 없으면 Shield 가 제공하는 경로든 아니든 같은 `401` 을 받으므로, Access 를 거치지 않은 클라이언트는 어떤 경로가 있는지 알 수 없습니다(관리 경로 탐색은 그대로 `admin_endpoint_probe` 로 기록됩니다). 모든 클라이언트가 Access 를 거칠 때만 설정하십시오. 키와 토큰을 모두 요구하는 것이 기본인 이유는 서로 독립된 두 가지 확인을 유지하기 때문입니다. `key` 를 쓰면 접속 허용 여부는 Access 만 결정합니다. Tunnel 을 쓴다면 `originRequest.access` 로 `cloudflared` 도 토큰을 확인하게 할 수 있습니다.
+
+```yaml
+auth:
+  # 인터넷에 직접 나갈 수 없는 호스트에서만. Access 인증서와 auth.jwt.jwks_url
+  # 을 가져올 때만 쓰고, 다른 연결은 이 프록시를 거치지 않습니다.
+  key_fetch_proxy: "http://proxy.example.com:3128"
+  # key_fetch_proxy: "http://${KEY_PROXY_USER}:${KEY_PROXY_PASSWORD}@proxy.example.com:3128"
+```
+
+| | |
+|---|---|
+| 형식 | `http://host:port` 또는 `https://host:port`, 경로 없음. 설정을 읽을 때 확인합니다(오류에 값을 다시 적지 않음) |
+| HTTPS 키 URL | `CONNECT` 로 터널링하며, 키 서버 인증서는 프록시가 없을 때와 똑같이 검증합니다 |
+| `user:password@` | 프록시에만 `Proxy-Authorization: Basic` 으로 보냅니다. 관리 API 의 설정 미리보기에는 프록시의 scheme 과 호스트만 나옵니다. 인증 정보는 환경 변수(`${VAR}`)로 두십시오 |
+| 환경 변수 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` 는 읽지 않습니다. `key_fetch_proxy` 가 없으면 키를 직접 가져옵니다 |
+| 가져오는 키 | `auth.jwt.jwks_url`, `auth.cloudflare_access` 인증서, `admin.jwt.jwks_url`(관리자 SSO) |
+| 변경 | `shield reload` 로 적용되며 키 캐시를 새로 시작합니다. `admin.jwt` 는 재시작해야 적용됩니다 |
 
 ### AI Gateway 를 Shield 의 upstream 으로
 
@@ -583,7 +600,25 @@ upstream:
 
 항목마다 `value`(다른 설정처럼 표시) 또는 `secret`(`upstream.api_key` 처럼 보통 `${VAR}` 로 지정, 로그에 남지 않고 관리 API 의 설정 미리보기에서 가려짐) 중 하나를 씁니다. 홉 간 헤더, `Host`, `Content-Length`, `Transfer-Encoding`, Shield 가 직접 넣는 헤더(`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`)는 설정을 읽을 때 거부됩니다. 헤더는 Shield 가 upstream 으로 보내는 모든 요청, 거부 무결성 점검(integrity probe), `shield doctor` 의 upstream 확인에 붙으며, 바꾸면 재시작해야 적용됩니다.
 
-Shield 는 `upstream.url` 뒤에 `/v1/chat/completions`(및 다른 `/v1` 경로)를 붙이므로 그런 형태의 엔드포인트만 쓸 수 있습니다. 위 REST API 는 맞고, 게이트웨이의 `compat`·제공사 형식 URL(`.../compat/chat/completions`, `.../openai/chat/completions`)은 맞지 않습니다. 모델 이름은 `@cf/author/model` 형식입니다. 실행해 보지 않았으므로 실제 요청 1건(`/v1/models` 포함)으로 확인한 뒤 사용하십시오. 프롬프트가 내부망 밖으로 나갑니다.
+Shield 는 기본적으로 클라이언트 경로(`/v1/chat/completions`, `/v1/models` 등)를 `upstream.url` 뒤에 붙입니다. 위 REST API 가 이 방식이며 모델 이름은 `@cf/author/model` 형식입니다. 게이트웨이의 OpenAI 호환 엔드포인트 `https://gateway.ai.cloudflare.com/v1/<ACCOUNT_ID>/<GATEWAY_ID>/compat` 는 그 자체가 `/v1` 에 해당합니다(채팅 완성은 `.../compat/chat/completions`). 이때는 `upstream.url_replaces_v1: true` 로 클라이언트 경로의 `/v1` 을 붙이는 대신 `upstream.url` 로 바꿉니다.
+
+```yaml
+upstream:
+  url: "https://gateway.ai.cloudflare.com/v1/<ACCOUNT_ID>/<GATEWAY_ID>/compat"
+  url_replaces_v1: true        # /v1/chat/completions -> .../compat/chat/completions
+  api_key: ${PROVIDER_API_KEY} # Authorization: Bearer 로 전송
+  headers:
+    cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }   # 인증 게이트웨이
+```
+
+| | |
+|---|---|
+| 경로 | 맨 앞의 `/v1` 구간만 바꿉니다(`/v1/models` -> `<url>/models`). Shield 가 upstream 으로 보내는 모든 요청, 무결성 점검(`integrity_probe`), `shield doctor` 의 upstream 확인이 이를 따릅니다 |
+| 조건 | `upstream.flavor: openai`(기본값)와 경로가 있는 `upstream.url`. 아니면 설정을 읽을 때 거부합니다 |
+| 변경 | `upstream.url` 처럼 재시작해야 적용됩니다 |
+| 기본값 `false` | 기존 설정은 그대로입니다. 이 옵션 없이 `upstream.url` 이 `/v1` 로 끝나면 경고합니다(요청이 `.../v1/v1/...` 로 감) |
+
+자체 접두어가 있는 다른 OpenAI 호환 주소(예: 제공사 형식 게이트웨이 URL `.../<GATEWAY_ID>/openai`)에도 같은 옵션을 씁니다. `compat` 의 모델 이름에는 제공사가 들어갑니다. Cloudflare 에서 실행해 보지 않았으므로 실제 요청 1건(`/v1/models` 포함)으로 확인한 뒤 사용하십시오. 프롬프트가 내부망 밖으로 나갑니다.
 
 ### 적용 확인
 
@@ -593,7 +628,7 @@ Shield 는 `upstream.url` 뒤에 `/v1/chat/completions`(및 다른 `/v1` 경로)
 | 스트리밍 | [스트리밍 명령](#확인-명령) | 글이 조금씩 나뉘어 도착 |
 | 클라이언트 주소 | `shield requests --limit 1` | 프록시가 아닌 본인 PC 주소 |
 | 본문 크기 제한 | [5 MB 요청](#확인-명령) | `413` 이 아님 |
-| 관리 API 미노출 | `curl -i https://llm.example.com/admin/status` | `404` |
+| 관리 API 미노출 | `curl -i https://llm.example.com/admin/status` | `404` (`auth.cloudflare_access` 를 쓰고 Access 토큰이 없으면 `401`) |
 
 ### 주의할 점
 

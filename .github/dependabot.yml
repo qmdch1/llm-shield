@@ -1,15 +1,22 @@
 version: 2
+# A new release of anything is not proposed until it is a week old (security
+# updates are not delayed): time for a compromised or yanked release to be
+# noticed before it reaches a pull request, a lockfile or a pinned action.
 updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci"
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "deps"
     # Patch releases arrive as one pull request; anything that can change an
@@ -33,5 +40,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "docker"

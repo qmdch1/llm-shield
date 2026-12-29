@@ -220,14 +220,19 @@ impl AppState {
             .auth
             .jwt
             .as_ref()
-            .map(|j| JwtVerifier::new(j).map(Arc::new))
+            .map(|j| {
+                JwtVerifier::with_proxy(j, config.auth.key_fetch_proxy.as_deref()).map(Arc::new)
+            })
             .transpose()
             .map_err(BuildError::Jwt)?;
         let cf_access = config
             .auth
             .cloudflare_access
             .as_ref()
-            .map(|c| JwtVerifier::cloudflare_access(c).map(Arc::new))
+            .map(|c| {
+                JwtVerifier::cloudflare_access(c, config.auth.key_fetch_proxy.as_deref())
+                    .map(Arc::new)
+            })
             .transpose()
             .map_err(BuildError::CloudflareAccess)?;
         let response_budget = response_budget(&config);
@@ -360,13 +365,20 @@ impl AppState {
             // two budgets overlap only until those requests end.
             response_budget(&config)
         };
+        // The key caches are rebuilt when `auth.key_fetch_proxy` changes.
+        let proxy = config.auth.key_fetch_proxy.as_deref();
+        let same_proxy = was.auth.key_fetch_proxy == config.auth.key_fetch_proxy;
         let jwt = match (&was.auth.jwt, &config.auth.jwt, &old.jwt) {
             // A JWKS cache is kept (re-fetching on reload would fail JWT
             // logins closed while the issuer is unreachable).
-            (Some(a), Some(b), Some(v)) if b.jwks_url.is_some() && same_value(a, b) => {
+            (Some(a), Some(b), Some(v))
+                if b.jwks_url.is_some() && same_value(a, b) && same_proxy =>
+            {
                 Some(v.clone())
             }
-            (_, Some(b), _) => Some(Arc::new(JwtVerifier::new(b).map_err(BuildError::Jwt)?)),
+            (_, Some(b), _) => Some(Arc::new(
+                JwtVerifier::with_proxy(b, proxy).map_err(BuildError::Jwt)?,
+            )),
             (_, None, _) => None,
         };
         // The key cache is kept while the section is unchanged, like the
@@ -376,9 +388,9 @@ impl AppState {
             &config.auth.cloudflare_access,
             &old.cf_access,
         ) {
-            (Some(a), Some(b), Some(v)) if a == b => Some(v.clone()),
+            (Some(a), Some(b), Some(v)) if a == b && same_proxy => Some(v.clone()),
             (_, Some(b), _) => Some(Arc::new(
-                JwtVerifier::cloudflare_access(b).map_err(BuildError::CloudflareAccess)?,
+                JwtVerifier::cloudflare_access(b, proxy).map_err(BuildError::CloudflareAccess)?,
             )),
             (_, None, _) => None,
         };
@@ -640,6 +652,7 @@ impl AppState {
             shadow: self.shadow(),
             client: self.inner.client.clone(),
             upstream_base: self.inner.upstream_base.clone(),
+            url_replaces_v1: cfg.upstream.url_replaces_v1,
             api_key: cfg.upstream.api_key.clone(),
             headers: self.inner.upstream_headers.clone(),
             registry: self.inner.registry.clone(),

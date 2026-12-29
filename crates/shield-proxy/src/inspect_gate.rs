@@ -499,7 +499,7 @@ mod tests {
         let (a, b, c) = (who("a"), who("b"), who("c"));
         let slot = g.acquire(&a, Duration::ZERO).await.unwrap();
         let mut first = Box::pin(g.acquire(&b, LONG));
-        let mut second = Box::pin(g.acquire(&c, LONG));
+        let mut second = std::pin::pin!(g.acquire(&c, LONG));
         assert!(first.as_mut().now_or_never().is_none());
         assert!(second.as_mut().now_or_never().is_none());
         drop(slot);

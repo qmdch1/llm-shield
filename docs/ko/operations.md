@@ -253,7 +253,7 @@ shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --no
 
 - `--note` 는 필수이며(500자까지) 정지 기록과 `system.halted` 이벤트의 사유로 남습니다. 이벤트는 위·변조 검증 대상이며, 관리자 감사 로그에는 누가 언제 어떤 대상에 실행했는지가 남습니다. 기간(`--for`, `--until`)을 지정하지 않으면 해제할 때까지 유지됩니다.
 - `key:`, `user:` 대상의 ID 는 128자까지이며 제어 문자를 쓸 수 없습니다(Shield 가 클라이언트를 부르는 ID 와 같은 한도).
-- 대상별 정지는 10,000개까지 유지됩니다. 가득 찬 상태에서 운영자가 새 정지를 걸면 가장 먼저 걸린 자동 정지(4.6.6)를 해제하고 자리를 만듭니다(`system.resumed`, 해제자 `shield`). 자동 정지는 가득 차면 걸리지 않으며 로그와 `shield_halt_not_kept_total{reason="full"}` 에 남습니다. 운영자 정지만으로 가득 차면 새 정지는 거부되므로 필요 없는 정지를 해제하십시오.
+- 대상별 정지는 10,000개까지 유지됩니다. 가득 찬 상태에서 운영자가 새 정지를 걸면 가장 먼저 걸린 자동 정지(4.6.7)를 해제하고 자리를 만듭니다(`system.resumed`, 해제자 `shield`). 자동 정지는 가득 차면 걸리지 않으며 로그와 `shield_halt_not_kept_total{reason="full"}` 에 남습니다. 운영자 정지만으로 가득 차면 새 정지는 거부되므로 필요 없는 정지를 해제하십시오.
 - 정지는 즉시 적용됩니다.
   - 새 요청은 403 `service_halted`(범위 `all`) 또는 403 `agents_halted`(범위 `agents`)를 받습니다.
   - 검사를 기다리던 요청은 거부됩니다.
@@ -263,16 +263,18 @@ shield halt user:<USER_ID> --scope agents --until 2026-12-31T18:00:00+09:00 --no
 - 웹 콘솔을 쓰는 경우 차단 화면의 "긴급 정지"에서 같은 작업을 할 수 있으며, 실행 전에 확인 단계를 거칩니다.
 - 클라이언트는 403 응답을 자동으로 재시도하지 않습니다. 사용자에게 정지 사실과 예상 해제 시각을 따로 공지하십시오.
 - 감사 DB 장애 중에도 정지는 실행됩니다. 단, 그 대상에 이미 걸린 정지보다 범위가 좁거나 일찍 끝나는 정지는 503 으로 거부되고, 실행된 정지의 응답에는 `"audit_logged": false` 가 붙으며 관리자 감사 기록은 SIEM 으로 전달됩니다. 해제는 감사 기록을 남길 수 있을 때만 됩니다.
+- 정지 변경(운영자의 정지·해제, 자동 정지, 기간 만료)마다 관리자 감사 로그에 엔드포인트가 `[halt] engaged <대상>`, `[halt] released <대상>`, `[halt] expired <대상>` 인 기록이 따로 남습니다(실행자, 범위, 사유, 정지를 건 사람·인스턴스, 정지 기록 세대). 감사 DB 에 쓸 수 없는 동안에는 이 기록을 메모리와 정지 기록 파일에 보관했다가(최대 1,000건) 쓸 수 있게 되면 원래 시각과 실행자로 기록합니다. 보관을 시작하면 High, 보관한 기록을 모두 쓰면 Medium, 1,000건을 넘어 버린 기록이 있으면 Critical `system.degraded` 이벤트가 남습니다(감사 DB 가 쓰이지 않는 동안에는 SIEM·알림으로 전달됩니다). 그사이 재시작해도 정지 기록 파일에 남은 기록은 다음 시작 뒤 한 번만 기록됩니다.
 
 #### 4.6.3 확인 [읽기]
 
 ```sh
 shield halt                 # 정지 목록(또는 shield halt status, --json)
 shield doctor               # halt 항목: 정지 상태, 정지 기록 파일 이상 여부
+                            # halt.record 항목: 파일과 이력 DB 사본 비교, 감사 로그를 기다리는 기록
 shield events --since 1h --type system.halted
 ```
 
-- 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다.
+- 관리 API `GET /admin/status` 의 `halt` 항목에서 확인합니다. `halt_record` 항목에는 정지 기록 비교 여부(`rollback_check`, 하지 않으면 그 이유 `rollback_check_off`), 이번 시작 때 발견한 문제(`startup_problem`), 이력 DB 에 마지막으로 쓴 사본의 세대(`copy_generation`), 감사 로그를 기다리는 정지 변경 기록 수(`audit.queued`, `audit.written_late`, `audit.dropped`)가 있습니다.
 - Prometheus 지표는 `shield_halt_global{scope}`, `shield_halt_principals{scope}`, `shield_halt_failsafe`, `shield_halt_refused_total{halt}`, `shield_halt_not_kept_total{reason}`(정지 목록이 가득 차 유지하지 못한 정지 `full`, 다른 인스턴스에서 받았지만 한도를 넘어 받지 않은 정지·해제 `invalid`), `shield_halt_evicted_total`(운영자 정지에 자리를 내준 자동 정지), `shield_halt_record_write_failures_total`(정지 기록 파일 쓰기 실패. 정지는 적용되지만 쓰기에 성공할 때까지 재시작하면 사라집니다), 클러스터에서는 `shield_cluster_halts_received_total{peer}`, `shield_cluster_halt_failed_total{peer}` 입니다. `unreadable` 은 다른 인스턴스가 보낸 정지 중 읽을 수 없거나 이 서버 시계보다 너무 앞선 것입니다.
 - 롤링 업그레이드 중 정지 교환을 지원하지 않는 이전 버전 인스턴스는 404 로 답하므로 그 인스턴스와는 정지가 주고받아지지 않습니다(`shield_cluster_halt_failed_total` 증가, 로그 경고). 모든 인스턴스를 업그레이드한 뒤 정지가 전달되는지 확인하십시오.
 - 정지와 해제는 `system.halted`, `system.resumed` 이벤트로 이력·SIEM·알림에 전달됩니다. 서비스 전체 정지는 Critical 입니다.
@@ -296,12 +298,20 @@ shield resume key:<KEY_ID> --note "<확인 결과>"
 - 시작할 때 이 파일을 읽거나 검증할 수 없으면 Shield 는 **서비스 전체가 정지된 상태로 시작**하고(fail closed) Critical 이벤트를 남깁니다. 이때 `shield doctor` 의 halt 항목은 FAIL 이고 `shield_halt_failsafe` 는 1 입니다.
 - 읽지 못한 파일은 `halt-state.json.rejected.<시각>` 으로 보관됩니다. 변조나 디스크 이상인지 확인한 뒤 `shield resume global --note "<확인 결과>"` 로 해제합니다.
 - 이 명령은 이 인스턴스의 fail-safe 정지만 해제합니다. 운영자가 건 전체 정지(이 인스턴스나 다른 인스턴스에서 건 것)가 함께 걸려 있으면 유지되며 `shield halt` 목록에 남습니다(관리 API 응답의 `still_halted`, `warnings`). 그 정지도 풀려면 같은 명령을 한 번 더 실행합니다.
-- 손상 전에 걸려 있던 대상별 정지는 복구되지 않습니다. 필요하면 다시 겁니다.
+- 이력 DB 에 정지 기록 사본(아래)이 있으면 손상 전에 걸려 있던 정지도 사본에서 복구되어 fail-safe 정지와 함께 걸립니다. 사본이 없으면 손상 전의 대상별 정지는 복구되지 않으므로 필요하면 다시 겁니다.
 - 시스템 시계가 이 파일을 마지막으로 저장한 시각보다 300초 넘게 뒤로 돌아간 상태로 시작하면 파일이 미래에 저장된 것으로 보여 검증에 실패하고 fail-safe 로 시작합니다. 시계를 맞추고 보관된 파일을 확인한 뒤 위와 같이 해제합니다.
-- 검증은 파일이 변조되지 않았는지만 확인하고 최신 파일인지는 확인하지 않습니다. 파일을 지우거나 이전 사본으로 바꾸면 다음 시작 때 경보 없이 정지가 풀리거나 그 사본 시점의 정지로 돌아갑니다. 백업에서 복구한 경우도 같으므로 복구 뒤 `shield halt` 로 확인합니다. 데이터 디렉터리의 쓰기 권한을 서비스 계정으로 제한하고 `halt-state.json` 을 파일 무결성 감시 대상에 넣으십시오. 클러스터에서는 다른 인스턴스가 현재 정지와 30일 안의 해제를 다시 전달합니다.
 - 원문 암호화 키(`history.raw_encryption_key_file`)를 바꾼 경우에도 같은 일이 생깁니다. 처음 추가하는 경우는 이전 키로 읽고 다시 저장하므로 해당하지 않습니다. 자세한 내용은 [data-protection.md 6.2](data-protection.md#62-키와-파일-권한) 를 참조하십시오.
 
-#### 4.6.6 자동 정지
+#### 4.6.6 정지 기록 파일이 없거나 오래된 경우
+
+- 정지 기록에는 변경할 때마다 커지는 세대 번호가 있습니다. Shield 는 변경할 때마다 최신 정지 기록의 사본(파일과 같은 위변조 검증 정보 포함)을 이력 DB 의 `meta` 테이블(`halt_record`)에, 변경 내역과 그 세대를 관리자 감사 로그(해시 체인, 4.6.2)에 남깁니다.
+- 시작할 때 파일이 없거나 이력 DB 의 사본보다 오래된 세대이면, 사본의 정지(운영자 정지, 남은 기간이 있는 자동 정지, 해제 기록)를 복구하고 파일을 다시 쓴 뒤 Critical `system.halted` 이벤트를 남깁니다. 파일 쓰기에 실패했던 경우(`shield_halt_record_write_failures_total`)가 아니라면 파일이 지워졌거나 이전 사본으로 바뀐 것이므로 데이터 디렉터리와 접근 기록을 점검합니다. `GET /admin/status` 의 `halt_record.startup_problem` 에도 표시됩니다.
+- 사본도 검증할 수 없거나 감사 로그에 남은 세대가 파일과 사본보다 새로워 현재 정지를 확정할 수 없으면, 가장 새로운 기록의 정지에 더해 fail-safe 정지로 시작합니다. 확인한 뒤 4.6.5 와 같이 `shield resume global --note "<확인 결과>"` 로 해제합니다.
+- `shield doctor` 의 `halt.record` 항목은 Shield 가 실행 중이 아니어도 파일과 사본을 비교하고(이력 DB 를 읽기 전용으로 엽니다) 다음 시작 때 복구하거나 fail-safe 로 시작할 상황이면 FAIL 로 알려 줍니다.
+- 비교할 사본이 없으면 처음 시작과 구별할 수 없으므로 경보 없이 시작합니다. 이력 DB 를 메모리에 두는 경우(정지 자체가 재시작 때 사라집니다), 시작할 때 이력 DB 를 열지 못해 메모리로 운영하는 경우, 이력 DB 를 새로 만든 경우가 해당합니다. 이때 시작 로그에 경고가 남고 `halt_record.rollback_check` 가 `false` 입니다. 처음 시작이나 이력 DB 가 있는 상태에서 처음 정지하기 전에는 아무 경보도 남지 않습니다.
+- 데이터 디렉터리 전체를 백업에서 복구한 경우처럼 파일과 이력 DB 가 함께 이전 시점으로 돌아간 경우는 정지 기록만으로는 구별되지 않습니다. 복구 뒤에는 `shield halt` 로 확인하고, 데이터 디렉터리의 쓰기 권한을 서비스 계정으로 제한하며 `halt-state.json` 과 이력 DB 를 파일 무결성 감시 대상에 넣으십시오. 클러스터에서는 다른 인스턴스가 현재 정지와 30일 안의 해제를 다시 전달합니다.
+
+#### 4.6.7 자동 정지
 
 - **서킷 브레이커**(`halt.auto`, 기본 꺼짐)
   - 한 클라이언트에서 `window`(기본 10분) 안에 치명적 에이전트 탐지가 `threshold`(기본 3)회 나오면 그 클라이언트의 에이전트 요청을 정지합니다. `scope: all` 이면 그 클라이언트의 모든 요청을 정지합니다(기본 `agents`).

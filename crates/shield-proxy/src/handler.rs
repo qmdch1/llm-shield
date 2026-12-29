@@ -34,6 +34,13 @@
 //!    `auth.required: false`, anonymous requests are the normal traffic
 //!    and meet the authenticated per-IP ceilings (rate and in-flight);
 //!    failed credentials stay on the strict ones.
+//!    Then (3a) the Cloudflare Access assertion (`auth.cloudflare_access`:
+//!    required on every request but `/healthz` when set; refused like a
+//!    wrong key) before the route is looked up, so the answer without a
+//!    valid one is the same 401 for every path; a path that is not served
+//!    still raises its step-4 event. CORS preflights of the served paths
+//!    carry no credentials and are answered at step 2, as without the
+//!    section
 //! 4. path/method allowlist (probe events). With `upstream.flavor:
 //!    ollama | auto`, Ollama's native routes map to the `/v1` endpoint whose
 //!    pipeline inspects them (`crate::ollama`; `auto` is confirmed after
@@ -41,11 +48,9 @@
 //!    see `responses_api`): creation continues through steps 5-11 on a chat
 //!    view of the request, the stored-response routes are answered after
 //!    step 7
-//! 5. Cloudflare Access assertion (`auth.cloudflare_access`: required on
-//!    every request when set; refused like a wrong key), then API key /
-//!    JWT auth (or, with `auth.cloudflare_access.key` and no
-//!    `Authorization` header, that key's policy for the assertion's
-//!    identity). A valid key used from a client address outside
+//! 5. API key / JWT auth (or, with `auth.cloudflare_access.key`, a valid
+//!    assertion (3a) and no `Authorization` header, that key's policy for
+//!    the assertion's identity). A valid key used from a client address outside
 //!    its `auth.keys[].allowed_ips` (also the `auth.jwt.key` /
 //!    `auth.cloudflare_access.key` policy key of a verified user) is answered and counted exactly like a wrong key (401
 //!    `invalid_api_key`, `record_auth_failure`, the per-IP rate limit) and
@@ -824,6 +829,81 @@ impl NetworkRefusal {
 /// (medium, the key id, the client address in the reason). Both are
 /// aggregated per client address and rule (OPS-1); the rules have gates
 /// of their own, so a wrong key sent first does not hide a stolen one.
+/// The event of a request to a path Shield does not serve (step 4, and
+/// step 3a for a request without a valid Cloudflare Access assertion):
+/// `admin_endpoint_probe` (a block-list violation) for paths only an
+/// attacker asks for, `path_not_allowed` for the others (see
+/// `crate::probe`).
+async fn unserved_path_event(
+    cx: &Ctx<'_>,
+    method: &Method,
+    headers: &HeaderMap,
+    tls: Option<bool>,
+    auth_required: bool,
+) {
+    match crate::probe::classify(&cx.path) {
+        // A request a web page can make a visitor's browser send (plain
+        // HTTP, no required authentication, a browser's own shape)
+        // earns its address no strike: the event is raised, marked.
+        crate::probe::ProbeClass::Probe
+            if crate::probe::strike_exempt(tls, auth_required, method, headers) =>
+        {
+            cx.transport_event_full(
+                DETECTOR,
+                Category::AdminEndpointProbe,
+                "admin_endpoint_probe",
+                Severity::High,
+                "admin endpoint probe (browser-shaped request on a plain-HTTP listener \
+                 without required authentication: no strike)",
+                Some("(browser-shaped, no strike)"),
+                false,
+                false,
+            )
+            .await;
+        }
+        crate::probe::ProbeClass::Probe => {
+            cx.transport_event(
+                Category::AdminEndpointProbe,
+                "admin_endpoint_probe",
+                Severity::High,
+                "admin endpoint probe",
+                true,
+            )
+            .await;
+        }
+        // Health / discovery polls of chat front-ends: informational.
+        crate::probe::ProbeClass::Discovery => {
+            cx.transport_event(
+                Category::PathNotAllowed,
+                "path_not_allowed",
+                Severity::Info,
+                "path not allowed (health / discovery endpoint)",
+                false,
+            )
+            .await;
+        }
+        crate::probe::ProbeClass::Other => {
+            cx.transport_event(
+                Category::PathNotAllowed,
+                "path_not_allowed",
+                Severity::Low,
+                "path not allowed",
+                false,
+            )
+            .await;
+        }
+    }
+}
+
+/// Whether Shield serves `path` (any method): an `inbound.allowed_paths`
+/// endpoint, an Ollama native route (`upstream.flavor`) or a Responses API
+/// route. A wrong method on a served path is a 405, not a 404.
+fn serves_path(path: &str, cfg: &shield_config::Config) -> bool {
+    (Endpoint::from_path(path).is_some() && cfg.inbound.allowed_paths.iter().any(|p| p == path))
+        || crate::ollama::route(cfg, path).is_some()
+        || crate::responses_api::Route::is_served_path(path, cfg)
+}
+
 async fn refuse_credentials(
     cx: &Ctx<'_>,
     presents_token: bool,
@@ -1343,6 +1423,43 @@ async fn handle_inner(
         return Err(ApiError::rate_limited(1));
     };
 
+    // 3a. Cloudflare Access (`auth.cloudflare_access`): every request
+    // needs a valid assertion, before the route is looked up and in
+    // addition to the credentials of step 5. A missing or invalid one is
+    // answered and counted like a wrong key, whatever else the request
+    // carries (fail closed: no keys, a key fetch that failed, an unknown
+    // `kid`, a bad claim), and whether or not Shield serves the path: a
+    // client without an assertion gets the same 401 for every path, so it
+    // learns nothing about which ones exist. A path that is not served
+    // still raises its step-4 event (`admin_endpoint_probe` for paths only
+    // an attacker asks for). `/healthz` is never asked for an assertion
+    // (load balancers; step 0 answers `GET` / `HEAD`, other methods get
+    // the step-4 404).
+    let mut cf_user = None;
+    if let Some(cf) = state
+        .inner
+        .cf_access
+        .as_ref()
+        .filter(|_| path != HEALTH_PATH)
+    {
+        if let Some(token) = cf_access_assertion(req.headers()) {
+            match cf.verify(token).await {
+                Ok(user) => cf_user = Some(user),
+                Err(e) => tracing::debug!(error = %e, "Cloudflare Access assertion rejected"),
+            }
+        }
+        if cf_user.is_none() {
+            if !serves_path(&path, cfg) {
+                let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
+                unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required).await;
+            }
+            if ip_blocked {
+                return Err(ApiError::blocked(&cfg.messages));
+            }
+            return Err(refuse_credentials(&cx, presents_token, None).await);
+        }
+    }
+
     // Responses API routes (`inbound.responses_api`): creation runs the chat
     // pipeline below on a chat view of the request (`responses_api`); the
     // stored-response routes are answered after step 7.
@@ -1380,63 +1497,8 @@ async fn handle_inner(
         .or_else(|| native.map(crate::ollama::Route::endpoint))
         .or(responses.as_ref().map(|_| Endpoint::ChatCompletions));
     let Some(endpoint) = endpoint else {
-        match crate::probe::classify(&path) {
-            // A request a web page can make a visitor's browser send (plain
-            // HTTP, no required authentication, a browser's own shape)
-            // earns its address no strike: the event is raised, marked.
-            crate::probe::ProbeClass::Probe
-                if crate::probe::strike_exempt(
-                    req.extensions().get::<ConnInfo>().map(|c| c.tls),
-                    cfg.auth.required,
-                    &method,
-                    req.headers(),
-                ) =>
-            {
-                cx.transport_event_full(
-                    DETECTOR,
-                    Category::AdminEndpointProbe,
-                    "admin_endpoint_probe",
-                    Severity::High,
-                    "admin endpoint probe (browser-shaped request on a plain-HTTP listener \
-                     without required authentication: no strike)",
-                    Some("(browser-shaped, no strike)"),
-                    false,
-                    false,
-                )
-                .await;
-            }
-            crate::probe::ProbeClass::Probe => {
-                cx.transport_event(
-                    Category::AdminEndpointProbe,
-                    "admin_endpoint_probe",
-                    Severity::High,
-                    "admin endpoint probe",
-                    true,
-                )
-                .await;
-            }
-            // Health / discovery polls of chat front-ends: informational.
-            crate::probe::ProbeClass::Discovery => {
-                cx.transport_event(
-                    Category::PathNotAllowed,
-                    "path_not_allowed",
-                    Severity::Info,
-                    "path not allowed (health / discovery endpoint)",
-                    false,
-                )
-                .await;
-            }
-            crate::probe::ProbeClass::Other => {
-                cx.transport_event(
-                    Category::PathNotAllowed,
-                    "path_not_allowed",
-                    Severity::Low,
-                    "path not allowed",
-                    false,
-                )
-                .await;
-            }
-        }
+        let tls = req.extensions().get::<ConnInfo>().map(|c| c.tls);
+        unserved_path_event(&cx, &method, req.headers(), tls, cfg.auth.required).await;
         return Err(route_not_found(&path, &cfg.inbound));
     };
     let route_method = native.map_or_else(|| endpoint.method(), crate::ollama::Route::method);
@@ -1469,26 +1531,6 @@ async fn handle_inner(
     // connection info has no known address, so a key with networks fails
     // closed there.
     let client = (!source.peer_ip.is_unspecified() && !unresolved).then_some(source.client_ip);
-    // Cloudflare Access (`auth.cloudflare_access`): every request needs a
-    // valid assertion, before and in addition to the credentials below.
-    // A missing or invalid one is answered and counted like a wrong key,
-    // whatever else the request carries (fail closed: no keys, a key
-    // fetch that failed, an unknown `kid`, a bad claim).
-    let mut cf_user = None;
-    if let Some(cf) = &state.inner.cf_access {
-        if let Some(token) = cf_access_assertion(req.headers()) {
-            match cf.verify(token).await {
-                Ok(user) => cf_user = Some(user),
-                Err(e) => tracing::debug!(error = %e, "Cloudflare Access assertion rejected"),
-            }
-        }
-        if cf_user.is_none() {
-            if ip_blocked {
-                return Err(ApiError::blocked(&cfg.messages));
-            }
-            return Err(refuse_credentials(&cx, presents_token, None).await);
-        }
-    }
     // `auth.cloudflare_access.key`: a request with a valid assertion and
     // no `Authorization` header is served under that key's policy as the
     // assertion's identity (like a JWT user under `auth.jwt.key`).
@@ -3383,7 +3425,10 @@ pub(crate) fn upstream_request(
 ) -> reqwest::RequestBuilder {
     // Shield's `x-request-id` and credential. No total timeout here: a
     // total timer also covers the response body and would cut long streams
-    // (see `forward_generation` for the limits).
+    // (see `forward_generation` for the limits). With
+    // `upstream.url_replaces_v1` the client path's `/v1` is replaced by the
+    // path of `upstream.url` instead of appended to it.
+    let path = state.config().upstream.upstream_path(path);
     let url = format!("{}{}", state.inner.upstream_base, path);
     let mut rb = state
         .inner

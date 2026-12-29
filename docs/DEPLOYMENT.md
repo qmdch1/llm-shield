@@ -557,7 +557,24 @@ auth:
 | Without `key` (default) | The token is required **in addition** to Shield's own authentication: clients still send `Authorization: Bearer` with a Shield key (or `auth.jwt` token) |
 | With `key: <auth.keys id>` | A request with a valid token and no `Authorization` header is served under that key's policy (models, limits, quota, `allowed_ips`), each identity with its own rate-limit bucket. A request that sends `Authorization` is checked as usual |
 
-Shield must be able to reach `https://<team_domain>` directly (an outbound firewall must allow it; like `auth.jwt.jwks_url`, the fetch does not go through an HTTP proxy). `/healthz` needs no token. The token is required on every API request once the section is set, so set it only when every client comes through Access. Requiring the token as well as a key is the default because it keeps two independent checks; with `key`, Access alone decides who gets in. With a tunnel, `originRequest.access` can also make `cloudflared` check the token.
+Shield fetches the keys from `https://<team_domain>` directly (an outbound firewall must allow it). A host that reaches the internet only through an HTTP proxy names it in `auth.key_fetch_proxy` (below). `/healthz` needs no token. Every other path needs it once the section is set, and it is checked before Shield looks at the path: without a valid token, a path Shield serves and one it does not get the same `401`, so a client that did not pass Access cannot tell which paths exist (a probe of an admin path is still recorded as `admin_endpoint_probe`). Set the section only when every client comes through Access. Requiring the token as well as a key is the default because it keeps two independent checks; with `key`, Access alone decides who gets in. With a tunnel, `originRequest.access` can also make `cloudflared` check the token.
+
+```yaml
+auth:
+  # Only for a host without direct internet access. Used for the Access
+  # certs and auth.jwt.jwks_url; nothing else goes through it.
+  key_fetch_proxy: "http://proxy.example.com:3128"
+  # key_fetch_proxy: "http://${KEY_PROXY_USER}:${KEY_PROXY_PASSWORD}@proxy.example.com:3128"
+```
+
+| | |
+|---|---|
+| Form | `http://host:port` or `https://host:port`, no path; checked when the configuration loads (the value is not repeated in the error) |
+| HTTPS key URLs | Tunnelled with `CONNECT`; the key server's certificate is verified as without a proxy |
+| `user:password@` | Sent to the proxy only, as `Proxy-Authorization: Basic`. Admin API configuration previews show the proxy's scheme and host only; keep the credentials in the environment (`${VAR}`) |
+| Environment | `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are not read; without `key_fetch_proxy` the keys are fetched directly |
+| Keys it fetches | `auth.jwt.jwks_url`, the `auth.cloudflare_access` certs and `admin.jwt.jwks_url` (administrator single sign-on) |
+| Change | Reloads (`shield reload`); the key caches start over. For `admin.jwt` the change applies at restart |
 
 ### AI Gateway as Shield's upstream
 
@@ -576,7 +593,25 @@ upstream:
 
 Each entry has `value` (shown like any setting) or `secret` (written like `upstream.api_key`, usually `${VAR}`; never logged, redacted in the admin API's configuration previews). Hop-by-hop headers, `Host`, `Content-Length`, `Transfer-Encoding` and the headers Shield sets itself (`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Encoding`, `Expect`, `X-Request-Id`, `X-Shield-*`) are refused when the configuration loads. The headers go with every request Shield proxies to the upstream, with the refusal-integrity probe and with the upstream probe of `shield doctor`; a change takes effect after a restart.
 
-Shield appends `/v1/chat/completions` (and the other `/v1` paths) to `upstream.url`, so only endpoints of that shape work: the REST API above does, the gateway's `compat` and provider-native URLs (`.../compat/chat/completions`, `.../openai/chat/completions`) do not. Model names have the form `@cf/author/model`. This was not run: check one request before relying on it, `/v1/models` included. Prompts leave your network.
+By default Shield appends the client path (`/v1/chat/completions`, `/v1/models`, ...) to `upstream.url`; the REST API above works that way, with model names of the form `@cf/author/model`. The gateway's OpenAI-compatible endpoint `https://gateway.ai.cloudflare.com/v1/<ACCOUNT_ID>/<GATEWAY_ID>/compat` already stands for `/v1` (chat completions are at `.../compat/chat/completions`). For it, `upstream.url_replaces_v1: true` replaces the client path's `/v1` with `upstream.url` instead of appending it:
+
+```yaml
+upstream:
+  url: "https://gateway.ai.cloudflare.com/v1/<ACCOUNT_ID>/<GATEWAY_ID>/compat"
+  url_replaces_v1: true        # /v1/chat/completions -> .../compat/chat/completions
+  api_key: ${PROVIDER_API_KEY} # sent as Authorization: Bearer
+  headers:
+    cf-aig-authorization: { secret: "Bearer ${CF_AIG_TOKEN}" }   # authenticated gateway
+```
+
+| | |
+|---|---|
+| Paths | Only a leading `/v1` segment is replaced (`/v1/models` -> `<url>/models`); every request Shield sends upstream, the integrity probe (`integrity_probe`) and the upstream probe of `shield doctor` follow it |
+| Needs | `upstream.flavor: openai` (the default) and an `upstream.url` with a path; refused at load otherwise |
+| Change | Restart, like `upstream.url` |
+| Default `false` | Existing configurations are unchanged. Shield warns when `upstream.url` ends in `/v1` without it (requests would go to `.../v1/v1/...`) |
+
+The same option fits any OpenAI-compatible base that carries its own prefix, for example a provider-native gateway URL (`.../<GATEWAY_ID>/openai`). Model names on `compat` name the provider. This was not run against Cloudflare: check one request before relying on it, `/v1/models` included. Prompts leave your network.
 
 ### Check that it works
 
@@ -586,7 +621,7 @@ Shield appends `/v1/chat/completions` (and the other `/v1` paths) to `upstream.u
 | Streaming | [streaming command](#check-commands) | Text arrives piece by piece |
 | Client address | `shield requests --limit 1` | Your address, not the proxy's |
 | Body limit | [5 MB request](#check-commands) | Not `413` |
-| Admin not exposed | `curl -i https://llm.example.com/admin/status` | `404` |
+| Admin not exposed | `curl -i https://llm.example.com/admin/status` | `404` (`401` with `auth.cloudflare_access` and no Access token) |
 
 ### Pitfalls
 

@@ -2,6 +2,28 @@
 
 Changes that operators and integrators need to know about, newest first. Upgrade instructions: [docs/INSTALL.md, section 6](docs/INSTALL.md#6-upgrading).
 
+## Unreleased
+
+### Added
+
+- **Kill switch: the halt record is anchored.** `halt-state.json` carries a generation, and a sealed copy is kept in the history database with one admin audit row per halt change (`[halt] engaged|released|expired <target>`). A record that is missing or older than that copy at startup is replaced by it: the halts in effect (operator halts, automatic halts with their remaining time, releases) are restored and a Critical `system.halted` event is published. If the halts cannot be established (the copy does not verify, or the audit trail names a newer generation), Shield starts fail-safe. Without the history database (in memory, not opened at start, newly created) nothing is compared and nothing is raised. New `shield doctor` check `halt.record` and `/admin/status` section `halt_record`.
+- **Kill switch: halt audit rows survive an audit-store outage.** Halts are still accepted while the audit store cannot be written; their audit rows wait in memory and in the halt record (up to 1,000) and are written with their original time and actor once it can be, also after a restart. `system.degraded` events report when they wait, are written, or are dropped.
+- **`auth.key_fetch_proxy`:** an HTTP(S) proxy for fetching the `auth.jwt` JWKS, the Cloudflare Access certs and the `admin.jwt` JWKS on hosts without direct internet access. HTTPS goes through `CONNECT` with certificates verified; credentials in the URL go to the proxy only; proxy environment variables are never read.
+- **`upstream.url_replaces_v1`:** for OpenAI-compatible upstream bases that carry their own prefix (such as Cloudflare AI Gateway `.../compat`), the client path's `/v1` is replaced instead of appended; the integrity probe and `shield doctor` follow it. Default unchanged; a `upstream.url` ending in `/v1` without it is warned about.
+- **Tool guard: npm across releases.** npm and npx commands are read as every npm release from 9.0.0 to 11.21.3 reads them: a package name after a setting that npm 11 reads with a value and npm 9/10 read as a flag (or the reverse) is judged, and so are the registry and `--call` of each reading. A bare `--package` is judged as the package `true`, as npm reads it. npm's `package` and `call` settings are read from `npm_config_package` / `npm_config_call`, `npm config set` and a `.npmrc` the call writes.
+- **Tool guard: sensitive attributes in interpreter requests.** The literal URL, body, JSON, data and parameters of requests written in interpreter one-liners (`python -c`, `node -e`, code tools) and PowerShell hashtable bodies (`-Body @{...}`, `-Form @{...}`) are checked like curl bodies.
+- **Release files: provenance and SBOM.** Every file of a release has a build-provenance attestation (GitHub, Sigstore). Each binary archive gets a CycloneDX SBOM (`shield-<target>.cdx.json`, read from the dependency list embedded in the binary), listed in the signed `SHA256SUMS` and attested against its archive. Verification: [docs/INSTALL.md](docs/INSTALL.md) and deploy/packaging/README.md.
+
+### Changed
+
+- **`auth.cloudflare_access` is checked before the route.** Without a valid assertion every path but `/healthz` gets the same 401, so a client that did not pass Access cannot tell which paths exist; probe events for unserved paths are still recorded (an unauthenticated admin-path probe now also counts as an authentication failure).
+- CI: a `workflow-lint` job audits the workflows with zizmor (pinned); `dtolnay/rust-toolchain` is pinned to a commit of its default branch; Dependabot waits 7 days before proposing a new release (security updates are exempt); the release's static-binary and tag checks no longer depend on pipe timing.
+- Dependencies: quick-xml 0.43; Docker base images (rust, debian) at their current digests.
+
+### Fixed
+
+- CI: the new `unnecessary_box_pin` clippy lint of Rust 1.101, and two pipeline tests that could fail on a loaded runner (they checked an error kind or a slot count that depends on timing; what they verify is unchanged).
+
 ## 0.2.0 (beta): enterprise round (2026-12)
 
 `shield --version` reports 0.2.0. Still a beta: see "Known limits".

@@ -1048,6 +1048,8 @@ pub(crate) struct ProbeDeps {
     pub shadow: bool,
     pub client: reqwest::Client,
     pub upstream_base: String,
+    /// `upstream.url_replaces_v1`: the probe paths map like the proxy's.
+    pub url_replaces_v1: bool,
     pub api_key: Option<String>,
     /// `upstream.headers`, like the proxy's own upstream requests.
     pub headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
@@ -1222,7 +1224,14 @@ impl ProbeDeps {
         let id = Uuid::now_v7();
         let mut rb = self
             .client
-            .request(method, format!("{}{}", self.upstream_base, path))
+            .request(
+                method,
+                format!(
+                    "{}{}",
+                    self.upstream_base,
+                    shield_config::UpstreamConfig::map_path(self.url_replaces_v1, path)
+                ),
+            )
             .timeout(self.cfg.timeout.0)
             .header("x-request-id", id.to_string());
         if let Some(k) = &self.api_key {
@@ -2449,11 +2458,35 @@ mod tests {
             shadow: false,
             client: crate::tls::http_client_builder().build().unwrap(),
             upstream_base,
+            url_replaces_v1: false,
             api_key: None,
             headers: std::sync::Arc::new([]),
             registry: Registry::new(),
             require_request_id_echo: false,
         }
+    }
+
+    /// With `upstream.url_replaces_v1` the probe asks the same upstream
+    /// paths as the proxy: `/v1/models` is `<url>/models`.
+    #[test]
+    fn probe_paths_follow_url_replaces_v1() {
+        let base = "https://gw.example.com/acct/gw/compat".to_string();
+        let mut d = deps(base.clone());
+        let url = |d: &ProbeDeps, p: &str| {
+            d.request(reqwest::Method::GET, p)
+                .0
+                .build()
+                .unwrap()
+                .url()
+                .to_string()
+        };
+        assert_eq!(url(&d, "/v1/models"), format!("{base}/v1/models"));
+        d.url_replaces_v1 = true;
+        assert_eq!(url(&d, "/v1/models"), format!("{base}/models"));
+        assert_eq!(
+            url(&d, "/v1/chat/completions"),
+            format!("{base}/chat/completions")
+        );
     }
 
     /// Probe replies go through the same content decoding as proxied
