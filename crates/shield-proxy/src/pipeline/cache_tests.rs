@@ -388,14 +388,19 @@ async fn failed_timed_out_or_over_budget_inspections_are_not_stored() {
     assert!(!r.failures.is_empty());
     assert_eq!(stats(&failing).inserts, 0);
 
-    // A detector past its deadline: nothing is stored.
+    // A detector past its deadline: nothing is stored. On a loaded machine
+    // the same deadline can end normalization first, reported as an
+    // exhausted budget instead of a timeout; either way nothing is stored.
     let slow = registry(64).with_detector(Extra::new(ExtraMode::Sleep));
     let t = Duration::from_millis(100);
     let r = run_inbound(&slow, &who, &segs, PassTimeouts::from((t, t, 64 << 20))).await;
-    assert!(r
-        .failures
-        .iter()
-        .any(|(_, e)| matches!(e, DetectorError::Timeout)));
+    assert!(
+        r.failures
+            .iter()
+            .any(|(_, e)| { matches!(e, DetectorError::Timeout) || budget::is_exhausted_error(e) }),
+        "{:?}",
+        r.failures
+    );
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(stats(&slow).inserts, 0);
 
