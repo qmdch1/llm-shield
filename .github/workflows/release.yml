@@ -254,6 +254,10 @@ jobs:
   # (deploy/packaging/README.md); a build-only dry run signs with a throwaway
   # key made here, so that it exercises the same steps. The secrets are
   # visible to this job only, and only when it builds a release.
+  # A release runs this job in the `release` environment, which holds the
+  # signing secrets and admits only the default branch and `v*` tags (repo
+  # settings): a workflow run from any other branch cannot read them. A dry
+  # run uses no environment.
   # It also makes the SBOM of every binary archive (scripts/make-sboms.sh) and
   # hands them to release-assets.sh, so that SHA256SUMS (and its signature)
   # cover them like every other release file.
@@ -261,6 +265,7 @@ jobs:
     name: packages, offline bundles, signed checksums
     needs: [prepare, build, models]
     runs-on: ubuntu-latest
+    environment: ${{ needs.prepare.outputs.publish == 'true' && 'release' || '' }}
     permissions:
       contents: read
     env:
