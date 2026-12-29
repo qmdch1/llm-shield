@@ -992,6 +992,16 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<String> {
     }
     if let Ok(Some(c)) = crate::ClassifierConfig::from_detectors(&ib.detectors) {
         w.extend(c.warnings());
+        if cfg.failure_policy == crate::FailurePolicy::Open && c.over_limit.is_none() {
+            w.push(
+                "failure_policy is open, but a request over the classifier's size limits \
+                 (max_windows, max_request_windows of inbound.detectors.classifier) is refused: \
+                 inbound.detectors.classifier.over_limit is refuse unless set. Set over_limit: \
+                 rules_only to forward such requests judged by the rule detectors and a sample \
+                 of their windows, or over_limit: refuse to keep the refusal without this note"
+                    .into(),
+            );
+        }
         if c.concurrency > 0
             && ib.inspect_concurrency > 1
             && c.concurrency >= ib.inspect_concurrency
@@ -1326,6 +1336,35 @@ mod tests {
             "inbound: { detectors: { classifier: { enabled: true, max_windows: 129 } } }\n"
         )
         .is_err());
+    }
+
+    /// `failure_policy: open` with the classifier on and `over_limit`
+    /// unset: a note that requests over its size limits are refused anyway.
+    /// Setting `over_limit` (either way), `failure_policy: closed` or the
+    /// classifier off: no note.
+    #[test]
+    fn classifier_over_limit_is_noted_under_failure_policy_open() {
+        let noted = |extra: &str| {
+            load(extra)
+                .unwrap()
+                .warnings()
+                .iter()
+                .any(|w| w.contains("over_limit is refuse unless set"))
+        };
+        let on = |settings: &str| {
+            format!("inbound: {{ detectors: {{ classifier: {{ enabled: true{settings} }} }} }}\n")
+        };
+        assert!(noted(&format!("failure_policy: open\n{}", on(""))));
+        assert!(!noted(&format!(
+            "failure_policy: open\n{}",
+            on(", over_limit: refuse")
+        )));
+        assert!(!noted(&format!(
+            "failure_policy: open\n{}",
+            on(", over_limit: rules_only")
+        )));
+        assert!(!noted(&on("")));
+        assert!(!noted("failure_policy: open\n"));
     }
 
     /// Raw bodies are stored encrypted or not at all: `store_raw` without

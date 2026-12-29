@@ -651,11 +651,17 @@ pub fn check_classifier(cfg: &Config) -> Check {
                 Status::Ok,
                 format!(
                     "{} (model verified in {}): {} and {last} are judged on this host's CPU, at \
-                     most {} windows per request",
+                     most {} windows per request; a request over the limits is {}",
                     spec.name,
                     cfg.media_models_dir().display(),
                     judged.join(", "),
-                    c.max_request_windows
+                    c.max_request_windows,
+                    match c.over_limit() {
+                        shield_config::ClassifierOverLimit::Refuse =>
+                            "refused (over_limit: refuse)",
+                        shield_config::ClassifierOverLimit::RulesOnly =>
+                            "forwarded, judged by the rules and what fits (over_limit: rules_only)",
+                    }
                 ),
             )
         }
@@ -1484,7 +1490,8 @@ mod tests {
             assert!(
                 c.message.contains(
                     "user prompts, tool results and documents are judged on this host's CPU, at \
-                     most 256 windows per request"
+                     most 256 windows per request; a request over the limits is refused \
+                     (over_limit: refuse)"
                 ),
                 "{}",
                 c.message

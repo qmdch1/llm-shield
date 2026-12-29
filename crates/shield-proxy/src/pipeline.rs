@@ -31,12 +31,21 @@
 //!   `inbound.detectors.classifier`, D40) is CPU work on this host like the
 //!   cheap pass, and its failures follow the global `failure_policy`. It
 //!   first counts the windows the request needs computed, without
-//!   computing any, and fails at once when they exceed the request's
+//!   computing any, and stops at once when they exceed the request's
 //!   allowance (`max_request_windows`); its deadline is the classifier's
 //!   `timeout` plus `timeout_per_window_ms` per window, and its work takes
 //!   a classifier slot (`concurrency`, fewer than the inspection slots).
 //!   It is skipped when the request is refused anyway (the findings block,
 //!   or a failure under `failure_policy: closed`). See [`run_local_pass`].
+//!   A request over the classifier's size limits (a text over
+//!   `max_windows`, a request over `max_request_windows`, or out of time
+//!   once its deadline stopped growing with its windows) is not a failure:
+//!   `over_limit` decides, whatever `failure_policy` says. `refuse` (the
+//!   default) adds a finding of category `detector_failure` naming the
+//!   limit, which blocks the request (no strike) and keeps the guard pass
+//!   from starting; `rules_only` judges what fits the limits, lets the
+//!   request go on and publishes a `system.degraded` event
+//!   ([`InboundResult::degraded`]).
 //! * The remote pass (guard model servers) uses `guard.timeout`, and its
 //!   failures follow `guard.failure_policy` (default `open`), not the
 //!   global one: with `open` they go to [`InboundResult::degraded`] (the
@@ -90,7 +99,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use shield_config::FailurePolicy;
+use shield_config::{is_classifier_over_limit, ClassifierOverLimit, FailurePolicy};
 use shield_core::budget::{self, Exhausted};
 use shield_core::{
     Action, Cost, Detector, DetectorError, EventKind, Finding, InspectCtx, Normalizer, Registry,
@@ -153,6 +162,10 @@ pub struct PassTimeouts {
     pub failure: FailurePolicy,
     /// What the local model pass judges ([`ModelInputs`]).
     pub model_inputs: ModelInputs,
+    /// What a request over the classifier's size limits gets
+    /// (`inbound.detectors.classifier.over_limit`; refused unless set with
+    /// [`PassTimeouts::with_over_limit`]).
+    pub over_limit: ClassifierOverLimit,
 }
 
 /// What the local model pass judges of a request.
@@ -220,6 +233,7 @@ impl From<(Duration, Duration, usize, FailurePolicy)> for PassTimeouts {
             expensive_failure,
             failure: FailurePolicy::default(),
             model_inputs: ModelInputs::default(),
+            over_limit: ClassifierOverLimit::default(),
         }
     }
 }
@@ -248,6 +262,12 @@ impl PassTimeouts {
     /// Sets what the local model pass judges.
     pub fn with_model_inputs(mut self, inputs: ModelInputs) -> Self {
         self.model_inputs = inputs;
+        self
+    }
+
+    /// Sets what a request over the classifier's size limits gets.
+    pub fn with_over_limit(mut self, over_limit: ClassifierOverLimit) -> Self {
+        self.over_limit = over_limit;
         self
     }
 }
@@ -293,7 +313,8 @@ pub struct InboundResult {
     /// (detector id, error) for detectors that failed or timed out.
     pub failures: Vec<(&'static str, DetectorError)>,
     /// Expensive-pass (guard) failures let through by
-    /// `guard.failure_policy: open` (already published as
+    /// `guard.failure_policy: open`, and classifier size limits passed under
+    /// `over_limit: rules_only` (both already published as
     /// `system.degraded`; not in `failures`).
     pub degraded: Vec<(&'static str, DetectorError)>,
     /// Normalized user-visible prompt text (for response correlation).
@@ -1237,8 +1258,25 @@ pub(crate) async fn run_inbound_gated(
         .await?;
         result.findings.extend(local.findings);
         result.job_findings.extend(local.job_findings);
+        // Over the size limits: `over_limit` decides, not `failure_policy`.
+        let mut over = Vec::new();
         for (id, e) in local.failures {
-            push_failure(&mut result, id, e);
+            if over_limit_error(&e) {
+                over.push((id, e));
+            } else {
+                push_failure(&mut result, id, e);
+            }
+        }
+        if !over.is_empty() {
+            match timeouts.over_limit {
+                ClassifierOverLimit::Refuse => result
+                    .findings
+                    .extend(over.iter().map(|(id, e)| over_limit_finding(id, e))),
+                ClassifierOverLimit::RulesOnly => {
+                    over_limit_degraded(registry, base, &over).await;
+                    result.degraded.extend(over);
+                }
+            }
         }
     }
     // The guard model costs a call to a model server: not made for a request
@@ -1269,7 +1307,7 @@ pub(crate) async fn run_inbound_gated(
                 if !expensive.failures.is_empty() {
                     guard_degraded(registry, base, &expensive.failures, &opened).await;
                 }
-                result.degraded = expensive.failures;
+                result.degraded.extend(expensive.failures);
             }
         }
     }
@@ -1450,6 +1488,99 @@ async fn guard_degraded(
     registry.publish(&ev).await;
 }
 
+/// True when `e` reports a request over the classifier's size limits
+/// (`shield_config::CLASSIFIER_OVER_LIMIT`).
+fn over_limit_error(e: &DetectorError) -> bool {
+    matches!(e, DetectorError::Failed(m) if is_classifier_over_limit(m))
+}
+
+/// The rule naming the size limit an over-limit error reports.
+fn over_limit_rule(e: &DetectorError) -> &'static str {
+    let key = shield_config::CLASSIFIER_KEY;
+    let m = match e {
+        DetectorError::Failed(m) => m.as_str(),
+        DetectorError::Timeout => "",
+    };
+    if m.contains(&format!("{key}.max_request_windows")) {
+        "over_limit.max_request_windows"
+    } else if m.contains(&format!("{key}.max_windows")) {
+        "over_limit.max_windows"
+    } else {
+        "over_limit.deadline"
+    }
+}
+
+/// What an over-limit error says, without its prefix (the finding's rule
+/// says it is over the limit; evidence is short).
+fn over_limit_message(e: &DetectorError) -> &str {
+    match e {
+        DetectorError::Failed(m) => m
+            .strip_prefix(shield_config::CLASSIFIER_OVER_LIMIT)
+            .map_or(m.as_str(), |m| m.trim_start_matches([':', ' '])),
+        DetectorError::Timeout => "timed out",
+    }
+}
+
+/// `over_limit: refuse`: a `detector_failure` finding that blocks the
+/// request (the policy blocks on it; it is not a strike) and names the
+/// limit in its rule and evidence.
+fn over_limit_finding(id: &'static str, e: &DetectorError) -> Finding {
+    Finding::new(
+        id,
+        over_limit_rule(e),
+        shield_core::Category::DetectorFailure,
+        shield_core::Method::Deterministic,
+        1.0,
+    )
+    .with_stage(Stage::RequestPrompt)
+    .with_evidence(format!("over_limit: refuse; {}", over_limit_message(e)))
+}
+
+/// `over_limit: rules_only`: the request goes on, judged by the rule
+/// detectors and by the classifier on what fit its limits; one
+/// `system.degraded` event says which limit it passed.
+async fn over_limit_degraded(
+    registry: &Registry,
+    base: &InspectCtx,
+    over: &[(&'static str, DetectorError)],
+) {
+    let key = shield_config::CLASSIFIER_KEY;
+    tracing::warn!(
+        rules = ?over.iter().map(|(_, e)| over_limit_rule(e)).collect::<Vec<_>>(),
+        "request over the classifier's size limits; judged by the rule detectors and what fit \
+         the limits (over_limit: rules_only)"
+    );
+    let findings = over
+        .iter()
+        .map(|(id, e)| {
+            Finding::new(
+                *id,
+                over_limit_rule(e),
+                shield_core::Category::DetectorFailure,
+                shield_core::Method::Deterministic,
+                1.0,
+            )
+            .with_stage(Stage::RequestPrompt)
+            .with_evidence(format!("over_limit: rules_only; {}", over_limit_message(e)))
+        })
+        .collect();
+    let ev = SecurityEvent::new(
+        EventKind::SystemDegraded,
+        base.source.clone(),
+        Stage::RequestPrompt,
+        Action::Allow,
+    )
+    .with_request(base.request_id, base.path.clone())
+    .with_severity(Severity::High)
+    .with_findings(findings)
+    .with_shadow(base.shadow)
+    .with_reason(format!(
+        "request over the classifier's size limits (inbound.detectors.{key}.over_limit: \
+         rules_only)"
+    ));
+    registry.publish(&ev).await;
+}
+
 /// Result of one detector on one text.
 struct Outcome {
     id: &'static str,
@@ -1510,9 +1641,15 @@ async fn run_pass(
 }
 
 /// A text of the local model pass with windows to compute.
+#[derive(Clone, Copy)]
 struct Pending {
     job: usize,
     text: usize,
+    /// Windows it needs computed (0 for a later copy of a text already
+    /// counted: the cache serves it).
+    windows: usize,
+    /// [`fingerprint`] of the text.
+    fp: u64,
 }
 
 /// What the first hop of the local model pass found.
@@ -1543,9 +1680,11 @@ struct LocalPlan {
 ///    right there from the cache; its outcome is final, like a refusal (a
 ///    text longer than `max_windows`).
 /// 2. Judge the texts with windows to compute, when their windows fit
-///    `timeouts.model_windows`; over it the pass fails at once and nothing
-///    is computed. The deadline, counted from the start of step 1, grows
-///    by `model_per_window` per window, up to
+///    `timeouts.model_windows`; over it the request is over the limit:
+///    with `over_limit: refuse` nothing is computed, with `rules_only` the
+///    texts that fit are judged (the latest first, then from the first
+///    on). The deadline, counted from the start of step 1, grows by
+///    `model_per_window` per window, up to
 ///    [`shield_config::CLASSIFIER_MAX_DEADLINE`]. The request waits until
 ///    that deadline for a slot of `model_gate` (none: the pass fails),
 ///    then for an inspection slot as usual ([`Busy`]); the texts run in
@@ -1556,7 +1695,12 @@ struct LocalPlan {
 /// by the handler). A missed deadline is a timeout
 /// ([`DetectorError::Timeout`]), not an exhausted detection budget: a
 /// legitimate large request must not count as a strike (D114) where the
-/// policy lets failures through.
+/// policy lets failures through. Failures caused by the request's size
+/// carry [`shield_config::CLASSIFIER_OVER_LIMIT`] (`over_limit` applies to
+/// them, see [`run_inbound_gated`]): a text over `max_windows`, windows
+/// over the allowance, counting that ran out of time with more windows
+/// counted than the allowance, and a missed deadline or classifier slot
+/// when the deadline had stopped growing with the windows.
 async fn run_local_pass(
     registry: &Registry,
     jobs: &Arc<Vec<Job>>,
@@ -1606,29 +1750,91 @@ async fn run_local_pass(
             return Ok(());
         }
     };
-    let failed = plan.outcomes.iter().any(|o| o.error.is_some());
+    let allowance = timeouts.model_windows;
+    let over_allowance = |windows: usize, what: &str| {
+        format!(
+            "{}: the request needs {what}{windows} windows computed, more than \
+             inbound.detectors.{key}.max_request_windows ({allowance})",
+            shield_config::CLASSIFIER_OVER_LIMIT
+        )
+    };
+    let mut plan = plan;
+    // Counting ran out of time with more windows counted than the request
+    // may compute: its size, not the load, stopped it.
+    if plan.timed_out && plan.windows > allowance {
+        let e = over_allowance(plan.windows, "at least ");
+        for o in &mut plan.outcomes {
+            if matches!(o.error, Some(DetectorError::Timeout)) {
+                o.error = Some(DetectorError::Failed(format!(
+                    "{e}; counting them ran out of time, it was not judged"
+                )));
+            }
+        }
+    }
+    let over = plan
+        .outcomes
+        .iter()
+        .any(|o| o.error.as_ref().is_some_and(over_limit_error));
+    let failed = plan
+        .outcomes
+        .iter()
+        .any(|o| o.error.as_ref().is_some_and(|e| !over_limit_error(e)));
     collect_pass(result, &HashMap::new(), &Mutex::new(plan.outcomes), None);
     if plan.pending.is_empty()
         || plan.timed_out
         || (failed && timeouts.failure == FailurePolicy::Closed)
+        || (over && timeouts.over_limit == ClassifierOverLimit::Refuse)
     {
         return Ok(());
     }
-    if plan.windows > timeouts.model_windows {
-        let e = format!(
-            "{key}: the request needs {} windows computed, more than \
-             inbound.detectors.{key}.max_request_windows ({}); it was not judged",
-            plan.windows, timeouts.model_windows
-        );
-        fail_all(result, &ids, || DetectorError::Failed(e.clone()));
-        return Ok(());
+    let mut pending = plan.pending;
+    let mut windows = plan.windows;
+    if windows > allowance {
+        let e = over_allowance(windows, "");
+        match timeouts.over_limit {
+            ClassifierOverLimit::Refuse => {
+                let e = format!("{e}; it was not judged");
+                fail_all(result, &ids, || DetectorError::Failed(e.clone()));
+                return Ok(());
+            }
+            // Judge the texts that fit, the latest first.
+            ClassifierOverLimit::RulesOnly => {
+                let total = pending.len();
+                (pending, windows) = fit_allowance(&pending, allowance);
+                let e = format!(
+                    "{e}; {} of its {total} texts to compute were judged",
+                    pending.len()
+                );
+                fail_all(result, &ids, || DetectorError::Failed(e.clone()));
+                if pending.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // 2. Judge.
+    // Past CLASSIFIER_MAX_DEADLINE the deadline no longer grows with the
+    // windows: running out of time (or of the wait for a classifier slot)
+    // is then the request's size, and over the limit.
+    let capped = shield_config::classifier_deadline_capped(
+        timeouts.model,
+        timeouts.model_per_window,
+        windows,
+    );
+    let out_of_time = || {
+        DetectorError::Failed(format!(
+            "{}: the request needs {windows} windows computed; its deadline \
+             (inbound.detectors.{key}.timeout + timeout_per_window_ms each) stops growing at \
+             {} s; it was not judged in full",
+            shield_config::CLASSIFIER_OVER_LIMIT,
+            shield_config::CLASSIFIER_MAX_DEADLINE.as_secs()
+        ))
+    };
     let until = started.checked_add(shield_config::classifier_deadline(
         timeouts.model,
         timeouts.model_per_window,
-        plan.windows,
+        windows,
     ));
     let left = || {
         until.map_or(Duration::MAX, |u| {
@@ -1638,6 +1844,10 @@ async fn run_local_pass(
     let model_slot = match (model_gate, slots) {
         (Some(gate), Some(a)) => match gate.acquire(&a.who, left()).await {
             Ok(s) => Some(s),
+            Err(Busy) if capped => {
+                fail_all(result, &ids, out_of_time);
+                return Ok(());
+            }
             Err(Busy) => {
                 let e = format!(
                     "{key}: no classifier slot came free before the deadline \
@@ -1652,11 +1862,17 @@ async fn run_local_pass(
     let slot = take_slot(slots).await?;
     let left = left();
     if left.is_zero() {
-        fail_all(result, &ids, || DetectorError::Timeout);
+        fail_all(result, &ids, || {
+            if capped {
+                out_of_time()
+            } else {
+                DetectorError::Timeout
+            }
+        });
         return Ok(());
     }
     let mut grouped: Vec<(usize, Vec<String>)> = Vec::new();
-    for p in &plan.pending {
+    for p in &pending {
         let text = jobs[p.job].texts[p.text].clone();
         match grouped.last_mut() {
             Some((j, texts)) if *j == p.job => texts.push(text),
@@ -1677,7 +1893,6 @@ async fn run_local_pass(
     );
     let expected = expected_results(&dets, &judged);
     let collected: Arc<Mutex<Vec<Outcome>>> = Arc::default();
-    let allowance = timeouts.model_windows;
     let task = {
         let judged = judged.clone();
         let collected = collected.clone();
@@ -1701,7 +1916,52 @@ async fn run_local_pass(
             })
             .collect();
     collect_pass(result, &expected, &Mutex::new(outcomes), pass_failure);
+    if capped {
+        for (id, e) in &mut result.failures {
+            if ids.contains(id) && matches!(e, DetectorError::Timeout) {
+                *e = out_of_time();
+            }
+        }
+    }
     Ok(())
+}
+
+/// The texts of `pending` to judge within `allowance` windows (`over_limit:
+/// rules_only`), in job order, and the windows they need: the latest text
+/// first, then from the first on, each text that still fits (a copy of a
+/// text taken comes free).
+fn fit_allowance(pending: &[Pending], allowance: usize) -> (Vec<Pending>, usize) {
+    let mut need: HashMap<u64, usize> = HashMap::new();
+    for p in pending {
+        *need.entry(p.fp).or_default() += p.windows;
+    }
+    let order = pending
+        .len()
+        .checked_sub(1)
+        .into_iter()
+        .chain(0..pending.len().saturating_sub(1));
+    let mut taken = vec![false; pending.len()];
+    let mut fps = std::collections::HashSet::new();
+    let mut used = 0usize;
+    for i in order {
+        let p = &pending[i];
+        if fps.contains(&p.fp) {
+            taken[i] = true;
+            continue;
+        }
+        let n = need.get(&p.fp).copied().unwrap_or(0);
+        if used.saturating_add(n) <= allowance {
+            used += n;
+            fps.insert(p.fp);
+            taken[i] = true;
+        }
+    }
+    let fit = pending
+        .iter()
+        .zip(taken)
+        .filter_map(|(p, t)| t.then_some(*p))
+        .collect();
+    (fit, used)
 }
 
 /// The jobs with each segment's own text without a role (an embeddings
@@ -1741,10 +2001,15 @@ fn plan_local(
                 out.job = ji;
                 match exhausted {
                     Some(Exhausted::Bytes) => {
-                        if counted.insert(fingerprint(text)) {
-                            plan.windows = plan.windows.saturating_add(used);
-                        }
-                        plan.pending.push(Pending { job: ji, text: ti });
+                        let fp = fingerprint(text);
+                        let windows = if counted.insert(fp) { used } else { 0 };
+                        plan.windows = plan.windows.saturating_add(windows);
+                        plan.pending.push(Pending {
+                            job: ji,
+                            text: ti,
+                            windows,
+                            fp,
+                        });
                     }
                     Some(Exhausted::Deadline) => {
                         out.error = Some(DetectorError::Timeout);
@@ -1761,16 +2026,18 @@ fn plan_local(
 }
 
 /// The detection budget's verdicts in the terms of the local model pass:
-/// its deadline is a timeout, its limit the request's window allowance.
+/// its deadline is a timeout, its limit the request's window allowance
+/// (over the limit).
 fn local_error(e: DetectorError, allowance: usize) -> DetectorError {
     let key = shield_config::CLASSIFIER_KEY;
     match &e {
         DetectorError::Failed(m) if *m == Exhausted::Deadline.to_string() => DetectorError::Timeout,
         DetectorError::Failed(m) if *m == Exhausted::Bytes.to_string() => {
             DetectorError::Failed(format!(
-                "{key}: the request needed more windows computed than \
+                "{}: the request needed more windows computed than \
                  inbound.detectors.{key}.max_request_windows ({allowance}); it was not judged \
-                 in full"
+                 in full",
+                shield_config::CLASSIFIER_OVER_LIMIT
             ))
         }
         _ => e,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use shield_config::{ClassifierAction, ClassifierConfig};
+use shield_config::{ClassifierAction, ClassifierConfig, ClassifierOverLimit};
 use shield_core::{Category, Cost, Detector, DetectorError, Finding, InspectCtx, Method, Stage};
 
 use super::{Engine, ScoreError};
@@ -79,10 +79,14 @@ impl Detector for ClassifierDetector {
     /// Runs on the calling thread to the end (no await point): the
     /// pipeline gives it a blocking worker and an inspection slot, and the
     /// detection budget stops it between windows. A text longer than
-    /// `max_windows` windows fails ([`ScoreError::TooLong`]): the pipeline
-    /// applies `failure_policy` to the request. The windows to compute are
-    /// charged to the detection budget first (see the module docs of
-    /// [`super`]).
+    /// `max_windows` windows is over the limit ([`ScoreError::TooLong`],
+    /// whose message starts with [`shield_config::CLASSIFIER_OVER_LIMIT`]):
+    /// the pipeline applies `over_limit` to the request. With `over_limit:
+    /// rules_only` the text is judged on a sample of `max_windows` windows
+    /// first: a positive sample is a finding, a negative one is still
+    /// reported as over the limit (the text was not judged in full). The
+    /// windows to compute are charged to the detection budget first (see
+    /// the module docs of [`super`]).
     async fn inspect(&self, ctx: &InspectCtx, text: &str) -> Result<Vec<Finding>, DetectorError> {
         if !judged(ctx, self.settings.system_messages) {
             return Ok(Vec::new());
@@ -93,12 +97,29 @@ impl Detector for ClassifierDetector {
         if kind.is_some_and(skipped_variant) || body.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let (probability, windows) = match self.engine.score(body, self.settings.max_windows) {
-            Ok(s) => (s.probability, Some(s.windows)),
+        let cap = self.settings.max_windows;
+        let scored = match self.engine.score(body, cap) {
+            Ok(s) => Ok((s.probability, Judged::Whole(s.windows))),
+            Err(e @ ScoreError::TooLong { .. })
+                if self.settings.over_limit() == ClassifierOverLimit::RulesOnly =>
+            {
+                match self.engine.score_sample(body, cap) {
+                    Ok(s) if s.probability >= self.settings.threshold => {
+                        Ok((s.probability, Judged::Sample(s.judged, s.windows)))
+                    }
+                    // Nothing found in the sample: still over the limit.
+                    Ok(_) => Err(e),
+                    Err(other) => Err(other),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let (probability, judged) = match scored {
+            Ok(s) => s,
             // The windows judged before the budget ran out still count; the
             // pipeline reports the exhausted budget (a failure).
             Err(ScoreError::Exhausted { partial }) => match partial {
-                Some(p) => (p, None),
+                Some(p) => (p, Judged::Partly),
                 None => return Ok(Vec::new()),
             },
             Err(e) => return Err(e.into()),
@@ -106,19 +127,29 @@ impl Detector for ClassifierDetector {
         if probability < self.settings.threshold {
             return Ok(Vec::new());
         }
-        Ok(vec![self.finding(ctx.stage, probability, windows, kind)])
+        Ok(vec![self.finding(ctx.stage, probability, judged, kind)])
     }
 }
 
+/// What of a text a verdict rests on.
+#[derive(Debug, Clone, Copy)]
+enum Judged {
+    /// All its windows (this many).
+    Whole(usize),
+    /// A sample: `(judged, windows of the text)` (`over_limit: rules_only`).
+    Sample(usize, usize),
+    /// The windows judged before the budget ran out.
+    Partly,
+}
+
 impl ClassifierDetector {
-    /// `windows`: the windows of the text, all judged (`None`: the budget
-    /// ran out first); `variant`: the normalizer variant judged (`None`:
-    /// the text as sent).
+    /// `judged`: what of the text the probability rests on; `variant`: the
+    /// normalizer variant judged (`None`: the text as sent).
     fn finding(
         &self,
         stage: Stage,
         probability: f32,
-        windows: Option<usize>,
+        judged: Judged,
         variant: Option<&str>,
     ) -> Finding {
         let spec = self.engine.spec();
@@ -132,10 +163,13 @@ impl ClassifierDetector {
             ClassifierAction::Block => BLOCK_SCORE,
             ClassifierAction::Alert => ALERT_SCORE,
         };
-        let windows = match windows {
-            Some(1) => "1 window".to_string(),
-            Some(n) => format!("{n} windows"),
-            None => "partly judged".into(),
+        let windows = match judged {
+            Judged::Whole(1) => "1 window".to_string(),
+            Judged::Whole(n) => format!("{n} windows"),
+            Judged::Sample(k, n) => {
+                format!("{k} of {n} windows sampled, over max_windows (over_limit: rules_only)")
+            }
+            Judged::Partly => "partly judged".into(),
         };
         let variant = variant
             .map(|k| format!(", variant {k}"))

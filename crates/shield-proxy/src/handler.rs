@@ -2150,6 +2150,7 @@ async fn handle_inner(
             timeouts = timeouts
                 .with_model(c.timeout.0)
                 .with_model_work(c.per_window(), c.max_request_windows)
+                .with_over_limit(c.over_limit())
                 .with_model_inputs(inputs);
         }
         let slots = Slots {

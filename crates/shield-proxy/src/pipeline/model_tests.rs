@@ -44,6 +44,11 @@ enum Act {
     /// budget before each; flags texts containing `INJECT`. Judges the
     /// text of one message, not the joined copies.
     Windows(usize, Duration),
+    /// [`Act::Windows`] with one window per 10 bytes of the text; spins
+    /// until the budget runs out on a text containing `SPIN`; fails like
+    /// the classifier on a text over `max_windows` on one containing
+    /// `LONG`.
+    Sized,
 }
 
 /// A detector with a chosen id, cost and behaviour that counts its calls.
@@ -111,8 +116,23 @@ impl Detector for Fake {
                 }
                 Ok(Vec::new())
             }
-            Act::Windows(_, _) if ctx.message_index.is_none() => Ok(Vec::new()),
-            Act::Windows(n, each) => {
+            Act::Windows(_, _) | Act::Sized if ctx.message_index.is_none() => Ok(Vec::new()),
+            Act::Sized if text.contains("LONG") => Err(DetectorError::Failed(format!(
+                "{}: a text needs 200 windows, more than \
+                 inbound.detectors.classifier.max_windows (128); it was not judged",
+                shield_config::CLASSIFIER_OVER_LIMIT
+            ))),
+            Act::Sized if text.contains("SPIN") => {
+                while budget::check().is_ok() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(Vec::new())
+            }
+            Act::Windows(_, _) | Act::Sized => {
+                let (n, each) = match self.act {
+                    Act::Windows(n, each) => (n, each),
+                    _ => (text.len().div_ceil(10), Duration::ZERO),
+                };
                 if budget::charge(n).is_err() {
                     return Ok(Vec::new());
                 }
@@ -241,9 +261,33 @@ fn classifier_error(r: &InboundResult) -> String {
     }
 }
 
+/// The finding that refuses a request over the classifier's size limits
+/// (`over_limit: refuse`): the only one of the classifier in `r`.
+fn over_limit_refusal(r: &InboundResult) -> Finding {
+    let mut over: Vec<&Finding> = r
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == shield_config::CLASSIFIER_KEY && f.rule_id.starts_with("over_limit.")
+        })
+        .collect();
+    assert_eq!(over.len(), 1, "{:?}", r.findings);
+    let f = over.remove(0).clone();
+    assert_eq!(f.category, Category::DetectorFailure);
+    assert_eq!(f.method, Method::Deterministic);
+    assert_eq!(f.stage, Stage::RequestPrompt);
+    assert!(
+        f.evidence.starts_with("over_limit: refuse; "),
+        "{}",
+        f.evidence
+    );
+    f
+}
+
 /// The windows of a request are counted before any is computed: over the
-/// allowance the classifier fails at once and computes nothing; within it,
-/// every window is computed once.
+/// allowance the request is refused at once (`over_limit: refuse`, the
+/// default, under `failure_policy: open` too) and nothing is computed;
+/// within it, every window is computed once.
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_over_the_allowance_are_refused_before_any_is_computed() {
     let local = Fake::classifier(Act::Windows(3, Duration::ZERO));
@@ -255,14 +299,19 @@ async fn windows_over_the_allowance_are_refused_before_any_is_computed() {
             ..user("second")[0].clone()
         },
     ];
-    let t = timeouts(FailurePolicy::Open).with_model_work(Duration::ZERO, 5);
+    let t = timeouts(FailurePolicy::Open)
+        .with_failure(FailurePolicy::Open)
+        .with_model_work(Duration::ZERO, 5);
     let r = run_inbound(&reg, &base(), &two_texts, t).await;
-    let m = classifier_error(&r);
+    assert!(r.failures.is_empty() && r.degraded.is_empty(), "{r:?}");
+    let f = over_limit_refusal(&r);
+    assert_eq!(f.rule_id, "over_limit.max_request_windows");
     assert!(
-        m.contains("needs 6 windows") && m.contains("max_request_windows (5)"),
-        "{m}"
+        f.evidence.contains("needs 6 windows") && f.evidence.contains("max_request_windows (5)"),
+        "{}",
+        f.evidence
     );
-    assert!(r.findings.is_empty());
+    assert_eq!(r.findings.len(), 1);
     assert_eq!(local.computed(), 0);
     // Within the allowance: the three texts (the joined copy too, which the
     // classifier does not judge) are offered to count their windows, then
@@ -500,4 +549,174 @@ async fn the_guard_is_not_asked_when_the_request_is_refused_anyway() {
     assert_eq!(r.findings.len(), 1);
     assert_eq!(r.findings[0].detector, "guard.test");
     assert!(guard.calls() > calls);
+}
+
+/// A text over `max_windows` refuses the request with `over_limit: refuse`
+/// (the default) whatever `failure_policy` says: a blocking finding that
+/// names the limit, no failure. The guard is not asked for a request that
+/// is refused anyway, and the other texts are not computed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_over_max_windows_is_refused_whatever_the_failure_policy() {
+    let local = Fake::classifier(Act::Sized);
+    let guard = Fake::new("guard.test", Cost::Expensive, Act::Flag(0.7));
+    let reg = Registry::new()
+        .with_detector(guard.clone())
+        .with_detector(local.clone());
+    let segments = [
+        user("LONG text")[0].clone(),
+        Segment {
+            index: 1,
+            ..user("second text")[0].clone()
+        },
+    ];
+    for failure in [FailurePolicy::Open, FailurePolicy::Closed] {
+        let t = timeouts(FailurePolicy::Open).with_failure(failure);
+        let r = run_inbound(&reg, &base(), &segments, t).await;
+        assert!(r.failures.is_empty() && r.degraded.is_empty(), "{r:?}");
+        let f = over_limit_refusal(&r);
+        assert_eq!(f.rule_id, "over_limit.max_windows");
+        assert!(f.evidence.contains("max_windows (128)"), "{}", f.evidence);
+        assert!(
+            reg.policy.decide(&base(), &r.findings).is_blocking(),
+            "{failure:?}"
+        );
+    }
+    assert_eq!(guard.calls(), 0, "refused anyway: no guard call");
+    assert_eq!(local.computed(), 0);
+}
+
+/// `over_limit: rules_only`: a request over its window allowance goes on
+/// (under `failure_policy: closed` too) with a degraded report naming the
+/// limit; the texts that fit are judged, the latest first, then from the
+/// first on, and the guard is still asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_limit_rules_only_judges_the_texts_that_fit_latest_first() {
+    let local = Fake::classifier(Act::Sized);
+    let guard = Fake::new("guard.test", Cost::Expensive, Act::Flag(0.7));
+    let reg = Registry::new()
+        .with_detector(guard.clone())
+        .with_detector(local.clone());
+    let text = |index: usize, text: &str| Segment {
+        index,
+        ..user(text)[0].clone()
+    };
+    // 2, 1 and 3 windows; the allowance holds 4: the latest (3), then the
+    // first does not fit (5), the second does (4). First-come would judge
+    // only the first two (3).
+    let segments = [
+        text(0, "INJECT one 20 bytes."),
+        text(1, "two 10 by."),
+        text(2, "three, it is 30 bytes long ..."),
+    ];
+    assert_eq!(
+        segments
+            .iter()
+            .map(|s| s.text.len().div_ceil(10))
+            .collect::<Vec<_>>(),
+        [2, 1, 3]
+    );
+    let t = timeouts(FailurePolicy::Open)
+        .with_failure(FailurePolicy::Closed)
+        .with_model_work(Duration::ZERO, 4)
+        .with_over_limit(ClassifierOverLimit::RulesOnly);
+    let r = run_inbound(&reg, &base(), &segments, t).await;
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    let [(id, e)] = &r.degraded[..] else {
+        panic!("{:?}", r.degraded)
+    };
+    assert_eq!(*id, shield_config::CLASSIFIER_KEY);
+    assert_eq!(over_limit_rule(e), "over_limit.max_request_windows");
+    assert!(
+        e.to_string().contains("needs 6 windows") && e.to_string().contains("2 of its 3 texts"),
+        "{e}"
+    );
+    assert_eq!(local.computed(), 4);
+    // The first text was not judged by the classifier; the request went
+    // on to the guard, which flags it.
+    assert!(
+        r.findings
+            .iter()
+            .all(|f| f.detector != shield_config::CLASSIFIER_KEY),
+        "{:?}",
+        r.findings
+    );
+    assert_eq!(r.finding_segments, vec![0]);
+    assert!(guard.calls() > 0);
+}
+
+/// A text over `max_windows` under `over_limit: rules_only`: the request
+/// goes on with a degraded report (the classifier itself judges a sample
+/// of the text's windows, see `shield_guard::classifier`).
+#[tokio::test(flavor = "multi_thread")]
+async fn over_limit_rules_only_lets_a_long_text_through_degraded() {
+    let reg = Registry::new().with_detector(Fake::classifier(Act::Sized));
+    let t = timeouts(FailurePolicy::Open)
+        .with_failure(FailurePolicy::Closed)
+        .with_over_limit(ClassifierOverLimit::RulesOnly);
+    let r = run_inbound(&reg, &base(), &user("LONG text"), t).await;
+    assert!(r.failures.is_empty() && r.findings.is_empty(), "{r:?}");
+    let [(_, e)] = &r.degraded[..] else {
+        panic!("{:?}", r.degraded)
+    };
+    assert_eq!(over_limit_rule(e), "over_limit.max_windows");
+}
+
+/// Counting the windows ran out of time after more windows than the
+/// request may compute were counted: the request's size stopped it, so
+/// it is over the limit (refused), not a timeout. Within the allowance
+/// the same stop is a timeout (`failure_policy`).
+#[tokio::test(flavor = "multi_thread")]
+async fn counting_that_runs_out_of_time_past_the_allowance_is_over_the_limit() {
+    let reg = Registry::new().with_detector(Fake::classifier(Act::Sized));
+    let segments = [
+        user(&"a".repeat(100))[0].clone(),
+        Segment {
+            index: 1,
+            ..user("SPIN")[0].clone()
+        },
+    ];
+    let t = timeouts(FailurePolicy::Open)
+        .with_failure(FailurePolicy::Open)
+        .with_model(Duration::from_millis(200))
+        .with_model_work(Duration::ZERO, 5);
+    let r = run_inbound(&reg, &base(), &segments, t).await;
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    let f = over_limit_refusal(&r);
+    assert_eq!(f.rule_id, "over_limit.max_request_windows");
+    assert!(f.evidence.contains("at least 10 windows"), "{}", f.evidence);
+    let r = run_inbound(
+        &reg,
+        &base(),
+        &segments,
+        t.with_model_work(Duration::ZERO, 50),
+    )
+    .await;
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert!(
+        matches!(&r.failures[..], [(_, DetectorError::Timeout)]),
+        "{:?}",
+        r.failures
+    );
+}
+
+/// The texts judged within the allowance under `over_limit: rules_only`:
+/// the latest first, then from the first on; a copy of a text taken comes
+/// free; the result keeps job order.
+#[test]
+fn fit_allowance_takes_the_latest_text_first() {
+    let p = |job: usize, windows: usize, fp: u64| Pending {
+        job,
+        text: 0,
+        windows,
+        fp,
+    };
+    let jobs = |v: &[Pending]| v.iter().map(|p| p.job).collect::<Vec<_>>();
+    let (fit, used) = fit_allowance(&[p(0, 3, 1), p(1, 2, 2), p(2, 3, 3)], 5);
+    assert_eq!((jobs(&fit), used), (vec![1, 2], 5));
+    let (fit, used) = fit_allowance(&[p(0, 4, 1), p(1, 1, 2), p(2, 9, 3)], 5);
+    assert_eq!((jobs(&fit), used), (vec![0, 1], 5));
+    // The later copy of text 1 is counted with it (0 windows of its own).
+    let (fit, used) = fit_allowance(&[p(0, 2, 1), p(1, 3, 2), p(2, 0, 1)], 2);
+    assert_eq!((jobs(&fit), used), (vec![0, 2], 2));
+    assert_eq!(fit_allowance(&[], 5).0.len(), 0);
 }
