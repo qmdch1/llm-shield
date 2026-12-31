@@ -209,7 +209,7 @@ unicode-normalization = "0.1.24"
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 tempfile = "3.10"
 # Allocator of the binary (and of shield-bench with its `mimalloc` feature).
-mimalloc = { version = "0.1.48", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 
 # Tests and benches only.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
